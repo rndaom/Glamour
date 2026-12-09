@@ -102,6 +102,50 @@ jobs:
           name: panorama-dist-files
           path: panorama/dist/files
 
+      - name: Smoke test Windows install.ps1 and launcher chaining (PowerShell 5.1)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $work = Join-Path $env:RUNNER_TEMP "synclock-release-smoke"
+          if (Test-Path $work) { Remove-Item -Recurse -Force $work }
+          $citadel = Join-Path $work "Fake Steam (x86)\Deadlock\game\citadel"
+          $prefix  = Join-Path $work "Synclock Install"
+          $cfgDir  = Join-Path $work "Synclock Config"
+          $localApp = Join-Path $work "Local AppData"
+          New-Item -ItemType Directory -Force -Path $citadel, $localApp | Out-Null
+          [System.IO.File]::WriteAllText((Join-Path $citadel "pak01_dir.vpk"), "dummy")
+          [System.IO.File]::WriteAllText((Join-Path $citadel "gameinfo.gi"), "`"GameInfo`"`n{`n`tFileSystem { SearchPaths { Game citadel } }`n}`n")
+
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "scripts\install.ps1" -Prefix $prefix -ConfigDir $cfgDir -CitadelDir $citadel
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed with $LASTEXITCODE" }
+
+          $installedPs1 = Join-Path $prefix "synclock-launch.ps1"
+          $errs = $null; $toks = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile($installedPs1, [ref]$toks, [ref]$errs)
+          if ($errs -and $errs.Count -gt 0) {
+            throw "Parse errors in installed ${installedPs1}: $($errs | Out-String)"
+          }
+
+          $fakeSbc = Join-Path $work "Fake Steam (x86)\sbc-launch.cmd"
+          Set-Content -Path $fakeSbc -Encoding ASCII -Value "@echo off`r`npowershell.exe -NoProfile -Command `"exit 0`"`r`n%*`r`n"
+          $fakeGame = Join-Path $work "Fake Steam (x86)\fake_game.cmd"
+          $marker = Join-Path $work "game_ran.txt"
+          Set-Content -Path $fakeGame -Encoding ASCII -Value "@echo off`r`necho SMOKE_OK %* > `"$marker`"`r`n"
+
+          $prevLocalApp = $env:LOCALAPPDATA
+          $env:LOCALAPPDATA = $localApp
+          try {
+            $launchCmd = Join-Path $prefix "synclock-launch.cmd"
+            $bat = Join-Path $work "run_smoke.cmd"
+            Set-Content -Path $bat -Encoding ASCII -Value "@echo off`r`ncall `"$fakeSbc`" `"$launchCmd`" `"$fakeGame`" -steam`r`nexit /b %ERRORLEVEL%`r`n"
+            $p = Start-Process -FilePath "cmd.exe" -ArgumentList "/d /c `"$bat`"" -NoNewWindow -PassThru -Wait
+            if ($p.ExitCode -ne 0 -or -not (Test-Path $marker)) { throw "Release Windows launcher smoke failed (code=$($p.ExitCode))" }
+            if (-not (Test-Path (Join-Path $localApp "Synclock\synclock-agent.log"))) { throw "synclock-agent.log not created" }
+          } finally {
+            $env:LOCALAPPDATA = $prevLocalApp
+          }
+          Remove-Item -Recurse -Force $work
+
       - name: Package synclock-windows-x86_64.zip
         shell: pwsh
         run: |

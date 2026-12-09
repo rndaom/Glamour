@@ -86,3 +86,95 @@ jobs:
 
       - name: Check bash syntax
         run: bash -n launcher/synclock-launch.sh scripts/install.sh scripts/package-release.sh
+
+  windows-launcher:
+    name: Windows PowerShell 5.1 Launcher Smoke Test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build synclock-agent.exe (Windows)
+        run: cargo build --release -p synclock-agent --bin synclock-agent
+
+      - name: Validate PowerShell 5.1 syntax, install.ps1, and .cmd chaining
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          foreach ($script in @("scripts\install.ps1", "launcher\synclock-launch.ps1")) {
+            $errs = $null; $toks = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script).Path, [ref]$toks, [ref]$errs)
+            if ($errs -and $errs.Count -gt 0) {
+              throw "Parse errors in ${script}: $($errs | Out-String)"
+            }
+          }
+
+          $work = Join-Path $env:RUNNER_TEMP "synclock-win-smoke"
+          if (Test-Path $work) { Remove-Item -Recurse -Force $work }
+          $citadel = Join-Path $work "Fake Steam (x86)\Deadlock\game\citadel"
+          $prefix  = Join-Path $work "Synclock Install"
+          $cfgDir  = Join-Path $work "Synclock Config"
+          $localApp = Join-Path $work "Local AppData"
+          $panoDir = Join-Path (Get-Location).Path "panorama\dist\files\panorama\scripts"
+          New-Item -ItemType Directory -Force -Path $citadel, $panoDir, $localApp | Out-Null
+          [System.IO.File]::WriteAllText((Join-Path $citadel "pak01_dir.vpk"), "dummy")
+          [System.IO.File]::WriteAllText((Join-Path $citadel "gameinfo.gi"), "`"GameInfo`"`n{`n`tFileSystem { SearchPaths { Game citadel } }`n}`n")
+          [System.IO.File]::WriteAllText((Join-Path $panoDir "synclock.vjs_c"), "dummy")
+
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "scripts\install.ps1" -Prefix $prefix -ConfigDir $cfgDir -CitadelDir $citadel
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed with $LASTEXITCODE" }
+
+          $installedPs1 = Join-Path $prefix "synclock-launch.ps1"
+          $errs = $null; $toks = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile($installedPs1, [ref]$toks, [ref]$errs)
+          if ($errs -and $errs.Count -gt 0) {
+            throw "Parse errors in installed ${installedPs1}: $($errs | Out-String)"
+          }
+
+          $verOut = & (Join-Path $prefix "synclock-agent.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "synclock-agent.exe --version failed with $LASTEXITCODE" }
+          Write-Host "Agent version: $verOut"
+
+          $fakeSbc = Join-Path $work "Fake Steam (x86)\sbc-launch.cmd"
+          Set-Content -Path $fakeSbc -Encoding ASCII -Value "@echo off`r`npowershell.exe -NoProfile -Command `"exit 0`"`r`n%*`r`n"
+          $fakeGame = Join-Path $work "Fake Steam (x86)\fake_game.cmd"
+          $marker = Join-Path $work "game_ran.txt"
+          Set-Content -Path $fakeGame -Encoding ASCII -Value "@echo off`r`necho GAME_OK %* > `"$marker`"`r`n"
+
+          $prevLocalApp = $env:LOCALAPPDATA
+          $env:LOCALAPPDATA = $localApp
+          try {
+            $launchCmd = Join-Path $prefix "synclock-launch.cmd"
+
+            foreach ($case in @(
+              @{ Name = "standalone"; Line = "`"$launchCmd`" `"$fakeGame`" -steam" },
+              @{ Name = "sbc_then_synclock"; Line = "`"$fakeSbc`" `"$launchCmd`" `"$fakeGame`" -steam" },
+              @{ Name = "synclock_then_sbc"; Line = "`"$launchCmd`" `"$fakeSbc`" `"$fakeGame`" -steam" }
+            )) {
+              Remove-Item $marker -ErrorAction SilentlyContinue
+              $bat = Join-Path $work "$($case.Name).cmd"
+              Set-Content -Path $bat -Encoding ASCII -Value "@echo off`r`ncall $($case.Line)`r`nexit /b %ERRORLEVEL%`r`n"
+              $p = Start-Process -FilePath "cmd.exe" -ArgumentList "/d /c `"$bat`"" -NoNewWindow -PassThru -Wait
+              if ($p.ExitCode -ne 0 -or -not (Test-Path $marker)) {
+                throw "Case $($case.Name) failed (code=$($p.ExitCode), marker=$(Test-Path $marker))"
+              }
+              $ranText = Get-Content -Raw $marker
+              Write-Host "[$($case.Name)] $ranText"
+              if ($ranText -notmatch "-condebug") { throw "Case $($case.Name) missing -condebug" }
+            }
+
+            $lLog = Join-Path $localApp "Synclock\synclock-launcher.log"
+            $aLog = Join-Path $localApp "Synclock\synclock-agent.log"
+            if (-not (Test-Path $lLog)) { throw "Missing synclock-launcher.log" }
+            if (-not (Test-Path $aLog)) { throw "Missing synclock-agent.log (Start-Process failed to launch agent)" }
+            Write-Host "=== synclock-launcher.log ==="
+            Get-Content $lLog
+            Write-Host "=== synclock-agent.log ==="
+            Get-Content $aLog
+          } finally {
+            $env:LOCALAPPDATA = $prevLocalApp
+          }

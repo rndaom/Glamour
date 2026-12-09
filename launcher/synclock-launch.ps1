@@ -71,7 +71,13 @@ function Find-SteamCitadelCandidates {
 }
 
 $SepIdx = [Array]::IndexOf($args, "--")
-$GameCmd = if ($SepIdx -ge 0) { $args[($SepIdx + 1)..($args.Length - 1)] } else { $args }
+$GameCmd = if ($SepIdx -ge 0 -and ($SepIdx + 1) -lt $args.Length) {
+    @($args[($SepIdx + 1)..($args.Length - 1)])
+} elseif ($SepIdx -ge 0) {
+    @()
+} else {
+    @($args)
+}
 if (-not $GameCmd -or $GameCmd.Count -eq 0) {
     Write-Error "synclock-launch.ps1: pass Steam %command% arguments"
     exit 2
@@ -81,17 +87,17 @@ $AgentBin = Join-Path $ScriptDir "synclock-agent.exe"
 if (-not (Test-Path $AgentBin)) {
     $AgentBin = Join-Path $RepoRoot "target\release\synclock-agent.exe"
 }
+$InstalledCitadelDir = ""
+$InstalledServerUrl = ""
+$InstalledBridgeUrl = ""
 $PanoramaDir = Join-Path $RepoRoot "panorama\dist\files"
 $BridgePort = if ($env:SYNCLOCK_BRIDGE_PORT) { $env:SYNCLOCK_BRIDGE_PORT } else { "38471" }
 
 $CitadelDir = $env:DEADLOCK_CITADEL_DIR
 if (-not $CitadelDir -or -not (Test-Path (Join-Path $CitadelDir "pak01_dir.vpk"))) {
     $CitadelDir = $null
-    foreach ($cand in @()) {
-        if ($cand -and (Test-Path (Join-Path $cand "pak01_dir.vpk"))) {
-            $CitadelDir = $cand
-            break
-        }
+    if ($InstalledCitadelDir -and (Test-Path (Join-Path $InstalledCitadelDir "pak01_dir.vpk"))) {
+        $CitadelDir = $InstalledCitadelDir
     }
     if (-not $CitadelDir) {
         foreach ($cand in (Find-SteamCitadelCandidates)) {
@@ -120,28 +126,51 @@ if (-not (Test-Path $LogDir)) {
     New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
 }
 $AgentLog = Join-Path $LogDir "synclock-agent.log"
+$LauncherLog = Join-Path $LogDir "synclock-launcher.log"
 $ReadyFile = Join-Path $env:TEMP ("synclock-ready-" + $PID + ".json")
 $AgentProc = $null
+$ExitCode = 0
+
+function Write-LauncherLog([string]$Message) {
+    try {
+        $stamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+        Add-Content -Path $LauncherLog -Value "$stamp  $Message" -Encoding UTF8
+    } catch {}
+}
+
+$EffectiveServerUrl = if ($env:SYNCLOCK_SERVER_URL) { $env:SYNCLOCK_SERVER_URL } else { $InstalledServerUrl }
+$EffectiveBridgeUrl = if ($env:SYNCLOCK_BRIDGE_URL) { $env:SYNCLOCK_BRIDGE_URL } else { $InstalledBridgeUrl }
+Write-LauncherLog ("launch | citadel={0} | agent={1} | target={2}" -f $CitadelDir, $AgentBin, $GameCmd[0])
 
 try {
     if ($CitadelDir -and (Test-Path $AgentBin)) {
-        $AgentArgs = @("--citadel-dir", $CitadelDir, "--bridge-port", $BridgePort, "--ready-file", $ReadyFile)
-        if (Test-Path $PanoramaDir) {
-            $AgentArgs += @("--panorama-dir", $PanoramaDir)
+        try {
+            $AgentArgs = @("--citadel-dir", $CitadelDir, "--bridge-port", $BridgePort, "--ready-file", $ReadyFile)
+            if (Test-Path $PanoramaDir) {
+                $AgentArgs += @("--panorama-dir", $PanoramaDir)
+            }
+            if ($EffectiveServerUrl) {
+                $AgentArgs += @("--server-url", $EffectiveServerUrl)
+            }
+            if ($EffectiveBridgeUrl) {
+                $AgentArgs += @("--bridge-url", $EffectiveBridgeUrl)
+            }
+            $AgentArgLine = ($AgentArgs | ForEach-Object { Format-WinArg $_ }) -join " "
+            $AgentProc = Start-Process -FilePath $AgentBin -ArgumentList $AgentArgLine -RedirectStandardError $AgentLog -NoNewWindow -PassThru -ErrorAction Stop
+            for ($i = 0; $i -lt 300; $i++) {
+                if ((Test-Path $ReadyFile) -and ((Get-Item $ReadyFile).Length -gt 0)) { break }
+                if (-not $AgentProc -or $AgentProc.HasExited) { break }
+                Start-Sleep -Milliseconds 50
+            }
+            if ($AgentProc) {
+                Write-LauncherLog ("agent_started | pid={0} | exited={1} | ready={2}" -f $AgentProc.Id, $AgentProc.HasExited, (Test-Path $ReadyFile))
+            }
+        } catch {
+            Write-LauncherLog ("agent_start_error | {0}" -f $_.Exception.Message)
+            $AgentProc = $null
         }
-        if ($env:SYNCLOCK_SERVER_URL) {
-            $AgentArgs += @("--server-url", $env:SYNCLOCK_SERVER_URL)
-        }
-        if ($env:SYNCLOCK_BRIDGE_URL) {
-            $AgentArgs += @("--bridge-url", $env:SYNCLOCK_BRIDGE_URL)
-        }
-        $AgentArgLine = ($AgentArgs | ForEach-Object { Format-WinArg $_ }) -join " "
-        $AgentProc = Start-Process -FilePath $AgentBin -ArgumentList $AgentArgLine -RedirectStandardError $AgentLog -WindowStyle Hidden -PassThru
-        for ($i = 0; $i -lt 300; $i++) {
-            if ((Test-Path $ReadyFile) -and ((Get-Item $ReadyFile).Length -gt 0)) { break }
-            if ($AgentProc.HasExited) { break }
-            Start-Sleep -Milliseconds 50
-        }
+    } else {
+        Write-LauncherLog ("agent_skipped | citadel_found={0} | agent_exists={1}" -f ([bool]$CitadelDir), (Test-Path $AgentBin))
     }
 
     $Exe = $GameCmd[0]
@@ -159,6 +188,7 @@ try {
         Start-Process -FilePath $Exe -NoNewWindow -PassThru -Wait
     }
     $ExitCode = if ($GameProc) { $GameProc.ExitCode } else { 0 }
+    Write-LauncherLog ("game_exited | code={0}" -f $ExitCode)
 } finally {
     if ($AgentProc -and -not $AgentProc.HasExited) {
         if ((Test-Path $ReadyFile) -and ((Get-Item $ReadyFile).Length -gt 0)) {
@@ -177,7 +207,7 @@ try {
     }
     if ($CitadelDir -and (Test-Path $AgentBin)) {
         $CleanupArgLine = (@("--citadel-dir", $CitadelDir, "--cleanup-gameinfo") | ForEach-Object { Format-WinArg $_ }) -join " "
-        Start-Process -FilePath $AgentBin -ArgumentList $CleanupArgLine -WindowStyle Hidden -Wait
+        Start-Process -FilePath $AgentBin -ArgumentList $CleanupArgLine -NoNewWindow -Wait
     }
     if (Test-Path $ReadyFile) { Remove-Item $ReadyFile -Force }
 }

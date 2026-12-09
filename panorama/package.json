@@ -1,6 +1,6 @@
 {
   "name": "synclock-panorama",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "In-game Deadlock Panorama UI, CitadelHTMLPanel bridge, and Source 2 VPK compiler for Synclock",
   "private": true,
   "type": "module",

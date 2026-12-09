@@ -254,36 +254,37 @@ $ps1Content = $ps1Content.Replace(
 if ($DetectedCitadel) {
     $escapedCitadel = Escape-PsSingleQuoted $DetectedCitadel
     $ps1Content = $ps1Content.Replace(
-        "foreach (`$cand in @(",
-        "foreach (`$cand in @(`r`n        '$escapedCitadel',"
+        '$InstalledCitadelDir = ""',
+        "`$InstalledCitadelDir = '$escapedCitadel'"
     )
 }
 
 if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
     $escapedServer = Escape-PsSingleQuoted $ServerUrl
-    $oldServerBlock = "if (`$env:SYNCLOCK_SERVER_URL) {`r`n            `$AgentArgs += @(`"--server-url`", `$env:SYNCLOCK_SERVER_URL)`r`n        }"
-    $oldServerBlockLf = "if (`$env:SYNCLOCK_SERVER_URL) {`n            `$AgentArgs += @(`"--server-url`", `$env:SYNCLOCK_SERVER_URL)`n        }"
-    $newServerBlock = "`$SynclockServerUrl = if (`$env:SYNCLOCK_SERVER_URL) { `$env:SYNCLOCK_SERVER_URL } else { '$escapedServer' }`r`n        if (`$SynclockServerUrl) {`r`n            `$AgentArgs += @(`"--server-url`", `$SynclockServerUrl)`r`n        }"
-    if ($ps1Content.Contains($oldServerBlock)) {
-        $ps1Content = $ps1Content.Replace($oldServerBlock, $newServerBlock)
-    } else {
-        $ps1Content = $ps1Content.Replace($oldServerBlockLf, $newServerBlock)
-    }
+    $ps1Content = $ps1Content.Replace(
+        '$InstalledServerUrl = ""',
+        "`$InstalledServerUrl = '$escapedServer'"
+    )
 }
 
 if (-not [string]::IsNullOrWhiteSpace($BridgeUrl)) {
     $escapedBridge = Escape-PsSingleQuoted $BridgeUrl
-    $oldBridgeBlock = "if (`$env:SYNCLOCK_BRIDGE_URL) {`r`n            `$AgentArgs += @(`"--bridge-url`", `$env:SYNCLOCK_BRIDGE_URL)`r`n        }"
-    $oldBridgeBlockLf = "if (`$env:SYNCLOCK_BRIDGE_URL) {`n            `$AgentArgs += @(`"--bridge-url`", `$env:SYNCLOCK_BRIDGE_URL)`n        }"
-    $newBridgeBlock = "`$SynclockBridgeUrl = if (`$env:SYNCLOCK_BRIDGE_URL) { `$env:SYNCLOCK_BRIDGE_URL } else { '$escapedBridge' }`r`n        if (`$SynclockBridgeUrl) {`r`n            `$AgentArgs += @(`"--bridge-url`", `$SynclockBridgeUrl)`r`n        }"
-    if ($ps1Content.Contains($oldBridgeBlock)) {
-        $ps1Content = $ps1Content.Replace($oldBridgeBlock, $newBridgeBlock)
-    } else {
-        $ps1Content = $ps1Content.Replace($oldBridgeBlockLf, $newBridgeBlock)
-    }
+    $ps1Content = $ps1Content.Replace(
+        '$InstalledBridgeUrl = ""',
+        "`$InstalledBridgeUrl = '$escapedBridge'"
+    )
 }
 
-Set-Content -Path (Join-Path $Prefix "synclock-launch.ps1") -Value $ps1Content -Encoding UTF8
+$installedPs1 = Join-Path $Prefix "synclock-launch.ps1"
+Set-Content -Path $installedPs1 -Value $ps1Content -Encoding UTF8
+
+$parseErrors = $null
+$tokens = $null
+$null = [System.Management.Automation.Language.Parser]::ParseFile($installedPs1, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors -and $parseErrors.Count -gt 0) {
+    $errList = ($parseErrors | ForEach-Object { "Line $($_.Extent.StartLineNumber): $($_.Message)" }) -join "; "
+    throw "Generated synclock-launch.ps1 has PowerShell syntax errors: $errList"
+}
 
 Write-Host "Installed Synclock to: $Prefix"
 Write-Host "Solo mod library dir:  $LibraryDir"
