@@ -298,7 +298,7 @@ export class MatchTabView {
       'Button',
       actions,
       `GlamourTrust_${cardKey}`,
-      `GlamourActionBtn${
+      `GlamourActionBtn GlamourActionPrimary${
         peer.trusted
           ? ' GlamourActionTrusted'
           : needsTrust

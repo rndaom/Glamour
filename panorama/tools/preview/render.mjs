@@ -1122,7 +1122,7 @@ img { display: block; }
   background: rgba(11, 15, 18, 0.45);
 }
 #GlamourBodies::-webkit-scrollbar-thumb {
-  background: rgba(30, 242, 155, 0.34);
+  background: rgba(255, 255, 255, 0.16);
   border-radius: 99px;
 }
 
