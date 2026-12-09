@@ -135,6 +135,72 @@ const LOCAL_DEADLOCK_FONTS_DIR =
   process.env.DEADLOCK_FONTS_DIR ||
   '/mnt/fast/SteamLibrary/steamapps/common/Deadlock/game/citadel/panorama/fonts';
 
+const LOCAL_DEADLOCK_VPK_PATH =
+  process.env.DEADLOCK_VPK_PATH ||
+  '/mnt/fast/SteamLibrary/steamapps/common/Deadlock/game/citadel/pak01_dir.vpk';
+
+const LOCAL_PORTRAIT_SLUGS = [
+  'ghost',
+  'haze',
+  'inferno',
+  'lash',
+  'wraith',
+  'chrono',
+  'gigawatt',
+  'atlas',
+  'hornet',
+  'shiv',
+  'synth',
+  'mirage',
+  'tengu',
+  'yamato',
+  'nano',
+  'punkgoat',
+  'digger',
+  'kelvin',
+  'viscous',
+  'calico',
+  'pocket',
+  'bebop',
+  'warden',
+  'mcginnis',
+  'dynamo',
+  'grey_talon',
+  'ivy',
+  'krill',
+  'seven',
+  'vindicta',
+  'abrams',
+  'infernus',
+  'paradox',
+  'lady_geist',
+  'orion',
+  'forge',
+  'viper',
+];
+
+const PORTRAIT_STEM_ALIASES = {
+  atlas: 'bull',
+  abrams: 'bull',
+  ghost: 'spectre',
+  lady_geist: 'spectre',
+  orion: 'archer',
+  grey_talon: 'archer',
+  krill: 'digger',
+  forge: 'engineer',
+  mcginnis: 'engineer',
+  viper: 'kali',
+  dynamo: 'sumo',
+  infernus: 'inferno',
+  paradox: 'chrono',
+  seven: 'gigawatt',
+  vindicta: 'hornet',
+  pocket: 'synth',
+  ivy: 'tengu',
+  calico: 'nano',
+  billy: 'punkgoat',
+};
+
 const LOCAL_DEADLOCK_FONT_SPECS = [
   {
     file: 'valveoracle-medium.ttf',
@@ -147,7 +213,7 @@ const LOCAL_DEADLOCK_FONT_SPECS = [
   {
     file: 'valveoracle-semibold.ttf',
     family: 'DeadlockOracle',
-    weight: '700',
+    weight: '600',
     style: 'normal',
     format: 'truetype',
     mime: 'font/ttf',
@@ -205,6 +271,63 @@ function buildLocalDeadlockFontFaceCss(fonts) {
     .join('\n');
 }
 
+async function loadLocalDeadlockPortraits(vpkPath) {
+  const portraits = new Map();
+  if (!fs.existsSync(vpkPath)) {
+    return portraits;
+  }
+
+  try {
+    const [{ decodeVtexToPng }, { readVpkIndex, readVpkFile }] = await Promise.all([
+      import('../../../panorama/tools/preview/vtex.mjs'),
+      import('../../../panorama/tools/lib/vpk.mjs'),
+    ]);
+    const index = readVpkIndex(vpkPath);
+    const decodedByEntry = new Map();
+
+    for (const slug of LOCAL_PORTRAIT_SLUGS) {
+      const stem = PORTRAIT_STEM_ALIASES[slug] || slug;
+      const candidates = [
+        `panorama/images/heroes/${stem}_card_psd.vtex_c`,
+        `panorama/images/heroes/${stem}_vertical_psd.vtex_c`,
+        `panorama/images/heroes/${stem}_sm_psd.vtex_c`,
+      ];
+      if (stem !== slug) {
+        candidates.push(
+          `panorama/images/heroes/${slug}_card_psd.vtex_c`,
+          `panorama/images/heroes/${slug}_vertical_psd.vtex_c`,
+          `panorama/images/heroes/${slug}_sm_psd.vtex_c`,
+        );
+      }
+
+      const hit = candidates.find((entryPath) => index.entries.has(entryPath));
+      if (!hit) continue;
+
+      let png = decodedByEntry.get(hit);
+      if (!png) {
+        try {
+          const vtexBuf = readVpkFile(index, hit);
+          const decoded = decodeVtexToPng(vtexBuf);
+          if (decoded?.png && Buffer.isBuffer(decoded.png)) {
+            png = decoded.png;
+            decodedByEntry.set(hit, png);
+          }
+        } catch {
+          // Skip unreadable or unsupported textures cleanly.
+        }
+      }
+
+      if (png) {
+        portraits.set(slug, png);
+      }
+    }
+  } catch (err) {
+    console.warn(`WARN: skipped local Deadlock portrait extraction (${err?.message || err})`);
+  }
+
+  return portraits;
+}
+
 function parseArgs(argv) {
   const opts = {
     outDir: path.join(APP_ROOT, 'tmp-qa'),
@@ -244,7 +367,7 @@ function parseArgs(argv) {
   return opts;
 }
 
-function startStaticServer(rootDir, localFonts = []) {
+function startStaticServer(rootDir, localFonts = [], localPortraits = new Map()) {
   if (!fs.existsSync(path.join(rootDir, 'index.html'))) {
     throw new Error(
       `Missing ${path.join(rootDir, 'index.html')}. Run "npm run build" first or pass --url.`,
@@ -272,6 +395,26 @@ function startStaticServer(rootDir, localFonts = []) {
           'Cache-Control': 'no-store',
         });
         fs.createReadStream(match.fullPath).pipe(res);
+        return;
+      }
+
+      if (reqUrl.pathname.startsWith('/__local_portraits/')) {
+        const rawName = decodeURIComponent(
+          reqUrl.pathname.slice('/__local_portraits/'.length),
+        );
+        const slug = rawName.endsWith('.png') ? rawName.slice(0, -4) : rawName;
+        const pngBuf = localPortraits.get(slug);
+        if (!pngBuf) {
+          res.writeHead(404);
+          res.end('Not Found');
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'image/png',
+          'Content-Length': String(pngBuf.length),
+          'Cache-Control': 'no-store',
+        });
+        res.end(pngBuf);
         return;
       }
 
@@ -536,8 +679,14 @@ async function main() {
 
   let serverHandle = null;
   let baseUrl = opts.baseUrl;
+  let localDeadlockPortraits = new Map();
   if (!baseUrl) {
-    serverHandle = await startStaticServer(DIST_DIR, localDeadlockFonts);
+    localDeadlockPortraits = await loadLocalDeadlockPortraits(LOCAL_DEADLOCK_VPK_PATH);
+    serverHandle = await startStaticServer(
+      DIST_DIR,
+      localDeadlockFonts,
+      localDeadlockPortraits,
+    );
     baseUrl = serverHandle.url;
   }
 
@@ -550,6 +699,18 @@ async function main() {
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
     await cdp.send('Log.enable');
+
+    if (serverHandle && localDeadlockPortraits.size > 0) {
+      const portraitUrls = Object.fromEntries(
+        Array.from(localDeadlockPortraits.keys()).map((slug) => [
+          slug,
+          `/__local_portraits/${encodeURIComponent(slug)}.png`,
+        ]),
+      );
+      await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: `window.__GLAMOUR_LOCAL_PORTRAITS__ = ${JSON.stringify(portraitUrls)};`,
+      });
+    }
 
     let currentShotTag = 'init';
     cdp.on('Runtime.consoleAPICalled', (params) => {
@@ -674,6 +835,39 @@ async function main() {
           }
         }
 
+        // Wait for all <img> portraits to load & decode before capturing PNG.
+        const imgSummary = await evaluateJson(
+          cdp,
+          `(async () => {
+            const waitImg = (img) => {
+              if (img.complete) {
+                return typeof img.decode === 'function'
+                  ? img.decode().catch(() => {})
+                  : Promise.resolve();
+              }
+              return new Promise((resolve) => {
+                const done = () => resolve();
+                img.addEventListener('load', done, { once: true });
+                img.addEventListener('error', done, { once: true });
+              });
+            };
+            const imgs = Array.from(document.querySelectorAll('img'));
+            await Promise.race([
+              Promise.all(imgs.map(waitImg)),
+              new Promise((r) => setTimeout(r, 4000)),
+            ]);
+            await Promise.race([
+              new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+              new Promise((r) => setTimeout(r, 1000)),
+            ]);
+            return {
+              total: imgs.length,
+              localPortraits: imgs.filter((i) => (i.getAttribute('src') || '').includes('/__local_portraits/') && i.complete && i.naturalWidth > 0).length,
+              broken: imgs.filter((i) => !i.complete || i.naturalWidth === 0).map((i) => i.getAttribute('src')),
+            };
+          })()`,
+        );
+
         const fontSummary = await evaluateJson(
           cdp,
           `Array.from(new Set(Array.from(document.fonts).filter((f) => f.status === 'loaded').map((f) => f.family)))`,
@@ -706,16 +900,29 @@ async function main() {
           tag: currentShotTag,
           path: outPath,
           fonts: fontSummary || [],
+          imgs: imgSummary || { total: 0, localPortraits: 0, broken: [] },
         });
-        console.log(`captured ${currentShotTag} -> ${path.relative(APP_ROOT, outPath)}`);
+        console.log(
+          `captured ${currentShotTag} -> ${path.relative(APP_ROOT, outPath)}` +
+            (imgSummary?.localPortraits
+              ? ` (${imgSummary.localPortraits}/${imgSummary.total} local PNG portraits)`
+              : ''),
+        );
       }
     }
 
     const loadedFonts = new Set(captured.flatMap((c) => c.fonts));
+    const maxLocalPortraits = captured.reduce(
+      (max, c) => Math.max(max, c.imgs?.localPortraits || 0),
+      0,
+    );
     console.log(
       `\nSummary: ${captured.length} screenshots saved to ${path.relative(APP_ROOT, opts.outDir)}`,
     );
     console.log(`Loaded fonts: ${Array.from(loadedFonts).join(', ') || '(none)'}`);
+    console.log(
+      `Local Deadlock portraits: ${localDeadlockPortraits.size} decoded in-memory (${maxLocalPortraits} rendered on screen)`,
+    );
 
     if (errors.length > 0) {
       console.error(`\nDetected ${errors.length} browser error(s):`);

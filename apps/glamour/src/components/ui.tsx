@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Check, ChevronRight } from 'lucide-react';
 import { getHeroPortraitDataUrl } from '../lib/ipc';
 
@@ -138,7 +138,7 @@ export function Disclosure({
 }
 
 // ---------------------------------------------------------------------------
-// Hero portraits: lazy, cached, with a flat bone-on-ink monogram fallback.
+// Hero portraits: lazy, cached, with a sculpted obsidian-jade crest fallback.
 // ---------------------------------------------------------------------------
 
 const portraitCache = new Map<string, Promise<string | null>>();
@@ -165,21 +165,21 @@ function initials(name: string): string {
   return name.slice(0, 2).toUpperCase();
 }
 
-export function HeroPortrait({ slug, name }: { slug: string; name: string }) {
-  const ref = useRef<HTMLDivElement>(null);
+/** The hero's raster portrait URL once loaded (null while loading or when there is none). */
+export function usePortraitUrl(slug: string | null, lazyRef?: RefObject<HTMLElement | null>) {
   const [url, setUrl] = useState<string | null>(null);
-  const [loaded, setLoaded] = useState(false);
 
   useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
+    setUrl(null);
+    if (!slug) return;
     let cancelled = false;
     const start = () => {
       void loadPortrait(slug).then((u) => {
         if (!cancelled) setUrl(u);
       });
     };
-    if (typeof IntersectionObserver === 'undefined') {
+    const el = lazyRef?.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
       start();
       return () => {
         cancelled = true;
@@ -199,10 +199,34 @@ export function HeroPortrait({ slug, name }: { slug: string; name: string }) {
       cancelled = true;
       io.disconnect();
     };
-  }, [slug]);
+  }, [slug, lazyRef]);
+
+  return [url, setUrl] as const;
+}
+
+export function HeroPortrait({
+  slug,
+  name,
+  className,
+  eager = false,
+}: {
+  slug: string;
+  name: string;
+  className?: string;
+  eager?: boolean;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [url, setUrl] = usePortraitUrl(slug, eager ? undefined : ref);
+  const [loaded, setLoaded] = useState(false);
 
   return (
-    <div className="portrait" ref={ref}>
+    <div className={className ? `portrait ${className}` : 'portrait'} ref={ref} data-has-art={url ? '' : undefined}>
+      {!url || !loaded ? (
+        <span className="crest" aria-hidden="true">
+          <span className="crest-ring" />
+          <span className="monogram">{initials(name)}</span>
+        </span>
+      ) : null}
       {url ? (
         <img
           src={url}
@@ -212,11 +236,7 @@ export function HeroPortrait({ slug, name }: { slug: string; name: string }) {
           onLoad={() => setLoaded(true)}
           onError={() => setUrl(null)}
         />
-      ) : (
-        <span className="monogram" aria-hidden="true">
-          {initials(name)}
-        </span>
-      )}
+      ) : null}
     </div>
   );
 }

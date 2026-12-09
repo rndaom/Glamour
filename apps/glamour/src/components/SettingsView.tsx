@@ -20,7 +20,7 @@ import {
   type UpdateCheckResult,
   type WardrobeOverview,
 } from '../lib/ipc';
-import { formatBytes, formatMegabytes, plural } from './copy';
+import { formatBytes, formatMegabytes } from './copy';
 import { Checkbox, Disclosure, Segmented, SwitchRow, useNotice } from './ui';
 
 interface SettingsViewProps {
@@ -74,75 +74,84 @@ export function SettingsView(props: SettingsViewProps) {
 
   return (
     <div className="screen" data-view="settings">
-      <div className="column-narrow">
-        <h1 className="screen-title">Settings</h1>
-        {notice ? (
-          <p className="notice" style={{ marginTop: 12 }} role="status">
-            {notice}
-          </p>
-        ) : null}
+      <div className="page">
+        <div className="page-head">
+          <h1 className="screen-title">Settings</h1>
+          {notice ? (
+            <p className="notice" role="status">
+              {notice}
+            </p>
+          ) : null}
+        </div>
 
-        {settings ? (
-          <>
-            <section className="settings-section">
-              <h2 className="section-title">Safety and privacy</h2>
-              <SwitchRow
-                label="Enable Glamour"
-                caption="Turn off to see everyone in their default look."
-                checked={settings.enabled}
-                onChange={(v) => void patch({ enabled: v })}
-              />
-              <SwitchRow
-                label="Hide adult mods"
-                caption="Mods marked as adult stay hidden, on you and on other players."
-                checked={settings.hideNsfw}
-                onChange={(v) => void patch({ hideNsfw: v })}
-              />
-              <SwitchRow
-                label="Streamer mode"
-                caption="Only show mods that are safe to have on stream."
-                checked={settings.streamerSfwOnly}
-                onChange={(v) => void patch({ streamerSfwOnly: v })}
-              />
-              <SwitchRow
-                label="Auto-load custom uploads"
-                caption="Load mods that players uploaded themselves, even from people you do not know."
-                checked={settings.allowStrangerUploads}
-                onChange={(v) => void patch({ allowStrangerUploads: v })}
-              />
-            </section>
+        <div className="bento">
+          <div className="bento-col">
+            {settings ? (
+              <>
+                <section className="card settings-card">
+                  <h2 className="card-title">Safety and privacy</h2>
+                  <SwitchRow
+                    label="Enable Glamour"
+                    caption="Turn off to see everyone in their default look."
+                    checked={settings.enabled}
+                    onChange={(v) => void patch({ enabled: v })}
+                  />
+                  <SwitchRow
+                    label="Hide adult mods"
+                    caption="Mods marked as adult stay hidden, on you and on other players."
+                    checked={settings.hideNsfw}
+                    onChange={(v) => void patch({ hideNsfw: v })}
+                  />
+                  <SwitchRow
+                    label="Streamer mode"
+                    caption="Only show mods that are safe to have on stream."
+                    checked={settings.streamerSfwOnly}
+                    onChange={(v) => void patch({ streamerSfwOnly: v })}
+                  />
+                  <SwitchRow
+                    label="Auto-load custom uploads"
+                    caption="Load mods that players uploaded themselves, even from people you do not know."
+                    checked={settings.allowStrangerUploads}
+                    onChange={(v) => void patch({ allowStrangerUploads: v })}
+                  />
+                </section>
 
-            <MatchSection
-              settings={settings}
-              wardrobe={wardrobe}
-              onPatch={patch}
-              onWardrobe={props.onWardrobe}
-              onNotice={showNotice}
-            />
+                <MatchSection
+                  settings={settings}
+                  wardrobe={wardrobe}
+                  onPatch={patch}
+                  onWardrobe={props.onWardrobe}
+                  onNotice={showNotice}
+                />
+              </>
+            ) : null}
+          </div>
 
-            <PeopleSection settings={settings} onSettingsChange={props.onSettingsChange} />
-          </>
-        ) : null}
-
-        <UpdatesSection
-          sectionRef={updatesRef}
-          appInfo={appInfo}
-          update={update}
-          autoCheck={anchor === 'updates'}
-          onUpdate={props.onUpdate}
-        />
-
-        <section className="settings-section">
-          <Disclosure label="Advanced and uninstall" dataAttr="advanced">
-            <AdvancedSection
+          <div className="bento-col">
+            <UpdatesSection
+              sectionRef={updatesRef}
               appInfo={appInfo}
-              settings={settings}
-              onPatch={patch}
-              onNotice={showNotice}
-              onStatusRefresh={props.onStatusRefresh}
+              update={update}
+              autoCheck={anchor === 'updates'}
+              onUpdate={props.onUpdate}
             />
-          </Disclosure>
-        </section>
+
+            <section className="card settings-card">
+              <h2 className="card-title">Trust and Steam</h2>
+              {settings ? <PeopleSection settings={settings} onSettingsChange={props.onSettingsChange} /> : null}
+              <div className="card-divider" />
+              <Disclosure label="Advanced and uninstall" dataAttr="advanced">
+                <AdvancedSection
+                  appInfo={appInfo}
+                  settings={settings}
+                  onPatch={patch}
+                  onNotice={showNotice}
+                  onStatusRefresh={props.onStatusRefresh}
+                />
+              </Disclosure>
+            </section>
+          </div>
+        </div>
       </div>
     </div>
   );
@@ -189,27 +198,29 @@ function MatchSection({
   const waitPct = ((wait - 1000) / 9000) * 100;
   const cachePct = (cacheIdx / (CACHE_STEPS.length - 1)) * 100;
   const used = wardrobe?.stats.cacheBytes ?? 0;
+  const capBytes = CACHE_STEPS[cacheIdx] * 1024 * 1024;
+  const usedPct = Math.min(100, (used / capBytes) * 100);
 
   return (
-    <section className="settings-section">
-      <h2 className="section-title">Match behavior</h2>
+    <section className="card settings-card">
+      <h2 className="card-title">Match behavior</h2>
 
-      <div className="settings-block">
-        <div className="setting-label">When another player has no mod</div>
-        <div className="setting-caption">
-          What you see on someone playing a hero you have modded, when they have no mod of their own.
+      <div className="settings-block settings-block-row">
+        <div>
+          <div className="setting-label">When another player has no mod</div>
+          <div className="setting-caption">
+            What you see on someone playing a hero you have modded, when they have no mod of their own.
+          </div>
         </div>
-        <div style={{ marginTop: 14 }}>
-          <Segmented
-            label="When another player has no mod"
-            value={settings.vanillaWhenPeerUnmodded ? 'default' : 'mine'}
-            options={[
-              { value: 'mine', label: 'Show mine' },
-              { value: 'default', label: 'Show default' },
-            ]}
-            onChange={(v) => void onPatch({ vanillaWhenPeerUnmodded: v === 'default' })}
-          />
-        </div>
+        <Segmented
+          label="When another player has no mod"
+          value={settings.vanillaWhenPeerUnmodded ? 'default' : 'mine'}
+          options={[
+            { value: 'mine', label: 'Show mine' },
+            { value: 'default', label: 'Show default' },
+          ]}
+          onChange={(v) => void onPatch({ vanillaWhenPeerUnmodded: v === 'default' })}
+        />
       </div>
 
       <div className="settings-block">
@@ -236,10 +247,14 @@ function MatchSection({
       </div>
 
       <div className="settings-block">
-        <div className="setting-label">Cache limit</div>
-        <div className="setting-caption">
-          Space kept for other players&rsquo; mods. Using {formatBytes(used)} right now.{' '}
-          <button type="button" className="link" onClick={() => void clear()} disabled={used === 0}>
+        <div className="settings-block-row">
+          <div>
+            <div className="setting-label">Cache limit</div>
+            <div className="setting-caption">
+              Space kept for other players&rsquo; mods. Using {formatBytes(used)}.
+            </div>
+          </div>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={() => void clear()} disabled={used === 0}>
             Clear cache
           </button>
         </div>
@@ -262,6 +277,12 @@ function MatchSection({
           />
           <span className="range-value">{formatMegabytes(CACHE_STEPS[cacheIdx])}</span>
         </div>
+        <div className="usage-row">
+          <div className="usage-bar" role="img" aria-label={`Using ${formatBytes(used)} of ${formatMegabytes(CACHE_STEPS[cacheIdx])}`}>
+            <span style={{ transform: `scaleX(${(usedPct / 100).toFixed(4)})` }} />
+          </div>
+          <span className="usage-text">{Math.round(usedPct)}% used</span>
+        </div>
       </div>
     </section>
   );
@@ -278,14 +299,22 @@ function PeopleSection({
 }) {
   const trusted = settings.trustedPeers;
   const blocked = settings.quarantinedHashes;
-  if (trusted.length === 0 && blocked.length === 0) return null;
 
   return (
-    <section className="settings-section">
-      <h2 className="section-title">Trusted players and blocked mods</h2>
+    <div className="trust">
+      <div className="stat-grid">
+        <div className="stat">
+          <span className="stat-value">{trusted.length}</span>
+          <span className="stat-label">{trusted.length === 1 ? 'Trusted player' : 'Trusted players'}</span>
+        </div>
+        <div className="stat" data-tone={blocked.length > 0 ? 'attention' : undefined}>
+          <span className="stat-value">{blocked.length}</span>
+          <span className="stat-label">{blocked.length === 1 ? 'Blocked mod' : 'Blocked mods'}</span>
+        </div>
+      </div>
       {trusted.length > 0 ? (
         <div className="settings-block">
-          <Disclosure label={`${plural(trusted.length, 'trusted player')}`}>
+          <Disclosure label="Manage trusted players">
             <div className="setting-caption" style={{ marginTop: 0 }}>
               Their custom uploads always load for you.
             </div>
@@ -308,7 +337,7 @@ function PeopleSection({
       ) : null}
       {blocked.length > 0 ? (
         <div className="settings-block">
-          <Disclosure label={`${plural(blocked.length, 'blocked mod')}`}>
+          <Disclosure label="Review blocked mods">
             <div className="setting-caption" style={{ marginTop: 0 }}>
               Glamour stopped these from loading because they failed a safety check.
             </div>
@@ -329,7 +358,7 @@ function PeopleSection({
           </Disclosure>
         </div>
       ) : null}
-    </section>
+    </div>
   );
 }
 
@@ -376,20 +405,28 @@ function UpdatesSection({
   else if (update && !available) status = 'You have the latest version.';
 
   return (
-    <section className="settings-section" id="updates" ref={sectionRef} data-section="updates">
-      <h2 className="section-title">Updates</h2>
+    <section
+      className="card settings-card updates-card"
+      id="updates"
+      ref={sectionRef}
+      data-section="updates"
+    >
+      <div className="card-head">
+        <h2 className="card-title">Updates</h2>
+        {version ? <span className="count-pill">Glamour {version}</span> : null}
+      </div>
       <div className="update-row">
-        <div>
-          <div className="setting-label">Glamour {version}</div>
-          {!available ? <div className="setting-caption">{status}</div> : null}
-        </div>
+        <div className="setting-caption">{available ? 'A newer Glamour is out.' : status}</div>
         <button type="button" className="btn btn-secondary btn-sm" onClick={() => void check()} disabled={checking}>
           Check for updates
         </button>
       </div>
       {available && update ? (
-        <div style={{ marginTop: 24 }}>
-          <div className="setting-label">Glamour {update.latestVersion} is ready</div>
+        <div className="release-card">
+          <div className="release-head">
+            <span className="status-dot" data-tone="live" />
+            <span className="setting-label">Glamour {update.latestVersion} is ready</span>
+          </div>
           {update.releaseNotes ? <p className="release-notes">{summarizeNotes(update.releaseNotes)}</p> : null}
           <div className="inline-actions">
             <button
@@ -543,7 +580,7 @@ function AdvancedSection({
           <button
             type="button"
             className="btn btn-ghost btn-sm"
-            style={{ marginLeft: -10, marginTop: 4 }}
+            style={{ marginTop: 4 }}
             onClick={async () => {
               await copyText(discovery.recommendedLaunchOptions);
               onNotice('Copied. In Steam, paste it into Deadlock\u2019s launch options.');
@@ -557,7 +594,7 @@ function AdvancedSection({
 
       <div className="settings-block">
         <div className="setting-label">Folders</div>
-        <div className="inline-actions" style={{ marginTop: 10, marginLeft: -10 }}>
+        <div className="inline-actions" style={{ marginTop: 10 }}>
           {FOLDERS.map((f) => (
             <button
               key={f.target}

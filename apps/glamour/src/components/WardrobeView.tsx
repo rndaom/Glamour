@@ -183,11 +183,10 @@ export function WardrobeView({ wardrobe, onWardrobe, onRescan, active }: Wardrob
 
   return (
     <div className="screen" data-view="mods">
-      <div className="column">
-        <h1 className="screen-title">Mods</h1>
-
-        <div className="mods-toolbar">
-          <label className="field">
+      <div className="page page-wide">
+        <div className="mods-bar">
+          <h1 className="screen-title">Mods</h1>
+          <label className="field mods-search">
             <Search strokeWidth={1.75} />
             <input
               type="search"
@@ -197,16 +196,13 @@ export function WardrobeView({ wardrobe, onWardrobe, onRescan, active }: Wardrob
               aria-label="Search"
             />
           </label>
-        </div>
-
-        <div className="mods-filters">
           <Segmented value={filter} options={FILTERS} onChange={setFilter} label="Show" />
           <div className="mods-actions">
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => void addMod()} data-add-mod="">
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => void addMod()} data-add-mod="">
               <Plus strokeWidth={1.75} />
               Add mod
             </button>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => void rescan()} disabled={busy}>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => void rescan()} disabled={busy}>
               <RotateCw strokeWidth={1.75} />
               {busy ? 'Rescanning' : 'Rescan'}
             </button>
@@ -214,7 +210,7 @@ export function WardrobeView({ wardrobe, onWardrobe, onRescan, active }: Wardrob
         </div>
 
         {notice ? (
-          <p className="notice" style={{ marginTop: 16 }} role="status">
+          <p className="notice" style={{ marginTop: 14 }} role="status">
             {notice}
           </p>
         ) : null}
@@ -243,7 +239,7 @@ export function WardrobeView({ wardrobe, onWardrobe, onRescan, active }: Wardrob
       {dragging ? (
         <div className="dropzone" aria-hidden="true">
           <div className="dropzone-inner">
-            <img src="/glamour-mark-alt.svg" alt="" />
+            <img src="/glamour-mark-128.png" alt="" width={48} height={48} />
             <div className="dropzone-title">Drop to add to your mods</div>
             <div className="muted" style={{ marginTop: 8 }}>
               Glamour sorts each .vpk to its hero.
@@ -259,21 +255,26 @@ function HeroTile({ hero, onOpen }: { hero: HeroWardrobeEntry; onOpen: () => voi
   const skinOn = Boolean(hero.activeSkinId);
   const audioOn = Boolean(hero.activeAudioId);
   const count = new Set([...hero.skins, ...hero.audios].map((m) => m.id)).size;
-  const caption =
-    skinOn && audioOn ? 'Skin and audio' : skinOn ? 'Skin' : audioOn ? 'Audio' : count > 0 ? plural(count, 'mod') : '';
   return (
     <button
       type="button"
       className="hero-tile"
       data-hero={hero.slug}
       data-unmodded={hero.hasMods ? undefined : ''}
+      data-equipped={skinOn || audioOn ? '' : undefined}
       onClick={onOpen}
     >
       <HeroPortrait slug={hero.slug} name={hero.displayName} />
-      <span className="hero-tile-name">{hero.displayName}</span>
-      <span className="hero-tile-caption">
-        {skinOn || audioOn ? <span className="status-dot" /> : null}
-        {caption}
+      <span className="hero-tile-shade" aria-hidden="true" />
+      <span className="hero-tile-meta">
+        <span className="hero-tile-name">{hero.displayName}</span>
+        <span className="hero-tile-chips">
+          {skinOn ? <span className="chip" data-on="">Skin</span> : null}
+          {audioOn ? <span className="chip" data-on="">Audio</span> : null}
+          {!skinOn && !audioOn ? (
+            <span className="chip-quiet">{count > 0 ? plural(count, 'mod') : 'No mods'}</span>
+          ) : null}
+        </span>
       </span>
     </button>
   );
@@ -318,7 +319,7 @@ function PackList({
             : `On for ${p.activeHeroCount} of ${p.heroCount}.`
           : 'Off.';
         return (
-          <li key={p.packId} className="setting-row">
+          <li key={p.packId} className="card pack-card" data-on={on ? '' : undefined}>
             <div>
               <div className="setting-label">{p.name}</div>
               <div className="setting-caption">

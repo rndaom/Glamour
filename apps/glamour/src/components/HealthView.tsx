@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Copy, RefreshCw } from 'lucide-react';
+import { Check, Copy, RefreshCw, ShieldCheck, TriangleAlert } from 'lucide-react';
 import {
   copyText,
   getRecentLogs,
@@ -89,35 +89,44 @@ export function HealthView({ report, onReport, onStatusRefresh }: HealthViewProp
 
   return (
     <div className="screen" data-view="health">
-      <div className="column">
-        <h1 className="screen-title">{verdict}</h1>
-        <p className="muted" style={{ margin: '10px 0 0' }}>
-          {problems === 0
-            ? 'Deadlock, Steam and your mods are set up the way Glamour needs.'
-            : 'Each one below says what is wrong and how to fix it.'}
-        </p>
-
-        <div className="health-actions">
-          <button type="button" className="btn btn-primary" onClick={() => void run()} disabled={running} data-run-health="">
-            {running ? 'Checking' : 'Run health check'}
-          </button>
-          <span className="toggle-inline">
-            <Switch checked={includeServer} onChange={setIncludeServer} label="Include server check" />
-            Include server check
+      <div className="page">
+        <section className="card verdict" data-tone={!report ? 'pending' : problems === 0 ? 'ready' : 'attention'}>
+          <span className="verdict-emblem" aria-hidden="true">
+            {problems === 0 ? <ShieldCheck strokeWidth={1.75} /> : <TriangleAlert strokeWidth={1.75} />}
           </span>
-        </div>
+          <div className="verdict-text">
+            <h1 className="screen-title">{verdict}</h1>
+            <p className="muted">
+              {problems === 0
+                ? 'Deadlock, Steam and your mods are set up the way Glamour needs.'
+                : 'Each one below says what is wrong and how to fix it.'}
+            </p>
+          </div>
+          <div className="verdict-actions">
+            <button type="button" className="btn btn-primary" onClick={() => void run()} disabled={running} data-run-health="">
+              <RefreshCw strokeWidth={1.75} />
+              {running ? 'Checking' : 'Run health check'}
+            </button>
+            <span className="toggle-inline">
+              <Switch checked={includeServer} onChange={setIncludeServer} label="Include server check" />
+              Include server check
+            </span>
+          </div>
+        </section>
         {notice ? (
-          <p className="notice" style={{ marginTop: 16 }} role="status">
+          <p className="notice" style={{ marginTop: 14 }} role="status">
             {notice}
           </p>
         ) : null}
 
         {report ? (
-          <ul className="check-list">
+          <ul className="check-grid">
             {checks.map((c) => (
-              <li key={c.id} className="check-row" data-status={c.status}>
-                <span className="status-dot" />
-                <div>
+              <li key={c.id} className="card check-card" data-status={c.status}>
+                <span className="check-emblem" aria-hidden="true">
+                  {c.status === 'pass' ? <Check strokeWidth={2.5} /> : <TriangleAlert strokeWidth={2} />}
+                </span>
+                <div className="check-text">
                   <div className="check-name">{checkName(c)}</div>
                   <div className="check-summary">{checkSentence(c)}</div>
                 </div>
@@ -153,7 +162,7 @@ export function HealthView({ report, onReport, onStatusRefresh }: HealthViewProp
           </ul>
         ) : null}
 
-        <div className="tech">
+        <div className="card tech">
           <Disclosure
             label="Technical details & logs"
             dataAttr="tech"

@@ -1,5 +1,8 @@
 # Glamour art direction notes
 
+> [!IMPORTANT]
+> **Finalized direction (shipped app wins over anything below).** The brand mark is the layered spirit-ribbon `G` with the open eye: `apps/glamour/public/glamour-mark.png` (512px, transparent, soft emerald aura baked in) and `glamour-mark-128.png` for the rail, favicon and small sizes. It replaces `glamour-mark-alt.svg` and `glamour-mark.svg` in the app. The canvas is obsidian-slate `#0B0F12` (surfaces `#0F1519` rail, `#131B20` inputs and drawers, `#19242B` hover), text is cool bone `#F0F6F4`, and the greens come from the mark: electric emerald `#1EF29B` (Play Deadlock, live dot, focal glow), sea-jade `#08B978` (toggle track, ribbon midtone), pine `#06573D` (ribbon shadow plane). Inactive rail icons use `#508E7A`; brass `#DFC07A` is for warning dots and equipped ticks only; crimson `#E25D6A` is for errors only. `GhostlyAtmosphere` draws the plume as three cel-shaded blades (pine back fold, sea-jade mid tongue, emerald front blade carrying a white inner crescent) that whip to a point like the mark's upper tail. Where the palette and type tables below disagree, these values win.
+
 Governs the ghostly, flat redesign that replaces the embossed brass Art Deco dashboard. When this conflicts with older mockups, this wins. Assets:
 
 - `apps/glamour/public/glamour-mark-alt.svg`: alternate brand mark, a spirit flame with one open eye. Glamour is about being seen in other people's matches, so the mark is a ghost that watches. It is a candidate next to `glamour-mark.svg`, not a replacement.

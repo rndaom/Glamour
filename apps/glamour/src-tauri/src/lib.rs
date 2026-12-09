@@ -46,7 +46,7 @@ const LOCAL_DEADLOCK_FONTS: &[(&str, &str, &str, &str, &str)] = &[
     (
         "valveoracle-semibold.ttf",
         "DeadlockOracle",
-        "700",
+        "600",
         "normal",
         "font/ttf",
     ),

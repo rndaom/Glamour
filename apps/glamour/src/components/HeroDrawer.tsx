@@ -9,7 +9,7 @@ import {
   type WardrobeOverview,
 } from '../lib/ipc';
 import { localOnlyReason, plural } from './copy';
-import { HeroPortrait, SwitchRow } from './ui';
+import { HeroPortrait, SwitchRow, usePortraitUrl } from './ui';
 
 interface HeroDrawerProps {
   hero: HeroWardrobeEntry | null;
@@ -91,53 +91,63 @@ export function HeroDrawer({ hero, onClose, onWardrobe }: HeroDrawerProps) {
       >
         {h ? (
           <>
-            <button ref={closeRef} type="button" className="drawer-close" aria-label="Close" onClick={onClose}>
-              <X strokeWidth={1.75} />
-            </button>
-            <div className="drawer-head">
-              <HeroPortrait slug={h.slug} name={h.displayName} />
-              <div>
-                <h2 className="screen-title">{h.displayName}</h2>
-                <div className="small faint" style={{ marginTop: 6 }}>
-                  {modCount > 0 ? plural(modCount, 'mod') : 'No mods yet'}
-                </div>
+            <header className="drawer-banner">
+              <DrawerBackdrop slug={h.slug} />
+              <HeroPortrait key={h.slug} slug={h.slug} name={h.displayName} eager className="portrait-banner" />
+              <div className="drawer-banner-text">
+                <h2 className="drawer-title">{h.displayName}</h2>
+                <span className="count-pill">{modCount > 0 ? plural(modCount, 'mod') : 'No mods yet'}</span>
               </div>
+              <button ref={closeRef} type="button" className="drawer-close" aria-label="Close" onClick={onClose}>
+                <X strokeWidth={1.75} />
+              </button>
+            </header>
+
+            <div className="drawer-body">
+              <OptionGroup
+                title="Skin"
+                empty={`No skins for ${h.displayName} yet. Add a .vpk from the Mods page.`}
+                mods={h.skins}
+                activeId={h.activeSkinId}
+                onPick={(id) => void pick('skin', id)}
+              />
+              <OptionGroup
+                title="Audio"
+                empty={`No audio mods for ${h.displayName} yet.`}
+                mods={h.audios}
+                activeId={h.activeAudioId}
+                onPick={(id) => void pick('audio', id)}
+              />
+
+              <section className="card drawer-card">
+                <h3 className="card-title">Sharing</h3>
+                <SwitchRow
+                  label="Show mine to others"
+                  caption={`Other Glamour players see your ${h.displayName} the way you do.`}
+                  checked={h.shareMine}
+                  onChange={(v) => void share(v, undefined)}
+                />
+                <SwitchRow
+                  label={'See others\u2019 mods'}
+                  caption={`See the ${h.displayName} mods other players picked.`}
+                  checked={h.seeOthers}
+                  onChange={(v) => void share(undefined, v)}
+                />
+              </section>
             </div>
-
-            <OptionGroup
-              title="Skin"
-              empty={`No skins for ${h.displayName} yet. Add a .vpk from the Mods page.`}
-              mods={h.skins}
-              activeId={h.activeSkinId}
-              onPick={(id) => void pick('skin', id)}
-            />
-            <OptionGroup
-              title="Audio"
-              empty={`No audio mods for ${h.displayName} yet.`}
-              mods={h.audios}
-              activeId={h.activeAudioId}
-              onPick={(id) => void pick('audio', id)}
-            />
-
-            <section className="drawer-section">
-              <h3 className="section-title">Sharing</h3>
-              <SwitchRow
-                label="Show mine to others"
-                caption={`Other Glamour players see your ${h.displayName} the way you do.`}
-                checked={h.shareMine}
-                onChange={(v) => void share(v, undefined)}
-              />
-              <SwitchRow
-                label={'See others\u2019 mods'}
-                caption={`See the ${h.displayName} mods other players picked.`}
-                checked={h.seeOthers}
-                onChange={(v) => void share(undefined, v)}
-              />
-            </section>
           </>
         ) : null}
       </aside>
     </>
+  );
+}
+
+function DrawerBackdrop({ slug }: { slug: string }) {
+  const [url] = usePortraitUrl(slug);
+  return (
+    <div className="drawer-backdrop" aria-hidden="true">
+      {url ? <img src={url} alt="" decoding="async" /> : null}
+    </div>
   );
 }
 
@@ -155,8 +165,8 @@ function OptionGroup({
   onPick: (id: string | null) => void;
 }) {
   return (
-    <section className="drawer-section">
-      <h3 className="section-title">{title}</h3>
+    <section className="card drawer-card">
+      <h3 className="card-title">{title}</h3>
       {mods.length === 0 ? (
         <p className="small faint" style={{ margin: 0 }}>
           {empty}
@@ -205,11 +215,13 @@ function Option({
       disabled={disabled}
       onClick={onSelect}
     >
-      <span>
+      <span className="option-text">
         <span className="option-name">{name}</span>
-        {caption ? <span className="option-caption" style={{ display: 'block' }}>{caption}</span> : null}
+        {caption ? <span className="option-caption">{caption}</span> : null}
       </span>
-      {selected ? <Check className="option-tick" strokeWidth={2.25} /> : <span />}
+      <span className="option-tick" aria-hidden="true">
+        {selected ? <Check strokeWidth={3} /> : null}
+      </span>
     </button>
   );
 }

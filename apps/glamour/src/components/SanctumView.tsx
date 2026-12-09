@@ -5,6 +5,7 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
+  type RefObject,
 } from 'react';
 import { ChevronRight } from 'lucide-react';
 import {
@@ -20,7 +21,7 @@ import {
   type WardrobeOverview,
 } from '../lib/ipc';
 import { peerStatusText, plural } from './copy';
-import { useNotice } from './ui';
+import { HeroPortrait, useNotice } from './ui';
 
 export type PlayPhase = 'setup' | 'idle' | 'launching' | 'live';
 
@@ -248,7 +249,7 @@ export function SanctumView(props: SanctumViewProps) {
       aria-label="Play"
     >
       <div className="idle-stack" inert={phase === 'live'}>
-        <img className="idle-mark idle-fade" src="/glamour-mark-alt.svg" alt="" />
+        <img className="idle-mark idle-fade" src="/glamour-mark.png" alt="" width={108} height={108} />
         <h1 className="idle-wordmark idle-fade">Glamour</h1>
         <div
           ref={magnetRef}
@@ -290,14 +291,7 @@ export function SanctumView(props: SanctumViewProps) {
       </div>
 
       <div className="live-layer" inert={phase !== 'live'}>
-        <div ref={chipRef} className="live-chip" tabIndex={-1} data-live-chip="">
-          <span className="chip-emerald" />
-          <span className="chip-content">
-            <span className="status-dot" data-tone="live" />
-            Live
-          </span>
-        </div>
-        <LiveBlock {...props} />
+        <LiveBlock {...props} chipRef={chipRef} />
       </div>
 
       <div className="sr-only" aria-live="polite">
@@ -437,37 +431,37 @@ function Whisper(
 }
 
 // ---------------------------------------------------------------------------
-// Live session: hero, loadout, peers. Left column; the right 30% is the plume's.
+// Live session: the active hero card on the left, the match roster on the right.
 // ---------------------------------------------------------------------------
 
-function LiveBlock(props: SanctumViewProps) {
-  const { status, wardrobe, heroName } = props;
+const PEER_PREVIEW = 3;
+
+type PeerTone = 'live' | 'pending' | 'muted' | 'attention';
+
+function peerTone(peer: LivePeerEntry, hidden: boolean): PeerTone {
+  if (hidden || peer.status === 'Hidden') return 'muted';
+  if (peer.status === 'Loaded') return 'live';
+  if (peer.status === 'Downloading') return 'pending';
+  if (peer.status.startsWith('Blocked')) return 'attention';
+  return 'muted';
+}
+
+function LiveBlock(props: SanctumViewProps & { chipRef: RefObject<HTMLDivElement | null> }) {
+  const { status, wardrobe, heroName, chipRef } = props;
   const [peersOpen, setPeersOpen] = useState(false);
   const settings = wardrobe?.settings;
 
-  if (!status) return <div className="live-block" />;
-
-  const slug = status.localHeroSlug;
-  const title = slug ? heroName(slug) : status.state === 'in_hideout' ? 'In hideout' : 'Deadlock is open';
-
-  let loadout: string;
-  if (slug) {
-    const hero = wardrobe?.heroes.find((h) => h.slug === slug);
-    const skin = hero?.skins.find((m) => m.id === hero.activeSkinId)?.name;
-    const audio = hero?.audios.find((m) => m.id === hero.activeAudioId)?.name;
-    if (skin && audio && skin !== audio) loadout = `Wearing ${skin}, with ${audio}.`;
-    else if (skin) loadout = `Wearing ${skin}.`;
-    else if (audio) loadout = `Default look, with ${audio}.`;
-    else loadout = 'Default look.';
-  } else {
-    const dressed = wardrobe?.heroes.filter((h) => h.activeSkinId || h.activeAudioId).length ?? 0;
-    loadout = dressed > 0 ? `Your mods for ${plural(dressed, 'hero', 'heroes')} are ready.` : 'No mods picked yet.';
-  }
+  const slug = status?.localHeroSlug ?? null;
+  const title = slug ? heroName(slug) : status?.state === 'in_hideout' ? 'In hideout' : 'Deadlock is open';
+  const hero = slug ? wardrobe?.heroes.find((h) => h.slug === slug) : undefined;
+  const skin = hero?.skins.find((m) => m.id === hero.activeSkinId)?.name ?? null;
+  const audio = hero?.audios.find((m) => m.id === hero.activeAudioId)?.name ?? null;
+  const dressedHeroes = (wardrobe?.heroes ?? []).filter((h) => h.activeSkinId || h.activeAudioId);
 
   const hidden = new Set(settings?.hiddenPeers ?? []);
   const muted = new Set(settings?.mutedPeers ?? []);
   const trusted = new Set(settings?.trustedPeers ?? []);
-  const peers = status.activePeers;
+  const peers = status?.activePeers ?? [];
   const synced = peers.filter((p) => p.status === 'Loaded' && !hidden.has(p.peerId)).length;
   const onWay = peers.filter((p) => p.status === 'Downloading' && !hidden.has(p.peerId)).length;
 
@@ -478,6 +472,7 @@ function LiveBlock(props: SanctumViewProps) {
         ? `${plural(synced, 'player')} synced${onWay > 0 ? `, ${onWay} on the way` : ''}`
         : `${plural(peers.length, 'player')} in this match`;
   }
+  const shownPeers = peersOpen ? peers : peers.slice(0, PEER_PREVIEW);
 
   const patch = async (p: Partial<GlamourSettings>) => {
     try {
@@ -491,23 +486,60 @@ function LiveBlock(props: SanctumViewProps) {
 
   return (
     <div className="live-block" data-live-block="">
-      <h1 className="hero-name">{title}</h1>
-      <p className="loadout">{loadout}</p>
-      {peerLine ? (
-        <>
-          <button
-            type="button"
-            className="peer-toggle"
-            aria-expanded={peersOpen}
-            onClick={() => setPeersOpen((o) => !o)}
-            data-peers-toggle=""
-          >
-            {peerLine}
-            <ChevronRight strokeWidth={1.75} />
-          </button>
-          {peersOpen ? (
+      <article className="card live-hero">
+        <div className="live-hero-art">
+          {slug ? (
+            <HeroPortrait key={slug} slug={slug} name={title} eager className="portrait-hero" />
+          ) : (
+            <div className="live-hero-crest">
+              <img src="/glamour-mark.png" alt="" width={96} height={96} />
+            </div>
+          )}
+          <div ref={chipRef} className="live-chip" tabIndex={-1} data-live-chip="">
+            <span className="chip-emerald" />
+            <span className="chip-content">
+              <span className="status-dot" data-tone="live" />
+              Live
+            </span>
+          </div>
+          <h1 className="hero-name">{title}</h1>
+        </div>
+        <div className="live-hero-body">
+          {slug ? (
+            <div className="loadout-grid">
+              <div className="loadout-pill" data-on={skin ? '' : undefined}>
+                <span className="loadout-kind">Skin</span>
+                <span className="loadout-value">{skin ?? 'Default'}</span>
+              </div>
+              <div className="loadout-pill" data-on={audio ? '' : undefined}>
+                <span className="loadout-kind">Audio</span>
+                <span className="loadout-value">{audio ?? 'Default'}</span>
+              </div>
+            </div>
+          ) : (
+            <p className="loadout">
+              {dressedHeroes.length > 0
+                ? `Your mods for ${plural(dressedHeroes.length, 'hero', 'heroes')} are ready.`
+                : 'No mods picked yet.'}
+            </p>
+          )}
+          {props.isPreview ? (
+            <button type="button" className="link preview-end" onClick={props.onEndPreview} data-end-preview="">
+              End preview session
+            </button>
+          ) : null}
+        </div>
+      </article>
+
+      <section className="card live-match" aria-label="In this match">
+        <header className="card-head">
+          <h2 className="card-title">In this match</h2>
+          {peerLine ? <span className="count-pill">{peerLine}</span> : null}
+        </header>
+        {peers.length > 0 ? (
+          <>
             <ul className="peer-list">
-              {peers.map((peer) => (
+              {shownPeers.map((peer) => (
                 <PeerRow
                   key={peer.peerId}
                   peer={peer}
@@ -521,18 +553,42 @@ function LiveBlock(props: SanctumViewProps) {
                 />
               ))}
             </ul>
-          ) : null}
-        </>
-      ) : (
-        <p className="peer-note">
-          {status.state === 'in_match' ? 'No other Glamour players in this match.' : 'Matches sync on their own.'}
-        </p>
-      )}
-      {props.isPreview ? (
-        <button type="button" className="link preview-end" onClick={props.onEndPreview} data-end-preview="">
-          End preview session
-        </button>
-      ) : null}
+            {peers.length > PEER_PREVIEW ? (
+              <button
+                type="button"
+                className="peer-toggle"
+                aria-expanded={peersOpen}
+                onClick={() => setPeersOpen((o) => !o)}
+                data-peers-toggle=""
+              >
+                {peersOpen ? 'Show fewer' : `Show all ${peers.length} players`}
+                <ChevronRight strokeWidth={1.75} />
+              </button>
+            ) : null}
+          </>
+        ) : (
+          <div className="peer-empty">
+            <p className="peer-note">
+              {status?.state === 'in_match'
+                ? 'No other Glamour players in this match.'
+                : 'Matches sync on their own. Players with Glamour show up here.'}
+            </p>
+            {dressedHeroes.length > 0 ? (
+              <>
+                <div className="mini-label">Your loadout</div>
+                <ul className="loadout-strip">
+                  {dressedHeroes.slice(0, 6).map((h) => (
+                    <li key={h.slug}>
+                      <HeroPortrait slug={h.slug} name={h.displayName} eager className="portrait-mini" />
+                      <span>{h.displayName}</span>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            ) : null}
+          </div>
+        )}
+      </section>
     </div>
   );
 }
@@ -557,21 +613,27 @@ function PeerRow({
   onAllow: (on: boolean) => void;
 }) {
   const hasMod = peer.status !== 'Vanilla fallback' && peer.modName && peer.modName !== 'Vanilla';
+  const tone = peerTone(peer, hidden);
   return (
-    <li className="peer-row">
-      <div>
+    <li className="peer-row" data-tone={tone}>
+      <HeroPortrait slug={peer.heroSlug} name={heroName} eager className="portrait-thumb" />
+      <div className="peer-text">
         <div className="peer-name">{peer.playerName}</div>
         <div className="peer-detail">
           {heroName}
-          {hasMod ? ` in ${peer.modName}` : ''}. {peerStatusText(peer, hidden)}
-          {muted ? ', muted' : ''}.
+          {hasMod ? ` \u00b7 ${peer.modName}` : ''}
         </div>
       </div>
+      <span className="state-pill" data-tone={tone}>
+        <span className="status-dot" />
+        {peerStatusText(peer, hidden)}
+        {muted ? ', muted' : ''}
+      </span>
       <div className="peer-actions">
-        <button type="button" className="btn btn-ghost btn-sm" onClick={() => onHide(!hidden)}>
+        <button type="button" className="btn btn-ghost btn-sm" onClick={() => onHide(!hidden)} aria-pressed={hidden}>
           {hidden ? 'Show' : 'Hide'}
         </button>
-        <button type="button" className="btn btn-ghost btn-sm" onClick={() => onMute(!muted)}>
+        <button type="button" className="btn btn-ghost btn-sm" onClick={() => onMute(!muted)} aria-pressed={muted}>
           {muted ? 'Unmute' : 'Mute'}
         </button>
         <button type="button" className="btn btn-ghost btn-sm" onClick={() => onAllow(!trusted)} aria-pressed={trusted}>

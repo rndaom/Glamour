@@ -423,6 +423,16 @@ export async function getHeroPortraitDataUrl(
   heroSlug: string,
 ): Promise<string | null> {
   if (!isTauriRuntime()) {
+    if (typeof window !== 'undefined') {
+      const localUrl = (
+        window as unknown as {
+          __GLAMOUR_LOCAL_PORTRAITS__?: Record<string, string>;
+        }
+      ).__GLAMOUR_LOCAL_PORTRAITS__?.[heroSlug];
+      if (localUrl) {
+        return localUrl;
+      }
+    }
     return getMockStore().getHeroPortraitDataUrl(heroSlug);
   }
   return invoke<string | null>('get_hero_portrait_data_url', { heroSlug });
