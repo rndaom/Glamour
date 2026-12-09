@@ -134,14 +134,20 @@ jobs:
 
           $prevLocalApp = $env:LOCALAPPDATA
           $env:LOCALAPPDATA = $localApp
+          $lLog = Join-Path $localApp "Synclock\synclock-launcher.log"
+          $aLog = Join-Path $localApp "Synclock\synclock-agent.log"
           try {
             $launchCmd = Join-Path $prefix "synclock-launch.cmd"
             $bat = Join-Path $work "run_smoke.cmd"
             Set-Content -Path $bat -Encoding ASCII -Value "@echo off`r`ncall `"$fakeSbc`" `"$launchCmd`" `"$fakeGame`" -steam`r`nexit /b %ERRORLEVEL%`r`n"
-            $p = Start-Process -FilePath "cmd.exe" -ArgumentList "/d /c `"$bat`"" -NoNewWindow -PassThru -Wait
+            $p = Start-Process -FilePath "cmd.exe" -ArgumentList "/d /s /c `"call `"$bat`"`"" -NoNewWindow -PassThru -Wait
             if ($p.ExitCode -ne 0 -or -not (Test-Path $marker)) { throw "Release Windows launcher smoke failed (code=$($p.ExitCode))" }
-            if (-not (Test-Path (Join-Path $localApp "Synclock\synclock-agent.log"))) { throw "synclock-agent.log not created" }
+            if (-not (Test-Path $aLog)) { throw "synclock-agent.log not created" }
           } finally {
+            Write-Host "=== synclock-launcher.log ==="
+            if (Test-Path $lLog) { Get-Content $lLog } else { Write-Host "(missing)" }
+            Write-Host "=== synclock-agent.log ==="
+            if (Test-Path $aLog) { Get-Content $aLog } else { Write-Host "(missing)" }
             $env:LOCALAPPDATA = $prevLocalApp
           }
           Remove-Item -Recurse -Force $work

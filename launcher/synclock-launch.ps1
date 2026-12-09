@@ -140,7 +140,13 @@ function Write-LauncherLog([string]$Message) {
 
 $EffectiveServerUrl = if ($env:SYNCLOCK_SERVER_URL) { $env:SYNCLOCK_SERVER_URL } else { $InstalledServerUrl }
 $EffectiveBridgeUrl = if ($env:SYNCLOCK_BRIDGE_URL) { $env:SYNCLOCK_BRIDGE_URL } else { $InstalledBridgeUrl }
-Write-LauncherLog ("launch | citadel={0} | agent={1} | target={2}" -f $CitadelDir, $AgentBin, $GameCmd[0])
+$Exe = $GameCmd[0]
+$Rest = if ($GameCmd.Count -gt 1) { [System.Collections.ArrayList]@($GameCmd[1..($GameCmd.Count - 1)]) } else { [System.Collections.ArrayList]@() }
+if (-not ($Rest -contains "-condebug")) {
+    [void]$Rest.Add("-condebug")
+}
+$RestArgLine = ($Rest | ForEach-Object { Format-WinArg $_ }) -join " "
+Write-LauncherLog ("launch | argc={0} | citadel={1} | agent={2} | target={3} | rest={4}" -f $args.Length, $CitadelDir, $AgentBin, $Exe, $RestArgLine)
 
 try {
     if ($CitadelDir -and (Test-Path $AgentBin)) {
@@ -173,22 +179,21 @@ try {
         Write-LauncherLog ("agent_skipped | citadel_found={0} | agent_exists={1}" -f ([bool]$CitadelDir), (Test-Path $AgentBin))
     }
 
-    $Exe = $GameCmd[0]
-    $Rest = if ($GameCmd.Count -gt 1) { [System.Collections.ArrayList]@($GameCmd[1..($GameCmd.Count - 1)]) } else { [System.Collections.ArrayList]@() }
-    if (-not ($Rest -contains "-condebug")) {
-        [void]$Rest.Add("-condebug")
+    try {
+        $GameProc = if ($Exe -match '\.(cmd|bat)$') {
+            $Inner = (Format-WinArg $Exe) + $(if ($RestArgLine) { " $RestArgLine" } else { "" })
+            Start-Process -FilePath "cmd.exe" -ArgumentList "/d /s /c `"$Inner`"" -NoNewWindow -PassThru -Wait -ErrorAction Stop
+        } elseif ($Rest.Count -gt 0) {
+            Start-Process -FilePath $Exe -ArgumentList $RestArgLine -NoNewWindow -PassThru -Wait -ErrorAction Stop
+        } else {
+            Start-Process -FilePath $Exe -NoNewWindow -PassThru -Wait -ErrorAction Stop
+        }
+        $ExitCode = if ($GameProc) { $GameProc.ExitCode } else { 0 }
+        Write-LauncherLog ("game_exited | code={0}" -f $ExitCode)
+    } catch {
+        Write-LauncherLog ("game_start_error | target={0} | err={1}" -f $Exe, $_.Exception.Message)
+        $ExitCode = 1
     }
-    $RestArgLine = ($Rest | ForEach-Object { Format-WinArg $_ }) -join " "
-    $GameProc = if ($Exe -match '\.(cmd|bat)$') {
-        $Inner = (Format-WinArg $Exe) + $(if ($RestArgLine) { " $RestArgLine" } else { "" })
-        Start-Process -FilePath "cmd.exe" -ArgumentList "/d /c `"$Inner`"" -NoNewWindow -PassThru -Wait
-    } elseif ($Rest.Count -gt 0) {
-        Start-Process -FilePath $Exe -ArgumentList $RestArgLine -NoNewWindow -PassThru -Wait
-    } else {
-        Start-Process -FilePath $Exe -NoNewWindow -PassThru -Wait
-    }
-    $ExitCode = if ($GameProc) { $GameProc.ExitCode } else { 0 }
-    Write-LauncherLog ("game_exited | code={0}" -f $ExitCode)
 } finally {
     if ($AgentProc -and -not $AgentProc.HasExited) {
         if ((Test-Path $ReadyFile) -and ((Get-Item $ReadyFile).Length -gt 0)) {

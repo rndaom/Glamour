@@ -144,21 +144,26 @@ jobs:
           $fakeGame = Join-Path $work "Fake Steam (x86)\fake_game.cmd"
           $marker = Join-Path $work "game_ran.txt"
           Set-Content -Path $fakeGame -Encoding ASCII -Value "@echo off`r`necho GAME_OK %* > `"$marker`"`r`n"
+          $exeScript = Join-Path $work "Fake Steam (x86)\exe_check.ps1"
+          Set-Content -Path $exeScript -Encoding ASCII -Value "Set-Content -Path `"$marker`" -Value (`"EXE_OK `" + (`$args -join `" `"))"
 
           $prevLocalApp = $env:LOCALAPPDATA
           $env:LOCALAPPDATA = $localApp
+          $lLog = Join-Path $localApp "Synclock\synclock-launcher.log"
+          $aLog = Join-Path $localApp "Synclock\synclock-agent.log"
           try {
             $launchCmd = Join-Path $prefix "synclock-launch.cmd"
 
             foreach ($case in @(
-              @{ Name = "standalone"; Line = "`"$launchCmd`" `"$fakeGame`" -steam" },
+              @{ Name = "standalone_exe"; Line = "`"$launchCmd`" `"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -ExecutionPolicy Bypass -File `"$exeScript`" -steam" },
+              @{ Name = "standalone_cmd"; Line = "`"$launchCmd`" `"$fakeGame`" -steam" },
               @{ Name = "sbc_then_synclock"; Line = "`"$fakeSbc`" `"$launchCmd`" `"$fakeGame`" -steam" },
               @{ Name = "synclock_then_sbc"; Line = "`"$launchCmd`" `"$fakeSbc`" `"$fakeGame`" -steam" }
             )) {
               Remove-Item $marker -ErrorAction SilentlyContinue
               $bat = Join-Path $work "$($case.Name).cmd"
               Set-Content -Path $bat -Encoding ASCII -Value "@echo off`r`ncall $($case.Line)`r`nexit /b %ERRORLEVEL%`r`n"
-              $p = Start-Process -FilePath "cmd.exe" -ArgumentList "/d /c `"$bat`"" -NoNewWindow -PassThru -Wait
+              $p = Start-Process -FilePath "cmd.exe" -ArgumentList "/d /s /c `"call `"$bat`"`"" -NoNewWindow -PassThru -Wait
               if ($p.ExitCode -ne 0 -or -not (Test-Path $marker)) {
                 throw "Case $($case.Name) failed (code=$($p.ExitCode), marker=$(Test-Path $marker))"
               }
@@ -167,14 +172,12 @@ jobs:
               if ($ranText -notmatch "-condebug") { throw "Case $($case.Name) missing -condebug" }
             }
 
-            $lLog = Join-Path $localApp "Synclock\synclock-launcher.log"
-            $aLog = Join-Path $localApp "Synclock\synclock-agent.log"
             if (-not (Test-Path $lLog)) { throw "Missing synclock-launcher.log" }
             if (-not (Test-Path $aLog)) { throw "Missing synclock-agent.log (Start-Process failed to launch agent)" }
-            Write-Host "=== synclock-launcher.log ==="
-            Get-Content $lLog
-            Write-Host "=== synclock-agent.log ==="
-            Get-Content $aLog
           } finally {
+            Write-Host "=== synclock-launcher.log ==="
+            if (Test-Path $lLog) { Get-Content $lLog } else { Write-Host "(missing)" }
+            Write-Host "=== synclock-agent.log ==="
+            if (Test-Path $aLog) { Get-Content $aLog } else { Write-Host "(missing)" }
             $env:LOCALAPPDATA = $prevLocalApp
           }
