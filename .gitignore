@@ -1,0 +1,27 @@
+# Build & dependency outputs
+target/
+node_modules/
+dist/
+dist-release/
+release-assets/
+release-notes.md
+*.tsbuildinfo
+
+# Runtime, preview, and local Wrangler state
+.wrangler/
+.dev.vars
+.env
+.env.*
+!.env.example
+panorama/tools/preview/out/
+tmp/
+.scratch/
+
+# Logs, backups, local VPK archives, and OS junk
+*.log
+*.bak
+*.bak-*
+*.vpk
+.DS_Store
+Thumbs.db
+desktop.ini

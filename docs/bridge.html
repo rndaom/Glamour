@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SYNCLOCK_BOOT</title>
+</head>
+<body>
+<script>
+// Static HTTPS bridge for Synclock's hidden 2x2 CitadelHTMLPanel inside Deadlock.
+// Relays JSON state snapshots and UI commands strictly between Panorama (fragment/title RPC)
+// and the local synclock-agent on 127.0.0.1:<port> (WebSocket primary + HTTP fallback).
+(function () {
+  "use strict";
+
+  var CHUNK_LIMIT = 1800;
+  var TITLE_PACE_MS = 25;
+  var HTTP_POLL_MS = 2500;
+  var HTTP_TIMEOUT_MS = 3500;
+  var WS_BACKOFF_MIN_MS = 1000;
+  var WS_BACKOFF_MAX_MS = 8000;
+
+  var port = 0;
+  var token = "";
+  var ws = null;
+  var wsConnected = false;
+  var wsBackoffMs = WS_BACKOFF_MIN_MS;
+  var wsRetryTimer = null;
+  var httpPollTimer = null;
+  var httpConnected = false;
+  var lastCmdSeq = 0;
+  var outSeq = 1;
+  var titleQueue = [];
+  var titleTimer = null;
+  var pendingCommands = [];
+
+  function parseHash() {
+    var raw = location.hash ? location.hash.slice(1) : "";
+    var out = {};
+    if (!raw) return out;
+    var parts = raw.split("&");
+    for (var i = 0; i < parts.length; i++) {
+      var eq = parts[i].indexOf("=");
+      if (eq < 0) continue;
+      var k = parts[i].slice(0, eq);
+      var v = parts[i].slice(eq + 1);
+      try {
+        out[k] = decodeURIComponent(v);
+      } catch (e) {
+        out[k] = v;
+      }
+    }
+    return out;
+  }
+
+  function validPort(raw) {
+    var n = parseInt(String(raw || ""), 10);
+    return isFinite(n) && n >= 1024 && n <= 65535 ? n : 0;
+  }
+
+  function pumpTitles() {
+    titleTimer = null;
+    if (!titleQueue.length) return;
+    document.title = titleQueue.shift();
+    if (titleQueue.length) {
+      titleTimer = setTimeout(pumpTitles, TITLE_PACE_MS);
+    }
+  }
+
+  function pushTitle(text) {
+    // Keep queue bounded so stale snapshots never back up if Panorama pauses.
+    if (titleQueue.length > 64) {
+      titleQueue.splice(0, titleQueue.length - 32);
+    }
+    titleQueue.push(text);
+    if (!titleTimer) pumpTitles();
+  }
+
+  function sendStatus(transport, errorMsg) {
+    var seq = outSeq++;
+    var payload = {
+      wsConnected: wsConnected,
+      transport: transport,
+      error: errorMsg ? String(errorMsg).slice(0, 120) : ""
+    };
+    pushTitle("SYNCLOCK_STATUS:" + seq + ":" + JSON.stringify(payload));
+  }
+
+  function relayAgentPayload(rawText) {
+    if (typeof rawText !== "string" || !rawText) return;
+    var seq = outSeq++;
+    if (rawText.length <= CHUNK_LIMIT) {
+      pushTitle("SYNCLOCK:1:" + seq + ":" + rawText);
+      return;
+    }
+    var total = Math.ceil(rawText.length / CHUNK_LIMIT);
+    for (var i = 0; i < total; i++) {
+      var slice = rawText.slice(i * CHUNK_LIMIT, (i + 1) * CHUNK_LIMIT);
+      pushTitle("SYNCLOCK:C:" + seq + ":" + i + "/" + total + ":" + slice);
+    }
+  }
+
+  function wsUrl() {
+    var base = "ws://127.0.0.1:" + port + "/ws";
+    return token ? base + "?token=" + encodeURIComponent(token) : base;
+  }
+
+  function httpUrl(path) {
+    var base = "http://127.0.0.1:" + port + path;
+    return token ? base + "?token=" + encodeURIComponent(token) : base;
+  }
+
+  function fetchWithTimeout(url, init) {
+    var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, HTTP_TIMEOUT_MS) : null;
+    var opts = Object.assign({ cache: "no-store" }, init || {});
+    if (ctrl) opts.signal = ctrl.signal;
+    return fetch(url, opts).finally(function () {
+      if (timer) clearTimeout(timer);
+    });
+  }
+
+  function stopHttpPoll() {
+    if (httpPollTimer) {
+      clearInterval(httpPollTimer);
+      httpPollTimer = null;
+    }
+    httpConnected = false;
+  }
+
+  function pollHttpState() {
+    if (wsConnected || !port) return;
+    fetchWithTimeout(httpUrl("/api/state"), { method: "GET" })
+      .then(function (res) {
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        return res.text();
+      })
+      .then(function (text) {
+        if (!wsConnected) {
+          if (!httpConnected) {
+            httpConnected = true;
+            sendStatus("http", "");
+          }
+          relayAgentPayload(text);
+        }
+      })
+      .catch(function (err) {
+        if (!wsConnected) {
+          httpConnected = false;
+          sendStatus("offline", err && err.message ? err.message : "Agent unreachable");
+        }
+      });
+  }
+
+  function startHttpPoll() {
+    if (wsConnected || httpPollTimer || !port) return;
+    pollHttpState();
+    httpPollTimer = setInterval(pollHttpState, HTTP_POLL_MS);
+  }
+
+  function postHttpCommand(cmdJson) {
+    if (!port) return;
+    fetchWithTimeout(httpUrl("/api/cmd"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: cmdJson
+    })
+      .then(function (res) {
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        return res.text();
+      })
+      .then(function (text) {
+        if (text && text.trim()) relayAgentPayload(text);
+        else pollHttpState();
+      })
+      .catch(function (err) {
+        relayAgentPayload(JSON.stringify({
+          type: "cmd_ack",
+          ok: false,
+          error: err && err.message ? err.message : "Agent unreachable"
+        }));
+        if (!wsConnected) {
+          httpConnected = false;
+          sendStatus("offline", "Agent unreachable");
+        }
+      });
+  }
+
+  function flushPendingCommands() {
+    if (!ws || ws.readyState !== 1) return;
+    while (pendingCommands.length) {
+      var next = pendingCommands.shift();
+      try {
+        ws.send(next);
+      } catch (e) {
+        pendingCommands.unshift(next);
+        break;
+      }
+    }
+  }
+
+  function scheduleWsReconnect() {
+    if (wsRetryTimer || !port) return;
+    var delay = wsBackoffMs;
+    wsBackoffMs = Math.min(WS_BACKOFF_MAX_MS, wsBackoffMs * 2);
+    wsRetryTimer = setTimeout(function () {
+      wsRetryTimer = null;
+      connectWs();
+    }, delay);
+  }
+
+  function closeWs() {
+    if (wsRetryTimer) {
+      clearTimeout(wsRetryTimer);
+      wsRetryTimer = null;
+    }
+    if (ws) {
+      try {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        ws.close();
+      } catch (e) {}
+      ws = null;
+    }
+    wsConnected = false;
+  }
+
+  function connectWs() {
+    if (!port) return;
+    closeWs();
+    if (typeof WebSocket === "undefined") {
+      startHttpPoll();
+      return;
+    }
+    try {
+      ws = new WebSocket(wsUrl());
+    } catch (e) {
+      startHttpPoll();
+      scheduleWsReconnect();
+      return;
+    }
+
+    ws.onopen = function () {
+      wsConnected = true;
+      wsBackoffMs = WS_BACKOFF_MIN_MS;
+      stopHttpPoll();
+      sendStatus("ws", "");
+      flushPendingCommands();
+      try {
+        ws.send(JSON.stringify({ cmd: "request_state" }));
+      } catch (e) {}
+    };
+
+    ws.onmessage = function (ev) {
+      if (typeof ev.data === "string") {
+        relayAgentPayload(ev.data);
+      }
+    };
+
+    ws.onerror = function () {
+      // onclose handles fallback and backoff
+    };
+
+    ws.onclose = function () {
+      ws = null;
+      wsConnected = false;
+      startHttpPoll();
+      scheduleWsReconnect();
+    };
+  }
+
+  function dispatchCommand(cmdJson) {
+    if (!cmdJson) return;
+    if (ws && ws.readyState === 1) {
+      try {
+        ws.send(cmdJson);
+        return;
+      } catch (e) {}
+    }
+    if (httpConnected) {
+      postHttpCommand(cmdJson);
+      return;
+    }
+    // Attempt HTTP command immediately even while offline; if agent just started, it succeeds fast.
+    if (pendingCommands.length < 16) pendingCommands.push(cmdJson);
+    postHttpCommand(cmdJson);
+  }
+
+  function handleHash() {
+    var params = parseHash();
+    var nextPort = validPort(params.port);
+    var nextToken = typeof params.token === "string" ? params.token : "";
+
+    var endpointChanged = nextPort > 0 && (nextPort !== port || nextToken !== token);
+    if (endpointChanged) {
+      port = nextPort;
+      token = nextToken;
+      wsBackoffMs = WS_BACKOFF_MIN_MS;
+      stopHttpPoll();
+      connectWs();
+    } else if (!port && !nextPort) {
+      sendStatus("offline", "Missing valid agent port");
+      return;
+    }
+
+    if (params.op === "reconnect") {
+      wsBackoffMs = WS_BACKOFF_MIN_MS;
+      stopHttpPoll();
+      connectWs();
+    }
+
+    if (params.cmd) {
+      var seq = parseInt(String(params.seq || "0"), 10);
+      if (!isFinite(seq) || seq <= 0 || seq !== lastCmdSeq) {
+        if (isFinite(seq) && seq > 0) lastCmdSeq = seq;
+        dispatchCommand(params.cmd);
+      }
+    }
+  }
+
+  window.addEventListener("hashchange", handleHash);
+  pushTitle("SYNCLOCK_READY:" + (outSeq++));
+  handleHash();
+})();
+</script>
+</body>
+</html>

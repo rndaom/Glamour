@@ -1,0 +1,33 @@
+name = "synclock-server"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+workers_dev = false
+preview_urls = false
+
+routes = [
+  { pattern = "synclock.rndaom.com", custom_domain = true }
+]
+
+[vars]
+NSFW_FLAG_THRESHOLD = "3"
+CHEAT_FLAG_THRESHOLD = "5"
+GAMEBANANA_GAME_ID = "20948"
+
+[[durable_objects.bindings]]
+name = "MATCH_ROOMS"
+class_name = "MatchRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["MatchRoom"]
+
+[[r2_buckets]]
+binding = "MOD_SLICES"
+bucket_name = "synclock-slices"
+
+[[kv_namespaces]]
+binding = "MOD_INDEX"
+id = "46d157a9f8ab489e979dc6ebc5b5fcaf"
+
+[triggers]
+crons = ["0 */6 * * *"]

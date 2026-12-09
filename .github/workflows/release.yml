@@ -1,0 +1,197 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional GitHub Release tag (leave blank to build artifacts only)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-panorama:
+    name: Build Panorama UI (--no-game)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: panorama
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: panorama/package-lock.json
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+      # GitHub-hosted runners do not carry Deadlock's proprietary pak01_dir.vpk.
+      # Building with --no-game compiles Synclock's 4 standalone Panorama files
+      # (synclock_drawer.vxml_c, synclock_drawer.vcss_c, synclock_config.vjs_c,
+      # synclock.vjs_c) and intentionally omits Valve's patched host layout
+      # (panorama/layout/hud_personal_best.vxml_c) so no Valve game assets are
+      # redistributed in public release archives.
+      - name: Build standalone Panorama assets
+        run: npm run build -- --no-game
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: panorama-dist-files
+          path: panorama/dist/files
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux x86_64
+    runs-on: ubuntu-latest
+    needs: build-panorama
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install FUSE3 development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fuse3 libfuse3-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build synclock-agent (Linux)
+        run: cargo build --release -p synclock-agent --bin synclock-agent
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: panorama-dist-files
+          path: panorama/dist/files
+
+      - name: Package synclock-linux-x86_64.tar.gz
+        run: bash scripts/package-release.sh --skip-build --out-dir dist-release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist-release/synclock-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows x86_64
+    runs-on: windows-latest
+    needs: build-panorama
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build synclock-agent.exe (Windows)
+        run: cargo build --release -p synclock-agent --bin synclock-agent
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: panorama-dist-files
+          path: panorama/dist/files
+
+      - name: Package synclock-windows-x86_64.zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stageRoot = Join-Path $PWD "dist-release/stage/synclock-windows-x86_64"
+          New-Item -ItemType Directory -Path (Join-Path $stageRoot "panorama/dist/files") -Force | Out-Null
+          New-Item -ItemType Directory -Path (Join-Path $stageRoot "launcher") -Force | Out-Null
+          New-Item -ItemType Directory -Path (Join-Path $stageRoot "scripts") -Force | Out-Null
+
+          Copy-Item "target/release/synclock-agent.exe" (Join-Path $stageRoot "synclock-agent.exe") -Force
+          Copy-Item "panorama/dist/files/*" (Join-Path $stageRoot "panorama/dist/files") -Recurse -Force
+          Copy-Item "launcher/synclock-launch.cmd" (Join-Path $stageRoot "launcher/synclock-launch.cmd") -Force
+          Copy-Item "launcher/synclock-launch.ps1" (Join-Path $stageRoot "launcher/synclock-launch.ps1") -Force
+          Copy-Item "scripts/install.ps1" (Join-Path $stageRoot "scripts/install.ps1") -Force
+          Copy-Item "README.md" (Join-Path $stageRoot "README.md") -Force
+          if (Test-Path "LICENSE") { Copy-Item "LICENSE" (Join-Path $stageRoot "LICENSE") -Force }
+
+          $zipPath = Join-Path $PWD "dist-release/synclock-windows-x86_64.zip"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path $stageRoot -DestinationPath $zipPath
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist-release/synclock-windows-x86_64.zip
+          if-no-files-found: error
+
+  publish:
+    name: Checksums & GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-linux, build-windows]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-linux
+          path: release-assets
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum synclock-linux-x86_64.tar.gz synclock-windows-x86_64.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: |
+            release-assets/synclock-linux-x86_64.tar.gz
+            release-assets/synclock-windows-x86_64.zip
+            release-assets/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${INPUT_TAG}"
+          fi
+
+          cat > release-notes.md <<'EOF'
+          ## Downloads
+          - **Linux (x86_64):** `synclock-linux-x86_64.tar.gz` — extract and run `./scripts/install.sh`
+          - **Windows (x86_64):** `synclock-windows-x86_64.zip` — extract and run `.\scripts\install.ps1` in PowerShell
+          - **Checksums:** `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt`)
+
+          ## Panorama Host Layout Note
+          Release archives omit Valve's proprietary `hud_personal_best.vxml_c` file (`--no-game` build). `synclock-agent` automatically patches your local `pak01_dir.vpk` host layout in memory at launch so the Escape-menu button works out of the box with no manual rebuild required.
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              release-assets/synclock-linux-x86_64.tar.gz \
+              release-assets/synclock-windows-x86_64.zip \
+              release-assets/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "$TAG" \
+              release-assets/synclock-linux-x86_64.tar.gz \
+              release-assets/synclock-windows-x86_64.zip \
+              release-assets/SHA256SUMS.txt \
+              --title "Synclock $TAG" \
+              --notes-file release-notes.md
+          fi

@@ -1,0 +1,182 @@
+# Synclock zero-window Steam Launch Option wrapper for Windows.
+# Usage in Steam Launch Options:
+#   "C:\path\to\synclock-launch.cmd" %command%
+
+$ErrorActionPreference = "SilentlyContinue"
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoRoot = Split-Path -Parent $ScriptDir
+
+function Format-WinArg {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Arg)
+    if ($Arg.Length -eq 0) { return '""' }
+    if ($Arg -notmatch '[\s"]') { return $Arg }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $bs = 0
+    for ($i = 0; $i -lt $Arg.Length; $i++) {
+        $ch = $Arg[$i]
+        if ($ch -eq '\') {
+            $bs++
+        } elseif ($ch -eq '"') {
+            if ($bs -gt 0) { [void]$sb.Append('\', $bs * 2) }
+            $bs = 0
+            [void]$sb.Append('\"')
+        } else {
+            if ($bs -gt 0) { [void]$sb.Append('\', $bs) }
+            $bs = 0
+            [void]$sb.Append($ch)
+        }
+    }
+    if ($bs -gt 0) { [void]$sb.Append('\', $bs * 2) }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
+function Find-SteamCitadelCandidates {
+    $out = New-Object System.Collections.Generic.List[string]
+    $steamRoots = New-Object System.Collections.Generic.List[string]
+    foreach ($reg in @(
+        @{ Path = "HKCU:\Software\Valve\Steam"; Key = "SteamPath" },
+        @{ Path = "HKLM:\SOFTWARE\WOW6432Node\Valve\Steam"; Key = "InstallPath" },
+        @{ Path = "HKLM:\SOFTWARE\Valve\Steam"; Key = "InstallPath" }
+    )) {
+        try {
+            $val = (Get-ItemProperty -Path $reg.Path -Name $reg.Key -ErrorAction Stop).($reg.Key)
+            if ($val) {
+                $norm = ($val -replace '/', '\').TrimEnd('\')
+                if ($norm -and -not ($steamRoots -contains $norm)) {
+                    [void]$steamRoots.Add($norm)
+                }
+            }
+        } catch {}
+    }
+
+    foreach ($root in $steamRoots) {
+        [void]$out.Add((Join-Path $root "steamapps\common\Deadlock\game\citadel"))
+        $vdf = Join-Path $root "steamapps\libraryfolders.vdf"
+        if (Test-Path $vdf) {
+            try {
+                foreach ($line in (Get-Content -Path $vdf -ErrorAction Stop)) {
+                    if ($line -match '^\s*"path"\s+"([^"]+)"') {
+                        $libPath = ($Matches[1] -replace '\\\\', '\').TrimEnd('\')
+                        if ($libPath) {
+                            [void]$out.Add((Join-Path $libPath "steamapps\common\Deadlock\game\citadel"))
+                        }
+                    }
+                }
+            } catch {}
+        }
+    }
+    return $out
+}
+
+$SepIdx = [Array]::IndexOf($args, "--")
+$GameCmd = if ($SepIdx -ge 0) { $args[($SepIdx + 1)..($args.Length - 1)] } else { $args }
+if (-not $GameCmd -or $GameCmd.Count -eq 0) {
+    Write-Error "synclock-launch.ps1: pass Steam %command% arguments"
+    exit 2
+}
+
+$AgentBin = Join-Path $ScriptDir "synclock-agent.exe"
+if (-not (Test-Path $AgentBin)) {
+    $AgentBin = Join-Path $RepoRoot "target\release\synclock-agent.exe"
+}
+$PanoramaDir = Join-Path $RepoRoot "panorama\dist\files"
+$BridgePort = if ($env:SYNCLOCK_BRIDGE_PORT) { $env:SYNCLOCK_BRIDGE_PORT } else { "38471" }
+
+$CitadelDir = $env:DEADLOCK_CITADEL_DIR
+if (-not $CitadelDir -or -not (Test-Path (Join-Path $CitadelDir "pak01_dir.vpk"))) {
+    $CitadelDir = $null
+    foreach ($cand in @()) {
+        if ($cand -and (Test-Path (Join-Path $cand "pak01_dir.vpk"))) {
+            $CitadelDir = $cand
+            break
+        }
+    }
+    if (-not $CitadelDir) {
+        foreach ($cand in (Find-SteamCitadelCandidates)) {
+            if ($cand -and (Test-Path (Join-Path $cand "pak01_dir.vpk"))) {
+                $CitadelDir = $cand
+                break
+            }
+        }
+    }
+    if (-not $CitadelDir) {
+        foreach ($cand in @(
+            "C:\Program Files (x86)\Steam\steamapps\common\Deadlock\game\citadel",
+            "D:\SteamLibrary\steamapps\common\Deadlock\game\citadel",
+            "E:\SteamLibrary\steamapps\common\Deadlock\game\citadel"
+        )) {
+            if (Test-Path (Join-Path $cand "pak01_dir.vpk")) {
+                $CitadelDir = $cand
+                break
+            }
+        }
+    }
+}
+
+$LogDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Synclock" } else { $env:TEMP }
+if (-not (Test-Path $LogDir)) {
+    New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+}
+$AgentLog = Join-Path $LogDir "synclock-agent.log"
+$ReadyFile = Join-Path $env:TEMP ("synclock-ready-" + $PID + ".json")
+$AgentProc = $null
+
+try {
+    if ($CitadelDir -and (Test-Path $AgentBin)) {
+        $AgentArgs = @("--citadel-dir", $CitadelDir, "--bridge-port", $BridgePort, "--ready-file", $ReadyFile)
+        if (Test-Path $PanoramaDir) {
+            $AgentArgs += @("--panorama-dir", $PanoramaDir)
+        }
+        if ($env:SYNCLOCK_SERVER_URL) {
+            $AgentArgs += @("--server-url", $env:SYNCLOCK_SERVER_URL)
+        }
+        if ($env:SYNCLOCK_BRIDGE_URL) {
+            $AgentArgs += @("--bridge-url", $env:SYNCLOCK_BRIDGE_URL)
+        }
+        $AgentArgLine = ($AgentArgs | ForEach-Object { Format-WinArg $_ }) -join " "
+        $AgentProc = Start-Process -FilePath $AgentBin -ArgumentList $AgentArgLine -RedirectStandardError $AgentLog -WindowStyle Hidden -PassThru
+        for ($i = 0; $i -lt 300; $i++) {
+            if ((Test-Path $ReadyFile) -and ((Get-Item $ReadyFile).Length -gt 0)) { break }
+            if ($AgentProc.HasExited) { break }
+            Start-Sleep -Milliseconds 50
+        }
+    }
+
+    $Exe = $GameCmd[0]
+    $Rest = if ($GameCmd.Count -gt 1) { [System.Collections.ArrayList]@($GameCmd[1..($GameCmd.Count - 1)]) } else { [System.Collections.ArrayList]@() }
+    if (-not ($Rest -contains "-condebug")) {
+        [void]$Rest.Add("-condebug")
+    }
+    $RestArgLine = ($Rest | ForEach-Object { Format-WinArg $_ }) -join " "
+    $GameProc = if ($Rest.Count -gt 0) {
+        Start-Process -FilePath $Exe -ArgumentList $RestArgLine -NoNewWindow -PassThru -Wait
+    } else {
+        Start-Process -FilePath $Exe -NoNewWindow -PassThru -Wait
+    }
+    $ExitCode = if ($GameProc) { $GameProc.ExitCode } else { 0 }
+} finally {
+    if ($AgentProc -and -not $AgentProc.HasExited) {
+        if ((Test-Path $ReadyFile) -and ((Get-Item $ReadyFile).Length -gt 0)) {
+            try {
+                $readyInfo = Get-Content -Raw -Path $ReadyFile | ConvertFrom-Json
+                if ($readyInfo -and $readyInfo.port -and $readyInfo.token) {
+                    $shutdownUrl = "http://127.0.0.1:$($readyInfo.port)/api/shutdown?token=$($readyInfo.token)"
+                    Invoke-WebRequest -UseBasicParsing -Method Post -Uri $shutdownUrl -TimeoutSec 2 | Out-Null
+                    $null = $AgentProc.WaitForExit(3000)
+                }
+            } catch {}
+        }
+        if (-not $AgentProc.HasExited) {
+            Stop-Process -Id $AgentProc.Id -Force
+        }
+    }
+    if ($CitadelDir -and (Test-Path $AgentBin)) {
+        $CleanupArgLine = (@("--citadel-dir", $CitadelDir, "--cleanup-gameinfo") | ForEach-Object { Format-WinArg $_ }) -join " "
+        Start-Process -FilePath $AgentBin -ArgumentList $CleanupArgLine -WindowStyle Hidden -Wait
+    }
+    if (Test-Path $ReadyFile) { Remove-Item $ReadyFile -Force }
+}
+
+exit $ExitCode

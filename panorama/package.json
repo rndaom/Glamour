@@ -1,0 +1,21 @@
+{
+  "name": "synclock-panorama",
+  "version": "0.1.0",
+  "description": "In-game Deadlock Panorama UI, CitadelHTMLPanel bridge, and Source 2 VPK compiler for Synclock",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "build": "node tools/build.mjs",
+    "check-drift": "node tools/check_drift.mjs",
+    "rebase-stock": "node tools/build.mjs --update-baseline"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2"
+  }
+}

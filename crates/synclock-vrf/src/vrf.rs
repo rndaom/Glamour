@@ -1,0 +1,324 @@
+//! Source 2 Compiled Resource v12 (`_c`) container parser, `RERL` rewriter, and serializer.
+
+use std::collections::HashMap;
+
+use crate::hash::resource_id_hash;
+use crate::kv3::Kv3V5Block;
+use crate::vpk::normalize_path;
+use crate::{Error, Result};
+
+pub const RESOURCE_HEADER_VERSION: u16 = 12;
+pub const MAX_VRF_BLOCKS: usize = 2048;
+pub const MAX_RERL_ENTRIES: usize = 4096;
+
+#[derive(Debug, Clone)]
+pub struct RerEntry {
+    pub resource_id: u64,
+    pub path: String,
+    pub flags: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct VrfBlock {
+    pub tag: [u8; 4],
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VrfResource {
+    pub header_version: u16,
+    pub resource_version: u16,
+    pub blocks: Vec<VrfBlock>,
+    /// Streaming payload after `file_size` (e.g. `.vtex_c` GPU mips or `.vsnd_c` audio data).
+    pub trailing_data: Vec<u8>,
+}
+
+impl VrfResource {
+    pub fn parse(raw: &[u8]) -> Result<Self> {
+        if raw.len() < 16 {
+            return Err(Error::InvalidVrf("file shorter than 16-byte header".into()));
+        }
+        let file_size = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+        let header_version = u16::from_le_bytes(raw[4..6].try_into().unwrap());
+        let resource_version = u16::from_le_bytes(raw[6..8].try_into().unwrap());
+        let block_offset = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+        let block_count = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+
+        if header_version != RESOURCE_HEADER_VERSION {
+            return Err(Error::InvalidVrf(format!(
+                "unsupported header version {header_version}, expected {RESOURCE_HEADER_VERSION}"
+            )));
+        }
+        if file_size > raw.len() {
+            return Err(Error::InvalidVrf(format!(
+                "file_size {file_size} exceeds buffer length {}",
+                raw.len()
+            )));
+        }
+
+        if block_count > MAX_VRF_BLOCKS {
+            return Err(Error::InvalidVrf(format!(
+                "block_count {block_count} exceeds {MAX_VRF_BLOCKS} cap"
+            )));
+        }
+
+        let table_start = 8usize
+            .checked_add(block_offset)
+            .ok_or_else(|| Error::InvalidVrf("block_offset overflow".into()))?;
+        let table_bytes = block_count
+            .checked_mul(12)
+            .ok_or_else(|| Error::InvalidVrf("block table size overflow".into()))?;
+        let table_end = table_start
+            .checked_add(table_bytes)
+            .ok_or_else(|| Error::InvalidVrf("block table overflow".into()))?;
+        if table_end > file_size {
+            return Err(Error::InvalidVrf("block table exceeds file_size".into()));
+        }
+
+        let mut blocks = Vec::with_capacity(block_count);
+        for i in 0..block_count {
+            let entry_pos = table_start + i * 12;
+            let mut tag = [0u8; 4];
+            tag.copy_from_slice(&raw[entry_pos..entry_pos + 4]);
+            let rel_off =
+                u32::from_le_bytes(raw[entry_pos + 4..entry_pos + 8].try_into().unwrap()) as usize;
+            let size =
+                u32::from_le_bytes(raw[entry_pos + 8..entry_pos + 12].try_into().unwrap()) as usize;
+            let abs_off = (entry_pos + 4)
+                .checked_add(rel_off)
+                .ok_or_else(|| Error::InvalidVrf("block abs_off overflow".into()))?;
+            let abs_end = abs_off
+                .checked_add(size)
+                .ok_or_else(|| Error::InvalidVrf("block end overflow".into()))?;
+            if abs_end > file_size {
+                return Err(Error::InvalidVrf(format!(
+                    "block {:?} [{abs_off}..{abs_end}] exceeds file_size {file_size}",
+                    std::str::from_utf8(&tag).unwrap_or("????")
+                )));
+            }
+            blocks.push(VrfBlock {
+                tag,
+                data: raw[abs_off..abs_end].to_vec(),
+            });
+        }
+
+        Ok(Self {
+            header_version,
+            resource_version,
+            blocks,
+            trailing_data: raw[file_size..].to_vec(),
+        })
+    }
+
+    /// Parses the `RERL` (external resource reference list) block, if present.
+    pub fn rerl_entries(&self) -> Result<Vec<RerEntry>> {
+        let Some(blk) = self.blocks.iter().find(|b| &b.tag == b"RERL") else {
+            return Ok(Vec::new());
+        };
+        parse_rerl(&blk.data)
+    }
+
+    /// Rewrites external resource paths across `RERL` (recomputing `MurmurHash64B`
+    /// with seed `0xEDABCDEF`) AND every KV3 v5 block (`MDAT`, `DATA`, `CTRL`, `RED2`, etc.).
+    ///
+    /// Keys in `path_map` must be lowercase forward-slash logical paths (without `_c`).
+    /// Also matches keys with `_c` appended or Windows backslashes if a KV3 string uses them.
+    pub fn rewrite_resource_paths(&mut self, path_map: &HashMap<String, String>) -> Result<usize> {
+        if path_map.is_empty() {
+            return Ok(0);
+        }
+
+        // Expand lookup table so both logical paths (`foo.vmat`) and compiled paths (`foo.vmat_c`)
+        // rewrite cleanly in KV3 strings.
+        let mut kv3_map = HashMap::with_capacity(path_map.len() * 2);
+        for (old_k, new_v) in path_map {
+            let old_norm = normalize_path(old_k);
+            let new_norm = normalize_path(new_v);
+            kv3_map.insert(old_norm.clone(), new_norm.clone());
+            if !old_norm.ends_with("_c") && !new_norm.ends_with("_c") {
+                kv3_map.insert(format!("{old_norm}_c"), format!("{new_norm}_c"));
+            }
+        }
+
+        let mut total_changes = 0usize;
+
+        for blk in &mut self.blocks {
+            if &blk.tag == b"RERL" {
+                let mut entries = parse_rerl(&blk.data)?;
+                let mut changed = 0usize;
+                for entry in &mut entries {
+                    let norm = normalize_path(&entry.path);
+                    if let Some(new_path) = path_map.get(&norm) {
+                        let new_norm = normalize_path(new_path);
+                        entry.path = new_norm.clone();
+                        entry.resource_id = resource_id_hash(&new_norm);
+                        changed += 1;
+                    }
+                }
+                if changed > 0 {
+                    blk.data = serialize_rerl(&entries)?;
+                    total_changes += changed;
+                }
+            } else if Kv3V5Block::is_kv3_v5(&blk.data) {
+                let mut kv3 = Kv3V5Block::parse(&blk.data)?;
+                let changed = kv3.rewrite_strings(&kv3_map)?;
+                if changed > 0 {
+                    blk.data = kv3.serialize()?;
+                    total_changes += changed;
+                }
+            }
+        }
+
+        Ok(total_changes)
+    }
+
+    /// Collects all string literals from every KV3 v5 block with the given tag (e.g. `b"DATA"`).
+    pub fn kv3_strings_in(&self, tag: &[u8; 4]) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for blk in &self.blocks {
+            if &blk.tag == tag && Kv3V5Block::is_kv3_v5(&blk.data) {
+                let kv3 = Kv3V5Block::parse(&blk.data)?;
+                out.extend(kv3.strings()?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Serializes the VRF resource back to bytes, preserving 16-byte block alignment
+    /// and appending any streaming tail (`trailing_data`) after `file_size`.
+    pub fn serialize(&self) -> Result<Vec<u8>> {
+        let block_count = self.blocks.len();
+        let table_start = 16usize; // block_offset = 8 (relative to offset 8 -> 16)
+        let table_len = block_count * 12;
+        let data_start = align_up(table_start + table_len, 16);
+
+        let mut offsets = Vec::with_capacity(block_count);
+        let mut cursor = data_start;
+        for (idx, blk) in self.blocks.iter().enumerate() {
+            if idx > 0 {
+                cursor = align_up(cursor, 16);
+            }
+            offsets.push(cursor);
+            cursor += blk.data.len();
+        }
+        let file_size = cursor;
+
+        let file_size_u32 = u32::try_from(file_size)
+            .map_err(|_| Error::InvalidVrf("serialized VRF exceeds 4 GiB".into()))?;
+        let block_count_u32 = u32::try_from(block_count)
+            .map_err(|_| Error::InvalidVrf("block count exceeds u32".into()))?;
+
+        let mut out = Vec::with_capacity(file_size + self.trailing_data.len());
+        out.extend_from_slice(&file_size_u32.to_le_bytes());
+        out.extend_from_slice(&self.header_version.to_le_bytes());
+        out.extend_from_slice(&self.resource_version.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes()); // block_offset relative to byte 8 -> 16
+        out.extend_from_slice(&block_count_u32.to_le_bytes());
+
+        for (i, blk) in self.blocks.iter().enumerate() {
+            let entry_pos = table_start + i * 12;
+            let rel_off = u32::try_from(offsets[i] - (entry_pos + 4))
+                .map_err(|_| Error::InvalidVrf("block rel_off overflow".into()))?;
+            let size = u32::try_from(blk.data.len())
+                .map_err(|_| Error::InvalidVrf("block size overflow".into()))?;
+            out.extend_from_slice(&blk.tag);
+            out.extend_from_slice(&rel_off.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+        }
+
+        for (i, blk) in self.blocks.iter().enumerate() {
+            out.resize(offsets[i], 0);
+            out.extend_from_slice(&blk.data);
+        }
+
+        debug_assert_eq!(out.len(), file_size);
+        out.extend_from_slice(&self.trailing_data);
+        Ok(out)
+    }
+}
+
+pub fn parse_rerl(data: &[u8]) -> Result<Vec<RerEntry>> {
+    if data.len() < 8 {
+        return Err(Error::InvalidVrf("RERL block shorter than 8 bytes".into()));
+    }
+    let arr_rel = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+    let count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    if count > MAX_RERL_ENTRIES {
+        return Err(Error::InvalidVrf(format!(
+            "RERL entry count {count} exceeds {MAX_RERL_ENTRIES} cap"
+        )));
+    }
+    let arr_bytes = count
+        .checked_mul(16)
+        .ok_or_else(|| Error::InvalidVrf("RERL size overflow".into()))?;
+    let arr_end = arr_rel
+        .checked_add(arr_bytes)
+        .ok_or_else(|| Error::InvalidVrf("RERL array overflow".into()))?;
+    if arr_end > data.len() {
+        return Err(Error::InvalidVrf("RERL array exceeds block size".into()));
+    }
+
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let rec_off = arr_rel + i * 16;
+        let resource_id = u64::from_le_bytes(data[rec_off..rec_off + 8].try_into().unwrap());
+        let str_rel =
+            u32::from_le_bytes(data[rec_off + 8..rec_off + 12].try_into().unwrap()) as usize;
+        let flags = u32::from_le_bytes(data[rec_off + 12..rec_off + 16].try_into().unwrap());
+
+        let str_abs = (rec_off + 8)
+            .checked_add(str_rel)
+            .ok_or_else(|| Error::InvalidVrf("RERL string offset overflow".into()))?;
+        if str_abs >= data.len() {
+            return Err(Error::InvalidVrf("RERL string offset out of bounds".into()));
+        }
+        let mut end = str_abs;
+        while end < data.len() && data[end] != 0 {
+            end += 1;
+        }
+        if end >= data.len() {
+            return Err(Error::InvalidVrf("unterminated RERL string".into()));
+        }
+        let path = String::from_utf8_lossy(&data[str_abs..end]).into_owned();
+        out.push(RerEntry {
+            resource_id,
+            path,
+            flags,
+        });
+    }
+    Ok(out)
+}
+
+pub fn serialize_rerl(entries: &[RerEntry]) -> Result<Vec<u8>> {
+    let arr_rel = 8usize;
+    let count = u32::try_from(entries.len())
+        .map_err(|_| Error::InvalidVrf("RERL entry count exceeds u32".into()))?;
+    let strings_start = arr_rel + entries.len() * 16;
+
+    let mut string_blob = Vec::new();
+    let mut str_offsets = Vec::with_capacity(entries.len());
+    for entry in entries {
+        str_offsets.push(strings_start + string_blob.len());
+        string_blob.extend_from_slice(entry.path.as_bytes());
+        string_blob.push(0);
+    }
+
+    let mut out = Vec::with_capacity(strings_start + string_blob.len());
+    out.extend_from_slice(&(arr_rel as u32).to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+
+    for (i, entry) in entries.iter().enumerate() {
+        let rec_off = arr_rel + i * 16;
+        let str_rel = u32::try_from(str_offsets[i] - (rec_off + 8))
+            .map_err(|_| Error::InvalidVrf("RERL str_rel overflow".into()))?;
+        out.extend_from_slice(&entry.resource_id.to_le_bytes());
+        out.extend_from_slice(&str_rel.to_le_bytes());
+        out.extend_from_slice(&entry.flags.to_le_bytes());
+    }
+    out.extend_from_slice(&string_blob);
+    Ok(out)
+}
+
+fn align_up(n: usize, align: usize) -> usize {
+    (n + (align - 1)) & !(align - 1)
+}

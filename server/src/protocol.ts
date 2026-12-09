@@ -1,0 +1,327 @@
+/**
+ * Synclock wire protocol schema shared between synclock-server and synclock-agent.
+ *
+ * Authentication scheme (Ed25519):
+ *   deviceId        = lowercase hex SHA-256 of raw 32-byte Ed25519 public key
+ *   signed message  = `${ts}:${action}:${payloadSha256}` (UTF-8)
+ *   replay window   = +/- 300 seconds from server UTC epoch seconds
+ *
+ * HTTP auth headers:
+ *   X-Synclock-PubKey : 64-char hex raw 32-byte Ed25519 public key
+ *   X-Synclock-Ts     : integer Unix timestamp in seconds
+ *   X-Synclock-Sig    : 128-char hex 64-byte Ed25519 signature
+ *
+ * Action + payload_sha256 pairs:
+ *   PUT /v1/slices/:sha256  -> action = "put_slice", payloadSha256 = :sha256 (SHA-256 of raw slice bytes)
+ *   POST /v1/flag           -> action = "flag",      payloadSha256 = SHA-256 of raw JSON request body
+ *   WS join                 -> action = "join",      payloadSha256 = SHA-256 of UTF-8 matchId
+ */
+
+export const SERVICE_NAME = "synclock-server" as const;
+
+export const AUTH_HEADER_PUBKEY = "X-Synclock-PubKey";
+export const AUTH_HEADER_TS = "X-Synclock-Ts";
+export const AUTH_HEADER_SIG = "X-Synclock-Sig";
+
+export const SLICE_HEADER_HERO = "X-Synclock-Hero";
+export const SLICE_HEADER_NAME = "X-Synclock-Name";
+export const SLICE_HEADER_HAS_VISUALS = "X-Synclock-Has-Visuals";
+export const SLICE_HEADER_HAS_AUDIO = "X-Synclock-Has-Audio";
+export const SLICE_HEADER_NSFW = "X-Synclock-Nsfw";
+
+export const AUTH_REPLAY_WINDOW_SECONDS = 300;
+export const MAX_SLICE_BYTES = 40 * 1024 * 1024;
+export const MAX_JSON_BODY_BYTES = 16 * 1024;
+export const MAX_ROOM_PEERS = 12;
+export const MAX_MODS_PER_PEER = 64;
+export const MAX_ROSTER_HEROES = 64;
+
+export const DEFAULT_NSFW_FLAG_THRESHOLD = 3;
+export const DEFAULT_CHEAT_FLAG_THRESHOLD = 5;
+
+/** Source / Source 2 VPK signature stored little-endian as bytes [0x34, 0x12, 0xAA, 0x55]. */
+export const VPK_MAGIC_U32_LE = 0x55aa1234;
+/** Synclock slice bundle magic header ASCII "SYNC" ([0x53, 0x59, 0x4E, 0x43]). */
+export const SYNCLOCK_BUNDLE_MAGIC = "SYNC";
+
+export const GAMEBANANA_DEADLOCK_GAME_ID = 20948;
+
+export const AUTH_ACTIONS = {
+  PUT_SLICE: "put_slice",
+  FLAG: "flag",
+  MATCH_JOIN: "join",
+} as const;
+
+export type AuthAction = (typeof AUTH_ACTIONS)[keyof typeof AUTH_ACTIONS];
+
+export type ModSource = "gamebanana" | "r2";
+
+export type FlagReason = "nsfw" | "broken" | "cheat";
+
+export interface HeroModDescriptor {
+  heroSlug: string;
+  sliceSha256: string;
+  source: ModSource;
+  gbModId?: number;
+  gbFileId?: number;
+  downloadUrl?: string;
+  displayName: string;
+  byteSize: number;
+  hasVisuals: boolean;
+  hasAudio: boolean;
+  nsfw: boolean;
+  verifiedSfw: boolean;
+}
+
+export interface ModFlagCounts {
+  nsfw: number;
+  broken: number;
+  cheat: number;
+}
+
+export interface ModIndexEntry {
+  sha256: string;
+  source: ModSource;
+  gbModId?: number;
+  gbFileId?: number;
+  downloadUrl?: string;
+  displayName?: string;
+  heroSlug?: string;
+  byteSize?: number;
+  hasVisuals?: boolean;
+  hasAudio?: boolean;
+  nsfw: boolean;
+  verifiedSfw: boolean;
+  blocked: boolean;
+  flagCounts: ModFlagCounts;
+  updatedAt: string;
+}
+
+export interface PeerState {
+  deviceId: string;
+  rosterHeroes: string[];
+  confirmedHero?: string;
+  mods: Record<string, HeroModDescriptor>;
+  joinedAt: string;
+}
+
+export interface JoinMessage {
+  type: "join";
+  deviceId: string;
+  pubKeyHex: string;
+  ts: number;
+  sig: string;
+  rosterHeroes: string[];
+  mods: Record<string, HeroModDescriptor>;
+}
+
+export interface HeroConfirmedMessage {
+  type: "hero_confirmed";
+  heroSlug: string;
+}
+
+export interface LeaveMessage {
+  type: "leave";
+}
+
+export interface PingMessage {
+  type: "ping";
+}
+
+export type ClientRoomMessage =
+  | JoinMessage
+  | HeroConfirmedMessage
+  | LeaveMessage
+  | PingMessage;
+
+export interface RoomStateMessage {
+  type: "room_state";
+  matchId: string;
+  peers: PeerState[];
+}
+
+export interface PongMessage {
+  type: "pong";
+}
+
+export interface ErrorMessage {
+  type: "error";
+  message: string;
+}
+
+export type ServerRoomMessage = RoomStateMessage | PongMessage | ErrorMessage;
+
+export interface HealthResponse {
+  ok: true;
+  service: typeof SERVICE_NAME;
+}
+
+export interface ResolveHashRequest {
+  sha256: string;
+}
+
+export interface ResolveHashResponse {
+  found: boolean;
+  entry?: ModIndexEntry;
+}
+
+export interface UploadSliceResponse {
+  deduplicated: boolean;
+  descriptor: HeroModDescriptor;
+  entry: ModIndexEntry;
+}
+
+export interface FlagRequest {
+  sha256: string;
+  reason: FlagReason;
+}
+
+export interface FlagResponse {
+  sha256: string;
+  reason: FlagReason;
+  accepted: boolean;
+  nsfw: boolean;
+  verifiedSfw: boolean;
+  blocked: boolean;
+  flagCounts: ModFlagCounts;
+}
+
+export interface ErrorResponse {
+  error: string;
+}
+
+const HEX_RE = /^[0-9a-f]+$/i;
+const MATCH_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const HERO_SLUG_RE = /^[a-z0-9_-]{1,64}$/;
+
+export function isHexOfLength(value: unknown, length: number): value is string {
+  return typeof value === "string" && value.length === length && HEX_RE.test(value);
+}
+
+export function isValidSha256(value: unknown): value is string {
+  return isHexOfLength(value, 64);
+}
+
+export function isValidMatchId(value: unknown): value is string {
+  return typeof value === "string" && MATCH_ID_RE.test(value);
+}
+
+export function isValidHeroSlug(value: unknown): value is string {
+  return typeof value === "string" && HERO_SLUG_RE.test(value.toLowerCase());
+}
+
+export function isValidFlagReason(value: unknown): value is FlagReason {
+  return value === "nsfw" || value === "broken" || value === "cheat";
+}
+
+export function sliceDownloadRoute(sha256: string): string {
+  return `/v1/slices/${sha256.toLowerCase()}`;
+}
+
+export function buildAuthMessage(ts: number, action: AuthAction, payloadSha256: string): string {
+  return `${ts}:${action}:${payloadSha256.toLowerCase()}`;
+}
+
+export function sanitizeDisplayName(value: string, maxLen = 64): string {
+  const cleaned = value
+    .replace(/[\u0000-\u001f\u007f<>'"`\\]/g, "")
+    .trim()
+    .slice(0, maxLen);
+  return cleaned || "Unnamed";
+}
+
+export function isAllowedGameBananaUrl(value: unknown): value is string {
+  if (typeof value !== "string" || value.length === 0 || value.length > 512) {
+    return false;
+  }
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+      return false;
+    }
+    if (parsed.port && parsed.port !== "443") {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === "files.gamebanana.com" ||
+      (host === "gamebanana.com" && parsed.pathname.startsWith("/dl/"))
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function parseHeroModDescriptor(value: unknown): HeroModDescriptor | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  const raw = value as Record<string, unknown>;
+
+  if (!isValidHeroSlug(raw.heroSlug)) {
+    return null;
+  }
+  if (!isValidSha256(raw.sliceSha256)) {
+    return null;
+  }
+  if (raw.source !== "gamebanana" && raw.source !== "r2") {
+    return null;
+  }
+  if (typeof raw.displayName !== "string" || raw.displayName.trim().length === 0) {
+    return null;
+  }
+  if (
+    typeof raw.byteSize !== "number" ||
+    !Number.isFinite(raw.byteSize) ||
+    !Number.isInteger(raw.byteSize) ||
+    raw.byteSize < 0 ||
+    raw.byteSize > MAX_SLICE_BYTES
+  ) {
+    return null;
+  }
+  if (typeof raw.hasVisuals !== "boolean" || typeof raw.hasAudio !== "boolean") {
+    return null;
+  }
+  if (typeof raw.nsfw !== "boolean" || typeof raw.verifiedSfw !== "boolean") {
+    return null;
+  }
+
+  let gbModId: number | undefined;
+  if (raw.gbModId !== undefined) {
+    if (typeof raw.gbModId !== "number" || !Number.isInteger(raw.gbModId) || raw.gbModId <= 0) {
+      return null;
+    }
+    gbModId = raw.gbModId;
+  }
+
+  let gbFileId: number | undefined;
+  if (raw.gbFileId !== undefined) {
+    if (typeof raw.gbFileId !== "number" || !Number.isInteger(raw.gbFileId) || raw.gbFileId <= 0) {
+      return null;
+    }
+    gbFileId = raw.gbFileId;
+  }
+
+  let downloadUrl: string | undefined;
+  if (raw.downloadUrl !== undefined) {
+    if (typeof raw.downloadUrl !== "string" || raw.downloadUrl.length > 512) {
+      return null;
+    }
+    downloadUrl = raw.downloadUrl;
+  }
+
+  return {
+    heroSlug: raw.heroSlug.toLowerCase(),
+    sliceSha256: raw.sliceSha256.toLowerCase(),
+    source: raw.source,
+    ...(gbModId !== undefined ? { gbModId } : {}),
+    ...(gbFileId !== undefined ? { gbFileId } : {}),
+    ...(downloadUrl !== undefined ? { downloadUrl } : {}),
+    displayName: sanitizeDisplayName(raw.displayName, 64),
+    byteSize: raw.byteSize,
+    hasVisuals: raw.hasVisuals,
+    hasAudio: raw.hasAudio,
+    nsfw: raw.nsfw,
+    verifiedSfw: raw.verifiedSfw,
+  };
+}
