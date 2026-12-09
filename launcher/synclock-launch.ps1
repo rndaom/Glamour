@@ -9,7 +9,7 @@ $RepoRoot = Split-Path -Parent $ScriptDir
 function Format-WinArg {
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Arg)
     if ($Arg.Length -eq 0) { return '""' }
-    if ($Arg -notmatch '[\s"]') { return $Arg }
+    if ($Arg -notmatch '[\s"&()^|<>]') { return $Arg }
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append('"')
     $bs = 0
@@ -71,14 +71,13 @@ function Find-SteamCitadelCandidates {
 }
 
 $SepIdx = [Array]::IndexOf($args, "--")
-$GameCmd = if ($SepIdx -ge 0 -and ($SepIdx + 1) -lt $args.Length) {
-    @($args[($SepIdx + 1)..($args.Length - 1)])
-} elseif ($SepIdx -ge 0) {
-    @()
-} else {
-    @($args)
+$GameCmd = @()
+if ($SepIdx -ge 0 -and ($SepIdx + 1) -lt $args.Length) {
+    $GameCmd = @($args[($SepIdx + 1)..($args.Length - 1)])
+} elseif ($SepIdx -lt 0) {
+    $GameCmd = @($args)
 }
-if (-not $GameCmd -or $GameCmd.Count -eq 0) {
+if ($GameCmd.Count -eq 0) {
     Write-Error "synclock-launch.ps1: pass Steam %command% arguments"
     exit 2
 }
@@ -141,9 +140,12 @@ function Write-LauncherLog([string]$Message) {
 $EffectiveServerUrl = if ($env:SYNCLOCK_SERVER_URL) { $env:SYNCLOCK_SERVER_URL } else { $InstalledServerUrl }
 $EffectiveBridgeUrl = if ($env:SYNCLOCK_BRIDGE_URL) { $env:SYNCLOCK_BRIDGE_URL } else { $InstalledBridgeUrl }
 $Exe = $GameCmd[0]
-$Rest = if ($GameCmd.Count -gt 1) { [System.Collections.ArrayList]@($GameCmd[1..($GameCmd.Count - 1)]) } else { [System.Collections.ArrayList]@() }
+$Rest = @()
+if ($GameCmd.Count -gt 1) {
+    $Rest = @($GameCmd[1..($GameCmd.Count - 1)])
+}
 if (-not ($Rest -contains "-condebug")) {
-    [void]$Rest.Add("-condebug")
+    $Rest += "-condebug"
 }
 $RestArgLine = ($Rest | ForEach-Object { Format-WinArg $_ }) -join " "
 Write-LauncherLog ("launch | argc={0} | citadel={1} | agent={2} | target={3} | rest={4}" -f $args.Length, $CitadelDir, $AgentBin, $Exe, $RestArgLine)
@@ -180,13 +182,14 @@ try {
     }
 
     try {
-        $GameProc = if ($Exe -match '\.(cmd|bat)$') {
+        $GameProc = $null
+        if ($Exe -match '\.(cmd|bat)$') {
             $Inner = (Format-WinArg $Exe) + $(if ($RestArgLine) { " $RestArgLine" } else { "" })
-            Start-Process -FilePath "cmd.exe" -ArgumentList "/d /s /c `"$Inner`"" -NoNewWindow -PassThru -Wait -ErrorAction Stop
+            $GameProc = Start-Process -FilePath "cmd.exe" -ArgumentList "/d /s /c `"$Inner`"" -NoNewWindow -PassThru -Wait -ErrorAction Stop
         } elseif ($Rest.Count -gt 0) {
-            Start-Process -FilePath $Exe -ArgumentList $RestArgLine -NoNewWindow -PassThru -Wait -ErrorAction Stop
+            $GameProc = Start-Process -FilePath $Exe -ArgumentList $RestArgLine -NoNewWindow -PassThru -Wait -ErrorAction Stop
         } else {
-            Start-Process -FilePath $Exe -NoNewWindow -PassThru -Wait -ErrorAction Stop
+            $GameProc = Start-Process -FilePath $Exe -NoNewWindow -PassThru -Wait -ErrorAction Stop
         }
         $ExitCode = if ($GameProc) { $GameProc.ExitCode } else { 0 }
         Write-LauncherLog ("game_exited | code={0}" -f $ExitCode)

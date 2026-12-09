@@ -142,6 +142,7 @@ jobs:
             Set-Content -Path $bat -Encoding ASCII -Value "@echo off`r`ncall `"$fakeSbc`" `"$launchCmd`" `"$fakeGame`" -steam`r`nexit /b %ERRORLEVEL%`r`n"
             $p = Start-Process -FilePath "cmd.exe" -ArgumentList "/d /s /c `"call `"$bat`"`"" -NoNewWindow -PassThru -Wait
             if ($p.ExitCode -ne 0 -or -not (Test-Path $marker)) { throw "Release Windows launcher smoke failed (code=$($p.ExitCode))" }
+            if ((Get-Content -Raw $marker) -notmatch "-condebug") { throw "Release Windows launcher smoke missing -condebug" }
             if (-not (Test-Path $aLog)) { throw "synclock-agent.log not created" }
           } finally {
             Write-Host "=== synclock-launcher.log ==="

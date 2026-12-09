@@ -156,6 +156,7 @@ jobs:
 
             foreach ($case in @(
               @{ Name = "standalone_exe"; Line = "`"$launchCmd`" `"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -ExecutionPolicy Bypass -File `"$exeScript`" -steam" },
+              @{ Name = "standalone_cmd_no_args"; Line = "`"$launchCmd`" `"$fakeGame`"" },
               @{ Name = "standalone_cmd"; Line = "`"$launchCmd`" `"$fakeGame`" -steam" },
               @{ Name = "sbc_then_synclock"; Line = "`"$fakeSbc`" `"$launchCmd`" `"$fakeGame`" -steam" },
               @{ Name = "synclock_then_sbc"; Line = "`"$launchCmd`" `"$fakeSbc`" `"$fakeGame`" -steam" }
