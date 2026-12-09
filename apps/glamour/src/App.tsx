@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GhostlyAtmosphere, type GhostlyAtmosphereVariant } from './components/GhostlyAtmosphere';
 import { Sidebar, SCREENS, type ScreenId, type StatusTone } from './components/Sidebar';
 import { SanctumView, type PlayPhase } from './components/SanctumView';
@@ -14,6 +14,7 @@ import {
   isTauriRuntime,
   launchDeadlock,
   runHealthCheck,
+  stepAsideForGame,
   type AppInfo,
   type GlamourSettings,
   type HealthCheckReport,
@@ -62,6 +63,7 @@ export default function App() {
   const [launching, setLaunching] = useState(false);
   const [launchSlow, setLaunchSlow] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
+  const launchedByAppRef = useRef(false);
   const [settingsAnchor, setSettingsAnchor] = useState<string | null>(null);
   const [windowHidden, setWindowHidden] = useState(() => document.hidden);
 
@@ -128,8 +130,13 @@ export default function App() {
     if (launching && live) {
       setLaunching(false);
       setLaunchSlow(false);
+      if (tauri && launchedByAppRef.current) {
+        launchedByAppRef.current = false;
+        const id = window.setTimeout(() => void stepAsideForGame(), 1200);
+        return () => window.clearTimeout(id);
+      }
     }
-  }, [launching, live]);
+  }, [launching, live, tauri]);
 
   useEffect(() => {
     if (!launching) return;
@@ -166,9 +173,11 @@ export default function App() {
     setLaunchError(null);
     setLaunchSlow(false);
     setLaunching(true);
+    launchedByAppRef.current = true;
     try {
       await launchDeadlock();
     } catch {
+      launchedByAppRef.current = false;
       setLaunching(false);
       setLaunchError('Deadlock did not start. Try opening it from Steam.');
       return;
@@ -179,6 +188,7 @@ export default function App() {
   }, [launching, status, tauri]);
 
   const stopWaiting = useCallback(() => {
+    launchedByAppRef.current = false;
     setLaunching(false);
     setLaunchSlow(false);
   }, []);

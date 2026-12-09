@@ -611,6 +611,13 @@ export async function getLocalDeadlockFonts(): Promise<LocalDeadlockFont[]> {
   return invoke<LocalDeadlockFont[]>('get_local_deadlock_fonts');
 }
 
+export async function stepAsideForGame(): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke<void>('step_aside_for_game');
+}
+
 export async function copyText(text: string): Promise<void> {
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
     try {

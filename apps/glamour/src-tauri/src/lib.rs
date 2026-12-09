@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use glamour_desktop_core::branding;
@@ -27,8 +28,16 @@ use glamour_agent::config::{
     BridgeStateSnapshot, SettingsPatch, GlamourSettings, UiCommand, UiPeerEntry, UiSyncProgress,
     default_cache_dir, default_config_dir,
 };
+use tauri::image::Image as TauriImage;
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::Manager;
 use tauri_plugin_opener::OpenerExt;
+
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/32x32.png");
+const TRAY_ID: &str = "glamour-tray";
+const MENU_SHOW_ID: &str = "tray_show";
+const MENU_QUIT_ID: &str = "tray_quit";
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const MAX_PORTRAIT_BYTES: u64 = 8 * 1024 * 1024;
@@ -891,15 +900,291 @@ async fn copy_text(text: String) -> Result<(), String> {
     .map_err(|e| format!("copy_text task failed: {e}"))?
 }
 
+#[tauri::command]
+async fn step_aside_for_game(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.minimize();
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Tray, Single-Instance & Steam-Session Auto-Close Lifecycle
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LaunchMode {
+    steam_session: bool,
+    start_minimized: bool,
+    agent_pid: Option<u32>,
+}
+
+impl LaunchMode {
+    fn from_args<I, S>(args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut mode = Self::default();
+        let mut iter = args.into_iter().skip(1);
+        while let Some(raw) = iter.next() {
+            let arg = raw.as_ref();
+            if arg == "--steam-session" {
+                mode.steam_session = true;
+            } else if arg == "--minimized" || arg == "--tray" {
+                mode.start_minimized = true;
+            } else if let Some(pid_str) = arg.strip_prefix("--agent-pid=") {
+                if let Ok(pid) = pid_str.trim().parse::<u32>()
+                    && pid > 0
+                {
+                    mode.agent_pid = Some(pid);
+                }
+            } else if arg == "--agent-pid"
+                && let Some(next_val) = iter.next()
+                && let Ok(pid) = next_val.as_ref().trim().parse::<u32>()
+                && pid > 0
+            {
+                mode.agent_pid = Some(pid);
+            }
+        }
+        if mode.steam_session {
+            mode.start_minimized = true;
+        }
+        mode
+    }
+}
+
+struct LifecycleState {
+    steam_session: bool,
+    tray_available: AtomicBool,
+    exiting: AtomicBool,
+}
+
+fn show_and_focus_main(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn toggle_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let is_visible = window.is_visible().unwrap_or(false);
+        let is_minimized = window.is_minimized().unwrap_or(false);
+        if is_visible && !is_minimized {
+            let _ = window.hide();
+        } else {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+    }
+}
+
+fn setup_system_tray(app: &tauri::App, steam_session: bool) -> bool {
+    let Ok(show_item) = MenuItemBuilder::with_id(MENU_SHOW_ID, "Show Glamour").build(app) else {
+        return false;
+    };
+    let Ok(quit_item) = MenuItemBuilder::with_id(MENU_QUIT_ID, "Quit Glamour").build(app) else {
+        return false;
+    };
+    let Ok(menu) = MenuBuilder::new(app)
+        .item(&show_item)
+        .separator()
+        .item(&quit_item)
+        .build()
+    else {
+        return false;
+    };
+
+    let tooltip = if steam_session {
+        "Glamour — Active with Deadlock"
+    } else {
+        "Glamour"
+    };
+
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+        .menu(&menu)
+        .tooltip(tooltip)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            MENU_SHOW_ID => show_and_focus_main(app),
+            MENU_QUIT_ID => {
+                if let Some(state) = app.try_state::<LifecycleState>() {
+                    state.exiting.store(true, Ordering::Relaxed);
+                }
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                toggle_main_window(tray.app_handle());
+            }
+        });
+
+    if let Ok(icon) = TauriImage::from_bytes(TRAY_ICON_PNG) {
+        builder = builder.icon(icon);
+    } else if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    builder.build(app).is_ok()
+}
+
+fn spawn_steam_session_watcher(app: tauri::AppHandle, agent_pid: Option<u32>) {
+    tauri::async_runtime::spawn(async move {
+        // Brief startup grace so glamour-agent and runtime.json finish initializing.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        let mut saw_beacon = agent_pid.is_some();
+        let mut ticks_without_beacon: u32 = 0;
+
+        loop {
+            if let Some(state) = app.try_state::<LifecycleState>()
+                && state.exiting.load(Ordering::Relaxed)
+            {
+                return;
+            }
+
+            let session_alive = tokio::task::spawn_blocking(move || {
+                if let Some(pid) = agent_pid {
+                    if runtime_status::is_pid_alive(pid) {
+                        return (true, true);
+                    }
+                    // Original agent exited; check if another live agent took over immediately.
+                    if let Some(beacon) = runtime_status::read_live_beacon()
+                        && beacon.pid != pid
+                        && runtime_status::is_pid_alive(beacon.pid)
+                    {
+                        return (true, true);
+                    }
+                    return (false, true);
+                }
+                let beacon_alive = runtime_status::read_live_beacon().is_some();
+                (beacon_alive, beacon_alive)
+            })
+            .await
+            .unwrap_or((true, false));
+
+            if session_alive.1 {
+                saw_beacon = true;
+            }
+
+            if saw_beacon && !session_alive.0 {
+                // Confirm after a 1-second settle before exiting so rapid restarts aren't cut short.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let still_dead = tokio::task::spawn_blocking(move || {
+                    if let Some(pid) = agent_pid
+                        && runtime_status::is_pid_alive(pid)
+                    {
+                        return false;
+                    }
+                    runtime_status::read_live_beacon().is_none()
+                })
+                .await
+                .unwrap_or(true);
+
+                if still_dead {
+                    if let Some(state) = app.try_state::<LifecycleState>() {
+                        state.exiting.store(true, Ordering::Relaxed);
+                    }
+                    app.exit(0);
+                    return;
+                }
+            } else if !saw_beacon {
+                ticks_without_beacon += 1;
+                // If Deadlock failed to launch within ~60s and the user never opened the window, exit cleanly.
+                if ticks_without_beacon >= 40 {
+                    let window_visible = app
+                        .get_webview_window("main")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    if !window_visible {
+                        if let Some(state) = app.try_state::<LifecycleState>() {
+                            state.exiting.store(true, Ordering::Relaxed);
+                        }
+                        app.exit(0);
+                        return;
+                    }
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Application Bootstrap
 // ---------------------------------------------------------------------------
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let launch_mode = LaunchMode::from_args(std::env::args());
+
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            let incoming = LaunchMode::from_args(argv);
+            // If Steam launches Glamour while it's already running, never steal focus over Deadlock.
+            if !incoming.steam_session && !incoming.start_minimized {
+                show_and_focus_main(app);
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .manage(LifecycleState {
+            steam_session: launch_mode.steam_session,
+            tray_available: AtomicBool::new(false),
+            exiting: AtomicBool::new(false),
+        })
+        .setup(move |app| {
+            // Keep installed runtime prefix pointing at this executable (handles moved AppImages/upgrades).
+            let _ = installer_sync::record_desktop_binary_path(&branding::canonical_runtime_prefix());
+
+            let tray_ok = setup_system_tray(app, launch_mode.steam_session);
+            if let Some(state) = app.try_state::<LifecycleState>() {
+                state.tray_available.store(tray_ok, Ordering::Relaxed);
+            }
+
+            if let Some(window) = app.get_webview_window("main") {
+                if launch_mode.start_minimized {
+                    if !tray_ok {
+                        // Fallback for minimal Linux WMs with no system tray: open minimized, unfocused.
+                        let _ = window.show();
+                        let _ = window.minimize();
+                    }
+                } else {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
+
+            if launch_mode.steam_session {
+                spawn_steam_session_watcher(app.handle().clone(), launch_mode.agent_pid);
+            }
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && let Some(state) = window.app_handle().try_state::<LifecycleState>()
+                && state.steam_session
+                && state.tray_available.load(Ordering::Relaxed)
+                && !state.exiting.load(Ordering::Relaxed)
+            {
+                // During a Steam-launched Deadlock session, closing the window tucks it back into
+                // the tray; Glamour still exits automatically once Deadlock closes.
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_app_info,
             get_live_status,
@@ -925,7 +1210,41 @@ pub fn run() {
             open_external_url,
             get_local_deadlock_fonts,
             copy_text,
+            step_aside_for_game,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Glamour desktop application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LaunchMode;
+
+    #[test]
+    fn parses_manual_and_steam_session_cli_flags() {
+        assert_eq!(
+            LaunchMode::from_args(["glamour"]),
+            LaunchMode {
+                steam_session: false,
+                start_minimized: false,
+                agent_pid: None,
+            }
+        );
+        assert_eq!(
+            LaunchMode::from_args(["glamour", "--steam-session", "--minimized", "--agent-pid", "4242"]),
+            LaunchMode {
+                steam_session: true,
+                start_minimized: true,
+                agent_pid: Some(4242),
+            }
+        );
+        assert_eq!(
+            LaunchMode::from_args(["glamour", "--tray", "--agent-pid=9001"]),
+            LaunchMode {
+                steam_session: false,
+                start_minimized: true,
+                agent_pid: Some(9001),
+            }
+        );
+    }
 }

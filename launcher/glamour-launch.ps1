@@ -86,6 +86,7 @@ if ($GameCmd.Count -eq 0) {
 
 # Populated by scripts/install.ps1 when installed; overridden by GLAMOUR_* env vars.
 $InstalledAgentBin = ""
+$InstalledDesktopBin = ""
 $InstalledPanoramaDir = ""
 $InstalledCitadelDir = ""
 $InstalledConfigDir = ""
@@ -205,6 +206,31 @@ try {
             }
             if ($AgentProc) {
                 Write-LauncherLog ("agent_started | pid={0} | exited={1} | ready={2}" -f $AgentProc.Id, $AgentProc.HasExited, (Test-Path $ReadyFile))
+                if ($env:GLAMOUR_NO_DESKTOP -ne "1" -and -not $AgentProc.HasExited) {
+                    $DesktopBin = ""
+                    if ($env:GLAMOUR_DESKTOP_BIN) {
+                        $DesktopBin = $env:GLAMOUR_DESKTOP_BIN
+                    } elseif ($InstalledDesktopBin) {
+                        $DesktopBin = $InstalledDesktopBin
+                    } else {
+                        $DesktopPathFile = Join-Path $ScriptDir "desktop-app-path.txt"
+                        if (Test-Path $DesktopPathFile) {
+                            try {
+                                $firstLine = (Get-Content -Path $DesktopPathFile -TotalCount 1 -ErrorAction Stop)
+                                if ($firstLine) { $DesktopBin = $firstLine.Trim() }
+                            } catch {}
+                        }
+                    }
+                    if ($DesktopBin -and (Test-Path $DesktopBin)) {
+                        try {
+                            $DesktopArgs = "--steam-session --minimized --agent-pid $($AgentProc.Id)"
+                            Start-Process -FilePath $DesktopBin -ArgumentList $DesktopArgs -WindowStyle Minimized -ErrorAction SilentlyContinue | Out-Null
+                            Write-LauncherLog ("desktop_started | bin={0} | agent_pid={1}" -f $DesktopBin, $AgentProc.Id)
+                        } catch {
+                            Write-LauncherLog ("desktop_start_error | {0}" -f $_.Exception.Message)
+                        }
+                    }
+                }
             }
         } catch {
             Write-LauncherLog ("agent_start_error | {0}" -f $_.Exception.Message)

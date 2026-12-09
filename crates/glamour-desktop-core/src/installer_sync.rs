@@ -23,6 +23,49 @@ use crate::{Error, Result};
 
 static SYNC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Filename stored inside the runtime prefix pointing at the installed Glamour desktop binary
+/// (e.g. AppImage path on Linux or `Glamour.exe` on Windows) so Steam launchers can spawn it
+/// silently in the tray alongside Deadlock.
+pub const DESKTOP_APP_PATH_FILE: &str = "desktop-app-path.txt";
+
+/// Detects a persistent installed path for the current Glamour desktop executable (if running
+/// from the desktop app rather than a test runner or ephemeral FUSE mount).
+pub fn detect_persistent_desktop_binary() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if let Some(appimage) = std::env::var_os("APPIMAGE") {
+        let p = PathBuf::from(appimage);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let exe = std::env::current_exe().ok()?;
+    let exe_str = exe.to_string_lossy();
+    if exe_str.contains("/.mount_") || exe_str.contains("/deps/") || exe_str.contains("\\deps\\") {
+        return None;
+    }
+    let stem = exe.file_stem()?.to_string_lossy().to_ascii_lowercase();
+    if stem == "glamour" {
+        Some(exe)
+    } else {
+        None
+    }
+}
+
+/// Records the current Glamour desktop executable path into `<prefix>/desktop-app-path.txt`
+/// whenever a persistent desktop binary is detected and `prefix` already exists.
+pub fn record_desktop_binary_path(prefix: &Path) -> Option<PathBuf> {
+    if !prefix.is_dir() {
+        return None;
+    }
+    let bin = detect_persistent_desktop_binary()?;
+    let dest = prefix.join(DESKTOP_APP_PATH_FILE);
+    let mut payload = bin.to_string_lossy().into_owned();
+    payload.push('\n');
+    write_bytes_atomic(&dest, payload.as_bytes(), false).ok()?;
+    Some(dest)
+}
+
 fn default_true() -> bool {
     true
 }
@@ -378,7 +421,8 @@ pub fn sync_runtime_prefix(
         files_copied += 1;
     }
 
-    // 4. Write bundle version metadata for health checks.
+    // 4. Record installed desktop binary path (for silent Steam-session tray companion) and bundle metadata.
+    let _ = record_desktop_binary_path(&prefix_abs);
     let meta = InstalledBundleMeta {
         version: APP_VERSION.to_string(),
         synced_at_epoch_s: unix_now_secs(),

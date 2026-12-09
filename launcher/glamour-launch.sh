@@ -14,6 +14,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # Populated by scripts/install.sh when installed; overridden by GLAMOUR_* env vars.
 INSTALLED_AGENT_BIN=""
+INSTALLED_DESKTOP_BIN=""
 INSTALLED_PANORAMA_DIR=""
 INSTALLED_CITADEL_DIR=""
 INSTALLED_CONFIG_DIR=""
@@ -235,6 +236,26 @@ if [[ -n "$CITADEL_DIR" && -x "$AGENT_BIN" ]]; then
     kill -0 "$AGENT_PID" 2>/dev/null || break
     sleep 0.05
   done
+
+  # Start the Glamour desktop companion silently in the tray/minimized alongside Deadlock
+  # (auto-closes when AGENT_PID exits). Automatically skipped in Steam Deck Game Mode / headless.
+  if [[ "${GLAMOUR_NO_DESKTOP:-0}" != "1" ]] \
+    && [[ -z "${GAMESCOPE_WAYLAND_DISPLAY:-}" ]] \
+    && [[ "${SteamGamepadUI:-0}" != "1" ]] \
+    && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] \
+    && kill -0 "$AGENT_PID" 2>/dev/null; then
+    DESKTOP_BIN=""
+    if [[ -n "${GLAMOUR_DESKTOP_BIN:-}" ]]; then
+      DESKTOP_BIN="$GLAMOUR_DESKTOP_BIN"
+    elif [[ -n "$INSTALLED_DESKTOP_BIN" ]]; then
+      DESKTOP_BIN="$INSTALLED_DESKTOP_BIN"
+    elif [[ -f "$SCRIPT_DIR/desktop-app-path.txt" ]]; then
+      DESKTOP_BIN="$(head -n 1 "$SCRIPT_DIR/desktop-app-path.txt" 2>/dev/null | tr -d '\r')"
+    fi
+    if [[ -n "$DESKTOP_BIN" && -x "$DESKTOP_BIN" ]]; then
+      LD_PRELOAD= env -u LD_LIBRARY_PATH -u LD_PRELOAD "$DESKTOP_BIN" --steam-session --minimized --agent-pid "$AGENT_PID" >/dev/null 2>&1 &
+    fi
+  fi
 fi
 
 # Ensure -condebug is present so glamour-agent detects Match Found before map load.
