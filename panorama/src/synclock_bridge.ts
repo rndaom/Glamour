@@ -44,9 +44,30 @@ interface ChunkAssembly {
   parts: (string | undefined)[];
 }
 
+type OutboundEntry =
+  | { kind: 'cmd'; cmdJson: string }
+  | { kind: 'reconnect' };
+
 const CONFIG_ATTR = 'SynclockBridgeConfig';
 const DEFAULT_BOOT_TIMEOUT_S = 6.0;
 const MAX_INFLIGHT_CHUNKS = 8;
+
+function retireHtmlPanel(panel: PanoramaPanel | null | undefined): void {
+  if (!isPanelValid(panel)) return;
+  try {
+    panel.id = '';
+    panel.visible = false;
+    panel.hittest = false;
+    panel.style.visibility = 'collapse';
+  } catch {
+    // ignore panel property errors during teardown
+  }
+  try {
+    panel.DeleteAsync(0);
+  } catch {
+    // ignore teardown errors
+  }
+}
 
 function isPanelValid(p: PanoramaPanel | null | undefined): p is PanoramaPanel {
   return !!(p && (!p.IsValid || p.IsValid()));
@@ -70,7 +91,16 @@ function topPanelOf(p: PanoramaPanel | null | undefined): PanoramaPanel | null {
 }
 
 export function isValidHttpsUrl(url: string): boolean {
-  return /^https:\/\/[^\s#]+$/i.test(url.trim());
+  const trimmed = url.trim();
+  const match = /^https:\/\/([^/\s#:?@]+)(?::(\d{1,5}))?(?:\/[^\s#]*)?$/i.exec(trimmed);
+  if (!match) return false;
+  const host = match[1];
+  if (!host || host === '.' || host === '..') return false;
+  if (match[2] !== undefined) {
+    const port = Number(match[2]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  }
+  return true;
 }
 
 export function isValidLoopbackPort(port: number): boolean {
@@ -142,12 +172,13 @@ export class SynclockBridge {
   private hostPanel: PanoramaPanel | null = null;
   private htmlPanel: PanoramaPanel | null = null;
   private bootTimer: PanoramaScheduleHandle | number | null = null;
+  private outboundTimer: PanoramaScheduleHandle | number | null = null;
 
   private bridgeReady = false;
   private transport: BridgeTransport = 'offline';
   private lastError = '';
   private cmdSeq = 1;
-  private pendingOutbound: string[] = [];
+  private pendingOutbound: OutboundEntry[] = [];
   private chunks = new Map<number, ChunkAssembly>();
 
   private state: StateSnapshot = createOfflineSnapshot();
@@ -183,15 +214,10 @@ export class SynclockBridge {
 
   stop(): void {
     this.clearBootTimer();
+    this.clearOutboundTimer();
     this.chunks.clear();
     this.pendingOutbound = [];
-    if (isPanelValid(this.htmlPanel)) {
-      try {
-        this.htmlPanel.DeleteAsync(0);
-      } catch {
-        // ignore teardown errors
-      }
-    }
+    retireHtmlPanel(this.htmlPanel);
     this.htmlPanel = null;
     this.bridgeReady = false;
     this.setOffline('');
@@ -208,13 +234,13 @@ export class SynclockBridge {
       return;
     }
 
-    if (isPanelValid(this.htmlPanel) && this.bridgeReady && this.htmlPanel.SetURL) {
-      const seq = this.cmdSeq++;
-      try {
-        this.htmlPanel.SetURL(buildBridgeUrl(this.config, { seq, op: 'reconnect' }));
+    if (isPanelValid(this.htmlPanel) && this.bridgeReady && typeof this.htmlPanel.SetURL === 'function') {
+      const last = this.pendingOutbound[this.pendingOutbound.length - 1];
+      if (last && last.kind === 'reconnect') {
         return;
-      } catch {
-        // fall through to remount
+      }
+      if (this.enqueueOutbound({ kind: 'reconnect' })) {
+        return;
       }
     }
     this.mountHtmlPanel(this.hostPanel);
@@ -228,16 +254,7 @@ export class SynclockBridge {
       return false;
     }
 
-    if (!isPanelValid(this.htmlPanel) || !this.bridgeReady) {
-      // Queue commands while bridge is booting so initial report_roster / request_state are never lost.
-      if (this.pendingOutbound.length >= 16) {
-        this.pendingOutbound.shift();
-      }
-      this.pendingOutbound.push(serialized);
-      return false;
-    }
-
-    return this.writeCommandToPanel(serialized);
+    return this.enqueueOutbound({ kind: 'cmd', cmdJson: serialized });
   }
 
   getState(): StateSnapshot {
@@ -363,7 +380,7 @@ export class SynclockBridge {
       !Number.isInteger(partIdx) ||
       !Number.isInteger(partTotal) ||
       partTotal <= 0 ||
-      partTotal > 64 ||
+      partTotal > 256 ||
       partIdx < 0 ||
       partIdx >= partTotal
     ) {
@@ -378,6 +395,13 @@ export class SynclockBridge {
       }
       entry = { total: partTotal, received: 0, parts: new Array<string | undefined>(partTotal) };
       this.chunks.set(msgSeq, entry);
+    }
+
+    if (!this.bridgeReady) {
+      this.clearBootTimer();
+      this.bridgeReady = true;
+      this.flushPendingOutbound();
+      this.notifyStatus();
     }
 
     if (entry.parts[partIdx] === undefined) {
@@ -395,6 +419,13 @@ export class SynclockBridge {
     const msg: AgentToUiMessage | null = parseAgentMessage(rawJson);
     if (!msg) return;
 
+    const becameReady = !this.bridgeReady;
+    if (becameReady) {
+      this.clearBootTimer();
+      this.bridgeReady = true;
+      this.flushPendingOutbound();
+    }
+
     if (msg.type === 'state_snapshot') {
       const wasOffline = !this.state.connected;
       this.state = msg;
@@ -404,10 +435,14 @@ export class SynclockBridge {
       }
       this.notifyState();
       this.notifySoundGen(msg.soundGen);
-      if (wasOffline && msg.connected) {
+      if (becameReady || (wasOffline && msg.connected)) {
         this.notifyStatus();
       }
       return;
+    }
+
+    if (becameReady) {
+      this.notifyStatus();
     }
 
     if (msg.type === 'sound_gen') {
@@ -440,19 +475,18 @@ export class SynclockBridge {
 
   private mountHtmlPanel(parent: PanoramaPanel): void {
     this.clearBootTimer();
+    this.clearOutboundTimer();
     this.chunks.clear();
-    if (isPanelValid(this.htmlPanel)) {
-      try {
-        this.htmlPanel.DeleteAsync(0);
-      } catch {
-        // ignore
-      }
-    }
+    retireHtmlPanel(this.htmlPanel);
+    this.htmlPanel = null;
 
-    // Remove stale panel from prior hot-reload if present.
+    // Remove stale panel(s) from prior hot-reload if present.
     try {
-      const stale = parent.FindChildTraverse('SynclockBridgeHtml');
-      if (isPanelValid(stale)) stale.DeleteAsync(0);
+      for (let i = 0; i < 8; i++) {
+        const stale = parent.FindChildTraverse('SynclockBridgeHtml');
+        if (!isPanelValid(stale)) break;
+        retireHtmlPanel(stale);
+      }
     } catch {
       // ignore
     }
@@ -498,13 +532,47 @@ export class SynclockBridge {
     }
   }
 
-  private writeCommandToPanel(serialized: string): boolean {
+  private enqueueOutbound(entry: OutboundEntry): boolean {
+    if (!isPanelValid(this.htmlPanel) || !this.bridgeReady) {
+      // Queue commands while bridge is booting so initial report_roster / request_state are never lost.
+      if (this.pendingOutbound.length >= 24) {
+        this.pendingOutbound.shift();
+      }
+      this.pendingOutbound.push(entry);
+      return false;
+    }
+
+    // Enforce the 50ms SetURL pacing queue for all steady-state commands and reconnects
+    // so back-to-back hash updates are never coalesced by CEF.
+    if (this.outboundTimer !== null || this.pendingOutbound.length > 0) {
+      if (this.pendingOutbound.length >= 24) {
+        this.pendingOutbound.shift();
+      }
+      this.pendingOutbound.push(entry);
+      if (this.outboundTimer === null) {
+        this.flushPendingOutbound();
+      }
+      return true;
+    }
+
+    const ok = this.writeOutboundToPanel(entry);
+    if (ok) {
+      this.scheduleOutboundDrain();
+    }
+    return ok;
+  }
+
+  private writeOutboundToPanel(entry: OutboundEntry): boolean {
     if (!isPanelValid(this.htmlPanel) || typeof this.htmlPanel.SetURL !== 'function') {
       return false;
     }
     const seq = this.cmdSeq++;
     try {
-      this.htmlPanel.SetURL(buildBridgeUrl(this.config, { seq, cmdJson: serialized }));
+      const url =
+        entry.kind === 'reconnect'
+          ? buildBridgeUrl(this.config, { seq, op: 'reconnect' })
+          : buildBridgeUrl(this.config, { seq, cmdJson: entry.cmdJson });
+      this.htmlPanel.SetURL(url);
       return true;
     } catch (err) {
       this.lastError = String(err);
@@ -515,9 +583,35 @@ export class SynclockBridge {
 
   private flushPendingOutbound(): void {
     if (!this.bridgeReady || !isPanelValid(this.htmlPanel)) return;
-    while (this.pendingOutbound.length > 0) {
-      const next = this.pendingOutbound.shift();
-      if (next) this.writeCommandToPanel(next);
+    if (this.outboundTimer !== null || this.pendingOutbound.length === 0) return;
+    const next = this.pendingOutbound.shift();
+    if (next && this.writeOutboundToPanel(next)) {
+      this.scheduleOutboundDrain();
+    }
+  }
+
+  private scheduleOutboundDrain(): void {
+    if (this.outboundTimer !== null) return;
+    try {
+      this.outboundTimer = this.api.Schedule(0.05, () => {
+        this.outboundTimer = null;
+        if (this.pendingOutbound.length > 0) {
+          this.flushPendingOutbound();
+        }
+      });
+    } catch {
+      this.outboundTimer = null;
+    }
+  }
+
+  private clearOutboundTimer(): void {
+    if (this.outboundTimer !== null) {
+      try {
+        this.api.CancelScheduled(this.outboundTimer);
+      } catch {
+        // ignore
+      }
+      this.outboundTimer = null;
     }
   }
 

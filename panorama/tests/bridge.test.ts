@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { SynclockBridge, buildBridgeUrl } from '../src/synclock_bridge';
+import { SynclockBridge, buildBridgeUrl, isValidHttpsUrl } from '../src/synclock_bridge';
 import { MockPanel, createMockPanoramaEnv } from './mock_panorama';
 
 describe('SynclockBridge hidden 2x2 CitadelHTMLPanel transport', () => {
@@ -143,5 +143,55 @@ describe('SynclockBridge hidden 2x2 CitadelHTMLPanel transport', () => {
     expect(
       buildBridgeUrl({ bridgeUrl: 'https://x.test/bridge.html', port: 47821, token: 'a b' }),
     ).toBe('https://x.test/bridge.html#port=47821&token=a%20b');
+  });
+
+  it('marks bridgeReady on SYNCLOCK:1:/C: payloads, paces steady-state SetURL/reconnect calls, and validates https URLs strictly', () => {
+    expect(isValidHttpsUrl('https://synclock.rndaom.com/bridge.html')).toBe(true);
+    expect(isValidHttpsUrl('https://synclock.example:8443/bridge.html')).toBe(true);
+    expect(isValidHttpsUrl('https:///')).toBe(false);
+    expect(isValidHttpsUrl('https://')).toBe(false);
+    expect(isValidHttpsUrl('https:///bridge.html')).toBe(false);
+    expect(isValidHttpsUrl('https://:443/bridge.html')).toBe(false);
+    expect(isValidHttpsUrl('https://user:pass@evil.example/bridge.html')).toBe(false);
+    expect(isValidHttpsUrl('https://synclock.example:99999/bridge.html')).toBe(false);
+
+    const env = createMockPanoramaEnv();
+    const bridge = new SynclockBridge({
+      api: env.api,
+      config: { bridgeUrl: 'https://synclock.example/bridge.html', port: 38471, token: 't' },
+      bootTimeoutSeconds: 4,
+    });
+    bridge.start(env.contextPanel);
+    const htmlPanel = env.contextPanel.FindChildTraverse('SynclockBridgeHtml') as MockPanel;
+
+    // Queue command before ready; SYNCLOCK_READY is dropped, only SYNCLOCK:1: snapshot arrives!
+    expect(bridge.sendCommand({ cmd: 'rescan_library' })).toBe(false);
+    expect(htmlPanel.urls).toHaveLength(1);
+
+    env.emitHtmlTitle(
+      htmlPanel,
+      'SYNCLOCK:1:5:{"type":"state_snapshot","connected":true,"soundGen":0,"settings":{},"localHeroes":[],"matchState":{"inMatch":false,"matchId":null,"localHeroSlug":null,"peers":[]}}',
+    );
+    expect(bridge.getStatus().bridgeReady).toBe(true);
+    // Queued command flushed immediately on bridgeReady, arming the 50ms cooldown timer
+    expect(htmlPanel.urls).toHaveLength(2);
+    expect(htmlPanel.urls[1]).toContain('rescan_library');
+
+    // Back-to-back steady-state sendCommand + reconnect within the 50ms cooldown MUST queue,
+    // never overwriting SetURL on the same tick!
+    expect(bridge.sendCommand({ cmd: 'request_state' })).toBe(true);
+    bridge.reconnect();
+    expect(htmlPanel.urls).toHaveLength(2);
+
+    // Boot timer must have been cancelled (flushing timers must NOT mark offline)
+    env.flushScheduled(); // 50ms cooldown expires -> emits request_state, arms next 50ms
+    expect(bridge.getStatus().connected).toBe(true);
+    expect(bridge.getStatus().error).toBe('');
+    expect(htmlPanel.urls).toHaveLength(3);
+    expect(htmlPanel.urls[2]).toContain('request_state');
+
+    env.flushScheduled(); // next 50ms -> emits reconnect
+    expect(htmlPanel.urls).toHaveLength(4);
+    expect(htmlPanel.urls[3]).toContain('op=reconnect');
   });
 });

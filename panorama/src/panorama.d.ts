@@ -32,6 +32,7 @@ export interface PanoramaPanel {
   hittest?: boolean;
   hittestchildren?: boolean;
   acceptsfocus?: boolean;
+  acceptsinput?: boolean;
   heroid?: number;
   actuallayoutheight?: number;
   actualuiscale_y?: number;
@@ -54,6 +55,7 @@ export interface PanoramaPanel {
   GetPositionWithinWindow?(): { x: number; y: number } | null;
   GetAttributeString?(name: string, defaultValue: string): string;
   SetAttributeString?(name: string, value: string): void;
+  SetMaxChars?(maxChars: number): void;
   SetURL?(url: string): void;
   SetImage?(src: string): void;
   SetScaling?(mode: string): void;
@@ -72,7 +74,8 @@ export interface PanoramaDollar {
   CancelScheduled(handle: PanoramaScheduleHandle | number): void;
   DispatchEvent(eventName: string, ...args: unknown[]): void;
   RegisterEventHandler(eventName: string, panel: PanoramaPanel, handler: (...args: unknown[]) => void): void;
-  RegisterForUnhandledEvent(eventName: string, handler: (...args: unknown[]) => void): void;
+  RegisterForUnhandledEvent(eventName: string, handler: (...args: unknown[]) => void): number | void;
+  UnregisterForUnhandledEvent?(eventName: string, handlerId: number): void;
   Msg(message: string): void;
   Warning?(message: string): void;
 }

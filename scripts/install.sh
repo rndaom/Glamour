@@ -14,6 +14,7 @@ fi
 PREFIX="${XDG_DATA_HOME:-$HOME/.local/share}/synclock"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/synclock"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/synclock"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/synclock"
 CUSTOM_CONFIG_DIR=0
 CITADEL_DIR=""
 SERVER_URL=""
@@ -32,10 +33,10 @@ Options:
   --prefix <DIR>        Install directory (default: ~/.local/share/synclock)
   --config-dir <DIR>    Config/library directory (default: ~/.config/synclock)
   --citadel-dir <PATH>  Path to Deadlock's game/citadel (or Deadlock root)
-  --server-url <URL>    Include custom SYNCLOCK_SERVER_URL in launch option
-  --bridge-url <URL>    Include custom SYNCLOCK_BRIDGE_URL in launch option
+  --server-url <URL>    Embed custom sync server URL in installed launcher
+  --bridge-url <URL>    Embed custom Panorama bridge URL in installed launcher
   --uninstall           Remove installed Synclock files and clean gameinfo.gi
-  --purge               With --uninstall, also remove config, cache, and library/
+  --purge               With --uninstall, also remove config, cache, logs, and library/
   -h, --help            Show this help and exit
 EOF
 }
@@ -277,6 +278,11 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
       rm -rf "$CACHE_DIR"
       echo "Purged download cache: $CACHE_DIR"
     fi
+    if [[ "$CUSTOM_CONFIG_DIR" -eq 0 && -d "$STATE_DIR" ]]; then
+      guard_safe_rm_dir "$STATE_DIR"
+      rm -rf "$STATE_DIR"
+      echo "Purged agent logs: $STATE_DIR"
+    fi
   else
     if [[ -d "$CONFIG_DIR/library" ]]; then
       echo "Kept your solo library and settings in: $CONFIG_DIR"
@@ -322,33 +328,70 @@ rm -rf "$PREFIX/panorama/dist/files"
 mkdir -p "$PREFIX/panorama/dist/files"
 cp -R "$PANORAMA_SRC"/. "$PREFIX/panorama/dist/files/"
 
-SYNCLOCK_DETECTED_CITADEL="$DETECTED_CITADEL" awk '
-  index($0, "AGENT_BIN=\"${SYNCLOCK_AGENT_BIN:-$REPO_ROOT/target/release/synclock-agent}\"") {
-    print "AGENT_BIN=\"${SYNCLOCK_AGENT_BIN:-$SCRIPT_DIR/synclock-agent}\""
+PANORAMA_MANIFEST_SRC="$(dirname "$PANORAMA_SRC")/manifest.json"
+if [[ -f "$PANORAMA_MANIFEST_SRC" ]]; then
+  install -m 0644 "$PANORAMA_MANIFEST_SRC" "$PREFIX/panorama/dist/manifest.json"
+else
+  rm -f "$PREFIX/panorama/dist/manifest.json"
+fi
+
+INSTALLED_CONFIG_VAL=""
+if [[ "$CUSTOM_CONFIG_DIR" -eq 1 ]]; then
+  INSTALLED_CONFIG_VAL="$CONFIG_DIR"
+fi
+
+SYNCLOCK_SET_AGENT_BIN="$PREFIX/synclock-agent" \
+SYNCLOCK_SET_PANORAMA_DIR="$PREFIX/panorama/dist/files" \
+SYNCLOCK_SET_CITADEL_DIR="$DETECTED_CITADEL" \
+SYNCLOCK_SET_CONFIG_DIR="$INSTALLED_CONFIG_VAL" \
+SYNCLOCK_SET_SERVER_URL="$SERVER_URL" \
+SYNCLOCK_SET_BRIDGE_URL="$BRIDGE_URL" \
+awk '
+  function sh_quote(val,    out) {
+    out = val
+    gsub(/\047/, "\047\"\047\"\047", out)
+    return "\047" out "\047"
+  }
+  $0 == "INSTALLED_AGENT_BIN=\"\"" && ENVIRON["SYNCLOCK_SET_AGENT_BIN"] != "" {
+    print "INSTALLED_AGENT_BIN=" sh_quote(ENVIRON["SYNCLOCK_SET_AGENT_BIN"])
     next
   }
-  index($0, "PANORAMA_DIR=\"${SYNCLOCK_PANORAMA_DIR:-$REPO_ROOT/panorama/dist/files}\"") {
-    print "PANORAMA_DIR=\"${SYNCLOCK_PANORAMA_DIR:-$SCRIPT_DIR/panorama/dist/files}\""
+  $0 == "INSTALLED_PANORAMA_DIR=\"\"" && ENVIRON["SYNCLOCK_SET_PANORAMA_DIR"] != "" {
+    print "INSTALLED_PANORAMA_DIR=" sh_quote(ENVIRON["SYNCLOCK_SET_PANORAMA_DIR"])
     next
   }
-  index($0, "local candidates=(") {
-    print
-    d = ENVIRON["SYNCLOCK_DETECTED_CITADEL"]
-    if (d != "") {
-      gsub(/\\/, "\\\\", d)
-      gsub(/"/, "\\\"", d)
-      gsub(/\$/, "\\$", d)
-      gsub(/`/, "\\`", d)
-      print "    \"" d "\""
-    }
+  $0 == "INSTALLED_CITADEL_DIR=\"\"" && ENVIRON["SYNCLOCK_SET_CITADEL_DIR"] != "" {
+    print "INSTALLED_CITADEL_DIR=" sh_quote(ENVIRON["SYNCLOCK_SET_CITADEL_DIR"])
+    next
+  }
+  $0 == "INSTALLED_CONFIG_DIR=\"\"" && ENVIRON["SYNCLOCK_SET_CONFIG_DIR"] != "" {
+    print "INSTALLED_CONFIG_DIR=" sh_quote(ENVIRON["SYNCLOCK_SET_CONFIG_DIR"])
+    next
+  }
+  $0 == "INSTALLED_SERVER_URL=\"\"" && ENVIRON["SYNCLOCK_SET_SERVER_URL"] != "" {
+    print "INSTALLED_SERVER_URL=" sh_quote(ENVIRON["SYNCLOCK_SET_SERVER_URL"])
+    next
+  }
+  $0 == "INSTALLED_BRIDGE_URL=\"\"" && ENVIRON["SYNCLOCK_SET_BRIDGE_URL"] != "" {
+    print "INSTALLED_BRIDGE_URL=" sh_quote(ENVIRON["SYNCLOCK_SET_BRIDGE_URL"])
     next
   }
   { print }
 ' "$LAUNCHER_SRC" > "$PREFIX/synclock-launch.sh"
 chmod 0755 "$PREFIX/synclock-launch.sh"
+bash -n "$PREFIX/synclock-launch.sh"
 
 echo "Installed Synclock to: $PREFIX"
 echo "Solo mod library dir:  $CONFIG_DIR/library"
+if [[ "$CUSTOM_CONFIG_DIR" -eq 1 ]]; then
+  echo "Config dir (embedded): $CONFIG_DIR"
+fi
+if [[ -n "$SERVER_URL" ]]; then
+  echo "Sync server URL:       $SERVER_URL"
+fi
+if [[ -n "$BRIDGE_URL" ]]; then
+  echo "Bridge URL:            $BRIDGE_URL"
+fi
 
 if [[ -n "$DETECTED_CITADEL" ]]; then
   echo "Deadlock citadel dir:  $DETECTED_CITADEL"
@@ -374,22 +417,22 @@ if [[ ! -f "$PREFIX/panorama/dist/files/panorama/layout/hud_personal_best.vxml_c
   echo "      in memory when Deadlock launches."
 fi
 
-LAUNCH_PREFIX=""
-if [[ -n "$SERVER_URL" ]]; then
-  LAUNCH_PREFIX+="SYNCLOCK_SERVER_URL=\"${SERVER_URL//\"/\\\"}\" "
-fi
-if [[ -n "$BRIDGE_URL" ]]; then
-  LAUNCH_PREFIX+="SYNCLOCK_BRIDGE_URL=\"${BRIDGE_URL//\"/\\\"}\" "
-fi
 LAUNCHER_CMD="$(quote_if_needed "$PREFIX/synclock-launch.sh")"
+DOCTOR_CMD="$(quote_if_needed "$PREFIX/synclock-agent") doctor"
+if [[ "$CUSTOM_CONFIG_DIR" -eq 1 ]]; then
+  DOCTOR_CMD+=" --config-dir $(quote_if_needed "$CONFIG_DIR")"
+fi
 
 echo ""
 echo "Steam Launch Options (Deadlock -> Properties -> General -> Launch Options):"
-echo "  ${LAUNCH_PREFIX}${LAUNCHER_CMD} %command%"
+echo "  ${LAUNCHER_CMD} %command%"
 echo ""
 echo "Chaining with CompLock or Street Brawl Companion:"
-echo "  ${LAUNCH_PREFIX}${LAUNCHER_CMD} /path/to/sbc-launch.sh %command%"
-echo "  ${LAUNCH_PREFIX}${LAUNCHER_CMD} /path/to/deadlock-launch %command%"
+echo "  ${LAUNCHER_CMD} /path/to/sbc-launch.sh %command%"
+echo "  ${LAUNCHER_CMD} /path/to/deadlock-launch %command%"
 echo ""
 echo "Drop optional extra solo-switcher .vpk mods into:"
 echo "  $CONFIG_DIR/library"
+echo ""
+echo "Verify your setup any time with:"
+echo "  $DOCTOR_CMD"

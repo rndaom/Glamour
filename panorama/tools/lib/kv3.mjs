@@ -335,6 +335,7 @@ export function decodeKv3(buf) {
   if (
     tPos !== types.length ||
     i4Pos !== L4.length ||
+    i8Pos !== L8.length ||
     oPos !== nobj ||
     i1Pos !== L1.length ||
     a4Pos !== A4.length
@@ -349,6 +350,7 @@ export function encodeKv3(root, fmt = KV3_FORMAT_GENERIC) {
   const strMap = new Map();
   const strList = [];
   const l4 = [];
+  const l8 = [];
   const types = [];
   const objLens = [];
   let nodes = 0;
@@ -380,10 +382,23 @@ export function encodeKv3(root, fmt = KV3_FORMAT_GENERIC) {
         types.push(12);
         l4.push(v.value | 0);
       }
+    } else if (typeof v === 'bigint') {
+      if (v > 0x7fffffffffffffffn) {
+        types.push(4);
+        l8.push({ kind: 'u64', value: v });
+      } else {
+        types.push(3);
+        l8.push({ kind: 'i64', value: v });
+      }
     } else if (typeof v === 'number') {
-      if (v === 0) types.push(15);
-      else if (v === 1) types.push(16);
-      else {
+      if (!Number.isInteger(v) || v < -2147483648 || v > 2147483647) {
+        types.push(5);
+        l8.push({ kind: 'f64', value: v });
+      } else if (v === 0) {
+        types.push(15);
+      } else if (v === 1) {
+        types.push(16);
+      } else {
         types.push(11);
         l4.push(v | 0);
       }
@@ -394,6 +409,23 @@ export function encodeKv3(root, fmt = KV3_FORMAT_GENERIC) {
     } else if (typeof v === 'string') {
       types.push(6);
       l4.push(sid(v));
+    } else if (
+      Array.isArray(v) &&
+      v.length === 2 &&
+      ((v[0] === 'i64' && (typeof v[1] === 'bigint' || typeof v[1] === 'number')) ||
+        (v[0] === 'u64' && (typeof v[1] === 'bigint' || typeof v[1] === 'number')) ||
+        (v[0] === 'f64' && typeof v[1] === 'number'))
+    ) {
+      if (v[0] === 'i64') {
+        types.push(3);
+        l8.push({ kind: 'i64', value: BigInt(v[1]) });
+      } else if (v[0] === 'u64') {
+        types.push(4);
+        l8.push({ kind: 'u64', value: BigInt(v[1]) });
+      } else {
+        types.push(5);
+        l8.push({ kind: 'f64', value: v[1] });
+      }
     } else if (Array.isArray(v)) {
       types.push(8);
       arrCount++;
@@ -424,11 +456,28 @@ export function encodeKv3(root, fmt = KV3_FORMAT_GENERIC) {
   for (let i = 0; i < objLens.length; i++) objBuf.writeInt32LE(objLens[i], i * 4);
   const l4Buf = Buffer.alloc(l4.length * 4);
   for (let i = 0; i < l4.length; i++) l4Buf.writeInt32LE(l4[i], i * 4);
-  const pad2 = l4.length ? (4 - (objBuf.length % 4)) % 4 : 0;
+  const padBeforeL4 = l4.length ? (4 - (objBuf.length % 4)) % 4 : 0;
+  const posAfterL4 = objBuf.length + padBeforeL4 + l4Buf.length;
+  const padBeforeL8 = l8.length ? (8 - (posAfterL4 % 8)) % 8 : 0;
+  const l8Buf = Buffer.alloc(l8.length * 8);
+  for (let i = 0; i < l8.length; i++) {
+    const item = l8[i];
+    if (item.kind === 'i64') l8Buf.writeBigInt64LE(item.value, i * 8);
+    else if (item.kind === 'u64') l8Buf.writeBigUInt64LE(item.value, i * 8);
+    else l8Buf.writeDoubleLE(item.value, i * 8);
+  }
   const typeBuf = Buffer.from(types);
   const trailer = Buffer.alloc(4);
   trailer.writeUInt32LE(0xffeedd00, 0);
-  const buf2 = Buffer.concat([objBuf, Buffer.alloc(pad2), l4Buf, typeBuf, trailer]);
+  const buf2 = Buffer.concat([
+    objBuf,
+    Buffer.alloc(padBeforeL4),
+    l4Buf,
+    Buffer.alloc(padBeforeL8),
+    l8Buf,
+    typeBuf,
+    trailer,
+  ]);
 
   const hdr = Buffer.alloc(20 + 100);
   hdr.writeUInt32LE(KV3_MAGIC_V5, 0);
@@ -468,7 +517,7 @@ export function encodeKv3(root, fmt = KV3_FORMAT_GENERIC) {
   wI32(0);
   wI32(0);
   wI32(l4.length);
-  wI32(0);
+  wI32(l8.length);
   wI32(nodes);
   wI32(objLens.length);
   wI32(arrCount);

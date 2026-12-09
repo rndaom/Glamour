@@ -64,12 +64,18 @@ export function bytesToHex(bytes: Uint8Array): string {
 function toArrayBufferView(data: Uint8Array | ArrayBuffer | string): Uint8Array<ArrayBuffer> {
   if (typeof data === "string") {
     const encoded = textEncoder.encode(data);
+    if (encoded.buffer instanceof ArrayBuffer) {
+      return encoded as Uint8Array<ArrayBuffer>;
+    }
     const copy = new Uint8Array(new ArrayBuffer(encoded.byteLength));
     copy.set(encoded);
     return copy;
   }
   if (data instanceof ArrayBuffer) {
     return new Uint8Array(data);
+  }
+  if (data.buffer instanceof ArrayBuffer) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   }
   const copy = new Uint8Array(new ArrayBuffer(data.byteLength));
   copy.set(data);
@@ -228,6 +234,70 @@ export async function verifySignedRequest(
     deviceId,
     pubKeyHex: normalizedPubKey,
     ts,
+  };
+}
+
+export type PrecheckAuthResult =
+  | {
+      ok: true;
+      pubKeyHex: string;
+      ts: number;
+      sigHex: string;
+      deviceId: string;
+    }
+  | {
+      ok: false;
+      status: 401;
+      error: string;
+    };
+
+/**
+ * Validates HTTP auth header syntax, replay window, and derives `deviceId`
+ * BEFORE reading or buffering potentially large request bodies.
+ */
+export async function precheckHttpAuthHeaders(
+  request: Request,
+  nowSeconds = Math.floor(Date.now() / 1000),
+  replayWindowSeconds = AUTH_REPLAY_WINDOW_SECONDS,
+): Promise<PrecheckAuthResult> {
+  const pubKeyHex = request.headers.get(AUTH_HEADER_PUBKEY)?.trim() ?? "";
+  const tsRaw = request.headers.get(AUTH_HEADER_TS)?.trim() ?? "";
+  const sigHex = request.headers.get(AUTH_HEADER_SIG)?.trim() ?? "";
+
+  if (!pubKeyHex || !tsRaw || !sigHex) {
+    return { ok: false, status: 401, error: "Missing Synclock authentication headers" };
+  }
+
+  if (!/^\d+$/.test(tsRaw)) {
+    return { ok: false, status: 401, error: "Invalid X-Synclock-Ts header" };
+  }
+
+  const ts = Number.parseInt(tsRaw, 10);
+  if (!Number.isInteger(ts) || ts <= 0) {
+    return { ok: false, status: 401, error: "Invalid authentication timestamp" };
+  }
+
+  if (Math.abs(nowSeconds - ts) > replayWindowSeconds) {
+    return { ok: false, status: 401, error: "Authentication timestamp outside replay window" };
+  }
+
+  if (!isHexOfLength(pubKeyHex, 64)) {
+    return { ok: false, status: 401, error: "Invalid Ed25519 public key" };
+  }
+
+  if (!isHexOfLength(sigHex, 128)) {
+    return { ok: false, status: 401, error: "Invalid Ed25519 signature format" };
+  }
+
+  const normalizedPubKey = pubKeyHex.toLowerCase();
+  const deviceId = await deriveDeviceId(normalizedPubKey);
+
+  return {
+    ok: true,
+    pubKeyHex: normalizedPubKey,
+    ts,
+    sigHex,
+    deviceId,
   };
 }
 

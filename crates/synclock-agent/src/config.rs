@@ -1,14 +1,25 @@
 //! Persisted Synclock settings and wire schemas shared with `server/` and `panorama/`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
 
+static SETTINGS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub const MIN_DOWNLOAD_WAIT_MS: u64 = 1000;
+pub const MAX_DOWNLOAD_WAIT_MS: u64 = 10000;
+pub const MIN_CACHE_CAP_MB: u64 = 256;
+pub const MAX_CACHE_CAP_MB: u64 = 32768;
+pub const DEFAULT_SERVER_URL: &str = "https://synclock.rndaom.com";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct SynclockSettings {
     pub enabled: bool,
     pub hide_nsfw: bool,
@@ -72,20 +83,70 @@ impl Default for SynclockSettings {
 
 impl SynclockSettings {
     pub fn load_or_default(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let mut settings = match std::fs::read_to_string(path) {
+            Ok(raw) => match serde_json::from_str::<Self>(&raw) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    let bak = corrupt_backup_path(path);
+                    let _ = std::fs::rename(path, &bak);
+                    eprintln!(
+                        "[synclock-config] warning: corrupt settings at {} ({e}); backed up to {} and reset to defaults",
+                        path.display(),
+                        bak.display()
+                    );
+                    Self::default()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => {
+                eprintln!(
+                    "[synclock-config] warning: failed to read {} ({e}); using defaults",
+                    path.display()
+                );
+                Self::default()
+            }
+        };
+        settings.sanitize_in_place();
+        settings
+    }
+
+    pub fn sanitize_in_place(&mut self) {
+        self.max_download_wait_ms = self
+            .max_download_wait_ms
+            .clamp(MIN_DOWNLOAD_WAIT_MS, MAX_DOWNLOAD_WAIT_MS);
+        self.cache_cap_mb = self.cache_cap_mb.clamp(MIN_CACHE_CAP_MB, MAX_CACHE_CAP_MB);
+        if self.server_url.trim().is_empty() {
+            self.server_url = DEFAULT_SERVER_URL.into();
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, path)?;
+        let seq = SETTINGS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("settings.json");
+        let tmp = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = File::create(&tmp)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -151,6 +212,16 @@ pub struct PeerStateWire {
     pub mods: BTreeMap<String, HeroModDescriptor>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiSyncProgress {
+    pub active: bool,
+    pub completed: usize,
+    pub total: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
 /// Escape menu UI state snapshot matching `panorama/src/protocol.ts`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -160,6 +231,8 @@ pub struct BridgeStateSnapshot {
     pub sound_gen: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_progress: Option<UiSyncProgress>,
     pub settings: SynclockSettings,
     pub local_heroes: Vec<UiLocalHeroEntry>,
     #[serde(default)]
@@ -174,6 +247,10 @@ pub struct UiGlobalPackEntry {
     pub pack_id: String,
     pub name: String,
     pub hero_count: usize,
+    #[serde(default)]
+    pub visual_hero_count: usize,
+    #[serde(default)]
+    pub audio_hero_count: usize,
     pub active_hero_count: usize,
     pub active_skin_count: usize,
     pub active_audio_count: usize,
@@ -207,6 +284,8 @@ pub struct UiInstalledMod {
     pub id: String,
     pub name: String,
     pub slice_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_byte_size: Option<u64>,
     pub has_visuals: bool,
     pub has_audio: bool,
     pub safety_ok: bool,
@@ -285,6 +364,10 @@ pub enum UiCommand {
         /// Optional slot selector: `"skin"` | `"audio"` | `"both"` (defaults to `"both"`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         slot: Option<String>,
+        /// When false (default), enabling a broad global pack (`>= 10` heroes) preserves heroes
+        /// that already have an active dedicated single-hero mod in that slot.
+        #[serde(default, rename = "overrideCustom")]
+        override_custom: bool,
     },
     SetPeerOverride {
         #[serde(rename = "peerId")]
@@ -318,32 +401,76 @@ pub struct RosterPlayerReport {
     pub team: String,
 }
 
+fn corrupt_backup_path(path: &Path) -> PathBuf {
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    path.with_file_name(format!("{fname}.corrupt.bak"))
+}
+
+fn non_empty_env_var(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 pub fn default_config_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
+    if let Some(explicit) = non_empty_env_var("SYNCLOCK_CONFIG_DIR") {
+        return PathBuf::from(explicit);
+    }
+    #[cfg(target_os = "windows")]
     {
-        return PathBuf::from(xdg).join("synclock");
+        if let Some(appdata) = non_empty_env_var("APPDATA") {
+            return PathBuf::from(appdata).join("Synclock");
+        }
+        if let Some(xdg) = non_empty_env_var("XDG_CONFIG_HOME") {
+            return PathBuf::from(xdg).join("synclock");
+        }
+        if let Some(home) = non_empty_env_var("HOME") {
+            return PathBuf::from(home).join(".config").join("synclock");
+        }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".config").join("synclock");
-    }
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        return PathBuf::from(appdata).join("Synclock");
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(xdg) = non_empty_env_var("XDG_CONFIG_HOME") {
+            return PathBuf::from(xdg).join("synclock");
+        }
+        if let Some(home) = non_empty_env_var("HOME") {
+            return PathBuf::from(home).join(".config").join("synclock");
+        }
+        if let Some(appdata) = non_empty_env_var("APPDATA") {
+            return PathBuf::from(appdata).join("Synclock");
+        }
     }
     PathBuf::from(".synclock")
 }
 
 pub fn default_cache_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-        && !xdg.is_empty()
+    #[cfg(target_os = "windows")]
     {
-        return PathBuf::from(xdg).join("synclock");
+        if let Some(local) = non_empty_env_var("LOCALAPPDATA") {
+            return PathBuf::from(local).join("Synclock").join("Cache");
+        }
+        if let Some(xdg) = non_empty_env_var("XDG_CACHE_HOME") {
+            return PathBuf::from(xdg).join("synclock");
+        }
+        if let Some(home) = non_empty_env_var("HOME") {
+            return PathBuf::from(home).join(".cache").join("synclock");
+        }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".cache").join("synclock");
-    }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(local).join("Synclock").join("Cache");
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(xdg) = non_empty_env_var("XDG_CACHE_HOME") {
+            return PathBuf::from(xdg).join("synclock");
+        }
+        if let Some(home) = non_empty_env_var("HOME") {
+            return PathBuf::from(home).join(".cache").join("synclock");
+        }
+        if let Some(local) = non_empty_env_var("LOCALAPPDATA") {
+            return PathBuf::from(local).join("Synclock").join("Cache");
+        }
     }
     PathBuf::from(".synclock-cache")
 }

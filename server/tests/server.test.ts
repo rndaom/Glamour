@@ -16,30 +16,43 @@ import {
   parseGbProfileFiles,
   syncGameBananaDeadlockMods,
 } from "../src/gb_sync";
-import worker, { type Env, MatchRoom } from "../src/index";
+import worker, { type Env, MatchRoom, resetRateLimiter } from "../src/index";
 import {
   GB_SYNC_STATE_KEY,
   type StoredModIndexRecord,
   emptyFlagReporters,
+  enrichHeroModDescriptor,
   getGbModRecord,
+  getModIndexRecord,
+  putGbModRecord,
   putModIndexRecord,
 } from "../src/index_store";
+import { UNAUTH_SOCKET_TIMEOUT_MS } from "../src/match_room";
 import {
   AUTH_ACTIONS,
   AUTH_HEADER_PUBKEY,
+  AUTH_HEADER_SERVER_TIME,
   AUTH_HEADER_SIG,
   AUTH_HEADER_TS,
   type FlagResponse,
   type HeroModDescriptor,
+  MAX_MODS_PER_PEER,
+  MAX_MULTIPART_PART_BYTES,
+  MAX_SINGLE_PUT_BYTES,
   MAX_SLICE_BYTES,
+  type MultipartAbortResponse,
+  type MultipartInitResponse,
+  type MultipartPartResponse,
   type ResolveHashResponse,
   type RoomStateMessage,
   SLICE_HEADER_HAS_AUDIO,
   SLICE_HEADER_HAS_VISUALS,
   SLICE_HEADER_HERO,
   SLICE_HEADER_NAME,
+  SLICE_HEADER_NSFW,
   type ServerRoomMessage,
   type UploadSliceResponse,
+  isAllowedGameBananaUrl,
 } from "../src/protocol";
 
 // ---------------------------------------------------------------------------
@@ -48,8 +61,18 @@ import {
 
 class MemoryKVNamespace {
   readonly store = new Map<string, string>();
+  putCount = 0;
+  delayOnGetMs = 0;
+  throwOnNextGet = false;
 
   async get(key: string, type?: "text" | "json" | "arrayBuffer" | "stream"): Promise<unknown> {
+    if (this.throwOnNextGet) {
+      this.throwOnNextGet = false;
+      throw new Error("Simulated KV internal error");
+    }
+    if (this.delayOnGetMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, this.delayOnGetMs));
+    }
     const val = this.store.get(key);
     if (val === undefined) {
       return null;
@@ -61,6 +84,7 @@ class MemoryKVNamespace {
   }
 
   async put(key: string, value: string): Promise<void> {
+    this.putCount++;
     this.store.set(key, value);
   }
 
@@ -75,9 +99,24 @@ interface StoredR2Entry {
   customMetadata?: Record<string, string>;
 }
 
+interface StoredMultipartUpload {
+  key: string;
+  uploadId: string;
+  httpMetadata?: R2HTTPMetadata;
+  customMetadata?: Record<string, string>;
+  parts: Map<number, { etag: string; bytes: Uint8Array }>;
+  aborted: boolean;
+  completed: boolean;
+}
+
 class MemoryR2Bucket {
   readonly objects = new Map<string, StoredR2Entry>();
+  readonly multiparts = new Map<string, StoredMultipartUpload>();
+  readonly multipartKeysCreated: string[] = [];
   putCount = 0;
+  multipartCreateCount = 0;
+  failNextUploadPartError: Error | null = null;
+  private nextUploadSeq = 1;
 
   async head(key: string): Promise<R2Object | null> {
     const entry = this.objects.get(key);
@@ -94,15 +133,42 @@ class MemoryR2Bucket {
 
   async put(
     key: string,
-    value: Uint8Array | ArrayBuffer | string,
+    value: Uint8Array | ArrayBuffer | string | ReadableStream<Uint8Array>,
     options?: R2PutOptions,
-  ): Promise<R2Object> {
+  ): Promise<R2Object | null> {
+    // Support R2 conditional put (`onlyIf: { etagDoesNotMatch: "*" }`) returning null when key exists.
+    const onlyIf = options?.onlyIf as { etagDoesNotMatch?: string } | undefined;
+    if (onlyIf?.etagDoesNotMatch === "*" && this.objects.has(key)) {
+      return null;
+    }
+
     this.putCount++;
     let bytes: Uint8Array;
     if (typeof value === "string") {
       bytes = new TextEncoder().encode(value);
     } else if (value instanceof ArrayBuffer) {
       bytes = new Uint8Array(value.slice(0));
+    } else if (value instanceof ReadableStream) {
+      const reader = value.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value: chunk } = await reader.read();
+          if (done) break;
+          if (!chunk || chunk.byteLength === 0) continue;
+          chunks.push(chunk);
+          total += chunk.byteLength;
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const c of chunks) {
+        bytes.set(c, offset);
+        offset += c.byteLength;
+      }
     } else {
       bytes = new Uint8Array(value);
     }
@@ -117,6 +183,111 @@ class MemoryR2Bucket {
       httpMetadata: options?.httpMetadata,
       customMetadata: options?.customMetadata,
     } as unknown as R2Object;
+  }
+
+  async delete(keys: string | string[]): Promise<void> {
+    const list = Array.isArray(keys) ? keys : [keys];
+    for (const k of list) {
+      this.objects.delete(k);
+    }
+  }
+
+  async createMultipartUpload(
+    key: string,
+    options?: R2MultipartOptions,
+  ): Promise<R2MultipartUpload> {
+    this.multipartCreateCount++;
+    this.multipartKeysCreated.push(key);
+    // Include slashes/special chars just like real Cloudflare R2 uploadIds to verify external sessionId hides them (SRV-M6).
+    const uploadId = `r2/raw/mpu+${this.nextUploadSeq++}/${key.replace(/[^a-z0-9]/gi, "").slice(0, 12)}`;
+    this.multiparts.set(uploadId, {
+      key,
+      uploadId,
+      httpMetadata: options?.httpMetadata as R2HTTPMetadata | undefined,
+      customMetadata: options?.customMetadata,
+      parts: new Map(),
+      aborted: false,
+      completed: false,
+    });
+    return this.resumeMultipartUpload(key, uploadId);
+  }
+
+  resumeMultipartUpload(key: string, uploadId: string): R2MultipartUpload {
+    const bucket = this;
+    return {
+      key,
+      uploadId,
+      async uploadPart(
+        partNumber: number,
+        value: ReadableStream | ArrayBuffer | ArrayBufferView | string | Blob,
+      ): Promise<R2UploadedPart> {
+        if (bucket.failNextUploadPartError) {
+          const err = bucket.failNextUploadPartError;
+          bucket.failNextUploadPartError = null;
+          throw err;
+        }
+        const state = bucket.multiparts.get(uploadId);
+        if (!state || state.key !== key || state.aborted || state.completed) {
+          throw new Error("NoSuchUpload");
+        }
+        let bytes: Uint8Array;
+        if (typeof value === "string") {
+          bytes = new TextEncoder().encode(value);
+        } else if (value instanceof ArrayBuffer) {
+          bytes = new Uint8Array(value.slice(0));
+        } else if (ArrayBuffer.isView(value)) {
+          bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice();
+        } else {
+          throw new Error("Unsupported mock uploadPart value type");
+        }
+        const etag = `etag-p${partNumber}-${bytes.byteLength}`;
+        state.parts.set(partNumber, { etag, bytes });
+        return { partNumber, etag };
+      },
+      async abort(): Promise<void> {
+        const state = bucket.multiparts.get(uploadId);
+        if (state && state.key === key) {
+          state.aborted = true;
+          bucket.multiparts.delete(uploadId);
+        }
+      },
+      async complete(uploadedParts: R2UploadedPart[]): Promise<R2Object> {
+        const state = bucket.multiparts.get(uploadId);
+        if (!state || state.key !== key || state.aborted || state.completed) {
+          throw new Error("NoSuchUpload");
+        }
+        const ordered: Uint8Array[] = [];
+        let total = 0;
+        for (const p of uploadedParts) {
+          const stored = state.parts.get(p.partNumber);
+          if (!stored || stored.etag !== p.etag) {
+            throw new Error(`InvalidPart ${p.partNumber}`);
+          }
+          ordered.push(stored.bytes);
+          total += stored.bytes.byteLength;
+        }
+        const combined = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of ordered) {
+          combined.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        state.completed = true;
+        bucket.multiparts.delete(uploadId);
+        bucket.putCount++;
+        bucket.objects.set(key, {
+          bytes: combined,
+          httpMetadata: state.httpMetadata,
+          customMetadata: state.customMetadata,
+        });
+        return {
+          key,
+          size: combined.byteLength,
+          httpMetadata: state.httpMetadata,
+          customMetadata: state.customMetadata,
+        } as unknown as R2Object;
+      },
+    } as unknown as R2MultipartUpload;
   }
 
   async get(key: string): Promise<R2ObjectBody | null> {
@@ -148,12 +319,33 @@ class MockWebSocket {
   closeCode?: number;
   closeReason?: string;
   readonly received: string[] = [];
+  maxAttachmentBytes = 0;
+  throwOnNextSerializeAttachment = false;
   private attachment: unknown = null;
   private onPeerMessage?: (data: string | ArrayBuffer) => void | Promise<void>;
   private onPeerClose?: (code: number, reason: string, wasClean: boolean) => void | Promise<void>;
+  private onPeerError?: (error: unknown) => void | Promise<void>;
 
   serializeAttachment(value: unknown): void {
-    this.attachment = value === undefined ? null : JSON.parse(JSON.stringify(value));
+    if (this.throwOnNextSerializeAttachment) {
+      this.throwOnNextSerializeAttachment = false;
+      throw new Error("Simulated serializeAttachment failure on closing socket");
+    }
+    if (value === undefined || value === null) {
+      this.attachment = null;
+      return;
+    }
+    const encoded = JSON.stringify(value);
+    const byteLength = new TextEncoder().encode(encoded).byteLength;
+    if (byteLength > 2048) {
+      throw new Error(
+        `WebSocket attachment (${byteLength} bytes) exceeds 2048 byte Cloudflare DO limit`,
+      );
+    }
+    if (byteLength > this.maxAttachmentBytes) {
+      this.maxAttachmentBytes = byteLength;
+    }
+    this.attachment = JSON.parse(encoded);
   }
 
   deserializeAttachment(): unknown {
@@ -163,9 +355,11 @@ class MockWebSocket {
   _bindServerHandlers(
     onMessage: (data: string | ArrayBuffer) => void | Promise<void>,
     onClose: (code: number, reason: string, wasClean: boolean) => void | Promise<void>,
+    onError: (error: unknown) => void | Promise<void>,
   ): void {
     this.onPeerMessage = onMessage;
     this.onPeerClose = onClose;
+    this.onPeerError = onError;
   }
 
   send(data: string | ArrayBuffer): void {
@@ -214,6 +408,12 @@ class MockWebSocket {
     }
   }
 
+  async triggerServerError(err: unknown = new Error("Simulated socket error")): Promise<void> {
+    if (this.peer.onPeerError) {
+      await this.peer.onPeerError(err);
+    }
+  }
+
   parsedMessages(): ServerRoomMessage[] {
     return this.received.map((raw) => JSON.parse(raw) as ServerRoomMessage);
   }
@@ -239,24 +439,55 @@ class MockWebSocketPair {
 }
 
 class MockDurableObjectStorage {
-  private readonly data = new Map<string, unknown>();
+  readonly data = new Map<string, unknown>();
+  putCount = 0;
+  deleteAllCount = 0;
+  alarmTimeMs: number | null = null;
 
   async get<T>(key: string): Promise<T | undefined> {
-    return this.data.get(key) as T | undefined;
+    const val = this.data.get(key);
+    return val === undefined ? undefined : (JSON.parse(JSON.stringify(val)) as T);
   }
 
   async put<T>(key: string, value: T): Promise<void> {
-    this.data.set(key, value);
+    this.putCount++;
+    this.data.set(key, JSON.parse(JSON.stringify(value)));
+  }
+
+  async delete(key: string): Promise<boolean> {
+    return this.data.delete(key);
+  }
+
+  async deleteAll(): Promise<void> {
+    this.deleteAllCount++;
+    this.data.clear();
+  }
+
+  async setAlarm(scheduledTime: number | Date): Promise<void> {
+    this.alarmTimeMs = scheduledTime instanceof Date ? scheduledTime.getTime() : scheduledTime;
+  }
+
+  async getAlarm(): Promise<number | null> {
+    return this.alarmTimeMs;
+  }
+
+  async deleteAlarm(): Promise<void> {
+    this.alarmTimeMs = null;
   }
 }
 
 class MockDurableObjectState {
   readonly storage = new MockDurableObjectStorage();
-  private readonly sockets = new Set<MockWebSocket>();
+  readonly sockets = new Set<MockWebSocket>();
+  autoResponsePair: unknown = null;
   private instance!: MatchRoom;
 
   attachRoom(room: MatchRoom): void {
     this.instance = room;
+  }
+
+  setWebSocketAutoResponse(pair: unknown): void {
+    this.autoResponsePair = pair;
   }
 
   acceptWebSocket(ws: WebSocket): void {
@@ -270,16 +501,33 @@ class MockDurableObjectState {
         this.sockets.delete(mockWs);
         await this.instance.webSocketClose(ws, code, reason, wasClean);
       },
+      async (err) => {
+        await this.instance.webSocketError(ws, err);
+        this.sockets.delete(mockWs);
+      },
     );
   }
 
   getWebSockets(): WebSocket[] {
     return Array.from(this.sockets).filter((s) => !s.closed) as unknown as WebSocket[];
   }
+
+  async triggerAlarm(): Promise<void> {
+    this.storage.alarmTimeMs = null;
+    await this.instance.alarm();
+  }
+
+  /** Simulates Cloudflare DO hibernation wakeup: constructs a brand-new MatchRoom over the same storage & sockets. */
+  simulateHibernationWakeup(env: Env): MatchRoom {
+    const revived = new MatchRoom(this as unknown as DurableObjectState, env);
+    this.attachRoom(revived);
+    return revived;
+  }
 }
 
 class MockDurableObjectNamespace {
-  private readonly rooms = new Map<string, MatchRoom>();
+  readonly rooms = new Map<string, MatchRoom>();
+  readonly states = new Map<string, MockDurableObjectState>();
   private readonly envFactory: () => Env;
 
   constructor(envFactory: () => Env) {
@@ -290,6 +538,10 @@ class MockDurableObjectNamespace {
     return { name, toString: () => name } as unknown as DurableObjectId;
   }
 
+  getState(name: string): MockDurableObjectState | undefined {
+    return this.states.get(name);
+  }
+
   get(id: DurableObjectId): DurableObjectStub {
     const key = id.toString();
     let room = this.rooms.get(key);
@@ -298,13 +550,23 @@ class MockDurableObjectNamespace {
       room = new MatchRoom(state as unknown as DurableObjectState, this.envFactory());
       state.attachRoom(room);
       this.rooms.set(key, room);
+      this.states.set(key, state);
     }
     return {
       fetch: (input: RequestInfo | URL, init?: RequestInit) => {
         const req = input instanceof Request ? input : new Request(input, init);
-        return room!.fetch(req);
+        return this.rooms.get(key)!.fetch(req);
       },
     } as unknown as DurableObjectStub;
+  }
+
+  simulateHibernationWakeup(name: string): void {
+    const state = this.states.get(name);
+    if (!state) {
+      throw new Error(`No room state for ${name}`);
+    }
+    const revived = state.simulateHibernationWakeup(this.envFactory());
+    this.rooms.set(name, revived);
   }
 }
 
@@ -312,6 +574,7 @@ function createTestEnv(overrides?: Partial<Pick<Env, "NSFW_FLAG_THRESHOLD" | "CH
   env: Env;
   kv: MemoryKVNamespace;
   r2: MemoryR2Bucket;
+  rooms: MockDurableObjectNamespace;
   ctx: ExecutionContext;
 } {
   const kv = new MemoryKVNamespace();
@@ -333,7 +596,7 @@ function createTestEnv(overrides?: Partial<Pick<Env, "NSFW_FLAG_THRESHOLD" | "CH
     passThroughOnException: () => undefined,
   } as unknown as ExecutionContext;
 
-  return { env, kv, r2, ctx };
+  return { env, kv, r2, rooms, ctx };
 }
 
 function makeVpkBytes(payloadText = "hero-vpk-slice"): Uint8Array {
@@ -406,6 +669,7 @@ async function joinPeer(
 const originalWebSocketPair = (globalThis as Record<string, unknown>).WebSocketPair;
 
 beforeEach(() => {
+  resetRateLimiter();
   (globalThis as Record<string, unknown>).WebSocketPair = MockWebSocketPair;
 });
 
@@ -940,12 +1204,13 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
     expect(syncPut.status).toBe(201);
   });
 
-  it("rejects hash mismatch, invalid magic header, unauthenticated upload, and >40 MiB payloads", async () => {
+  it("rejects hash mismatch, invalid magic header, unauthenticated upload, and >32 MiB payloads", async () => {
     const { env, ctx } = createTestEnv();
     const kp = await generateDeviceKeypair();
     const now = Math.floor(Date.now() / 1000);
+    expect(MAX_SINGLE_PUT_BYTES).toBe(32 * 1024 * 1024);
 
-    // 1. Unauthenticated upload -> 401
+    // 1. Unauthenticated upload -> 401 with X-Synclock-Server-Time
     const vpkBytes = makeVpkBytes("unauth-slice");
     const vpkHash = await sha256Hex(vpkBytes);
     const unauthRes = await worker.fetch!(
@@ -957,6 +1222,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
       ctx,
     );
     expect(unauthRes.status).toBe(401);
+    expect(unauthRes.headers.get(AUTH_HEADER_SERVER_TIME)).toMatch(/^\d+$/);
 
     // 2. Hash mismatch (URL hash != body SHA-256) -> 400
     const wrongHash = "f".repeat(64);
@@ -999,7 +1265,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
     );
     expect(badMagicRes.status).toBe(400);
 
-    // 4. >40 MiB declared Content-Length -> 413
+    // 4. >32 MiB declared Content-Length -> 413
     const hugeHeaders = await buildSignedAuthHeaders(
       kp.privateKey,
       kp.pubKeyHex,
@@ -1012,7 +1278,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
         method: "PUT",
         headers: {
           ...hugeHeaders,
-          "Content-Length": String(MAX_SLICE_BYTES + 1),
+          "Content-Length": String(MAX_SINGLE_PUT_BYTES + 1),
         },
         body: vpkBytes,
       }),
@@ -1021,11 +1287,11 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
     );
     expect(declaredHugeRes.status).toBe(413);
 
-    // 5. >40 MiB streamed body without Content-Length -> 413
+    // 5. >32 MiB streamed body without Content-Length -> 413
     const streamedHuge = new ReadableStream<Uint8Array>({
       start(controller) {
         const chunk = new Uint8Array(1024 * 1024); // 1 MiB
-        for (let i = 0; i < 41; i++) {
+        for (let i = 0; i < 33; i++) {
           controller.enqueue(chunk);
         }
         controller.close();
@@ -1043,6 +1309,427 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
       ctx,
     );
     expect(streamedHugeRes.status).toBe(413);
+  });
+
+  it("supports authenticated R2 multipart init -> part upload -> complete -> streaming GET and dedupe", async () => {
+    const { env, kv, r2, ctx } = createTestEnv();
+    const kp = await generateDeviceKeypair();
+    const now = Math.floor(Date.now() / 1000);
+
+    // Build a multi-part SYNC bundle split across 3 parts.
+    const part1 = makeSyncBundleBytes("A".repeat(4096));
+    const part2 = new Uint8Array(4096).fill(0x42);
+    const part3 = new Uint8Array(1024).fill(0x43);
+    const fullBytes = new Uint8Array(part1.byteLength + part2.byteLength + part3.byteLength);
+    fullBytes.set(part1, 0);
+    fullBytes.set(part2, part1.byteLength);
+    fullBytes.set(part3, part1.byteLength + part2.byteLength);
+    const fullHash = await sha256Hex(fullBytes);
+
+    // 1. Init multipart upload -> 201 Created with opaque 32-hex sessionId staged under staging/
+    const initBodyJson = JSON.stringify({ totalBytes: fullBytes.byteLength });
+    const initPayload = await sha256Hex(`${fullHash}:${await sha256Hex(initBodyJson)}`);
+    const initHeaders = await buildSignedAuthHeaders(
+      kp.privateKey,
+      kp.pubKeyHex,
+      now,
+      AUTH_ACTIONS.MULTIPART_INIT,
+      initPayload,
+    );
+    const initRes = await callWorker(
+      new Request(`https://synclock.test/v1/slices/${fullHash}/multipart/init`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...initHeaders,
+          [SLICE_HEADER_HERO]: "warden",
+          [SLICE_HEADER_NAME]: "Freddy Fazbear Warden",
+          [SLICE_HEADER_HAS_VISUALS]: "true",
+          [SLICE_HEADER_HAS_AUDIO]: "false",
+        },
+        body: initBodyJson,
+      }),
+      env,
+      ctx,
+    );
+    expect(initRes.status).toBe(201);
+    const initBody = (await initRes.json()) as MultipartInitResponse;
+    expect(initBody.deduplicated).toBe(false);
+    if (initBody.deduplicated) {
+      throw new Error("expected new multipart upload");
+    }
+    const { uploadId } = initBody;
+    expect(uploadId).toMatch(/^[0-9a-f]{32}$/);
+    expect(r2.multipartKeysCreated[0]).toBe(`staging/${uploadId}`);
+
+    // 2. Upload all 3 parts with per-part Ed25519 signatures (0 KV writes so fast uplinks never hit 1 write/sec/key!)
+    const kvPutsAfterInit = kv.putCount;
+    const uploadedParts: Array<{ partNumber: number; etag: string }> = [];
+    for (const [idx, chunk] of [part1, part2, part3].entries()) {
+      const partNumber = idx + 1;
+      const partSha = await sha256Hex(chunk);
+      const authPayload = await sha256Hex(`${fullHash}:${uploadId}:${partNumber}:${partSha}`);
+      const partHeaders = await buildSignedAuthHeaders(
+        kp.privateKey,
+        kp.pubKeyHex,
+        now,
+        AUTH_ACTIONS.MULTIPART_PART,
+        authPayload,
+      );
+      const partRes = await callWorker(
+        new Request(
+          `https://synclock.test/v1/slices/${fullHash}/multipart/${encodeURIComponent(uploadId)}/part/${partNumber}`,
+          {
+            method: "PUT",
+            headers: partHeaders,
+            body: chunk,
+          },
+        ),
+        env,
+        ctx,
+      );
+      expect(partRes.status).toBe(200);
+      const partBody = (await partRes.json()) as MultipartPartResponse;
+      expect(partBody.partNumber).toBe(partNumber);
+      expect(partBody.byteSize).toBe(chunk.byteLength);
+      uploadedParts.push({ partNumber: partBody.partNumber, etag: partBody.etag });
+    }
+    expect(kv.putCount).toBe(kvPutsAfterInit);
+
+    // Before complete, live slices/<hash> MUST NOT exist yet!
+    expect(r2.objects.has(`slices/${fullHash}`)).toBe(false);
+
+    // 3. Complete multipart upload -> 201 Created, verified & moved to slices/<hash>, staging deleted
+    const completeJson = JSON.stringify({ parts: uploadedParts });
+    const completePayload = await sha256Hex(`${fullHash}:${uploadId}:${await sha256Hex(completeJson)}`);
+    const completeHeaders = await buildSignedAuthHeaders(
+      kp.privateKey,
+      kp.pubKeyHex,
+      now,
+      AUTH_ACTIONS.MULTIPART_COMPLETE,
+      completePayload,
+    );
+    const completeRes = await callWorker(
+      new Request(
+        `https://synclock.test/v1/slices/${fullHash}/multipart/${encodeURIComponent(uploadId)}/complete`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...completeHeaders,
+          },
+          body: completeJson,
+        },
+      ),
+      env,
+      ctx,
+    );
+    expect(completeRes.status).toBe(201);
+    const completeBody = (await completeRes.json()) as UploadSliceResponse;
+    expect(completeBody.deduplicated).toBe(false);
+    expect(completeBody.descriptor.heroSlug).toBe("warden");
+    expect(completeBody.descriptor.displayName).toBe("Freddy Fazbear Warden");
+    expect(completeBody.descriptor.byteSize).toBe(fullBytes.byteLength);
+    // Staging key MUST be cleaned up in finally
+    expect(r2.objects.has(`staging/${uploadId}`)).toBe(false);
+    expect(r2.objects.has(`slices/${fullHash}`)).toBe(true);
+
+    // 4. GET /v1/slices/:sha256 streams back exact assembled bytes
+    const getRes = await callWorker(
+      new Request(`https://synclock.test/v1/slices/${fullHash}`),
+      env,
+      ctx,
+    );
+    expect(getRes.status).toBe(200);
+    const downloaded = new Uint8Array(await getRes.arrayBuffer());
+    expect(downloaded).toEqual(fullBytes);
+
+    // 5. Re-initiating multipart for the same hash deduplicates immediately with 0 new R2 uploads AND 0 KV writes
+    const prevCreates = r2.multipartCreateCount;
+    const prevKvPuts = kv.putCount;
+    const emptyInitPayload = await sha256Hex(`${fullHash}:${await sha256Hex("")}`);
+    const emptyInitHeaders = await buildSignedAuthHeaders(
+      kp.privateKey,
+      kp.pubKeyHex,
+      now,
+      AUTH_ACTIONS.MULTIPART_INIT,
+      emptyInitPayload,
+    );
+    const dedupeRes = await callWorker(
+      new Request(`https://synclock.test/v1/slices/${fullHash}/multipart/init`, {
+        method: "POST",
+        headers: emptyInitHeaders,
+      }),
+      env,
+      ctx,
+    );
+    expect(dedupeRes.status).toBe(200);
+    const dedupeBody = (await dedupeRes.json()) as MultipartInitResponse;
+    expect(dedupeBody.deduplicated).toBe(true);
+    expect(r2.multipartCreateCount).toBe(prevCreates);
+    expect(kv.putCount).toBe(prevKvPuts);
+  });
+
+  it("enforces multipart auth, 8 MiB part cap (413), magic validation, hash check, and abort cleanup", async () => {
+    const { env, r2, ctx } = createTestEnv();
+    const owner = await generateDeviceKeypair();
+    const attacker = await generateDeviceKeypair();
+    const now = Math.floor(Date.now() / 1000);
+
+    const validPart1 = makeVpkBytes("multipart-test-part-1");
+    const validPart2 = new TextEncoder().encode("multipart-test-part-2");
+    const combined = new Uint8Array(validPart1.byteLength + validPart2.byteLength);
+    combined.set(validPart1, 0);
+    combined.set(validPart2, validPart1.byteLength);
+    const realHash = await sha256Hex(combined);
+
+    // 1. Unauthenticated init -> 401
+    const unauthInit = await callWorker(
+      new Request(`https://synclock.test/v1/slices/${realHash}/multipart/init`, {
+        method: "POST",
+      }),
+      env,
+      ctx,
+    );
+    expect(unauthInit.status).toBe(401);
+
+    // 2. Oversized totalBytes (> 160 MiB) on init -> 413
+    const hugeBody = JSON.stringify({ totalBytes: MAX_SLICE_BYTES + 1 });
+    const hugeInitHeaders = await buildSignedAuthHeaders(
+      owner.privateKey,
+      owner.pubKeyHex,
+      now,
+      AUTH_ACTIONS.MULTIPART_INIT,
+      await sha256Hex(`${realHash}:${await sha256Hex(hugeBody)}`),
+    );
+    const hugeTotalRes = await callWorker(
+      new Request(`https://synclock.test/v1/slices/${realHash}/multipart/init`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...hugeInitHeaders },
+        body: hugeBody,
+      }),
+      env,
+      ctx,
+    );
+    expect(hugeTotalRes.status).toBe(413);
+
+    // 3. Valid init (empty body)
+    const emptyInitHeaders = await buildSignedAuthHeaders(
+      owner.privateKey,
+      owner.pubKeyHex,
+      now,
+      AUTH_ACTIONS.MULTIPART_INIT,
+      await sha256Hex(`${realHash}:${await sha256Hex("")}`),
+    );
+    const initRes = await callWorker(
+      new Request(`https://synclock.test/v1/slices/${realHash}/multipart/init`, {
+        method: "POST",
+        headers: emptyInitHeaders,
+      }),
+      env,
+      ctx,
+    );
+    expect(initRes.status).toBe(201);
+    const initBody = (await initRes.json()) as MultipartInitResponse;
+    if (initBody.deduplicated) throw new Error("unexpected dedupe");
+    const { uploadId } = initBody;
+
+    // 4. Oversized part (> 16 MiB) -> 413
+    const partAuth = await buildSignedAuthHeaders(
+      owner.privateKey,
+      owner.pubKeyHex,
+      now,
+      AUTH_ACTIONS.MULTIPART_PART,
+      await sha256Hex(`${realHash}:${uploadId}:1:${await sha256Hex(validPart1)}`),
+    );
+    const bigPartRes = await callWorker(
+      new Request(
+        `https://synclock.test/v1/slices/${realHash}/multipart/${encodeURIComponent(uploadId)}/part/1`,
+        {
+          method: "PUT",
+          headers: {
+            ...partAuth,
+            "Content-Length": String(MAX_MULTIPART_PART_BYTES + 1),
+          },
+          body: validPart1,
+        },
+      ),
+      env,
+      ctx,
+    );
+    expect(bigPartRes.status).toBe(413);
+
+    // 5. Wrong device attempting to upload part 1 -> 403 BEFORE reading body!
+    let attackerBodyConsumed = false;
+    const attackerStream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          attackerBodyConsumed = true;
+          controller.enqueue(validPart1);
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const attackerPartHeaders = await buildSignedAuthHeaders(
+      attacker.privateKey,
+      attacker.pubKeyHex,
+      now,
+      AUTH_ACTIONS.MULTIPART_PART,
+      await sha256Hex(`${realHash}:${uploadId}:1:${await sha256Hex(validPart1)}`),
+    );
+    const wrongOwnerReq = new Request(
+      `https://synclock.test/v1/slices/${realHash}/multipart/${encodeURIComponent(uploadId)}/part/1`,
+      {
+        method: "PUT",
+        headers: attackerPartHeaders,
+        body: attackerStream,
+        // @ts-expect-error Node undici requires duplex for ReadableStream request bodies.
+        duplex: "half",
+      },
+    );
+    const wrongOwnerRes = await callWorker(wrongOwnerReq, env, ctx);
+    expect(wrongOwnerRes.status).toBe(403);
+    expect(attackerBodyConsumed).toBe(false);
+    expect(wrongOwnerReq.bodyUsed).toBe(false);
+
+    // 6. Invalid magic bytes on part 1 -> 400
+    const badMagic = new TextEncoder().encode("GARBAGE_NOT_VPK_OR_SYNC");
+    const badMagicHeaders = await buildSignedAuthHeaders(
+      owner.privateKey,
+      owner.pubKeyHex,
+      now,
+      AUTH_ACTIONS.MULTIPART_PART,
+      await sha256Hex(`${realHash}:${uploadId}:1:${await sha256Hex(badMagic)}`),
+    );
+    const badMagicRes = await callWorker(
+      new Request(
+        `https://synclock.test/v1/slices/${realHash}/multipart/${encodeURIComponent(uploadId)}/part/1`,
+        {
+          method: "PUT",
+          headers: badMagicHeaders,
+          body: badMagic,
+        },
+      ),
+      env,
+      ctx,
+    );
+    expect(badMagicRes.status).toBe(400);
+
+    // 7. Complete with hash mismatch (only upload part 1, omit part 2) -> 400 and cleans up staging object!
+    const okPart1Res = await callWorker(
+      new Request(
+        `https://synclock.test/v1/slices/${realHash}/multipart/${encodeURIComponent(uploadId)}/part/1`,
+        {
+          method: "PUT",
+          headers: partAuth,
+          body: validPart1,
+        },
+      ),
+      env,
+      ctx,
+    );
+    expect(okPart1Res.status).toBe(200);
+    const p1Body = (await okPart1Res.json()) as MultipartPartResponse;
+
+    const badCompleteJson = JSON.stringify({
+      parts: [{ partNumber: 1, etag: p1Body.etag }],
+    });
+    const badCompleteHeaders = await buildSignedAuthHeaders(
+      owner.privateKey,
+      owner.pubKeyHex,
+      now,
+      AUTH_ACTIONS.MULTIPART_COMPLETE,
+      await sha256Hex(`${realHash}:${uploadId}:${await sha256Hex(badCompleteJson)}`),
+    );
+    const mismatchCompleteRes = await callWorker(
+      new Request(
+        `https://synclock.test/v1/slices/${realHash}/multipart/${encodeURIComponent(uploadId)}/complete`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...badCompleteHeaders },
+          body: badCompleteJson,
+        },
+      ),
+      env,
+      ctx,
+    );
+    expect(mismatchCompleteRes.status).toBe(400);
+    expect(r2.objects.size).toBe(0);
+
+    // 8. Abort flow cleans up active multipart session
+    const initRes2 = await callWorker(
+      new Request(`https://synclock.test/v1/slices/${realHash}/multipart/init`, {
+        method: "POST",
+        headers: emptyInitHeaders,
+      }),
+      env,
+      ctx,
+    );
+    expect(initRes2.status).toBe(201);
+    const initBody2 = (await initRes2.json()) as MultipartInitResponse;
+    if (initBody2.deduplicated) throw new Error("unexpected dedupe");
+    const abortHeaders = await buildSignedAuthHeaders(
+      owner.privateKey,
+      owner.pubKeyHex,
+      now,
+      AUTH_ACTIONS.MULTIPART_ABORT,
+      await sha256Hex(`${realHash}:${initBody2.uploadId}`),
+    );
+    const abortRes = await callWorker(
+      new Request(
+        `https://synclock.test/v1/slices/${realHash}/multipart/${encodeURIComponent(initBody2.uploadId)}`,
+        {
+          method: "DELETE",
+          headers: abortHeaders,
+        },
+      ),
+      env,
+      ctx,
+    );
+    expect(abortRes.status).toBe(200);
+    const abortBody = (await abortRes.json()) as MultipartAbortResponse;
+    expect(abortBody.aborted).toBe(true);
+    expect(r2.multiparts.size).toBe(0);
+  });
+
+  it("MatchRoom accepts >40 MiB 4K skin descriptors up to 160 MiB and rejects >160 MiB", async () => {
+    const { env, ctx } = createTestEnv();
+    const matchId = "match-4k-skin-sizes";
+    const wsOk = await connectToMatchRoom(env, ctx, matchId);
+    const skinHash = await sha256Hex("warden-4k-skin-90mb");
+    await joinPeer(wsOk, matchId, ["warden"], {
+      warden: {
+        heroSlug: "warden",
+        sliceSha256: skinHash,
+        source: "r2",
+        displayName: "Freddy Fazbear Warden",
+        byteSize: 95 * 1024 * 1024,
+        hasVisuals: true,
+        hasAudio: false,
+        nsfw: false,
+        verifiedSfw: false,
+      },
+    });
+    const state = wsOk.lastMessage() as RoomStateMessage;
+    expect(state.type).toBe("room_state");
+    expect(state.peers[0]?.mods.warden?.byteSize).toBe(95 * 1024 * 1024);
+
+    const wsTooBig = await connectToMatchRoom(env, ctx, matchId);
+    await joinPeer(wsTooBig, matchId, ["warden"], {
+      warden: {
+        heroSlug: "warden",
+        sliceSha256: skinHash,
+        source: "r2",
+        displayName: "Too Huge",
+        byteSize: MAX_SLICE_BYTES + 1,
+        hasVisuals: true,
+        hasAudio: false,
+        nsfw: false,
+        verifiedSfw: false,
+      },
+    });
+    expect(wsTooBig.lastMessage()?.type).toBe("error");
   });
 });
 
@@ -1417,8 +2104,8 @@ describe("GameBanana API v11 Deadlock Indexer", () => {
     expect(timedOut.errors[0]).toContain("aborted");
   });
 
-  it("accepts a full 46-hero roster and mod map in MatchRoom join", async () => {
-    const { env, ctx } = createTestEnv();
+  it("accepts a full 46-hero roster and mod map in MatchRoom join under 2,048-byte attachment cap", async () => {
+    const { env, rooms, ctx } = createTestEnv();
     const matchId = "match-full-46-heroes";
     const ws = await connectToMatchRoom(env, ctx, matchId);
     const heroes = Array.from({ length: 46 }, (_, i) => `hero_${i}`);
@@ -1436,11 +2123,1074 @@ describe("GameBanana API v11 Deadlock Indexer", () => {
         verifiedSfw: false,
       };
     }
-    await joinPeer(ws, matchId, heroes, mods);
+    const kp = await joinPeer(ws, matchId, heroes, mods);
     const msg = ws.lastMessage() as RoomStateMessage;
     expect(msg.type).toBe("room_state");
     expect(msg.peers).toHaveLength(1);
     expect(msg.peers[0]?.rosterHeroes).toHaveLength(46);
     expect(Object.keys(msg.peers[0]?.mods ?? {})).toHaveLength(46);
+    // SRV-C1: attachment MUST stay minimal (< 256 B) while full PeerState lives in DO SQLite storage.
+    expect(ws.peer.maxAttachmentBytes).toBeLessThan(256);
+    const state = rooms.getState(matchId)!;
+    expect(state.storage.data.has(`peer:${kp.deviceId}`)).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6. Server Security & Hardening Regression Suite (SRV-C1..C4, H1..H6, M1..M6, L1..L3)
+// ---------------------------------------------------------------------------
+
+describe("Server Security & Hardening Regression Suite", () => {
+  it("SRV-C1: persists 64-mod PeerState in DO SQLite across hibernation wakeup with <256B attachments and wipes storage when empty", async () => {
+    const { env, rooms, ctx } = createTestEnv();
+    const matchId = "match-64-mods-hibernation";
+    const ws1 = await connectToMatchRoom(env, ctx, matchId);
+
+    const heroes = Array.from({ length: MAX_MODS_PER_PEER }, (_, i) => `hero_${i}`);
+    const mods: Record<string, HeroModDescriptor> = {};
+    for (const hero of heroes) {
+      mods[hero] = {
+        heroSlug: hero,
+        sliceSha256: await sha256Hex(`heavy-mod-${hero}`),
+        source: "r2",
+        displayName: `Long Descriptive Skin Pack Name For ${hero}`,
+        byteSize: 12 * 1024 * 1024,
+        hasVisuals: true,
+        hasAudio: true,
+        nsfw: false,
+        verifiedSfw: false,
+      };
+    }
+    const kp1 = await joinPeer(ws1, matchId, heroes, mods);
+    expect(ws1.peer.maxAttachmentBytes).toBeLessThan(256);
+
+    // Simulate Cloudflare DO hibernation wakeup (fresh MatchRoom instance, empty in-memory cache).
+    rooms.simulateHibernationWakeup(matchId);
+
+    // Confirm hero after hibernation wakeup -> loads 64-mod PeerState from DO storage!
+    await ws1.sendAndWait(JSON.stringify({ type: "hero_confirmed", heroSlug: "hero_42" }));
+    const afterWake = ws1.lastMessage() as RoomStateMessage;
+    expect(afterWake.type).toBe("room_state");
+    expect(afterWake.peers).toHaveLength(1);
+    expect(afterWake.peers[0]?.confirmedHero).toBe("hero_42");
+    expect(Object.keys(afterWake.peers[0]?.mods ?? {})).toHaveLength(MAX_MODS_PER_PEER);
+
+    // Peer 2 joins after hibernation and receives peer 1's full 64-mod state.
+    const ws2 = await connectToMatchRoom(env, ctx, matchId);
+    const kp2 = await joinPeer(ws2, matchId, ["hero_0"], {});
+    const p2View = ws2.lastMessage() as RoomStateMessage;
+    expect(p2View.peers).toHaveLength(2);
+    const p1SeenByP2 = p2View.peers.find((p) => p.deviceId === kp1.deviceId);
+    expect(Object.keys(p1SeenByP2?.mods ?? {})).toHaveLength(MAX_MODS_PER_PEER);
+    expect(p1SeenByP2?.confirmedHero).toBe("hero_42");
+
+    // Peer 1 leaves -> peer:<kp1> deleted from DO storage while peer:<kp2> remains.
+    const state = rooms.getState(matchId)!;
+    await ws1.sendAndWait(JSON.stringify({ type: "leave" }));
+    expect(state.storage.data.has(`peer:${kp1.deviceId}`)).toBe(false);
+    expect(state.storage.data.has(`peer:${kp2.deviceId}`)).toBe(true);
+
+    // Last peer disconnects -> entire DO storage wiped cleanly (no permanent storage leaks).
+    await ws2.closeFromClient(1000, "Done");
+    expect(state.storage.deleteAllCount).toBeGreaterThanOrEqual(1);
+    expect(state.storage.data.size).toBe(0);
+  });
+
+  it("SRV-C2 & SRV-M4: closes enrichHeroModDescriptor verifiedSfw/source/URL forgery and tightens isAllowedGameBananaUrl", async () => {
+    const { env } = createTestEnv();
+
+    // Seed a real SFW GameBanana mod with one clean file and one pending-AV file.
+    await putGbModRecord(env.MOD_INDEX, {
+      gbModId: 562166,
+      displayName: "Echo Paradox",
+      nsfw: false,
+      hasContentRatings: false,
+      files: [
+        {
+          gbFileId: 1924969,
+          fileName: "echo.zip",
+          downloadUrl: "https://gamebanana.com/dl/1924969",
+          byteSize: 4096,
+        },
+        {
+          gbFileId: 1924970,
+          fileName: "echo_pending.zip",
+          downloadUrl: "https://gamebanana.com/dl/1924970",
+          byteSize: 4096,
+          avPending: true,
+        },
+      ],
+      updatedAt: "2026-12-09T00:00:00.000Z",
+    });
+
+    // 1. Unknown gbModId + forged source:"gamebanana" -> downgraded to r2, verifiedSfw:false, downloadUrl:undefined
+    const forgedUnknown = await enrichHeroModDescriptor(env.MOD_INDEX, {
+      heroSlug: "paradox",
+      sliceSha256: await sha256Hex("forged-unknown"),
+      source: "gamebanana",
+      gbModId: 999999,
+      gbFileId: 111111,
+      downloadUrl: "https://gamebanana.com/dl/111111",
+      displayName: "Spoofed GB",
+      byteSize: 1024,
+      hasVisuals: true,
+      hasAudio: false,
+      nsfw: false,
+      verifiedSfw: true,
+    });
+    expect(forgedUnknown?.source).toBe("r2");
+    expect(forgedUnknown?.verifiedSfw).toBe(false);
+    expect(forgedUnknown?.downloadUrl).toBeUndefined();
+
+    // 2. Real SFW gbModId but mismatched/missing gbFileId -> downgraded to r2, verifiedSfw:false, downloadUrl:undefined
+    const forgedWrongFile = await enrichHeroModDescriptor(env.MOD_INDEX, {
+      heroSlug: "paradox",
+      sliceSha256: await sha256Hex("forged-wrong-file"),
+      source: "gamebanana",
+      gbModId: 562166,
+      gbFileId: 7777777,
+      downloadUrl: "https://files.gamebanana.com/mods/spoofed.zip",
+      displayName: "Spoofed File ID",
+      byteSize: 1024,
+      hasVisuals: true,
+      hasAudio: false,
+      nsfw: false,
+      verifiedSfw: true,
+    });
+    expect(forgedWrongFile?.source).toBe("r2");
+    expect(forgedWrongFile?.verifiedSfw).toBe(false);
+    expect(forgedWrongFile?.downloadUrl).toBeUndefined();
+
+    // 3. Real SFW gbModId + pending AV file -> downgraded to r2, verifiedSfw:false, downloadUrl:undefined
+    const pendingFile = await enrichHeroModDescriptor(env.MOD_INDEX, {
+      heroSlug: "paradox",
+      sliceSha256: await sha256Hex("pending-av-file"),
+      source: "gamebanana",
+      gbModId: 562166,
+      gbFileId: 1924970,
+      downloadUrl: "https://gamebanana.com/dl/1924970",
+      displayName: "Pending AV",
+      byteSize: 4096,
+      hasVisuals: true,
+      hasAudio: false,
+      nsfw: false,
+      verifiedSfw: true,
+    });
+    expect(pendingFile?.source).toBe("r2");
+    expect(pendingFile?.verifiedSfw).toBe(false);
+    expect(pendingFile?.downloadUrl).toBeUndefined();
+
+    // 4. Real SFW gbModId + matching clean gbFileId + forged downloadUrl -> canonical URL overwrites client URL!
+    const validWithSpoofedUrl = await enrichHeroModDescriptor(env.MOD_INDEX, {
+      heroSlug: "paradox",
+      sliceSha256: await sha256Hex("valid-gb-clean-file"),
+      source: "gamebanana",
+      gbModId: 562166,
+      gbFileId: 1924969,
+      downloadUrl: "https://files.gamebanana.com/mods/attacker_different_mod.zip",
+      displayName: "Echo Paradox",
+      byteSize: 4096,
+      hasVisuals: true,
+      hasAudio: false,
+      nsfw: false,
+      verifiedSfw: false,
+    });
+    expect(validWithSpoofedUrl?.source).toBe("gamebanana");
+    expect(validWithSpoofedUrl?.verifiedSfw).toBe(true);
+    expect(validWithSpoofedUrl?.downloadUrl).toBe("https://gamebanana.com/dl/1924969");
+
+    // 5. Tightened isAllowedGameBananaUrl checks
+    expect(isAllowedGameBananaUrl("https://gamebanana.com/dl/1924969")).toBe(true);
+    expect(isAllowedGameBananaUrl("https://files.gamebanana.com/mods/skin.zip")).toBe(true);
+    expect(isAllowedGameBananaUrl("http://gamebanana.com/dl/1924969")).toBe(false);
+    expect(isAllowedGameBananaUrl("https://gamebanana.com/dl/1924969?extra=1")).toBe(false);
+    expect(isAllowedGameBananaUrl("https://gamebanana.com/dl/1924969#frag")).toBe(false);
+    expect(isAllowedGameBananaUrl("https://gamebanana.com/dl/notanumber")).toBe(false);
+    expect(isAllowedGameBananaUrl("https://gamebanana.com/dl/")).toBe(false);
+    expect(isAllowedGameBananaUrl("https://files.gamebanana.com/")).toBe(false);
+    expect(isAllowedGameBananaUrl("https://files.gamebanana.com/mods/../secret.zip")).toBe(false);
+    expect(isAllowedGameBananaUrl("https://files.gamebanana.com/mods/%2e%2e/secret.zip")).toBe(false);
+    expect(isAllowedGameBananaUrl("https://evil.example/dl/123")).toBe(false);
+  });
+
+  it("SRV-C3 & SRV-H4 & SRV-M1 & SRV-M2: stages multipart safely, prevents race deletion, enforces cumulative 160 MiB cap, binds signatures, and catches R2 errors", async () => {
+    const { env, r2, ctx } = createTestEnv();
+    const legit = await generateDeviceKeypair();
+    const attacker = await generateDeviceKeypair();
+    const now = Math.floor(Date.now() / 1000);
+
+    const goodBytes = makeVpkBytes("legitimate-slice-content");
+    const goodHash = await sha256Hex(goodBytes);
+
+    // Attacker starts a multipart upload targeting goodHash BEFORE legit uploads.
+    const atkInitBody = JSON.stringify({ totalBytes: goodBytes.byteLength });
+    const atkInitHeaders = await buildSignedAuthHeaders(
+      attacker.privateKey,
+      attacker.pubKeyHex,
+      now,
+      AUTH_ACTIONS.MULTIPART_INIT,
+      await sha256Hex(`${goodHash}:${await sha256Hex(atkInitBody)}`),
+    );
+
+    // Tampered init body (different totalBytes than signed) MUST fail with 401 (SRV-M1)!
+    const tamperedInitRes = await callWorker(
+      new Request(`https://synclock.test/v1/slices/${goodHash}/multipart/init`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...atkInitHeaders },
+        body: JSON.stringify({ totalBytes: 12345 }),
+      }),
+      env,
+      ctx,
+    );
+    expect(tamperedInitRes.status).toBe(401);
+    expect(tamperedInitRes.headers.get(AUTH_HEADER_SERVER_TIME)).toMatch(/^\d+$/);
+
+    const atkInitRes = await callWorker(
+      new Request(`https://synclock.test/v1/slices/${goodHash}/multipart/init`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...atkInitHeaders },
+        body: atkInitBody,
+      }),
+      env,
+      ctx,
+    );
+    expect(atkInitRes.status).toBe(201);
+    const atkInit = (await atkInitRes.json()) as MultipartInitResponse;
+    if (atkInit.deduplicated) throw new Error("expected new upload");
+
+    // Upload poisoned bytes (valid VPK magic, wrong SHA-256) to attacker's staging upload.
+    const poisoned = makeVpkBytes("poisoned-bytes-wrong-hash");
+    const p1Headers = await buildSignedAuthHeaders(
+      attacker.privateKey,
+      attacker.pubKeyHex,
+      now,
+      AUTH_ACTIONS.MULTIPART_PART,
+      await sha256Hex(`${goodHash}:${atkInit.uploadId}:1:${await sha256Hex(poisoned)}`),
+    );
+    const p1Res = await callWorker(
+      new Request(
+        `https://synclock.test/v1/slices/${goodHash}/multipart/${atkInit.uploadId}/part/1`,
+        { method: "PUT", headers: p1Headers, body: poisoned },
+      ),
+      env,
+      ctx,
+    );
+    expect(p1Res.status).toBe(200);
+    const p1 = (await p1Res.json()) as MultipartPartResponse;
+
+    // Meanwhile, legitimate uploader publishes the real bytes via single-PUT.
+    const legitPutHeaders = await buildSignedAuthHeaders(
+      legit.privateKey,
+      legit.pubKeyHex,
+      now,
+      AUTH_ACTIONS.PUT_SLICE,
+      goodHash,
+    );
+    const legitRes = await callWorker(
+      new Request(`https://synclock.test/v1/slices/${goodHash}`, {
+        method: "PUT",
+        headers: legitPutHeaders,
+        body: goodBytes,
+      }),
+      env,
+      ctx,
+    );
+    expect(legitRes.status).toBe(201);
+
+    // Replaying complete signature signed without :sha256/:uploadId binding MUST fail with 401 (SRV-M1)!
+    const compJson = JSON.stringify({ parts: [{ partNumber: 1, etag: p1.etag }] });
+    const oldStyleCompHeaders = await buildSignedAuthHeaders(
+      attacker.privateKey,
+      attacker.pubKeyHex,
+      now,
+      AUTH_ACTIONS.MULTIPART_COMPLETE,
+      await sha256Hex(compJson),
+    );
+    const badSigComp = await callWorker(
+      new Request(
+        `https://synclock.test/v1/slices/${goodHash}/multipart/${atkInit.uploadId}/complete`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...oldStyleCompHeaders },
+          body: compJson,
+        },
+      ),
+      env,
+      ctx,
+    );
+    expect(badSigComp.status).toBe(401);
+
+    // Attacker completes with valid bound signature -> deduplicates cleanly and NEVER corrupts/deletes live slices/<goodHash>!
+    const validCompHeaders = await buildSignedAuthHeaders(
+      attacker.privateKey,
+      attacker.pubKeyHex,
+      now,
+      AUTH_ACTIONS.MULTIPART_COMPLETE,
+      await sha256Hex(`${goodHash}:${atkInit.uploadId}:${await sha256Hex(compJson)}`),
+    );
+    const compRes = await callWorker(
+      new Request(
+        `https://synclock.test/v1/slices/${goodHash}/multipart/${atkInit.uploadId}/complete`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...validCompHeaders },
+          body: compJson,
+        },
+      ),
+      env,
+      ctx,
+    );
+    expect(compRes.status).toBe(200);
+    expect(r2.objects.get(`slices/${goodHash}`)?.bytes).toEqual(goodBytes);
+    expect(r2.objects.has(`staging/${atkInit.uploadId}`)).toBe(false);
+
+    // SRV-H4: Hard ceiling 20 parts × 8 MiB = 160 MiB (part 21 rejected 400, >8 MiB rejected 413, 0 KV writes/part),
+    // and R2 uploadPart errors return sanitized 502!
+    const cumHash = await sha256Hex("cumulative-limit-test");
+    const cumInitHeaders = await buildSignedAuthHeaders(
+      legit.privateKey,
+      legit.pubKeyHex,
+      now,
+      AUTH_ACTIONS.MULTIPART_INIT,
+      await sha256Hex(`${cumHash}:${await sha256Hex("")}`),
+    );
+    const cumInitRes = await callWorker(
+      new Request(`https://synclock.test/v1/slices/${cumHash}/multipart/init`, {
+        method: "POST",
+        headers: cumInitHeaders,
+      }),
+      env,
+      ctx,
+    );
+    expect(cumInitRes.status).toBe(201);
+    const cumInit = (await cumInitRes.json()) as MultipartInitResponse;
+    if (cumInit.deduplicated) throw new Error("unexpected dedupe");
+
+    const smallPart = new Uint8Array(64).fill(0x55);
+    const p21Headers = await buildSignedAuthHeaders(
+      legit.privateKey,
+      legit.pubKeyHex,
+      now,
+      AUTH_ACTIONS.MULTIPART_PART,
+      await sha256Hex(`${cumHash}:${cumInit.uploadId}:21:${await sha256Hex(smallPart)}`),
+    );
+    const part21Res = await callWorker(
+      new Request(
+        `https://synclock.test/v1/slices/${cumHash}/multipart/${cumInit.uploadId}/part/21`,
+        { method: "PUT", headers: p21Headers, body: smallPart },
+      ),
+      env,
+      ctx,
+    );
+    expect(part21Res.status).toBe(400);
+
+    // R2 uploadPart internal error returns sanitized 502 (never unhandled 500 or leaked internal message)
+    r2.failNextUploadPartError = new Error("INTERNAL_R2_SECRET_DETAIL");
+    const p2Headers = await buildSignedAuthHeaders(
+      legit.privateKey,
+      legit.pubKeyHex,
+      now,
+      AUTH_ACTIONS.MULTIPART_PART,
+      await sha256Hex(`${cumHash}:${cumInit.uploadId}:2:${await sha256Hex(smallPart)}`),
+    );
+    const r2ErrRes = await callWorker(
+      new Request(
+        `https://synclock.test/v1/slices/${cumHash}/multipart/${cumInit.uploadId}/part/2`,
+        { method: "PUT", headers: p2Headers, body: smallPart },
+      ),
+      env,
+      ctx,
+    );
+    expect(r2ErrRes.status).toBe(502);
+    const r2ErrText = await r2ErrRes.text();
+    expect(r2ErrText).not.toContain("INTERNAL_R2_SECRET_DETAIL");
+  });
+
+  it("SRV-C4: blocks dedup NSFW griefing, rejects flagging unknown hashes (404), hides phantom R2 KV entries, and deduplicates Sybil flags by IP subnet", async () => {
+    const { env, ctx } = createTestEnv({ NSFW_FLAG_THRESHOLD: "3" });
+    const uploader = await generateDeviceKeypair();
+    const griefer = await generateDeviceKeypair();
+    const now = Math.floor(Date.now() / 1000);
+
+    // 1. Legitimate SFW upload with unsanitized displayName (SRV-M5 check too!)
+    const bytes = makeVpkBytes("clean-abrams-skin");
+    const hash = await sha256Hex(bytes);
+    const putHeaders = await buildSignedAuthHeaders(
+      uploader.privateKey,
+      uploader.pubKeyHex,
+      now,
+      AUTH_ACTIONS.PUT_SLICE,
+      hash,
+    );
+    const put1 = await callWorker(
+      new Request(`https://synclock.test/v1/slices/${hash}`, {
+        method: "PUT",
+        headers: {
+          ...putHeaders,
+          [SLICE_HEADER_HERO]: "atlas",
+          [SLICE_HEADER_NAME]: "<script>alert('xss')</script>\"Abrams\"\\`" + "A".repeat(80),
+        },
+        body: bytes,
+      }),
+      env,
+      ctx,
+    );
+    expect(put1.status).toBe(201);
+    const storedAfterPut = await getModIndexRecord(env.MOD_INDEX, hash);
+    expect(storedAfterPut?.nsfw).toBe(false);
+    expect(storedAfterPut?.r2Stored).toBe(true);
+    expect(storedAfterPut?.displayName).not.toContain("<");
+    expect(storedAfterPut?.displayName).not.toContain(">");
+    expect(storedAfterPut?.displayName).not.toContain("'");
+    expect(storedAfterPut?.displayName).not.toContain('"');
+    expect(storedAfterPut?.displayName).not.toContain("\\");
+    expect(storedAfterPut?.displayName?.length).toBeLessThanOrEqual(64);
+
+    // 2. Griefer sends X-Synclock-Nsfw: true on duplicate PUT AND multipart/init -> MUST NOT flip nsfw!
+    const grieferPutHeaders = await buildSignedAuthHeaders(
+      griefer.privateKey,
+      griefer.pubKeyHex,
+      now,
+      AUTH_ACTIONS.PUT_SLICE,
+      hash,
+    );
+    const griefPut = await callWorker(
+      new Request(`https://synclock.test/v1/slices/${hash}`, {
+        method: "PUT",
+        headers: { ...grieferPutHeaders, [SLICE_HEADER_NSFW]: "true" },
+        body: bytes,
+      }),
+      env,
+      ctx,
+    );
+    expect(griefPut.status).toBe(200);
+    expect((await getModIndexRecord(env.MOD_INDEX, hash))?.nsfw).toBe(false);
+
+    const grieferMpHeaders = await buildSignedAuthHeaders(
+      griefer.privateKey,
+      griefer.pubKeyHex,
+      now,
+      AUTH_ACTIONS.MULTIPART_INIT,
+      await sha256Hex(`${hash}:${await sha256Hex("")}`),
+    );
+    const griefMp = await callWorker(
+      new Request(`https://synclock.test/v1/slices/${hash}/multipart/init`, {
+        method: "POST",
+        headers: { ...grieferMpHeaders, [SLICE_HEADER_NSFW]: "true" },
+      }),
+      env,
+      ctx,
+    );
+    expect(griefMp.status).toBe(200);
+    expect((await getModIndexRecord(env.MOD_INDEX, hash))?.nsfw).toBe(false);
+
+    // 3. Flagging an unknown/unbacked hash returns 404 and does NOT create a phantom KV entry!
+    const unknownHash = await sha256Hex("never-uploaded-slice");
+    const unknownFlagBody = JSON.stringify({ sha256: unknownHash, reason: "broken" });
+    const unknownFlagHeaders = await buildSignedAuthHeaders(
+      griefer.privateKey,
+      griefer.pubKeyHex,
+      now,
+      AUTH_ACTIONS.FLAG,
+      await sha256Hex(unknownFlagBody),
+    );
+    const unknownFlagRes = await callWorker(
+      new Request("https://synclock.test/v1/flag", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...unknownFlagHeaders },
+        body: unknownFlagBody,
+      }),
+      env,
+      ctx,
+    );
+    expect(unknownFlagRes.status).toBe(404);
+    expect(await getModIndexRecord(env.MOD_INDEX, unknownHash)).toBeNull();
+
+    // 4. Phantom unbacked "r2" KV entry (no R2 object + r2Stored: false) returns found: false on resolve-hash
+    const phantomHash = await sha256Hex("phantom-kv-entry");
+    await putModIndexRecord(env.MOD_INDEX, {
+      sha256: phantomHash,
+      source: "r2",
+      r2Stored: false,
+      sourceNsfw: false,
+      nsfw: false,
+      verifiedSfw: false,
+      blocked: false,
+      flagCounts: { nsfw: 0, broken: 1, cheat: 0 },
+      flagReporters: { nsfw: [], broken: ["old"], cheat: [] },
+      updatedAt: "2026-12-08T00:00:00.000Z",
+    });
+    const phantomResolve = (await (
+      await callWorker(
+        new Request("https://synclock.test/v1/resolve-hash", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sha256: phantomHash }),
+        }),
+        env,
+        ctx,
+      )
+    ).json()) as ResolveHashResponse;
+    expect(phantomResolve.found).toBe(false);
+
+    // 5. Sybil flagging mitigation: 3 distinct keys on the same /24 IPv4 subnet only count as 1 vote!
+    const sendIpFlag = async (
+      kp: Awaited<ReturnType<typeof generateDeviceKeypair>>,
+      ip: string,
+    ): Promise<FlagResponse> => {
+      const body = JSON.stringify({ sha256: hash, reason: "nsfw" });
+      const headers = await buildSignedAuthHeaders(
+        kp.privateKey,
+        kp.pubKeyHex,
+        now,
+        AUTH_ACTIONS.FLAG,
+        await sha256Hex(body),
+      );
+      const res = await callWorker(
+        new Request("https://synclock.test/v1/flag", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "CF-Connecting-IP": ip,
+            ...headers,
+          },
+          body,
+        }),
+        env,
+        ctx,
+      );
+      expect(res.status).toBe(200);
+      return (await res.json()) as FlagResponse;
+    };
+
+    const sybil1 = await sendIpFlag(await generateDeviceKeypair(), "203.0.113.10");
+    const sybil2 = await sendIpFlag(await generateDeviceKeypair(), "203.0.113.42");
+    const sybil3 = await sendIpFlag(await generateDeviceKeypair(), "203.0.113.250");
+    expect(sybil1.accepted).toBe(true);
+    expect(sybil2.accepted).toBe(false);
+    expect(sybil3.accepted).toBe(false);
+    expect(sybil3.flagCounts.nsfw).toBe(1);
+    expect(sybil3.nsfw).toBe(false);
+
+    // Distinct IPv6 /48 subnet counts as vote #2; second address in same /48 is deduplicated!
+    const v6a = await sendIpFlag(await generateDeviceKeypair(), "2001:db8:abcd:0001::1");
+    const v6b = await sendIpFlag(await generateDeviceKeypair(), "2001:db8:abcd:9999::2");
+    expect(v6a.accepted).toBe(true);
+    expect(v6b.accepted).toBe(false);
+    expect(v6b.flagCounts.nsfw).toBe(2);
+
+    // Third distinct subnet crosses threshold 3 -> nsfw flips true!
+    const subnet3 = await sendIpFlag(await generateDeviceKeypair(), "198.51.100.7");
+    expect(subnet3.accepted).toBe(true);
+    expect(subnet3.flagCounts.nsfw).toBe(3);
+    expect(subnet3.nsfw).toBe(true);
+  });
+
+  it("SRV-H1 & SRV-H3: blocks X-Synclock-Match-Id hijack, caps sockets, kicks unauth via alarm, prevents async join TOCTOU, and handles cleanup errors", async () => {
+    const { env, kv, rooms, ctx } = createTestEnv();
+    const matchId = "room-legit-A";
+
+    // 1. Malformed percent encoding in matchId returns 400 (never 500)
+    const badPct = await callWorker(
+      new Request("https://synclock.test/v1/match/%E0%A4%A/ws", {
+        headers: { Upgrade: "websocket" },
+      }),
+      env,
+      ctx,
+    );
+    expect(badPct.status).toBe(400);
+
+    // 2. Spoofed X-Synclock-Match-Id header is stripped and ignored; room stays bound to URL matchId
+    const hijackReq = new Request(`https://synclock.test/v1/match/${matchId}/ws`, {
+      method: "GET",
+      headers: {
+        Upgrade: "websocket",
+        "X-Synclock-Match-Id": "room-hijack-B",
+      },
+    });
+    const hijackRes = await callWorker(hijackReq, env, ctx);
+    expect(hijackRes.status).toBe(101);
+    const ws1 = (hijackRes as unknown as { webSocket: MockWebSocket }).webSocket;
+    const kp1 = await joinPeer(ws1, matchId, ["atlas"], {});
+    const state1 = ws1.lastMessage() as RoomStateMessage;
+    expect(state1.type).toBe("room_state");
+    expect(state1.matchId).toBe(matchId);
+
+    // Direct DO fetch with mismatched path matchId is rejected with 400 and does NOT overwrite matchId
+    const stub = env.MATCH_ROOMS.get(env.MATCH_ROOMS.idFromName(matchId));
+    const mismatchDoRes = await stub.fetch(
+      new Request("https://synclock.test/v1/match/room-other-C/ws", {
+        method: "GET",
+        headers: { Upgrade: "websocket" },
+      }),
+    );
+    expect(mismatchDoRes.status).toBe(400);
+
+    // 3. Async handleJoin TOCTOU: hero_confirmed during slow re-join is preserved (not clobbered!)
+    const roomStateObj = rooms.getState(matchId)!;
+    const storagePutsBeforeSecondWs = roomStateObj.storage.putCount;
+    const ws2 = await connectToMatchRoom(env, ctx, matchId);
+    // matchId was already persisted; second upgrade MUST NOT write matchId again.
+    expect(roomStateObj.storage.putCount).toBe(storagePutsBeforeSecondWs);
+
+    // Slow down KV get during re-join while hero_confirmed arrives mid-flight.
+    const slowModHash = await sha256Hex("slow-kv-mod");
+    kv.delayOnGetMs = 25;
+    const slowRejoinPromise = joinPeer(
+      ws1,
+      matchId,
+      ["atlas", "haze"],
+      {
+        atlas: {
+          heroSlug: "atlas",
+          sliceSha256: slowModHash,
+          source: "r2",
+          displayName: "Updated Skin",
+          byteSize: 2048,
+          hasVisuals: true,
+          hasAudio: false,
+          nsfw: false,
+          verifiedSfw: false,
+        },
+      },
+      kp1,
+    );
+    await ws1.sendAndWait(JSON.stringify({ type: "hero_confirmed", heroSlug: "atlas" }));
+    await slowRejoinPromise;
+    kv.delayOnGetMs = 0;
+
+    const afterRace = ws1.lastMessage() as RoomStateMessage;
+    const p1AfterRace = afterRace.peers.find((p) => p.deviceId === kp1.deviceId);
+    expect(p1AfterRace?.confirmedHero).toBe("atlas");
+    expect(p1AfterRace?.mods.atlas?.displayName).toBe("Updated Skin");
+
+    // 4. Unauthenticated socket ws2 is kicked by DO alarm() after UNAUTH_SOCKET_TIMEOUT_MS
+    expect(roomStateObj.storage.alarmTimeMs).not.toBeNull();
+    const unauthAttachment = ws2.peer.deserializeAttachment() as Record<string, unknown>;
+    ws2.peer.serializeAttachment({
+      ...unauthAttachment,
+      connectedAt: Date.now() - UNAUTH_SOCKET_TIMEOUT_MS - 1000,
+    });
+    await roomStateObj.triggerAlarm();
+    expect(ws2.closed).toBe(true);
+    expect(ws2.closeCode).toBe(4008);
+
+    // 5. cleanupDisconnectedSocket / webSocketError still broadcasts removal even if serializeAttachment throws!
+    const ws3 = await connectToMatchRoom(env, ctx, matchId);
+    const kp3 = await joinPeer(ws3, matchId, ["haze"], {});
+    expect((ws1.lastMessage() as RoomStateMessage).peers).toHaveLength(2);
+    ws3.peer.throwOnNextSerializeAttachment = true;
+    await ws3.triggerServerError(new Error("boom"));
+    expect(ws3.closed).toBe(true);
+    const afterErrBroadcast = ws1.lastMessage() as RoomStateMessage;
+    expect(afterErrBroadcast.peers).toHaveLength(1);
+    expect(afterErrBroadcast.peers.some((p) => p.deviceId === kp3.deviceId)).toBe(false);
+
+    // 6. Per-socket rate limit rejects message flood
+    let sawRateLimitError = false;
+    for (let i = 0; i < 30; i++) {
+      await ws1.sendAndWait(JSON.stringify({ type: "hero_confirmed", heroSlug: "atlas" }));
+      const last = ws1.lastMessage();
+      if (last?.type === "error" && last.message === "Rate limit exceeded") {
+        sawRateLimitError = true;
+        break;
+      }
+    }
+    expect(sawRateLimitError).toBe(true);
+
+    // 7. Total WebSocket cap (24 max sockets -> 25th returns 429 + Retry-After)
+    const capRoom = "room-socket-cap";
+    for (let i = 0; i < 24; i++) {
+      await connectToMatchRoom(env, ctx, capRoom);
+    }
+    const overCapRes = await callWorker(
+      new Request(`https://synclock.test/v1/match/${capRoom}/ws`, {
+        method: "GET",
+        headers: { Upgrade: "websocket" },
+      }),
+      env,
+      ctx,
+    );
+    expect(overCapRes.status).toBe(429);
+    expect(overCapRes.headers.get("Retry-After")).toBe("5");
+  });
+
+  it("SRV-H6 & SRV-M3 & SRV-L1: enforces rate limiting (429), security headers, HEAD support, and sanitized JSON 500 fallback", async () => {
+    const { env, kv, ctx } = createTestEnv();
+
+    // 1. HEAD /health
+    const headHealth = await callWorker(
+      new Request("https://synclock.test/health", { method: "HEAD" }),
+      env,
+      ctx,
+    );
+    expect(headHealth.status).toBe(200);
+    expect(await headHealth.text()).toBe("");
+
+    // 2. GET & HEAD /bridge.html security headers (CSP with script sha256, nosniff, X-Frame-Options DENY, no ACAO: *)
+    for (const method of ["GET", "HEAD"] as const) {
+      const bridgeRes = await callWorker(
+        new Request("https://synclock.test/bridge.html", { method }),
+        env,
+        ctx,
+      );
+      expect(bridgeRes.status).toBe(200);
+      expect(bridgeRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(bridgeRes.headers.get("X-Frame-Options")).toBe("DENY");
+      expect(bridgeRes.headers.get("Access-Control-Allow-Origin")).toBeNull();
+      const csp = bridgeRes.headers.get("Content-Security-Policy") ?? "";
+      expect(csp).toContain("script-src 'sha256-");
+      expect(csp).toContain("connect-src http://127.0.0.1:* ws://127.0.0.1:*");
+      expect(csp).toContain("frame-ancestors 'none'");
+    }
+
+    // 3. GET & HEAD /v1/slices/:sha256 security headers
+    const kp = await generateDeviceKeypair();
+    const now = Math.floor(Date.now() / 1000);
+    const vpkBytes = makeVpkBytes("security-header-slice");
+    const vpkHash = await sha256Hex(vpkBytes);
+    const putHeaders = await buildSignedAuthHeaders(
+      kp.privateKey,
+      kp.pubKeyHex,
+      now,
+      AUTH_ACTIONS.PUT_SLICE,
+      vpkHash,
+    );
+    const putRes = await callWorker(
+      new Request(`https://synclock.test/v1/slices/${vpkHash}`, {
+        method: "PUT",
+        headers: putHeaders,
+        body: vpkBytes,
+      }),
+      env,
+      ctx,
+    );
+    expect(putRes.status).toBe(201);
+
+    const headSlice = await callWorker(
+      new Request(`https://synclock.test/v1/slices/${vpkHash}`, { method: "HEAD" }),
+      env,
+      ctx,
+    );
+    expect(headSlice.status).toBe(200);
+    expect(headSlice.headers.get("Content-Length")).toBe(String(vpkBytes.byteLength));
+    expect(headSlice.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(headSlice.headers.get("Content-Disposition")).toBe(
+      `attachment; filename="${vpkHash}.bin"`,
+    );
+    expect(headSlice.headers.get("Content-Security-Policy")).toBe("default-src 'none'; sandbox");
+    expect(await headSlice.text()).toBe("");
+
+    // 4. Rate limiter returns 429 + Retry-After when /v1/flag is flooded from one IP
+    const floodIp = "198.51.100.99";
+    let hit429 = false;
+    for (let i = 0; i < 35; i++) {
+      const res = await callWorker(
+        new Request("https://synclock.test/v1/flag", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "CF-Connecting-IP": floodIp,
+          },
+          body: "{}",
+        }),
+        env,
+        ctx,
+      );
+      if (res.status === 429) {
+        expect(Number(res.headers.get("Retry-After"))).toBeGreaterThan(0);
+        hit429 = true;
+        break;
+      }
+    }
+    expect(hit429).toBe(true);
+
+    // 5. Top-level try/catch returns sanitized JSON 500 on unexpected internal errors
+    kv.throwOnNextGet = true;
+    const errRes = await callWorker(
+      new Request("https://synclock.test/v1/resolve-hash", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sha256: vpkHash }),
+      }),
+      env,
+      ctx,
+    );
+    expect(errRes.status).toBe(500);
+    expect(await errRes.json()).toEqual({ error: "Internal server error" });
+  });
+
+  it("SRV-H2 & SRV-H3 & SRV-C4: rejects blocked PUT before reading body, enforces 12-peer cap under concurrent slow joins, and caps flagReporters at 32", async () => {
+    const { env, kv, ctx } = createTestEnv({ NSFW_FLAG_THRESHOLD: "3" });
+    const kp = await generateDeviceKeypair();
+    const now = Math.floor(Date.now() / 1000);
+
+    // 1. Blocked slice PUT rejects with 403 BEFORE consuming request body stream (SRV-H2)
+    const blockedBytes = makeVpkBytes("blocked-before-read");
+    const blockedHash = await sha256Hex(blockedBytes);
+    await putModIndexRecord(env.MOD_INDEX, {
+      sha256: blockedHash,
+      source: "r2",
+      r2Stored: true,
+      byteSize: blockedBytes.byteLength,
+      sourceNsfw: false,
+      nsfw: false,
+      verifiedSfw: false,
+      blocked: true,
+      flagCounts: { nsfw: 0, broken: 0, cheat: 5 },
+      flagReporters: { nsfw: [], broken: [], cheat: ["a", "b", "c", "d", "e"] },
+      updatedAt: "2026-12-09T00:00:00.000Z",
+    });
+
+    let blockedBodyRead = false;
+    const blockedStream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          blockedBodyRead = true;
+          controller.enqueue(blockedBytes);
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const blockedHeaders = await buildSignedAuthHeaders(
+      kp.privateKey,
+      kp.pubKeyHex,
+      now,
+      AUTH_ACTIONS.PUT_SLICE,
+      blockedHash,
+    );
+    const blockedReq = new Request(`https://synclock.test/v1/slices/${blockedHash}`, {
+      method: "PUT",
+      headers: blockedHeaders,
+      body: blockedStream,
+      // @ts-expect-error Node undici requires duplex for ReadableStream request bodies.
+      duplex: "half",
+    });
+    const blockedRes = await callWorker(blockedReq, env, ctx);
+    expect(blockedRes.status).toBe(403);
+    expect(blockedBodyRead).toBe(false);
+    expect(blockedReq.bodyUsed).toBe(false);
+
+    // 2. Concurrent slow handleJoin burst (15 simultaneous peers) NEVER exceeds MAX_ROOM_PEERS (12) (SRV-H3)
+    const raceMatchId = "room-concurrent-15-peers";
+    const raceSockets: MockWebSocket[] = [];
+    for (let i = 0; i < 15; i++) {
+      raceSockets.push(await connectToMatchRoom(env, ctx, raceMatchId));
+    }
+    kv.delayOnGetMs = 15;
+    await Promise.all(
+      raceSockets.map(async (ws, idx) => {
+        const modHash = await sha256Hex(`race-mod-${idx}`);
+        await joinPeer(ws, raceMatchId, ["atlas"], {
+          atlas: {
+            heroSlug: "atlas",
+            sliceSha256: modHash,
+            source: "r2",
+            displayName: `Race ${idx}`,
+            byteSize: 1024,
+            hasVisuals: true,
+            hasAudio: false,
+            nsfw: false,
+            verifiedSfw: false,
+          },
+        });
+      }),
+    );
+    kv.delayOnGetMs = 0;
+
+    const openSockets = raceSockets.filter((ws) => !ws.closed);
+    const rejectedSockets = raceSockets.filter((ws) => ws.closed && ws.closeCode === 4003);
+    expect(openSockets).toHaveLength(12);
+    expect(rejectedSockets).toHaveLength(3);
+    const finalRoomState = openSockets[0]!.lastMessage() as RoomStateMessage;
+    expect(finalRoomState.peers).toHaveLength(12);
+
+    // 3. flagReporters array is strictly capped at 32 entries (SRV-C4)
+    const capSlice = makeVpkBytes("flag-cap-test");
+    const capHash = await sha256Hex(capSlice);
+    const capPutHeaders = await buildSignedAuthHeaders(
+      kp.privateKey,
+      kp.pubKeyHex,
+      now,
+      AUTH_ACTIONS.PUT_SLICE,
+      capHash,
+    );
+    expect(
+      (
+        await callWorker(
+          new Request(`https://synclock.test/v1/slices/${capHash}`, {
+            method: "PUT",
+            headers: capPutHeaders,
+            body: capSlice,
+          }),
+          env,
+          ctx,
+        )
+      ).status,
+    ).toBe(201);
+
+    let acceptedCount = 0;
+    for (let i = 0; i < 36; i++) {
+      const reporter = await generateDeviceKeypair();
+      const body = JSON.stringify({ sha256: capHash, reason: "broken" });
+      const headers = await buildSignedAuthHeaders(
+        reporter.privateKey,
+        reporter.pubKeyHex,
+        now,
+        AUTH_ACTIONS.FLAG,
+        await sha256Hex(body),
+      );
+      const res = await callWorker(
+        new Request("https://synclock.test/v1/flag", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "CF-Connecting-IP": `10.${i}.1.1`,
+            ...headers,
+          },
+          body,
+        }),
+        env,
+        ctx,
+      );
+      expect(res.status).toBe(200);
+      const flagResp = (await res.json()) as FlagResponse;
+      if (flagResp.accepted) {
+        acceptedCount++;
+      }
+    }
+    expect(acceptedCount).toBe(32);
+    const cappedRecord = await getModIndexRecord(env.MOD_INDEX, capHash);
+    expect(cappedRecord?.flagReporters.broken).toHaveLength(32);
+  });
+
+  it("SRV-M2: attaches rejection handler to crypto.DigestStream.digest on oversized/aborted multipart streams", async () => {
+    const { env, ctx } = createTestEnv();
+    const kp = await generateDeviceKeypair();
+    const now = Math.floor(Date.now() / 1000);
+
+    // Mock Cloudflare workerd's crypto.DigestStream so aborting rejects `.digest`.
+    let digestRejectCount = 0;
+    class MockRejectingDigestStream extends WritableStream<Uint8Array> {
+      readonly digest: Promise<ArrayBuffer>;
+      constructor(_algo: string) {
+        let rejectDigest!: (err: unknown) => void;
+        const digestPromise = new Promise<ArrayBuffer>((_res, rej) => {
+          rejectDigest = rej;
+        });
+        super({
+          write() {
+            // Consume bytes until aborted
+          },
+          abort(reason) {
+            digestRejectCount++;
+            rejectDigest(reason ?? new Error("Aborted"));
+          },
+        });
+        this.digest = digestPromise;
+      }
+    }
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    const cryptoObj = crypto as unknown as Record<string, unknown>;
+    const prevDigestStream = cryptoObj.DigestStream;
+    cryptoObj.DigestStream = MockRejectingDigestStream;
+
+    try {
+      const dummyBytes = makeVpkBytes("digest-stream-abort-test");
+      const targetHash = await sha256Hex(dummyBytes);
+      const initHeaders = await buildSignedAuthHeaders(
+        kp.privateKey,
+        kp.pubKeyHex,
+        now,
+        AUTH_ACTIONS.MULTIPART_INIT,
+        await sha256Hex(`${targetHash}:${await sha256Hex("")}`),
+      );
+      const initRes = await callWorker(
+        new Request(`https://synclock.test/v1/slices/${targetHash}/multipart/init`, {
+          method: "POST",
+          headers: initHeaders,
+        }),
+        env,
+        ctx,
+      );
+      expect(initRes.status).toBe(201);
+      const initBody = (await initRes.json()) as MultipartInitResponse;
+      if (initBody.deduplicated) throw new Error("unexpected dedupe");
+
+      // Upload a part, then inject an erroring stream on staging get to force pipe abort.
+      const p1Headers = await buildSignedAuthHeaders(
+        kp.privateKey,
+        kp.pubKeyHex,
+        now,
+        AUTH_ACTIONS.MULTIPART_PART,
+        await sha256Hex(`${targetHash}:${initBody.uploadId}:1:${await sha256Hex(dummyBytes)}`),
+      );
+      const p1Res = await callWorker(
+        new Request(
+          `https://synclock.test/v1/slices/${targetHash}/multipart/${initBody.uploadId}/part/1`,
+          { method: "PUT", headers: p1Headers, body: dummyBytes },
+        ),
+        env,
+        ctx,
+      );
+      const p1 = (await p1Res.json()) as MultipartPartResponse;
+
+      const origGet = env.MOD_SLICES.get.bind(env.MOD_SLICES);
+      env.MOD_SLICES.get = (async (key: string) => {
+        if (key.startsWith("staging/")) {
+          const failingStream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(dummyBytes);
+              controller.error(new Error("Simulated R2 read abort"));
+            },
+          });
+          return {
+            key,
+            size: dummyBytes.byteLength,
+            body: failingStream,
+          } as unknown as R2ObjectBody;
+        }
+        return origGet(key);
+      }) as typeof env.MOD_SLICES.get;
+
+      const compJson = JSON.stringify({ parts: [{ partNumber: 1, etag: p1.etag }] });
+      const compHeaders = await buildSignedAuthHeaders(
+        kp.privateKey,
+        kp.pubKeyHex,
+        now,
+        AUTH_ACTIONS.MULTIPART_COMPLETE,
+        await sha256Hex(`${targetHash}:${initBody.uploadId}:${await sha256Hex(compJson)}`),
+      );
+      const compRes = await callWorker(
+        new Request(
+          `https://synclock.test/v1/slices/${targetHash}/multipart/${initBody.uploadId}/complete`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...compHeaders },
+            body: compJson,
+          },
+        ),
+        env,
+        ctx,
+      );
+      expect(compRes.status).toBe(400);
+      // Allow microtasks to flush so any unhandled rejection would surface.
+      await new Promise((r) => setTimeout(r, 10));
+      expect(digestRejectCount).toBeGreaterThanOrEqual(1);
+      expect(unhandled).toEqual([]);
+    } finally {
+      if (prevDigestStream === undefined) {
+        delete cryptoObj.DigestStream;
+      } else {
+        cryptoObj.DigestStream = prevDigestStream;
+      }
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });

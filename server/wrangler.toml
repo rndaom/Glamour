@@ -21,6 +21,9 @@ class_name = "MatchRoom"
 tag = "v1"
 new_sqlite_classes = ["MatchRoom"]
 
+# Configure R2 bucket lifecycle rules on `synclock-slices` (see DEPLOY.md):
+#   1. AbortIncompleteMultipartUpload after 1 day (24h) to prevent orphaned part storage leaks.
+#   2. Expire objects under prefix `staging/` after 1 day to clean up interrupted staging assemblies.
 [[r2_buckets]]
 binding = "MOD_SLICES"
 bucket_name = "synclock-slices"

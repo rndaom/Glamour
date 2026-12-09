@@ -58,6 +58,10 @@ jobs:
       - run: npm test
       - run: npm run build -- --no-game
 
+      - name: Verify bridge.html parity with docs/bridge.html
+        working-directory: .
+        run: diff -u panorama/bridge-page/bridge.html docs/bridge.html
+
   server:
     name: Sync Server (Cloudflare Worker)
     runs-on: ubuntu-latest
@@ -88,14 +92,22 @@ jobs:
         run: bash -n launcher/synclock-launch.sh scripts/install.sh scripts/package-release.sh
 
   windows-launcher:
-    name: Windows PowerShell 5.1 Launcher Smoke Test
+    name: Windows (clippy, test & PowerShell 5.1 launcher)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: Lint workspace with clippy (Windows)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests (Windows)
+        run: cargo test --workspace
 
       - name: Build synclock-agent.exe (Windows)
         run: cargo build --release -p synclock-agent --bin synclock-agent
@@ -122,11 +134,16 @@ jobs:
           $panoDir = Join-Path (Get-Location).Path "panorama\dist\files\panorama\scripts"
           New-Item -ItemType Directory -Force -Path $citadel, $panoDir, $localApp | Out-Null
           [System.IO.File]::WriteAllText((Join-Path $citadel "pak01_dir.vpk"), "dummy")
-          [System.IO.File]::WriteAllText((Join-Path $citadel "gameinfo.gi"), "`"GameInfo`"`n{`n`tFileSystem { SearchPaths { Game citadel } }`n}`n")
+          [System.IO.File]::WriteAllText((Join-Path $citadel "gameinfo.gi"), "`"GameInfo`"`n{`n`tFileSystem`n`t{`n`t`tSearchPaths`n`t`t{`n`t`t`tGame`tcitadel`n`t`t}`n`t}`n}`n")
           [System.IO.File]::WriteAllText((Join-Path $panoDir "synclock.vjs_c"), "dummy")
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location).Path "panorama\dist\manifest.json"), "{`"schema_version`":1,`"version`":`"0.1.2`",`"files`":[]}`n")
 
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File "scripts\install.ps1" -Prefix $prefix -ConfigDir $cfgDir -CitadelDir $citadel
           if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed with $LASTEXITCODE" }
+
+          if (-not (Test-Path (Join-Path $prefix "panorama\dist\manifest.json"))) {
+            throw "Installed bundle missing panorama\dist\manifest.json"
+          }
 
           $installedPs1 = Join-Path $prefix "synclock-launch.ps1"
           $errs = $null; $toks = $null
@@ -134,10 +151,57 @@ jobs:
           if ($errs -and $errs.Count -gt 0) {
             throw "Parse errors in installed ${installedPs1}: $($errs | Out-String)"
           }
+          if (-not (Select-String -Path $installedPs1 -SimpleMatch $cfgDir -Quiet)) {
+            throw "Installed synclock-launch.ps1 did not embed -ConfigDir ($cfgDir)"
+          }
 
-          $verOut = & (Join-Path $prefix "synclock-agent.exe") --version
+          $agentExe = Join-Path $prefix "synclock-agent.exe"
+          $verOut = & $agentExe --version
           if ($LASTEXITCODE -ne 0) { throw "synclock-agent.exe --version failed with $LASTEXITCODE" }
           Write-Host "Agent version: $verOut"
+
+          $prevAppDataDoc = $env:APPDATA
+          $prevLocalAppDoc = $env:LOCALAPPDATA
+          $env:APPDATA = $cfgDir
+          $env:LOCALAPPDATA = $localApp
+          try {
+            $docLines = & $agentExe doctor --json --citadel-dir $citadel --config-dir $cfgDir
+            $docExit = $LASTEXITCODE
+            if ($docExit -ne 0 -and $docExit -ne 1) {
+              throw "synclock-agent.exe doctor exited with unexpected code $docExit"
+            }
+            $docReport = ($docLines -join "`n") | ConvertFrom-Json
+            if ($docReport.platform -notlike "windows*") {
+              throw "Unexpected doctor platform: $($docReport.platform)"
+            }
+            $checkIds = @($docReport.checks | ForEach-Object { $_.id })
+            foreach ($reqId in @("deadlock_install", "mount_backend", "gameinfo_gi", "local_mods", "cache_storage")) {
+              if ($checkIds -notcontains $reqId) {
+                throw "Doctor JSON missing required check '$reqId' (found: $($checkIds -join ', '))"
+              }
+            }
+            $checksById = @{}
+            foreach ($chk in $docReport.checks) { $checksById[$chk.id] = $chk }
+            if ($checksById["deadlock_install"].status -ne "fail") {
+              throw "Expected dummy pak01_dir.vpk deadlock_install=fail, got $($checksById['deadlock_install'].status)"
+            }
+            if ($checksById["gameinfo_gi"].status -ne "pass") {
+              throw "Expected gameinfo_gi=pass, got $($checksById['gameinfo_gi'].status): $($checksById['gameinfo_gi'].summary)"
+            }
+            if ($checksById["mount_backend"].status -notin @("pass", "warn")) {
+              throw "Expected mount_backend pass/warn (DirectMaterialized fallback ready), got $($checksById['mount_backend'].status): $($checksById['mount_backend'].summary)"
+            }
+            if ($checksById["local_mods"].status -ne "pass") {
+              throw "Expected local_mods=pass, got $($checksById['local_mods'].status): $($checksById['local_mods'].summary)"
+            }
+            if ($checksById["cache_storage"].status -ne "pass") {
+              throw "Expected cache_storage=pass, got $($checksById['cache_storage'].status): $($checksById['cache_storage'].summary)"
+            }
+            Write-Host "Doctor JSON OK (platform=$($docReport.platform), exit=$docExit, mount=$($checksById['mount_backend'].status), checks=$($checkIds -join ','))"
+          } finally {
+            $env:APPDATA = $prevAppDataDoc
+            $env:LOCALAPPDATA = $prevLocalAppDoc
+          }
 
           $fakeSbc = Join-Path $work "Fake Steam (x86)\sbc-launch.cmd"
           Set-Content -Path $fakeSbc -Encoding ASCII -Value "@echo off`r`npowershell.exe -NoProfile -Command `"exit 0`"`r`n%*`r`n"
@@ -181,4 +245,15 @@ jobs:
             Write-Host "=== synclock-agent.log ==="
             if (Test-Path $aLog) { Get-Content $aLog } else { Write-Host "(missing)" }
             $env:LOCALAPPDATA = $prevLocalApp
+          }
+
+          $prevLocalAppUninstall = $env:LOCALAPPDATA
+          $env:LOCALAPPDATA = $localApp
+          try {
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File "scripts\install.ps1" -Uninstall -Purge -Prefix $prefix -ConfigDir $cfgDir -CitadelDir $citadel
+            if ($LASTEXITCODE -ne 0) { throw "install.ps1 -Uninstall -Purge failed with $LASTEXITCODE" }
+            if (Test-Path $prefix) { throw "Prefix still exists after -Uninstall: $prefix" }
+            if (Test-Path $cfgDir) { throw "ConfigDir still exists after -Uninstall -Purge: $cfgDir" }
+          } finally {
+            $env:LOCALAPPDATA = $prevLocalAppUninstall
           }

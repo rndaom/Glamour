@@ -12,7 +12,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::kv3_ast::{Kv3Document, Kv3Node, Kv3Value};
-use crate::remap::{SLOT_SFX_LG_COUNT, SLOT_SFX_LG_SIZE, SLOT_SFX_SM_COUNT, SLOT_SFX_SM_SIZE};
+use crate::remap::{
+    NUM_SFX_ROTATING_GENS, SLOT_SFX_LG_COUNT, SLOT_SFX_LG_SIZE, SLOT_SFX_SM_COUNT,
+    SLOT_SFX_SM_SIZE,
+};
 use crate::vpk::{VpkArchive, normalize_path};
 use crate::vrf::VrfResource;
 use crate::{Error, Result};
@@ -170,6 +173,15 @@ pub fn build_convar_8track_soundstack(stock: &VpkArchive) -> Result<Vec<u8>> {
     vrf.serialize()
 }
 
+/// Detailed output of materializing modded sound overrides for one rotating generation.
+#[derive(Debug, Clone, Default)]
+pub struct MaterializedSoundOverrides {
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub modded_count: usize,
+    /// `(stock_vsnd_c, actual_bytes, max_slot_bytes)` for modded cues that exceeded their slot size.
+    pub skipped_oversized: Vec<(String, usize, usize)>,
+}
+
 /// Maps every unique stock `.vsnd` referenced by a hero's soundevent file to a stable
 /// slot suffix (`sfx_sm_XXX.vsnd_c` or `sfx_lg_XX.vsnd_c`) replicated across generations `r0..rN`.
 #[derive(Debug, Clone)]
@@ -216,6 +228,11 @@ impl HeroSoundSlotPlan {
         num_gens: u8,
         eager_vanilla: bool,
     ) -> Result<Self> {
+        if num_gens == 0 || num_gens > NUM_SFX_ROTATING_GENS {
+            return Err(Error::InvalidKv3(format!(
+                "invalid sound generation count {num_gens} (expected 1..={NUM_SFX_ROTATING_GENS})"
+            )));
+        }
         let se_norm_c = normalize_path(se_path_c);
         let raw = stock.read_entry(&se_norm_c)?;
         let mut vrf = VrfResource::parse(&raw)?;
@@ -233,58 +250,36 @@ impl HeroSoundSlotPlan {
         let mut next_sm = 0usize;
         let mut next_lg = 0usize;
 
-        let mut assign_stem = |logical_vsnd: &str| -> Result<Option<String>> {
+        // First pass: collect unique existing stock `.vsnd` paths referenced in `vsnd_files`
+        // (or `vsnd_files_track_01` fallback).
+        let mut unique_cues: Vec<(String, String, usize)> = Vec::new();
+        let mut seen_cues: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut collect_cue = |logical_vsnd: &str| {
             let norm = normalize_path(logical_vsnd);
-            if !norm.ends_with(".vsnd") {
-                return Ok(None);
-            }
-            if let Some(existing) = stock_to_slot_stem.get(&norm) {
-                return Ok(Some(existing.clone()));
+            if !norm.ends_with(".vsnd") || !seen_cues.insert(norm.clone()) {
+                return;
             }
             let compiled = format!("{norm}_c");
-            let Some(entry) = stock.get(&compiled) else {
-                return Ok(None);
-            };
-            let stock_len = entry.preload.len() + entry.entry_length as usize;
-            let prefer_large = stock_len > SLOT_SFX_SM_SIZE as usize
-                || (norm.contains("_lp") && next_lg < SLOT_SFX_LG_COUNT);
-            let stem = if !prefer_large && next_sm < SLOT_SFX_SM_COUNT {
-                let s = format!("sfx_sm_{next_sm:03}.vsnd");
-                next_sm += 1;
-                s
-            } else if stock_len <= SLOT_SFX_LG_SIZE as usize && next_lg < SLOT_SFX_LG_COUNT {
-                let s = format!("sfx_lg_{next_lg:02}.vsnd");
-                next_lg += 1;
-                s
-            } else if stock_len <= SLOT_SFX_SM_SIZE as usize && next_sm < SLOT_SFX_SM_COUNT {
-                let s = format!("sfx_sm_{next_sm:03}.vsnd");
-                next_sm += 1;
-                s
-            } else {
-                return Ok(None);
-            };
-            stock_to_slot_stem.insert(norm, stem.clone());
-            stem_to_stock_c.insert(stem.clone(), compiled.clone());
-            if eager_vanilla {
-                vanilla_by_stem.insert(stem.clone(), stock.read_entry(&compiled)?);
+            if let Some(entry) = stock.get(&compiled) {
+                let stock_len = entry.preload.len() + entry.entry_length as usize;
+                unique_cues.push((norm, compiled, stock_len));
             }
-            Ok(Some(stem))
         };
 
-        // First pass: collect all stock `.vsnd` paths referenced in `vsnd_files` across all events.
         if let Some(events) = doc.root.as_object_mut() {
-            for (_ev_name, ev_node) in events.iter_mut() {
-                let Some(vsnd_field) = ev_node.get("vsnd_files").cloned() else {
+            for (_ev_name, ev_node) in events.iter() {
+                let Some(vsnd_field) = ev_node
+                    .get("vsnd_files")
+                    .or_else(|| ev_node.get("vsnd_files_track_01"))
+                else {
                     continue;
                 };
                 match &vsnd_field.value {
-                    Kv3Value::String(s) => {
-                        let _ = assign_stem(s)?;
-                    }
+                    Kv3Value::String(s) => collect_cue(s),
                     Kv3Value::Array(items) => {
                         for item in items {
                             if let Some(s) = item.as_str() {
-                                let _ = assign_stem(s)?;
+                                collect_cue(s);
                             }
                         }
                     }
@@ -292,24 +287,104 @@ impl HeroSoundSlotPlan {
                 }
             }
 
-            // Second pass: add `vsnd_convar_enable = true` and `vsnd_files_r0..r<num_gens-1>`
-            // to every event that had mapped `vsnd_files`.
+            // Assign large slots deterministically in priority order:
+            // 1. Cues whose stock bytes genuinely exceed `SLOT_SFX_SM_SIZE` (largest first).
+            // 2. Looping `_lp` cues (largest stock cue first so ult/ability music loops never get
+            //    starved by small ambient loops).
+            // 3. Largest regular cues absorb any remaining unused `sfx_lg` slots (giving heavy
+            //    ability impacts/casts 8 MiB headroom for post-CDR PCM16) and the rest fill `sfx_sm`.
+            let mut register_slot = |norm: String, compiled: String, stem: String| -> Result<()> {
+                stock_to_slot_stem.insert(norm, stem.clone());
+                stem_to_stock_c.insert(stem.clone(), compiled.clone());
+                if eager_vanilla {
+                    vanilla_by_stem.insert(stem, stock.read_entry(&compiled)?);
+                }
+                Ok(())
+            };
+
+            let mut must_large = Vec::new();
+            let mut loop_cues = Vec::new();
+            let mut regular_cues = Vec::new();
+            for cue in unique_cues {
+                if cue.2 > SLOT_SFX_SM_SIZE as usize {
+                    must_large.push(cue);
+                } else if cue.0.contains("_lp") {
+                    loop_cues.push(cue);
+                } else {
+                    regular_cues.push(cue);
+                }
+            }
+            let by_desc_size =
+                |a: &(String, String, usize), b: &(String, String, usize)| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0));
+            must_large.sort_by(by_desc_size);
+            loop_cues.sort_by(by_desc_size);
+            regular_cues.sort_by(by_desc_size);
+
+            for (norm, compiled, stock_len) in must_large {
+                if stock_len <= SLOT_SFX_LG_SIZE as usize && next_lg < SLOT_SFX_LG_COUNT {
+                    let s = format!("sfx_lg_{next_lg:02}.vsnd");
+                    next_lg += 1;
+                    register_slot(norm, compiled, s)?;
+                }
+            }
+            for (norm, compiled, _stock_len) in loop_cues {
+                let stem = if next_lg < SLOT_SFX_LG_COUNT {
+                    let s = format!("sfx_lg_{next_lg:02}.vsnd");
+                    next_lg += 1;
+                    s
+                } else if next_sm < SLOT_SFX_SM_COUNT {
+                    let s = format!("sfx_sm_{next_sm:03}.vsnd");
+                    next_sm += 1;
+                    s
+                } else {
+                    continue;
+                };
+                register_slot(norm, compiled, stem)?;
+            }
+            for (norm, compiled, stock_len) in regular_cues {
+                let stem = if stock_len <= SLOT_SFX_LG_SIZE as usize && next_lg < SLOT_SFX_LG_COUNT
+                {
+                    let s = format!("sfx_lg_{next_lg:02}.vsnd");
+                    next_lg += 1;
+                    s
+                } else if next_sm < SLOT_SFX_SM_COUNT {
+                    let s = format!("sfx_sm_{next_sm:03}.vsnd");
+                    next_sm += 1;
+                    s
+                } else {
+                    continue;
+                };
+                register_slot(norm, compiled, stem)?;
+            }
+
+            // Second pass: add `vsnd_convar_enable = true` and `vsnd_files_r0..r3`
+            // (covering all 4 ConVar values cleanly without silent `null.vsnd` fallback,
+            // and preserving original KV3 node & element flags).
             for (_ev_name, ev_node) in events.iter_mut() {
-                let Some(vsnd_field) = ev_node.get("vsnd_files").cloned() else {
+                let Some(vsnd_field) = ev_node
+                    .get("vsnd_files")
+                    .or_else(|| ev_node.get("vsnd_files_track_01"))
+                    .cloned()
+                else {
                     continue;
                 };
                 let mut any_mapped = false;
                 let mut gen_nodes: Vec<(String, Kv3Node)> = Vec::new();
 
-                for g in 0..num_gens {
+                for g in 0..NUM_SFX_ROTATING_GENS {
+                    let slot_g = g % num_gens;
                     let mapped_node = match &vsnd_field.value {
                         Kv3Value::String(s) => {
                             let norm = normalize_path(s);
-                            if let Some(stem) = stock_to_slot_stem.get(&norm) {
+                            let val = if let Some(stem) = stock_to_slot_stem.get(&norm) {
                                 any_mapped = true;
-                                Kv3Node::string(format!("sounds/synclock/{slug}/r{g}/{stem}"))
+                                format!("sounds/synclock/{slug}/r{slot_g}/{stem}")
                             } else {
-                                Kv3Node::string(s.clone())
+                                s.clone()
+                            };
+                            Kv3Node {
+                                flag: vsnd_field.flag,
+                                value: Kv3Value::String(val),
                             }
                         }
                         Kv3Value::Array(items) => {
@@ -319,15 +394,21 @@ impl HeroSoundSlotPlan {
                                     let norm = normalize_path(s);
                                     if let Some(stem) = stock_to_slot_stem.get(&norm) {
                                         any_mapped = true;
-                                        out_items.push(Kv3Node::string(format!(
-                                            "sounds/synclock/{slug}/r{g}/{stem}"
-                                        )));
+                                        out_items.push(Kv3Node {
+                                            flag: item.flag,
+                                            value: Kv3Value::String(format!(
+                                                "sounds/synclock/{slug}/r{slot_g}/{stem}"
+                                            )),
+                                        });
                                         continue;
                                     }
                                 }
                                 out_items.push(item.clone());
                             }
-                            Kv3Node::array(out_items)
+                            Kv3Node {
+                                flag: vsnd_field.flag,
+                                value: Kv3Value::Array(out_items),
+                            }
                         }
                         _ => continue,
                     };
@@ -370,15 +451,15 @@ impl HeroSoundSlotPlan {
         map
     }
 
-    /// Materializes ONLY the overridden `.vsnd_c` entries for generation `gen_idx` (leaving
-    /// unoverridden cues to be served lazily from stock via `lazy_vanilla_fallback_map`).
-    pub fn materialize_mod_overrides(
+    /// Materializes ONLY the overridden `.vsnd_c` entries for generation `gen_idx`, also
+    /// reporting any modded cues skipped because their byte length exceeded their slot tier.
+    pub fn materialize_mod_overrides_detailed(
         &self,
         gen_idx: u8,
         mod_vpk: &VpkArchive,
-    ) -> Result<(BTreeMap<String, Vec<u8>>, usize)> {
-        let mut out = BTreeMap::new();
-        let mut modded_count = 0usize;
+    ) -> Result<MaterializedSoundOverrides> {
+        let eff_gen = gen_idx % NUM_SFX_ROTATING_GENS;
+        let mut out = MaterializedSoundOverrides::default();
 
         for (stock_logical, stem) in &self.stock_to_slot_stem {
             let stock_c = format!("{stock_logical}_c");
@@ -392,26 +473,51 @@ impl HeroSoundSlotPlan {
                 SLOT_SFX_LG_SIZE as usize
             };
             if mod_bytes.len() <= max_allowed {
-                let slot_path_c = format!("sounds/synclock/{}/r{gen_idx}/{stem}_c", self.slug);
-                out.insert(slot_path_c, mod_bytes);
-                modded_count += 1;
+                let slot_path_c = format!("sounds/synclock/{}/r{eff_gen}/{stem}_c", self.slug);
+                out.files.insert(slot_path_c, mod_bytes);
+                out.modded_count += 1;
+            } else {
+                out.skipped_oversized
+                    .push((stock_c, mod_bytes.len(), max_allowed));
             }
         }
-        Ok((out, modded_count))
+        Ok(out)
+    }
+
+    /// Materializes ONLY the overridden `.vsnd_c` entries for generation `gen_idx` (leaving
+    /// unoverridden cues to be served lazily from stock via `lazy_vanilla_fallback_map`).
+    pub fn materialize_mod_overrides(
+        &self,
+        gen_idx: u8,
+        mod_vpk: &VpkArchive,
+    ) -> Result<(BTreeMap<String, Vec<u8>>, usize)> {
+        let res = self.materialize_mod_overrides_detailed(gen_idx, mod_vpk)?;
+        Ok((res.files, res.modded_count))
     }
 
     /// Produces the full map of `sounds/synclock/<slug>/r<gen>/<stem>_c` -> bytes
     /// for generation `gen_idx`, using `mod_vpk` overrides where present and vanilla bytes elsewhere.
+    ///
+    /// Returns an error if the plan was created via [`Self::build_lazy`] (no eager vanilla cache);
+    /// use [`Self::materialize_generation_with_stock`] or [`Self::materialize_mod_overrides`] for
+    /// lazy plans.
     pub fn materialize_generation(
         &self,
         gen_idx: u8,
         mod_vpk: Option<&VpkArchive>,
     ) -> Result<(BTreeMap<String, Vec<u8>>, usize)> {
+        if !self.stem_to_stock_c.is_empty() && self.vanilla_by_stem.is_empty() {
+            return Err(Error::InvalidVpk(format!(
+                "HeroSoundSlotPlan for '{}' was built lazily without cached vanilla bytes; use build(), materialize_mod_overrides(), or materialize_generation_with_stock()",
+                self.slug
+            )));
+        }
+        let eff_gen = gen_idx % NUM_SFX_ROTATING_GENS;
         let mut out = BTreeMap::new();
         let mut modded_count = 0usize;
 
         for (stock_logical, stem) in &self.stock_to_slot_stem {
-            let slot_path_c = format!("sounds/synclock/{}/r{gen_idx}/{stem}_c", self.slug);
+            let slot_path_c = format!("sounds/synclock/{}/r{eff_gen}/{stem}_c", self.slug);
             let stock_c = format!("{stock_logical}_c");
             if let Some(vpk) = mod_vpk
                 && vpk.contains(&stock_c)
@@ -430,6 +536,45 @@ impl HeroSoundSlotPlan {
             }
             if let Some(vanilla) = self.vanilla_by_stem.get(stem) {
                 out.insert(slot_path_c, vanilla.clone());
+            }
+        }
+        Ok((out, modded_count))
+    }
+
+    /// Like [`Self::materialize_generation`], but reads unoverridden vanilla bytes on demand from
+    /// `stock` when the plan was constructed with [`Self::build_lazy`].
+    pub fn materialize_generation_with_stock(
+        &self,
+        gen_idx: u8,
+        stock: &VpkArchive,
+        mod_vpk: Option<&VpkArchive>,
+    ) -> Result<(BTreeMap<String, Vec<u8>>, usize)> {
+        let eff_gen = gen_idx % NUM_SFX_ROTATING_GENS;
+        let mut out = BTreeMap::new();
+        let mut modded_count = 0usize;
+
+        for (stock_logical, stem) in &self.stock_to_slot_stem {
+            let slot_path_c = format!("sounds/synclock/{}/r{eff_gen}/{stem}_c", self.slug);
+            let stock_c = format!("{stock_logical}_c");
+            if let Some(vpk) = mod_vpk
+                && vpk.contains(&stock_c)
+            {
+                let mod_bytes = vpk.read_entry(&stock_c)?;
+                let max_allowed = if stem.starts_with("sfx_sm_") {
+                    SLOT_SFX_SM_SIZE as usize
+                } else {
+                    SLOT_SFX_LG_SIZE as usize
+                };
+                if mod_bytes.len() <= max_allowed {
+                    out.insert(slot_path_c, mod_bytes);
+                    modded_count += 1;
+                    continue;
+                }
+            }
+            if let Some(vanilla) = self.vanilla_by_stem.get(stem) {
+                out.insert(slot_path_c, vanilla.clone());
+            } else if let Some(vanilla_path) = self.stem_to_stock_c.get(stem) {
+                out.insert(slot_path_c, stock.read_entry(vanilla_path)?);
             }
         }
         Ok((out, modded_count))

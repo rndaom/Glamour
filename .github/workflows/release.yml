@@ -46,8 +46,10 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: panorama-dist-files
-          path: panorama/dist/files
+          name: panorama-dist
+          path: |
+            panorama/dist/files
+            panorama/dist/manifest.json
           if-no-files-found: error
 
   build-linux:
@@ -71,11 +73,14 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: panorama-dist-files
-          path: panorama/dist/files
+          name: panorama-dist
+          path: panorama/dist
 
       - name: Package synclock-linux-x86_64.tar.gz
-        run: bash scripts/package-release.sh --skip-build --out-dir dist-release
+        run: |
+          test -f panorama/dist/manifest.json
+          bash scripts/package-release.sh --skip-build --out-dir dist-release
+          tar -tzf dist-release/synclock-linux-x86_64.tar.gz | grep -q 'panorama/dist/manifest\.json$'
 
       - uses: actions/upload-artifact@v4
         with:
@@ -99,8 +104,8 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: panorama-dist-files
-          path: panorama/dist/files
+          name: panorama-dist
+          path: panorama/dist
 
       - name: Smoke test Windows install.ps1 and launcher chaining (PowerShell 5.1)
         shell: powershell
@@ -118,6 +123,10 @@ jobs:
 
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File "scripts\install.ps1" -Prefix $prefix -ConfigDir $cfgDir -CitadelDir $citadel
           if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed with $LASTEXITCODE" }
+
+          if (-not (Test-Path (Join-Path $prefix "panorama\dist\manifest.json"))) {
+            throw "Installed bundle missing panorama\dist\manifest.json"
+          }
 
           $installedPs1 = Join-Path $prefix "synclock-launch.ps1"
           $errs = $null; $toks = $null
@@ -164,6 +173,9 @@ jobs:
 
           Copy-Item "target/release/synclock-agent.exe" (Join-Path $stageRoot "synclock-agent.exe") -Force
           Copy-Item "panorama/dist/files/*" (Join-Path $stageRoot "panorama/dist/files") -Recurse -Force
+          if (Test-Path "panorama/dist/manifest.json") {
+            Copy-Item "panorama/dist/manifest.json" (Join-Path $stageRoot "panorama/dist/manifest.json") -Force
+          }
           Copy-Item "launcher/synclock-launch.cmd" (Join-Path $stageRoot "launcher/synclock-launch.cmd") -Force
           Copy-Item "launcher/synclock-launch.ps1" (Join-Path $stageRoot "launcher/synclock-launch.ps1") -Force
           Copy-Item "scripts/install.ps1" (Join-Path $stageRoot "scripts/install.ps1") -Force

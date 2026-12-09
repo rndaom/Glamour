@@ -4,6 +4,7 @@
  * Panorama SVG icons directly from game/citadel/pak01_dir.vpk with zero external packages.
  */
 import fs from 'node:fs';
+import path from 'node:path';
 import zlib from 'node:zlib';
 import { findGameDir } from '../check_drift.mjs';
 import { readResourceBlocks } from '../lib/kv3.mjs';
@@ -128,7 +129,16 @@ export function s2rToVpkPath(s2rUri) {
   return rel;
 }
 
-function fallbackPortraitSvg(label, hueSeed) {
+function escapeXml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+export function fallbackPortraitSvg(label, hueSeed) {
   let hash = 0;
   for (let i = 0; i < hueSeed.length; i++) hash = (hash * 31 + hueSeed.charCodeAt(i)) >>> 0;
   const h = hash % 360;
@@ -148,7 +158,7 @@ function fallbackPortraitSvg(label, hueSeed) {
   <rect width="280" height="380" fill="url(#bg)"/>
   <circle cx="140" cy="138" r="56" fill="rgba(255,239,215,0.16)" stroke="rgba(212,180,117,0.55)" stroke-width="3"/>
   <path d="M52 340 C60 245 100 220 140 220 C180 220 220 245 228 340 Z" fill="rgba(255,239,215,0.14)"/>
-  <text x="140" y="152" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="44" fill="#FFEFD7">${initials}</text>
+  <text x="140" y="152" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="44" fill="#FFEFD7">${escapeXml(initials)}</text>
 </svg>`;
 }
 

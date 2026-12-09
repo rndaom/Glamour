@@ -6,42 +6,55 @@
 //! generation (`models/synclock/<hero>/r<gen>/...`, `sounds/synclock/<hero>/r<gen>/...`)
 //! without needing `resourcecompiler.exe`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::vpk::{VpkArchive, normalize_path};
 use crate::vrf::VrfResource;
 use crate::{Error, Result};
 
 /// Tiered slot sizes & counts per hero generation (single source of truth shared with `synclock-vfs`).
+///
+/// Total virtual chunk footprint per hero across 4 SFX gens + 2 visual gens + 2 VO gens:
+/// - Root model (~36 MiB) + Root VO SE (1 MiB)
+/// - Visuals (`r0..r1`): 2 × (2×6M + 24×64K + 20×2M + 10×8M + 8×24M) = 651 MiB (handles external `.vmesh_c` + 4K BC7 PBR sets)
+/// - Ability/weapon SFX (`r0..r3`): 4 × (264×512K + 16×8M) = 1,040 MiB (280 cues/hero -> 100% of all 46 heroes + all `_lp` loops)
+/// - Hero VO (`r0..r1`): 2 × (1450×96K + 32×512K) = 304 MiB (1,482 VO cues/hero -> full voice packs)
+///
+/// Total = ~2,032 MiB < 2,048 MiB (`i32::MAX` signed offset safety limit).
+pub const NUM_MODEL_ROTATING_GENS: u8 = 2;
+pub const NUM_SFX_ROTATING_GENS: u8 = 4;
 pub const NUM_VO_ROTATING_GENS: u8 = 2;
 
+pub const SLOT_MESH_SIZE: u32 = 6 * 1024 * 1024; // 6 MiB
+pub const SLOT_MESH_COUNT: usize = 2;
+
 pub const SLOT_MAT_SIZE: u32 = 64 * 1024; // 64 KiB
-pub const SLOT_MAT_COUNT: usize = 16;
+pub const SLOT_MAT_COUNT: usize = 24;
 
 pub const SLOT_TEX_SM_SIZE: u32 = 2 * 1024 * 1024; // 2 MiB
-pub const SLOT_TEX_SM_COUNT: usize = 16;
+pub const SLOT_TEX_SM_COUNT: usize = 20;
 
 pub const SLOT_TEX_LG_SIZE: u32 = 8 * 1024 * 1024; // 8 MiB
-pub const SLOT_TEX_LG_COUNT: usize = 12;
+pub const SLOT_TEX_LG_COUNT: usize = 10;
 
-pub const SLOT_TEX_XL_SIZE: u32 = 16 * 1024 * 1024; // 16 MiB
-pub const SLOT_TEX_XL_COUNT: usize = 2;
+pub const SLOT_TEX_XL_SIZE: u32 = 24 * 1024 * 1024; // 24 MiB (fits 4096x4096 BC7 + 11 mips = 21.34 MiB)
+pub const SLOT_TEX_XL_COUNT: usize = 8;
 
 pub const SLOT_SFX_SM_SIZE: u32 = 512 * 1024; // 512 KiB
-pub const SLOT_SFX_SM_COUNT: usize = 112;
+pub const SLOT_SFX_SM_COUNT: usize = 264;
 
 pub const SLOT_SFX_LG_SIZE: u32 = 8 * 1024 * 1024; // 8 MiB
 pub const SLOT_SFX_LG_COUNT: usize = 16;
 
-pub const SLOT_VO_SM_SIZE: u32 = 128 * 1024; // 128 KiB
-pub const SLOT_VO_SM_COUNT: usize = 560;
+pub const SLOT_VO_SM_SIZE: u32 = 96 * 1024; // 96 KiB
+pub const SLOT_VO_SM_COUNT: usize = 1450;
 
 pub const SLOT_VO_LG_SIZE: u32 = 512 * 1024; // 512 KiB
-pub const SLOT_VO_LG_COUNT: usize = 16;
+pub const SLOT_VO_LG_COUNT: usize = 32;
 
 pub const SLOT_ROOT_MODEL_MIN_SIZE: u32 = 36 * 1024 * 1024; // 36 MiB
 pub const SLOT_ROOT_SE_SIZE: u32 = 256 * 1024; // 256 KiB
-pub const SLOT_ROOT_VO_SE_SIZE: u32 = 512 * 1024; // 512 KiB
+pub const SLOT_ROOT_VO_SE_SIZE: u32 = 1024 * 1024; // 1 MiB
 
 #[derive(Debug, Clone)]
 pub struct HeroRootPaths {
@@ -58,43 +71,52 @@ pub struct HeroRootPaths {
 /// Enumerates all pre-declared generic rotating slot paths `(compiled_path_c, entry_length)`
 /// for a single hero slug and generation `gen_idx`.
 pub fn hero_generation_slots(slug: &str, gen_idx: u8) -> Vec<(String, u32)> {
+    let vis_count = if gen_idx < NUM_MODEL_ROTATING_GENS {
+        SLOT_MESH_COUNT
+            + SLOT_MAT_COUNT
+            + SLOT_TEX_SM_COUNT
+            + SLOT_TEX_LG_COUNT
+            + SLOT_TEX_XL_COUNT
+    } else {
+        0
+    };
     let vo_count = if gen_idx < NUM_VO_ROTATING_GENS {
         SLOT_VO_SM_COUNT + SLOT_VO_LG_COUNT
     } else {
         0
     };
-    let mut out = Vec::with_capacity(
-        SLOT_MAT_COUNT
-            + SLOT_TEX_SM_COUNT
-            + SLOT_TEX_LG_COUNT
-            + SLOT_TEX_XL_COUNT
-            + SLOT_SFX_SM_COUNT
-            + SLOT_SFX_LG_COUNT
-            + vo_count,
-    );
-    for i in 0..SLOT_MAT_COUNT {
-        out.push((
-            format!("models/synclock/{slug}/r{gen_idx}/mat_{i:02}.vmat_c"),
-            SLOT_MAT_SIZE,
-        ));
-    }
-    for i in 0..SLOT_TEX_SM_COUNT {
-        out.push((
-            format!("models/synclock/{slug}/r{gen_idx}/tex_sm_{i:02}.vtex_c"),
-            SLOT_TEX_SM_SIZE,
-        ));
-    }
-    for i in 0..SLOT_TEX_LG_COUNT {
-        out.push((
-            format!("models/synclock/{slug}/r{gen_idx}/tex_lg_{i:02}.vtex_c"),
-            SLOT_TEX_LG_SIZE,
-        ));
-    }
-    for i in 0..SLOT_TEX_XL_COUNT {
-        out.push((
-            format!("models/synclock/{slug}/r{gen_idx}/tex_xl_{i:02}.vtex_c"),
-            SLOT_TEX_XL_SIZE,
-        ));
+    let mut out = Vec::with_capacity(vis_count + SLOT_SFX_SM_COUNT + SLOT_SFX_LG_COUNT + vo_count);
+    if gen_idx < NUM_MODEL_ROTATING_GENS {
+        for i in 0..SLOT_MAT_COUNT {
+            out.push((
+                format!("models/synclock/{slug}/r{gen_idx}/mat_{i:02}.vmat_c"),
+                SLOT_MAT_SIZE,
+            ));
+        }
+        for i in 0..SLOT_TEX_SM_COUNT {
+            out.push((
+                format!("models/synclock/{slug}/r{gen_idx}/tex_sm_{i:02}.vtex_c"),
+                SLOT_TEX_SM_SIZE,
+            ));
+        }
+        for i in 0..SLOT_TEX_LG_COUNT {
+            out.push((
+                format!("models/synclock/{slug}/r{gen_idx}/tex_lg_{i:02}.vtex_c"),
+                SLOT_TEX_LG_SIZE,
+            ));
+        }
+        for i in 0..SLOT_TEX_XL_COUNT {
+            out.push((
+                format!("models/synclock/{slug}/r{gen_idx}/tex_xl_{i:02}.vtex_c"),
+                SLOT_TEX_XL_SIZE,
+            ));
+        }
+        for i in 0..SLOT_MESH_COUNT {
+            out.push((
+                format!("models/synclock/{slug}/r{gen_idx}/mesh_{i:02}.vmesh_c"),
+                SLOT_MESH_SIZE,
+            ));
+        }
     }
     for i in 0..SLOT_SFX_SM_COUNT {
         out.push((
@@ -131,12 +153,15 @@ pub struct RemappedHeroBundle {
     /// Virtual VPK path (compiled `_c`) -> exact file bytes (before trailing zero-padding).
     pub files: BTreeMap<String, Vec<u8>>,
     pub model_remapped: bool,
+    pub meshes_slotted: usize,
     pub materials_slotted: usize,
     pub textures_slotted: usize,
     pub sounds_slotted: usize,
+    /// Sound cue paths dropped because all tiered SFX/VO slots were full or exceeded slot capacity.
+    pub dropped_sounds: Vec<String>,
 }
 
-/// Remaps a mod VPK for one hero into Synclock rotating slot generation `gen_idx` (`0..8`),
+/// Remaps a mod VPK for one hero into Synclock rotating slot generation `gen_idx`,
 /// using `stock` (`citadel/pak01_dir.vpk`) to supply unmodified parent files (e.g. stock
 /// `.vmat_c` for hybrid model+texture mods or stock `.vsndevts_c` for raw `.vsnd_c` packs).
 pub fn remap_hero_mod(
@@ -148,9 +173,11 @@ pub fn remap_hero_mod(
     let mut bundle = RemappedHeroBundle {
         files: BTreeMap::new(),
         model_remapped: false,
+        meshes_slotted: 0,
         materials_slotted: 0,
         textures_slotted: 0,
         sounds_slotted: 0,
+        dropped_sounds: Vec::new(),
     };
 
     if let Some(model_path_c) = &hero.model_vmdl_c {
@@ -234,52 +261,44 @@ fn allocate_sfx_slot(
         }
         return None;
     }
+    let eff_gen = gen_idx % NUM_SFX_ROTATING_GENS;
     if size <= SLOT_SFX_SM_SIZE as usize && *next_sm < SLOT_SFX_SM_COUNT {
-        let s = format!("sounds/synclock/{slug}/r{gen_idx}/sfx_sm_{:03}.vsnd", *next_sm);
+        let s = format!("sounds/synclock/{slug}/r{eff_gen}/sfx_sm_{:03}.vsnd", *next_sm);
         *next_sm += 1;
         return Some(s);
     }
     if size <= SLOT_SFX_LG_SIZE as usize && *next_lg < SLOT_SFX_LG_COUNT {
-        let s = format!("sounds/synclock/{slug}/r{gen_idx}/sfx_lg_{:02}.vsnd", *next_lg);
+        let s = format!("sounds/synclock/{slug}/r{eff_gen}/sfx_lg_{:02}.vsnd", *next_lg);
         *next_lg += 1;
         return Some(s);
     }
     None
 }
 
-fn remap_hero_model_tree(
-    stock: &VpkArchive,
-    mod_vpk: &VpkArchive,
-    slug: &str,
-    model_path_c: &str,
-    gen_idx: u8,
-    bundle: &mut RemappedHeroBundle,
-) -> Result<()> {
-    let model_norm_c = normalize_path(model_path_c);
-    let mod_has_model = mod_vpk.contains(&model_norm_c);
+struct VisualSlotAlloc<'a> {
+    slug: &'a str,
+    eff_gen: u8,
+    tex_slots: HashMap<String, String>,
+    mat_slots: HashMap<String, String>,
+    mesh_slots: HashMap<String, String>,
+    visited_meshes: HashSet<String>,
+    next_tex_sm: usize,
+    next_tex_lg: usize,
+    next_tex_xl: usize,
+    next_mat: usize,
+    next_mesh: usize,
+}
 
-    let model_raw = if mod_has_model {
-        mod_vpk.read_entry(&model_norm_c)?
-    } else if stock.contains(&model_norm_c) {
-        stock.read_entry(&model_norm_c)?
-    } else {
-        return Err(Error::EntryNotFound(model_norm_c));
-    };
-
-    let mut model_vrf = VrfResource::parse(&model_raw)?;
-    let model_refs = model_vrf.rerl_entries()?;
-
-    let mut tex_slots: HashMap<String, String> = HashMap::new();
-    let mut mat_slots: HashMap<String, String> = HashMap::new();
-    let mut next_tex_sm = 0usize;
-    let mut next_tex_lg = 0usize;
-    let mut next_tex_xl = 0usize;
-    let mut next_mat = 0usize;
-
-    for r in &model_refs {
-        let mat_logical = normalize_path(&r.path);
-        if !mat_logical.ends_with(".vmat") || mat_slots.contains_key(&mat_logical) {
-            continue;
+impl<'a> VisualSlotAlloc<'a> {
+    fn remap_material(
+        &mut self,
+        stock: &VpkArchive,
+        mod_vpk: &VpkArchive,
+        mat_logical: &str,
+        bundle: &mut RemappedHeroBundle,
+    ) -> Result<Option<String>> {
+        if let Some(existing) = self.mat_slots.get(mat_logical) {
+            return Ok(Some(existing.clone()));
         }
         let mat_c = format!("{mat_logical}_c");
         let mod_has_mat = mod_vpk.contains(&mat_c);
@@ -288,7 +307,7 @@ fn remap_hero_model_tree(
         } else if stock.contains(&mat_c) {
             stock.read_entry(&mat_c)?
         } else {
-            continue;
+            return Ok(None);
         };
 
         let mut mat_vrf = VrfResource::parse(&mat_raw)?;
@@ -304,37 +323,40 @@ fn remap_hero_model_tree(
             if !mod_vpk.contains(&tex_c) {
                 continue;
             }
-            let slot_logical = if let Some(existing) = tex_slots.get(&tex_logical) {
+            let slot_logical = if let Some(existing) = self.tex_slots.get(&tex_logical) {
                 existing.clone()
             } else {
                 let tex_bytes = mod_vpk.read_entry(&tex_c)?;
                 let s = allocate_tex_slot(
-                    slug,
-                    gen_idx,
+                    self.slug,
+                    self.eff_gen,
                     tex_bytes.len(),
-                    &mut next_tex_sm,
-                    &mut next_tex_lg,
-                    &mut next_tex_xl,
+                    &mut self.next_tex_sm,
+                    &mut self.next_tex_lg,
+                    &mut self.next_tex_xl,
                 )?;
                 bundle.files.insert(format!("{s}_c"), tex_bytes);
-                tex_slots.insert(tex_logical.clone(), s.clone());
+                self.tex_slots.insert(tex_logical.clone(), s.clone());
                 s
             };
             this_mat_tex_map.insert(tex_logical, slot_logical);
         }
 
         if mod_has_mat || !this_mat_tex_map.is_empty() {
-            if next_mat >= SLOT_MAT_COUNT {
+            if self.next_mat >= SLOT_MAT_COUNT {
                 return Err(Error::InvalidVpk(format!(
-                    "material count exceeds {SLOT_MAT_COUNT} virtual slots for hero '{slug}'"
+                    "material count exceeds {SLOT_MAT_COUNT} virtual slots for hero '{}'",
+                    self.slug
                 )));
             }
             if !this_mat_tex_map.is_empty() {
                 mat_vrf.rewrite_resource_paths(&this_mat_tex_map)?;
             }
-            let mat_slot_logical =
-                format!("models/synclock/{slug}/r{gen_idx}/mat_{next_mat:02}.vmat");
-            next_mat += 1;
+            let mat_slot_logical = format!(
+                "models/synclock/{}/r{}/mat_{:02}.vmat",
+                self.slug, self.eff_gen, self.next_mat
+            );
+            self.next_mat += 1;
             let mat_bytes = mat_vrf.serialize()?;
             if mat_bytes.len() > SLOT_MAT_SIZE as usize {
                 return Err(Error::InvalidVpk(format!(
@@ -343,19 +365,166 @@ fn remap_hero_model_tree(
                 )));
             }
             bundle.files.insert(format!("{mat_slot_logical}_c"), mat_bytes);
-            mat_slots.insert(mat_logical, mat_slot_logical);
+            self.mat_slots
+                .insert(mat_logical.to_string(), mat_slot_logical.clone());
+            return Ok(Some(mat_slot_logical));
+        }
+
+        Ok(None)
+    }
+
+    fn remap_external_mesh(
+        &mut self,
+        stock: &VpkArchive,
+        mod_vpk: &VpkArchive,
+        mesh_logical: &str,
+        depth: u8,
+        bundle: &mut RemappedHeroBundle,
+    ) -> Result<Option<String>> {
+        const MAX_MESH_DEPTH: u8 = 3;
+        if let Some(existing) = self.mesh_slots.get(mesh_logical) {
+            return Ok(Some(existing.clone()));
+        }
+        if depth >= MAX_MESH_DEPTH || !self.visited_meshes.insert(mesh_logical.to_string()) {
+            return Ok(None);
+        }
+
+        let mesh_c = format!("{mesh_logical}_c");
+        let mod_has_mesh = mod_vpk.contains(&mesh_c);
+        let mesh_raw = if mod_has_mesh {
+            mod_vpk.read_entry(&mesh_c)?
+        } else if stock.contains(&mesh_c) {
+            stock.read_entry(&mesh_c)?
+        } else {
+            return Ok(None);
+        };
+
+        let mut mesh_vrf = VrfResource::parse(&mesh_raw)?;
+        let mesh_refs = mesh_vrf.rerl_entries()?;
+        let mut child_map: HashMap<String, String> = HashMap::new();
+
+        for r in &mesh_refs {
+            let ref_logical = normalize_path(&r.path);
+            if ref_logical.ends_with(".vmat") {
+                if let Some(slot) = self.remap_material(stock, mod_vpk, &ref_logical, bundle)? {
+                    child_map.insert(ref_logical, slot);
+                }
+            } else if ref_logical.ends_with(".vmesh")
+                && let Some(slot) =
+                    self.remap_external_mesh(stock, mod_vpk, &ref_logical, depth + 1, bundle)?
+            {
+                child_map.insert(ref_logical, slot);
+            }
+        }
+
+        if mod_has_mesh || !child_map.is_empty() {
+            if self.next_mesh >= SLOT_MESH_COUNT {
+                return Err(Error::InvalidVpk(format!(
+                    "external mesh count exceeds {SLOT_MESH_COUNT} virtual slots for hero '{}'",
+                    self.slug
+                )));
+            }
+            if !child_map.is_empty() {
+                mesh_vrf.rewrite_resource_paths(&child_map)?;
+            }
+            let mesh_slot_logical = format!(
+                "models/synclock/{}/r{}/mesh_{:02}.vmesh",
+                self.slug, self.eff_gen, self.next_mesh
+            );
+            self.next_mesh += 1;
+            let mesh_bytes = mesh_vrf.serialize()?;
+            if mesh_bytes.len() > SLOT_MESH_SIZE as usize {
+                return Err(Error::InvalidVpk(format!(
+                    "external mesh {mesh_c} ({} bytes) exceeds {SLOT_MESH_SIZE}-byte slot",
+                    mesh_bytes.len()
+                )));
+            }
+            bundle
+                .files
+                .insert(format!("{mesh_slot_logical}_c"), mesh_bytes);
+            self.mesh_slots
+                .insert(mesh_logical.to_string(), mesh_slot_logical.clone());
+            return Ok(Some(mesh_slot_logical));
+        }
+
+        Ok(None)
+    }
+}
+
+fn remap_hero_model_tree(
+    stock: &VpkArchive,
+    mod_vpk: &VpkArchive,
+    slug: &str,
+    model_path_c: &str,
+    gen_idx: u8,
+    bundle: &mut RemappedHeroBundle,
+) -> Result<()> {
+    let eff_gen = gen_idx % NUM_MODEL_ROTATING_GENS;
+    let model_norm_c = normalize_path(model_path_c);
+    let mod_has_model = mod_vpk.contains(&model_norm_c);
+
+    let model_raw = if mod_has_model {
+        mod_vpk.read_entry(&model_norm_c)?
+    } else if stock.contains(&model_norm_c) {
+        stock.read_entry(&model_norm_c)?
+    } else {
+        return Err(Error::EntryNotFound(model_norm_c));
+    };
+
+    let mut model_vrf = VrfResource::parse(&model_raw)?;
+    let model_refs = model_vrf.rerl_entries()?;
+
+    let mut alloc = VisualSlotAlloc {
+        slug,
+        eff_gen,
+        tex_slots: HashMap::new(),
+        mat_slots: HashMap::new(),
+        mesh_slots: HashMap::new(),
+        visited_meshes: HashSet::new(),
+        next_tex_sm: 0,
+        next_tex_lg: 0,
+        next_tex_xl: 0,
+        next_mat: 0,
+        next_mesh: 0,
+    };
+
+    let mut model_rewrite_map: HashMap<String, String> = HashMap::new();
+    for r in &model_refs {
+        let ref_logical = normalize_path(&r.path);
+        if ref_logical.ends_with(".vmat") {
+            if let Some(slot) = alloc.remap_material(stock, mod_vpk, &ref_logical, bundle)? {
+                model_rewrite_map.insert(ref_logical, slot);
+            }
+        } else if ref_logical.ends_with(".vmesh")
+            && let Some(slot) = alloc.remap_external_mesh(stock, mod_vpk, &ref_logical, 0, bundle)?
+        {
+            model_rewrite_map.insert(ref_logical, slot);
         }
     }
 
-    if mod_has_model || !mat_slots.is_empty() {
-        if !mat_slots.is_empty() {
-            model_vrf.rewrite_resource_paths(&mat_slots)?;
+    if mod_has_model || !model_rewrite_map.is_empty() {
+        if !model_rewrite_map.is_empty() {
+            model_vrf.rewrite_resource_paths(&model_rewrite_map)?;
         }
         let final_model = model_vrf.serialize()?;
+        let stock_model_len = stock
+            .get(&model_norm_c)
+            .map(|e| e.preload.len().saturating_add(e.entry_length as usize))
+            .unwrap_or(0);
+        let max_root_model_slot = stock_model_len
+            .saturating_add(4 * 1024 * 1024)
+            .max(SLOT_ROOT_MODEL_MIN_SIZE as usize);
+        if final_model.len() > max_root_model_slot {
+            return Err(Error::InvalidVpk(format!(
+                "remapped root model '{model_norm_c}' ({} bytes) exceeds declared slot capacity {max_root_model_slot} bytes",
+                final_model.len()
+            )));
+        }
         bundle.files.insert(model_norm_c, final_model);
         bundle.model_remapped = true;
-        bundle.materials_slotted = next_mat;
-        bundle.textures_slotted = next_tex_sm + next_tex_lg + next_tex_xl;
+        bundle.meshes_slotted = alloc.next_mesh;
+        bundle.materials_slotted = alloc.next_mat;
+        bundle.textures_slotted = alloc.next_tex_sm + alloc.next_tex_lg + alloc.next_tex_xl;
     }
 
     Ok(())
@@ -406,6 +575,7 @@ fn remap_hero_soundevents(
             &mut next_sm,
             &mut next_lg,
         ) else {
+            bundle.dropped_sounds.push(vsnd_c);
             continue;
         };
         bundle.files.insert(format!("{slot_logical}_c"), vsnd_bytes);
@@ -417,6 +587,22 @@ fn remap_hero_soundevents(
             se_vrf.rewrite_resource_paths(&sound_map)?;
         }
         let final_se = se_vrf.serialize()?;
+        let stock_se_len = stock
+            .get(&se_norm_c)
+            .map(|e| e.preload.len().saturating_add(e.entry_length as usize))
+            .unwrap_or(0);
+        let min_se_slot = if is_vo {
+            SLOT_ROOT_VO_SE_SIZE as usize
+        } else {
+            SLOT_ROOT_SE_SIZE as usize
+        };
+        let max_root_se_slot = stock_se_len.saturating_add(64 * 1024).max(min_se_slot);
+        if final_se.len() > max_root_se_slot {
+            return Err(Error::InvalidVpk(format!(
+                "remapped soundevent '{se_norm_c}' ({} bytes) exceeds declared slot capacity {max_root_se_slot} bytes",
+                final_se.len()
+            )));
+        }
         bundle.files.insert(se_norm_c, final_se);
         bundle.sounds_slotted += next_sm + next_lg;
     }

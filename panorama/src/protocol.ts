@@ -7,12 +7,12 @@ export const SOUND_GEN_CONVAR = 'citadel_fake_number_of_games_played';
 export const SOUND_GEN_MIN = 0;
 export const SOUND_GEN_MAX = 3;
 
-export const MIN_MAP_LOAD_WAIT_MS = 2000;
-export const MAX_MAP_LOAD_WAIT_MS = 5000;
+export const MIN_MAP_LOAD_WAIT_MS = 1000;
+export const MAX_MAP_LOAD_WAIT_MS = 10000;
 export const DEFAULT_MAP_LOAD_WAIT_MS = 3500;
 
-export const MIN_CACHE_CAP_MB = 512;
-export const MAX_CACHE_CAP_MB = 8192;
+export const MIN_CACHE_CAP_MB = 256;
+export const MAX_CACHE_CAP_MB = 32768;
 export const DEFAULT_CACHE_CAP_MB = 2048;
 
 export const MAP_LOAD_WAIT_OPTIONS_MS = [2000, 2500, 3500, 4000, 5000] as const;
@@ -26,25 +26,41 @@ export type ModSlot = 'skin' | 'audio' | 'both';
 export type PeerModStatus =
   | 'Loaded'
   | 'Downloading'
+  | 'Verifying'
+  | 'No mod'
+  | 'Waiting'
+  | 'Prefer Local'
   | 'Vanilla fallback'
   | 'Blocked: NSFW'
+  | 'Blocked: Streamer SFW'
   | 'Blocked: Safety'
   | 'Blocked: Unverified Upload'
   | 'Blocked: Crash Quarantine'
   | 'Blocked: Unsafe URL'
   | 'Blocked: Oversized'
+  | 'Blocked: Corrupt VPK'
+  | 'Blocked: Hash Mismatch'
+  | 'Blocked: Unsafe Archive'
   | 'Hidden';
 
 const VALID_PEER_STATUSES: ReadonlySet<string> = new Set<PeerModStatus>([
   'Loaded',
   'Downloading',
+  'Verifying',
+  'No mod',
+  'Waiting',
+  'Prefer Local',
   'Vanilla fallback',
   'Blocked: NSFW',
+  'Blocked: Streamer SFW',
   'Blocked: Safety',
   'Blocked: Unverified Upload',
   'Blocked: Crash Quarantine',
   'Blocked: Unsafe URL',
   'Blocked: Oversized',
+  'Blocked: Corrupt VPK',
+  'Blocked: Hash Mismatch',
+  'Blocked: Unsafe Archive',
   'Hidden',
 ]);
 
@@ -77,6 +93,7 @@ export interface InstalledModInfo {
   localOnly?: boolean;
   corrupt?: boolean;
   safetyReason?: string | null;
+  sliceByteSize?: number;
   nsfw: boolean;
   sliceSha256?: string;
   sourceKind?: string;
@@ -88,6 +105,8 @@ export interface GlobalPackState {
   packId: string;
   name: string;
   heroCount: number;
+  visualHeroCount?: number;
+  audioHeroCount?: number;
   activeHeroCount: number;
   activeSkinCount: number;
   activeAudioCount: number;
@@ -136,12 +155,20 @@ export interface MatchState {
   peers: MatchPeerState[];
 }
 
+export interface SyncProgressState {
+  active: boolean;
+  completed: number;
+  total: number;
+  label: string | null;
+}
+
 export interface StateSnapshot {
   type: 'state_snapshot';
   connected: boolean;
   deviceId?: string;
   soundGen: number;
   mountMode?: string | null;
+  syncProgress?: SyncProgressState | null;
   settings: SynclockSettings;
   localHeroes: LocalHeroState[];
   globalPacks: GlobalPackState[];
@@ -159,7 +186,13 @@ export interface RosterPlayerReport {
 
 export type AgentCommand =
   | { cmd: 'select_local_mod'; heroSlug: string; modId: string | null; slot?: ModSlot }
-  | { cmd: 'select_global_pack'; packId: string; enabled: boolean; slot?: ModSlot }
+  | {
+      cmd: 'select_global_pack';
+      packId: string;
+      enabled: boolean;
+      slot?: ModSlot;
+      overrideCustom?: boolean;
+    }
   | { cmd: 'set_peer_override'; peerId: string; hidden?: boolean; muted?: boolean; trusted?: boolean }
   | { cmd: 'flag_mod'; sliceSha256: string; reason: FlagReason }
   | { cmd: 'update_settings'; patch: Partial<SynclockSettings> }
@@ -314,6 +347,10 @@ function normalizeInstalledMod(raw: unknown): InstalledModInfo | null {
   if (typeof reasonRaw === 'string' && reasonRaw.trim()) {
     mod.safetyReason = reasonRaw.trim();
   }
+  const sizeRaw = raw.sliceByteSize ?? raw.slice_byte_size;
+  if (typeof sizeRaw === 'number' && Number.isFinite(sizeRaw) && sizeRaw >= 0) {
+    mod.sliceByteSize = Math.floor(sizeRaw);
+  }
   if (typeof raw.sliceSha256 === 'string' && raw.sliceSha256.trim()) {
     mod.sliceSha256 = raw.sliceSha256.trim();
   }
@@ -336,7 +373,9 @@ function normalizeGlobalPack(raw: unknown): GlobalPackState | null {
   if (!packId || !name) return null;
   const heroCount = clampInt(raw.heroCount, 0, 512, 0);
   if (heroCount < 2) return null;
-  return {
+  const rawVisualCount = raw.visualHeroCount ?? raw.visual_hero_count;
+  const rawAudioCount = raw.audioHeroCount ?? raw.audio_hero_count;
+  const pack: GlobalPackState = {
     packId,
     name,
     heroCount,
@@ -350,6 +389,13 @@ function normalizeGlobalPack(raw: unknown): GlobalPackState | null {
     nsfw: Boolean(raw.nsfw),
     sourceKind: typeof raw.sourceKind === 'string' && raw.sourceKind.trim() ? raw.sourceKind.trim() : 'addons',
   };
+  if (rawVisualCount !== undefined && rawVisualCount !== null) {
+    pack.visualHeroCount = clampInt(rawVisualCount, 0, heroCount, heroCount);
+  }
+  if (rawAudioCount !== undefined && rawAudioCount !== null) {
+    pack.audioHeroCount = clampInt(rawAudioCount, 0, heroCount, heroCount);
+  }
+  return pack;
 }
 
 function normalizeLocalHero(raw: unknown, settings: SynclockSettings): LocalHeroState | null {
@@ -426,7 +472,7 @@ function normalizeMatchPeer(raw: unknown): MatchPeerState | null {
   if (!isRecord(raw)) return null;
   const peerId = typeof raw.peerId === 'string' ? raw.peerId.trim() : '';
   const heroSlug = normalizeHeroSlug(raw.heroSlug);
-  if (!peerId || !heroSlug) return null;
+  if (!peerId) return null;
   const status: PeerModStatus =
     typeof raw.status === 'string' && VALID_PEER_STATUSES.has(raw.status)
       ? (raw.status as PeerModStatus)
@@ -452,6 +498,15 @@ function normalizeMatchPeer(raw: unknown): MatchPeerState | null {
     peer.sliceSha256 = null;
   }
   return peer;
+}
+
+function normalizeSyncProgress(raw: unknown): SyncProgressState | null {
+  if (!isRecord(raw)) return null;
+  const active = Boolean(raw.active);
+  const total = clampInt(raw.total, 0, 1000000, 0);
+  const completed = clampInt(raw.completed, 0, total > 0 ? total : 1000000, 0);
+  const label = typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : null;
+  return { active, completed, total, label };
 }
 
 export function createOfflineSnapshot(settings?: Partial<SynclockSettings>): StateSnapshot {
@@ -516,11 +571,13 @@ export function normalizeStateSnapshot(raw: unknown): StateSnapshot {
   }
 
   const rawMountMode = src.mountMode ?? src.mount_mode;
+  const rawSyncProgress = src.syncProgress ?? src.sync_progress;
   const snap: StateSnapshot = {
     type: 'state_snapshot',
     connected: typeof src.connected === 'boolean' ? src.connected : true,
     soundGen: clampInt(src.soundGen, SOUND_GEN_MIN, 999999, 0),
     mountMode: typeof rawMountMode === 'string' && rawMountMode.trim() ? rawMountMode.trim() : null,
+    syncProgress: normalizeSyncProgress(rawSyncProgress),
     settings,
     localHeroes,
     globalPacks,
@@ -647,13 +704,22 @@ export function validateCommand(cmd: AgentCommand): AgentCommand {
     case 'select_global_pack': {
       const packId = String(cmd.packId || '').trim();
       if (!packId) throw new Error('select_global_pack requires a non-empty packId');
-      const out: { cmd: 'select_global_pack'; packId: string; enabled: boolean; slot?: ModSlot } = {
+      const out: {
+        cmd: 'select_global_pack';
+        packId: string;
+        enabled: boolean;
+        slot?: ModSlot;
+        overrideCustom?: boolean;
+      } = {
         cmd: 'select_global_pack',
         packId,
         enabled: Boolean(cmd.enabled),
       };
       if (cmd.slot === 'skin' || cmd.slot === 'audio' || cmd.slot === 'both') {
         out.slot = cmd.slot;
+      }
+      if (cmd.overrideCustom === true) {
+        out.overrideCustom = true;
       }
       return out;
     }

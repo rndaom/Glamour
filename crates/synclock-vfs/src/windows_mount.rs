@@ -3,37 +3,50 @@
 //!
 //! Primary path on Windows:
 //! 1. Spawns `webdav::spawn_loopback_webdav` on an ephemeral `127.0.0.1:<port>`.
-//! 2. Probes `\\127.0.0.1@<port>\DavWWWRoot\synclock\pak01_dir.vpk` with a bounded timeout
-//!    to verify the built-in Windows `WebClient` (`mrxdav.sys`) service is available.
+//! 2. Preflights Windows `WebClient` (`mrxdav.sys`) availability & `FileSizeLimitInBytes`
+//!    and probes BOTH `pak01_dir.vpk` metadata AND an actual 64-byte `File::open` + `read`
+//!    of the first virtual hero chunk (e.g. `pak01_001.vpk`) with a bounded timeout.
 //! 3. Links `<citadel_dir>/synclock` to `\\127.0.0.1@<port>\DavWWWRoot\synclock` via a
-//!    directory symlink (`std::os::windows::fs::symlink_dir`).
+//!    directory symlink (`std::os::windows::fs::symlink_dir`) and verifies reads through it.
 //!
 //! Automatic zero-privilege fallback (`DirectMaterialized`):
-//! - If `WebClient` is disabled/unavailable, or creating the directory symlink fails due to
-//!   missing privilege (Windows without Developer Mode or Administrator), or `<citadel_dir>/synclock`
+//! - If `WebClient` is disabled/unavailable, rejects ~2 GiB chunks due to the default 50 MB
+//!   `FileSizeLimitInBytes` cap, or creating the directory symlink fails due to missing
+//!   privilege (Windows without Developer Mode or Administrator), or `<citadel_dir>/synclock`
 //!   already contains unrelated user files, the loopback WebDAV server is stopped and a compact,
 //!   self-contained `pak01_dir.vpk` (all inline `0x7FFF`) is materialized directly into
 //!   `<citadel_dir>/synclock/pak01_dir.vpk`.
 //! - Only static inline files (Panorama UI, patched soundstack, and multi-gen soundevents for
-//!   heroes with active audio overrides) plus active modded hero assets are packed, keeping disk
+//!   heroes with active SFX/VO overrides) plus active modded hero assets are packed, keeping disk
 //!   footprint compact (~1-35 MiB instead of ~1 GiB of sparse/zero chunks) while letting unmodded
 //!   heroes fall through cleanly to stock `citadel/pak01_dir.vpk`.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
+#[cfg(any(windows, test))]
+use std::io::Read;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(windows)]
 use std::time::Duration;
 
 use synclock_vrf::vpk::{
-    VPK_INLINE_ARCHIVE, VPK_SIGNATURE, VPK_TERMINATOR, VpkDirSpec, build_vpk_v2_dir, crc32,
-    normalize_path,
+    VPK_INLINE_ARCHIVE, VpkArchive, VpkDirSpec, build_vpk_v2_dir, crc32, normalize_path,
 };
 use synclock_vrf::vrf::VrfResource;
 
-use crate::layout::{VirtualSlot, VirtualVpkBank};
+use crate::layout::{
+    VirtualSlot, VirtualVpkBank, extract_sfx_slot_gen, extract_vo_slot_gen, is_vo_soundevent_path,
+    normalize_slug,
+};
 use crate::webdav::{LoopbackWebDavHandle, spawn_loopback_webdav};
 use crate::{Error, Result};
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(windows, test))]
+const CHUNK_PROBE_READ_BYTES: usize = 64;
 
 /// Active mount strategy selected by `WindowsMountSession::mount`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,16 +85,20 @@ pub struct WindowsMountSession {
 
 impl WindowsMountSession {
     /// Mounts `<citadel_dir>/synclock` using loopback WebDAV when available on Windows,
-    /// automatically falling back to `DirectMaterialized` when `WebClient` or directory
-    /// symlinks are unavailable.
+    /// automatically falling back to `DirectMaterialized` when `WebClient` rejects virtual
+    /// chunks or directory symlinks are unavailable.
     pub fn mount(bank: Arc<VirtualVpkBank>, citadel_dir: impl AsRef<Path>) -> Result<Self> {
         #[cfg(windows)]
         {
-            Self::mount_with_connector(bank, citadel_dir.as_ref(), windows_connect_webdav_symlink)
+            Self::mount_with_probe_connector(
+                bank,
+                citadel_dir.as_ref(),
+                windows_connect_webdav_symlink,
+            )
         }
         #[cfg(not(windows))]
         {
-            Self::mount_with_connector(bank, citadel_dir.as_ref(), |_, _, _| {
+            Self::mount_with_probe_connector(bank, citadel_dir.as_ref(), |_, _, _, _| {
                 Err("Windows WebClient (mrxdav.sys) is only available on Windows".into())
             })
         }
@@ -108,6 +125,7 @@ impl WindowsMountSession {
 
     /// Internal platform-agnostic mount orchestrator allowing deterministic unit tests of both
     /// `LoopbackWebDav` success and automatic fallback on any OS.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn mount_with_connector<F>(
         bank: Arc<VirtualVpkBank>,
         citadel_dir: &Path,
@@ -116,31 +134,66 @@ impl WindowsMountSession {
     where
         F: FnOnce(&Path, &str, u64) -> std::result::Result<(), String>,
     {
+        Self::mount_with_probe_connector(bank, citadel_dir, |mp, unc, dir_len, _| {
+            connector(mp, unc, dir_len)
+        })
+    }
+
+    pub(crate) fn mount_with_probe_connector<F>(
+        bank: Arc<VirtualVpkBank>,
+        citadel_dir: &Path,
+        connector: F,
+    ) -> Result<Self>
+    where
+        F: FnOnce(&Path, &str, u64, Option<(&str, u64)>) -> std::result::Result<(), String>,
+    {
         let mountpoint = citadel_dir.join("synclock");
         let prep = prepare_mountpoint_for_mount(&mountpoint)?;
 
-        if prep == PrepareOutcome::ExistingUserFiles {
-            let report = materialize_compact_fallback(&bank, &mountpoint)?;
-            return Ok(Self {
-                mountpoint,
-                mode: WindowsMountMode::DirectMaterialized,
-                bank,
-                dav: None,
-                fallback_reason: Some(
-                    "mountpoint contains existing non-synclock files; using direct-file fallback"
-                        .into(),
-                ),
-                materialized_files: vec![report.dir_vpk_path],
-                torn_down: false,
-            });
+        match prep {
+            PrepareOutcome::ExistingUserFiles => {
+                let report = materialize_compact_fallback(&bank, &mountpoint)?;
+                return Ok(Self {
+                    mountpoint,
+                    mode: WindowsMountMode::DirectMaterialized,
+                    bank,
+                    dav: None,
+                    fallback_reason: Some(
+                        "mountpoint contains existing non-synclock files; using direct-file fallback"
+                            .into(),
+                    ),
+                    materialized_files: vec![report.dir_vpk_path],
+                    torn_down: false,
+                });
+            }
+            PrepareOutcome::LockedSynclockFiles(detail) => {
+                let report = materialize_compact_fallback(&bank, &mountpoint)?;
+                return Ok(Self {
+                    mountpoint,
+                    mode: WindowsMountMode::DirectMaterialized,
+                    bank,
+                    dav: None,
+                    fallback_reason: Some(format!(
+                        "existing synclock file is locked ({detail}); using direct-file fallback"
+                    )),
+                    materialized_files: vec![report.dir_vpk_path],
+                    torn_down: false,
+                });
+            }
+            PrepareOutcome::Clean => {}
         }
 
         let dav = spawn_loopback_webdav(Arc::clone(&bank), 0)?;
         let port = dav.addr.port();
         let unc_target = dav.unc_synclock_dir();
         let expected_dir_len = bank.dir_vpk_bytes.len() as u64;
+        let first_chunk = bank
+            .chunks
+            .iter()
+            .find(|c| c.total_size > 0)
+            .map(|c| (c.file_name.as_str(), c.total_size));
 
-        match connector(&mountpoint, &unc_target, expected_dir_len) {
+        match connector(&mountpoint, &unc_target, expected_dir_len, first_chunk) {
             Ok(()) => Ok(Self {
                 mountpoint,
                 mode: WindowsMountMode::LoopbackWebDav { port, unc_target },
@@ -180,6 +233,10 @@ impl WindowsMountSession {
 
     /// Re-materializes `pak01_dir.vpk` atomically when running in `DirectMaterialized` mode.
     /// Returns `Ok(None)` in `LoopbackWebDav` mode (which already hot-swaps live).
+    ///
+    /// Safe to call repeatedly across solo swaps and peer updates; if Deadlock holds a
+    /// sharing lock on `pak01_dir.vpk` on Windows, cleans up the unique temp file and
+    /// returns a clean non-fatal `Err(Error::Io(...))` while leaving the existing file intact.
     pub fn refresh_materialized(&mut self) -> Result<Option<MaterializedReport>> {
         if self.mode != WindowsMountMode::DirectMaterialized {
             return Ok(None);
@@ -210,7 +267,17 @@ impl WindowsMountSession {
                 for path in &self.materialized_files {
                     let _ = std::fs::remove_file(path);
                 }
-                let _ = std::fs::remove_file(self.mountpoint.join("pak01_dir.vpk.tmp"));
+                if let Ok(entries) = std::fs::read_dir(&self.mountpoint) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        if let Some(name_str) = name.to_str()
+                            && is_synclock_temp_vpk_name(name_str)
+                            && entry.file_type().is_ok_and(|ft| ft.is_file())
+                        {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                }
                 // Only removes the directory if it is completely empty (preserves any user files).
                 let _ = std::fs::remove_dir(&self.mountpoint);
             }
@@ -229,87 +296,92 @@ impl Drop for WindowsMountSession {
 /// - Always includes static inline UI/soundstack files embedded in `bank.dir_vpk_bytes`.
 /// - Includes active modded hero models/materials/textures/audio extracted from `bank` with exact
 ///   unpadded byte lengths.
-/// - Includes multi-gen `soundevents/hero/*.vsndevts_c` ONLY for heroes with active audio
-///   overrides materialized, letting unmodded heroes fall through cleanly to stock Deadlock VPKs.
+/// - Preserves multi-gen `.vsndevts_c` for heroes with active SFX (`sfx_gen`) OR active VO
+///   (`vo_gen`), unaffected by visual `model_gen` updates, and packs vanilla fallback cues for
+///   both `r0` (initial ConVar) and the active audio generation while omitting unmodded heroes
+///   so they fall through cleanly to stock Deadlock VPKs.
 pub fn materialize_compact_fallback(
     bank: &VirtualVpkBank,
     target_dir: impl AsRef<Path>,
 ) -> Result<MaterializedReport> {
     let target_dir = target_dir.as_ref();
     let inline_static = extract_inline_entries_from_vpk_bytes(&bank.dir_vpk_bytes)?;
-    let active_status = bank.active_status();
-
     let mut active_mod_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut heroes_with_active_audio: HashSet<String> = HashSet::new();
+    let mut heroes_with_active_sfx: HashSet<String> = HashSet::new();
+    let mut heroes_with_active_vo: HashSet<String> = HashSet::new();
     let mut active_heroes = 0usize;
 
     for (chunk_idx, chunk) in bank.chunks.iter().enumerate() {
-        let files_count = active_status.get(chunk_idx).map(|s| s.3).unwrap_or(0);
-        if files_count == 0 {
+        let Some(hero_state) = bank.active_hero_state(&chunk.slug) else {
             continue;
-        }
+        };
         active_heroes += 1;
 
-        let mut visual_slot_hits = 0usize;
-        let mut root_model_modded = false;
-        let mut root_audio_modded = false;
-        let mut candidate_root_model: Option<(String, Vec<u8>)> = None;
+        let mut has_active_sfx = false;
+        let mut has_active_vo = false;
+        let mut active_sfx_gens: HashSet<u8> = HashSet::new();
+        let mut active_vo_gens: HashSet<u8> = HashSet::new();
 
-        // 1. Slotted materials & textures (`models/synclock/...`) are never in `vanilla_stock_paths`,
-        //    so probing them is pure in-memory lookup with zero stock disk I/O.
-        for slot in &chunk.slots {
-            if !slot.path.starts_with("models/synclock/") {
-                continue;
+        for (path, bytes) in hero_state.files {
+            if let Some(g) = extract_sfx_slot_gen(&path) {
+                has_active_sfx = true;
+                active_sfx_gens.insert(g);
+            } else if let Some(g) = extract_vo_slot_gen(&path) {
+                has_active_vo = true;
+                active_vo_gens.insert(g);
+            } else if is_vo_soundevent_path(&path, None) {
+                has_active_vo = true;
+            } else if path.ends_with(".vsndevts_c") {
+                has_active_sfx = true;
             }
-            if let Some(bytes) = read_exact_slot_bytes(bank, chunk_idx, slot) {
-                active_mod_files.insert(slot.path.clone(), bytes);
-                visual_slot_hits += 1;
-            }
+            active_mod_files.insert(path, (*bytes).clone());
         }
 
-        // 2. Root hero slots (root `.vmdl_c`, or chunk-backed `.vsndevts_c`).
-        for slot in &chunk.slots {
-            if slot.path.starts_with("models/synclock/")
-                || slot.path.starts_with("sounds/synclock/")
-            {
-                continue;
-            }
-            let Some(bytes) = read_exact_slot_bytes(bank, chunk_idx, slot) else {
-                continue;
-            };
-            if slot.path.ends_with(".vmdl_c") {
-                if visual_slot_hits > 0 || vrf_references_synclock(&bytes) {
-                    active_mod_files.insert(slot.path.clone(), bytes);
-                    root_model_modded = true;
-                } else {
-                    candidate_root_model = Some((slot.path.clone(), bytes));
-                }
-            } else if vrf_references_synclock(&bytes) {
-                active_mod_files.insert(slot.path.clone(), bytes);
-                root_audio_modded = true;
-            }
-        }
-
-        // 3. Audio slots (`sounds/synclock/...`) only when this hero has active files beyond visuals.
-        let accounted_visual = visual_slot_hits + usize::from(root_model_modded);
-        let maybe_has_audio = root_audio_modded || files_count > accounted_visual;
-        if maybe_has_audio {
-            let mut found_any_sound = false;
+        // If this hero has active multi-gen SFX overrides, include vanilla fallback SFX cues
+        // for BOTH `r0` (initial ConVar before Panorama updates) AND `sfx_gen` (plus any
+        // explicitly populated SFX gen) so unmodified ability cues stay audible without
+        // bloating the compact VPK with unused generations.
+        if has_active_sfx {
+            heroes_with_active_sfx.insert(chunk.slug.clone());
+            active_sfx_gens.insert(0);
+            active_sfx_gens.insert(hero_state.sfx_gen);
+            let sfx_prefixes: Vec<String> = active_sfx_gens
+                .iter()
+                .map(|g| format!("sounds/synclock/{}/r{g}/sfx_", chunk.slug))
+                .collect();
             for slot in &chunk.slots {
-                if !slot.path.starts_with("sounds/synclock/") {
+                if !sfx_prefixes.iter().any(|p| slot.path.starts_with(p))
+                    || active_mod_files.contains_key(&slot.path)
+                    || !chunk.vanilla_stock_paths.contains_key(&slot.path)
+                {
                     continue;
                 }
                 if let Some(bytes) = read_exact_slot_bytes(bank, chunk_idx, slot) {
                     active_mod_files.insert(slot.path.clone(), bytes);
-                    found_any_sound = true;
                 }
             }
-            if found_any_sound || root_audio_modded {
-                heroes_with_active_audio.insert(chunk.slug.clone());
-            }
-            // Also include any mesh-only `.vmdl_c` override whose RERL didn't reference `synclock`.
-            if let Some((path, bytes)) = candidate_root_model {
-                active_mod_files.insert(path, bytes);
+        }
+
+        // If this hero has active VO overrides, record it so any inline VO `.vsndevts_c` is
+        // preserved and pack vanilla VO fallback cues (if configured) for `r0` and `vo_gen`.
+        if has_active_vo {
+            heroes_with_active_vo.insert(chunk.slug.clone());
+            active_vo_gens.insert(0);
+            active_vo_gens.insert(hero_state.vo_gen);
+            let vo_prefixes: Vec<String> = active_vo_gens
+                .iter()
+                .map(|g| format!("sounds/synclock/{}/r{g}/vo_", chunk.slug))
+                .collect();
+            for slot in &chunk.slots {
+                if !vo_prefixes.iter().any(|p| slot.path.starts_with(p))
+                    || active_mod_files.contains_key(&slot.path)
+                    || !chunk.vanilla_stock_paths.contains_key(&slot.path)
+                {
+                    continue;
+                }
+                if let Some(bytes) = read_exact_slot_bytes(bank, chunk_idx, slot) {
+                    active_mod_files.insert(slot.path.clone(), bytes);
+                }
             }
         }
     }
@@ -319,10 +391,17 @@ pub fn materialize_compact_fallback(
 
     for (path, bytes) in inline_static {
         if path.ends_with(".vsndevts_c")
-            && let Some(slug) = extract_synclock_sound_slug(&bytes)
-            && !heroes_with_active_audio.contains(&slug)
+            && let Some(refs) = extract_synclock_sound_refs(&bytes)
         {
-            continue;
+            let keep = (refs.has_sfx_refs && heroes_with_active_sfx.contains(&refs.slug))
+                || (refs.has_vo_refs && heroes_with_active_vo.contains(&refs.slug))
+                || (!refs.has_sfx_refs
+                    && !refs.has_vo_refs
+                    && (heroes_with_active_sfx.contains(&refs.slug)
+                        || heroes_with_active_vo.contains(&refs.slug)));
+            if !keep {
+                continue;
+            }
         }
         final_files.insert(path, bytes);
         static_entries += 1;
@@ -356,8 +435,14 @@ pub fn materialize_compact_fallback(
 
     std::fs::create_dir_all(target_dir)?;
     let dir_vpk_path = target_dir.join("pak01_dir.vpk");
-    let tmp_path = target_dir.join("pak01_dir.vpk.tmp");
-    if let Err(e) = std::fs::write(&tmp_path, &vpk_bytes) {
+    let tmp_path = unique_vpk_temp_path(target_dir);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(&vpk_bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e.into());
     }
@@ -376,13 +461,20 @@ pub fn materialize_compact_fallback(
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PrepareOutcome {
-    Clean,
-    ExistingUserFiles,
+fn unique_vpk_temp_path(target_dir: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    target_dir.join(format!("pak01_dir.vpk.tmp.{pid}.{seq}"))
 }
 
-fn prepare_mountpoint_for_mount(mountpoint: &Path) -> Result<PrepareOutcome> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PrepareOutcome {
+    Clean,
+    ExistingUserFiles,
+    LockedSynclockFiles(String),
+}
+
+pub(crate) fn prepare_mountpoint_for_mount(mountpoint: &Path) -> Result<PrepareOutcome> {
     let meta = match std::fs::symlink_metadata(mountpoint) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PrepareOutcome::Clean),
@@ -402,23 +494,41 @@ fn prepare_mountpoint_for_mount(mountpoint: &Path) -> Result<PrepareOutcome> {
     }
 
     // Clean only Synclock-generated `pak01_*.vpk` leftovers from a prior crashed session.
+    let mut has_user_files = false;
+    let mut locked_synclock_file: Option<String> = None;
     for entry in std::fs::read_dir(mountpoint)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
+            has_user_files = true;
             continue;
         };
         if is_synclock_generated_vpk_name(name_str)
             && entry.file_type().is_ok_and(|ft| ft.is_file())
         {
-            let _ = std::fs::remove_file(entry.path());
+            if let Err(e) = std::fs::remove_file(entry.path())
+                && locked_synclock_file.is_none()
+            {
+                locked_synclock_file = Some(format!("{name_str}: {e}"));
+            }
+        } else {
+            has_user_files = true;
         }
+    }
+
+    if has_user_files {
+        return Ok(PrepareOutcome::ExistingUserFiles);
+    }
+    if let Some(locked_msg) = locked_synclock_file {
+        return Ok(PrepareOutcome::LockedSynclockFiles(locked_msg));
     }
 
     // Remove the directory only if it is now empty so `symlink_dir` can replace it cleanly.
     match std::fs::remove_dir(mountpoint) {
         Ok(()) => Ok(PrepareOutcome::Clean),
-        Err(_) => Ok(PrepareOutcome::ExistingUserFiles),
+        Err(e) => Ok(PrepareOutcome::LockedSynclockFiles(format!(
+            "directory busy: {e}"
+        ))),
     }
 }
 
@@ -430,21 +540,43 @@ pub fn cleanup_synclock_mountpoint(citadel_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn is_synclock_generated_vpk_name(name: &str) -> bool {
-    if name.eq_ignore_ascii_case("pak01_dir.vpk")
-        || name.eq_ignore_ascii_case("pak01_dir.vpk.tmp")
-    {
+fn strip_synclock_tmp_suffix(lower: &str) -> Option<&str> {
+    if let Some(core) = lower.strip_suffix(".tmp") {
+        return Some(core);
+    }
+    let (core, suffix) = lower.split_once(".tmp.")?;
+    if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        Some(core)
+    } else {
+        None
+    }
+}
+
+fn is_synclock_temp_vpk_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some(core) = strip_synclock_tmp_suffix(&lower) else {
+        return false;
+    };
+    is_synclock_base_vpk_name(core)
+}
+
+fn is_synclock_base_vpk_name(lower: &str) -> bool {
+    if lower == "pak01_dir.vpk" {
         return true;
     }
-    let lower = name.to_ascii_lowercase();
-    let core = lower.strip_suffix(".tmp").unwrap_or(&lower);
-    if let Some(digits) = core
+    if let Some(digits) = lower
         .strip_prefix("pak01_")
         .and_then(|s| s.strip_suffix(".vpk"))
     {
         return digits.len() == 3 && digits.bytes().all(|b| b.is_ascii_digit());
     }
     false
+}
+
+fn is_synclock_generated_vpk_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let core = strip_synclock_tmp_suffix(&lower).unwrap_or(&lower);
+    is_synclock_base_vpk_name(core)
 }
 
 fn remove_dir_symlink(path: &Path) -> std::io::Result<()> {
@@ -458,7 +590,13 @@ fn remove_dir_symlink(path: &Path) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     {
-        std::fs::remove_dir(path)
+        // On Windows, NTFS directory symlinks have FILE_ATTRIBUTE_DIRECTORY (`meta.is_dir()`)
+        // and require `remove_dir`, while file symlinks require `remove_file`.
+        if meta.is_dir() {
+            std::fs::remove_dir(path).or_else(|_| std::fs::remove_file(path))
+        } else {
+            std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path))
+        }
     }
     #[cfg(not(windows))]
     {
@@ -466,15 +604,155 @@ fn remove_dir_symlink(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Verifies `dir/pak01_dir.vpk` metadata + size AND (when a virtual hero chunk exists)
+/// opens and reads up to 64 bytes from `dir/<chunk_name>`.
+///
+/// On Windows this catches `WebClient` (`mrxdav.sys`) rejecting ~2 GiB chunks under the
+/// default 50 MB `FileSizeLimitInBytes` cap before selecting `LoopbackWebDav`.
+#[cfg(any(windows, test))]
+pub(crate) fn probe_dir_and_chunk_read(
+    dir: &Path,
+    expected_dir_len: u64,
+    chunk_probe: Option<(&str, u64)>,
+) -> std::result::Result<(), String> {
+    let dir_vpk = dir.join("pak01_dir.vpk");
+    let meta = std::fs::metadata(&dir_vpk)
+        .map_err(|e| format!("metadata({}) failed: {e}", dir_vpk.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", dir_vpk.display()));
+    }
+    if meta.len() != expected_dir_len {
+        return Err(format!(
+            "{} size mismatch: got {}, expected {expected_dir_len}",
+            dir_vpk.display(),
+            meta.len()
+        ));
+    }
+
+    if let Some((chunk_name, chunk_size)) = chunk_probe {
+        let chunk_path = dir.join(chunk_name);
+        let chunk_meta = std::fs::metadata(&chunk_path)
+            .map_err(|e| format!("metadata({}) failed: {e}", chunk_path.display()))?;
+        if !chunk_meta.is_file() {
+            return Err(format!("{} is not a regular file", chunk_path.display()));
+        }
+        if chunk_meta.len() != chunk_size {
+            return Err(format!(
+                "{} size mismatch: got {}, expected {chunk_size}",
+                chunk_path.display(),
+                chunk_meta.len()
+            ));
+        }
+
+        let want = (chunk_size as usize).min(CHUNK_PROBE_READ_BYTES);
+        if want > 0 {
+            let mut f = File::open(&chunk_path).map_err(|e| {
+                format!(
+                    "open({}) failed ({chunk_size} bytes; Windows WebClient FileSizeLimitInBytes cap may reject large virtual chunks): {e}",
+                    chunk_path.display()
+                )
+            })?;
+            let mut buf = vec![0u8; want];
+            let mut read_total = 0usize;
+            while read_total < want {
+                let n = f.read(&mut buf[read_total..]).map_err(|e| {
+                    format!(
+                        "read({}) failed after {read_total}/{want} bytes ({chunk_size} bytes; WebClient chunk read failed): {e}",
+                        chunk_path.display()
+                    )
+                })?;
+                if n == 0 {
+                    return Err(format!(
+                        "short read on {}: got {read_total}/{want} bytes",
+                        chunk_path.display()
+                    ));
+                }
+                read_total += n;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_webclient_preflight(chunk_probe: Option<(&str, u64)>) -> std::result::Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    // 1. Check WebClient service state quickly before invoking MUP so we avoid spawning a
+    //    thread that can block for 45s inside Windows MUP when WebClient is disabled/stopped.
+    if let Ok(out) = std::process::Command::new("sc.exe")
+        .args(["query", "WebClient"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_uppercase();
+        if out.status.success() && !stdout.contains("RUNNING") {
+            return Err(
+                "Windows WebClient (mrxdav.sys) service is not running; falling back to DirectMaterialized"
+                    .into(),
+            );
+        }
+    }
+
+    // 2. Check WebClient FileSizeLimitInBytes against the virtual chunk size (default 50 MB).
+    if let Some((chunk_name, chunk_size)) = chunk_probe
+        && let Ok(out) = std::process::Command::new("reg.exe")
+            .args([
+                "query",
+                r"HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters",
+                "/v",
+                "FileSizeLimitInBytes",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if let Some(limit) = parse_reg_dword_value(&stdout, "FileSizeLimitInBytes")
+            && limit < chunk_size
+        {
+            return Err(format!(
+                "Windows WebClient FileSizeLimitInBytes ({limit} bytes) is smaller than virtual chunk {chunk_name} ({chunk_size} bytes); falling back to DirectMaterialized"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn parse_reg_dword_value(reg_output: &str, value_name: &str) -> Option<u64> {
+    for line in reg_output.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 3
+            && parts[0].eq_ignore_ascii_case(value_name)
+            && parts[1].eq_ignore_ascii_case("REG_DWORD")
+        {
+            let raw = parts[2];
+            if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+                return u64::from_str_radix(hex, 16).ok();
+            }
+            return raw.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
 fn windows_connect_webdav_symlink(
     mountpoint: &Path,
     unc_target: &str,
     expected_dir_vpk_len: u64,
+    chunk_probe: Option<(&str, u64)>,
 ) -> std::result::Result<(), String> {
-    probe_unc_file_with_timeout(
-        Path::new(unc_target).join("pak01_dir.vpk"),
+    windows_webclient_preflight(chunk_probe)?;
+
+    probe_unc_dir_with_timeout(
+        PathBuf::from(unc_target),
         expected_dir_vpk_len,
+        chunk_probe.map(|(n, s)| (n.to_string(), s)),
         Duration::from_millis(2500),
     )?;
 
@@ -485,9 +763,10 @@ fn windows_connect_webdav_symlink(
         )
     })?;
 
-    if let Err(reason) = probe_unc_file_with_timeout(
-        mountpoint.join("pak01_dir.vpk"),
+    if let Err(reason) = probe_unc_dir_with_timeout(
+        mountpoint.to_path_buf(),
         expected_dir_vpk_len,
+        chunk_probe.map(|(n, s)| (n.to_string(), s)),
         Duration::from_millis(2500),
     ) {
         let _ = remove_dir_symlink(mountpoint);
@@ -498,38 +777,36 @@ fn windows_connect_webdav_symlink(
 }
 
 #[cfg(windows)]
-fn probe_unc_file_with_timeout(
-    path: PathBuf,
-    expected_len: u64,
+fn probe_unc_dir_with_timeout(
+    dir: PathBuf,
+    expected_dir_len: u64,
+    chunk_probe: Option<(String, u64)>,
     timeout: Duration,
 ) -> std::result::Result<(), String> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let probe_path = path.clone();
-    std::thread::spawn(move || {
-        let res = std::fs::metadata(&probe_path)
-            .map_err(|e| format!("metadata({}) failed: {e}", probe_path.display()))
-            .and_then(|meta| {
-                if !meta.is_file() {
-                    return Err(format!("{} is not a regular file", probe_path.display()));
-                }
-                if meta.len() != expected_len {
-                    return Err(format!(
-                        "{} size mismatch: got {}, expected {expected_len}",
-                        probe_path.display(),
-                        meta.len()
-                    ));
-                }
-                Ok(())
-            });
-        let _ = tx.send(res);
-    });
+    let probe_dir = dir.clone();
+    std::thread::Builder::new()
+        .name("synclock-webdav-probe".into())
+        .spawn(move || {
+            let chunk_ref = chunk_probe.as_ref().map(|(n, s)| (n.as_str(), *s));
+            let res = probe_dir_and_chunk_read(&probe_dir, expected_dir_len, chunk_ref);
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("failed to spawn WebClient UNC probe thread: {e}"))?;
     match rx.recv_timeout(timeout) {
         Ok(res) => res,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
-            "WebClient UNC probe timed out after {}ms for {} (is Windows WebClient service enabled?)",
-            timeout.as_millis(),
-            path.display()
-        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!(
+                "[synclock-vfs] WebClient UNC probe timed out after {}ms for {}",
+                timeout.as_millis(),
+                dir.display()
+            );
+            Err(format!(
+                "WebClient UNC probe timed out after {}ms for {} (is Windows WebClient service responsive?)",
+                timeout.as_millis(),
+                dir.display()
+            ))
+        }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             Err("WebClient UNC probe thread terminated unexpectedly".into())
         }
@@ -544,176 +821,63 @@ fn read_exact_slot_bytes(
     if slot.length == 0 {
         return None;
     }
-    let chunk = &bank.chunks[chunk_idx];
-    let _ = bank.read_chunk(chunk_idx, slot.offset, 1);
-    let payload_len = bank
-        .recent_reads(256)
-        .into_iter()
-        .rev()
-        .find(|e| {
-            e.hero_slug == chunk.slug && e.slot_path == slot.path && e.slot_rel_offset == 0
-        })
-        .map(|e| e.payload_len)
-        .unwrap_or(0);
-    if payload_len == 0 {
-        return None;
-    }
-    let exact_len = payload_len.min(slot.length as usize);
-    Some(bank.read_chunk(chunk_idx, slot.offset, exact_len))
+    bank.read_slot_exact_bytes(chunk_idx, &slot.path)
+        .map(|arc| (*arc).clone())
 }
 
-fn vrf_references_synclock(bytes: &[u8]) -> bool {
-    let Ok(vrf) = VrfResource::parse(bytes) else {
-        return false;
-    };
-    if let Ok(rerl) = vrf.rerl_entries()
-        && rerl
-            .iter()
-            .any(|e| e.path.to_ascii_lowercase().contains("synclock"))
-    {
-        return true;
-    }
-    if let Ok(strings) = vrf.kv3_strings_in(b"DATA")
-        && strings
-            .iter()
-            .any(|s| s.to_ascii_lowercase().contains("synclock"))
-    {
-        return true;
-    }
-    false
+struct SynclockSoundRefs {
+    slug: String,
+    has_sfx_refs: bool,
+    has_vo_refs: bool,
 }
 
-fn extract_synclock_sound_slug(bytes: &[u8]) -> Option<String> {
+fn extract_synclock_sound_refs(bytes: &[u8]) -> Option<SynclockSoundRefs> {
     let vrf = VrfResource::parse(bytes).ok()?;
     let strings = vrf.kv3_strings_in(b"DATA").ok()?;
+    let mut found_slug: Option<String> = None;
+    let mut has_sfx_refs = false;
+    let mut has_vo_refs = false;
+
     for s in strings {
         let norm = normalize_path(&s);
-        if let Some(rest) = norm.strip_prefix("sounds/synclock/")
-            && let Some((slug, _)) = rest.split_once('/')
-            && !slug.is_empty()
-        {
-            return Some(slug.to_string());
+        let Some(rest) = norm.strip_prefix("sounds/synclock/") else {
+            continue;
+        };
+        let Some((slug_raw, after_slug)) = rest.split_once('/') else {
+            continue;
+        };
+        let slug = normalize_slug(slug_raw);
+        if slug.is_empty() {
+            continue;
+        }
+        if found_slug.is_none() {
+            found_slug = Some(slug);
+        }
+        if let Some((_, file_part)) = after_slug.split_once('/') {
+            if file_part.starts_with("sfx_") {
+                has_sfx_refs = true;
+            } else if file_part.starts_with("vo_") {
+                has_vo_refs = true;
+            }
         }
     }
-    None
+
+    found_slug.map(|slug| SynclockSoundRefs {
+        slug,
+        has_sfx_refs,
+        has_vo_refs,
+    })
 }
 
-/// Parses an in-memory VPK v1/v2 `_dir.vpk` binary and returns every inline (`0x7FFF`) entry.
+/// Parses an in-memory VPK v1/v2 `_dir.vpk` binary via `synclock_vrf::vpk::VpkArchive::from_bytes`
+/// and returns every inline (`0x7FFF`) entry.
 fn extract_inline_entries_from_vpk_bytes(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
-    if raw.len() < 12 {
-        return Err(Error::Layout("dir VPK shorter than 12-byte header".into()));
-    }
-    let sig = u32::from_le_bytes(raw[0..4].try_into().unwrap());
-    if sig != VPK_SIGNATURE {
-        return Err(Error::Layout(format!(
-            "bad dir VPK signature 0x{sig:08x}, expected 0x{VPK_SIGNATURE:08x}"
-        )));
-    }
-    let version = u32::from_le_bytes(raw[4..8].try_into().unwrap());
-    let tree_size = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
-    let hdr_size = match version {
-        1 => 12usize,
-        2 => 28usize,
-        v => {
-            return Err(Error::Layout(format!("unsupported dir VPK version {v}")));
-        }
-    };
-    let tree_end = hdr_size
-        .checked_add(tree_size)
-        .ok_or_else(|| Error::Layout("dir VPK tree_size overflow".into()))?;
-    if raw.len() < tree_end {
-        return Err(Error::Layout("dir VPK truncated directory tree".into()));
-    }
-
-    let tree = &raw[hdr_size..tree_end];
-    let mut cursor = 0usize;
+    let archive = VpkArchive::from_bytes(raw.to_vec())?;
     let mut inline_entries = BTreeMap::new();
-
-    loop {
-        let ext = read_cstr(tree, &mut cursor)?;
-        if ext.is_empty() {
-            break;
-        }
-        loop {
-            let dir = read_cstr(tree, &mut cursor)?;
-            if dir.is_empty() {
-                break;
-            }
-            loop {
-                let name = read_cstr(tree, &mut cursor)?;
-                if name.is_empty() {
-                    break;
-                }
-                if cursor + 18 > tree.len() {
-                    return Err(Error::Layout("dir VPK truncated entry".into()));
-                }
-                let preload_len =
-                    u16::from_le_bytes(tree[cursor + 4..cursor + 6].try_into().unwrap()) as usize;
-                let archive_index =
-                    u16::from_le_bytes(tree[cursor + 6..cursor + 8].try_into().unwrap());
-                let entry_offset =
-                    u32::from_le_bytes(tree[cursor + 8..cursor + 12].try_into().unwrap()) as usize;
-                let entry_length =
-                    u32::from_le_bytes(tree[cursor + 12..cursor + 16].try_into().unwrap()) as usize;
-                let term =
-                    u16::from_le_bytes(tree[cursor + 16..cursor + 18].try_into().unwrap());
-                cursor += 18;
-                if term != VPK_TERMINATOR {
-                    return Err(Error::Layout(format!(
-                        "dir VPK bad entry terminator 0x{term:04x}"
-                    )));
-                }
-                if cursor + preload_len > tree.len() {
-                    return Err(Error::Layout("dir VPK truncated preload bytes".into()));
-                }
-                let preload = &tree[cursor..cursor + preload_len];
-                cursor += preload_len;
-
-                if archive_index == VPK_INLINE_ARCHIVE {
-                    let data_start = tree_end
-                        .checked_add(entry_offset)
-                        .ok_or_else(|| Error::Layout("inline entry offset overflow".into()))?;
-                    let data_end = data_start
-                        .checked_add(entry_length)
-                        .ok_or_else(|| Error::Layout("inline entry length overflow".into()))?;
-                    if data_end > raw.len() {
-                        return Err(Error::Layout("inline entry extends past dir VPK EOF".into()));
-                    }
-                    let mut bytes = Vec::with_capacity(preload_len + entry_length);
-                    bytes.extend_from_slice(preload);
-                    bytes.extend_from_slice(&raw[data_start..data_end]);
-                    inline_entries.insert(format_vpk_path(&dir, &name, &ext), bytes);
-                }
-            }
+    for (path, entry) in archive.entries {
+        if entry.archive_index == VPK_INLINE_ARCHIVE {
+            inline_entries.insert(path, entry.preload);
         }
     }
-
     Ok(inline_entries)
-}
-
-fn read_cstr(buf: &[u8], cursor: &mut usize) -> Result<String> {
-    let start = *cursor;
-    while *cursor < buf.len() && buf[*cursor] != 0 {
-        *cursor += 1;
-    }
-    if *cursor >= buf.len() {
-        return Err(Error::Layout("unterminated string in dir VPK tree".into()));
-    }
-    let s = String::from_utf8_lossy(&buf[start..*cursor]).into_owned();
-    *cursor += 1;
-    Ok(s)
-}
-
-fn format_vpk_path(dir: &str, name: &str, ext: &str) -> String {
-    let mut s = String::new();
-    if dir != " " && !dir.is_empty() {
-        s.push_str(dir);
-        s.push('/');
-    }
-    s.push_str(name);
-    if ext != " " && !ext.is_empty() {
-        s.push('.');
-        s.push_str(ext);
-    }
-    normalize_path(&s)
 }

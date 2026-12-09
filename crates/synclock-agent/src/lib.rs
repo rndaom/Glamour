@@ -41,6 +41,50 @@ pub fn load_panorama_files(
     load_panorama_files_with_bridge(dir, bridge_port, token, None)
 }
 
+const MAX_PANORAMA_WALK_DEPTH: usize = 16;
+
+fn js_string_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            c if (c as u32) < 0x20 || c == '\u{2028}' || c == '\u{2029}' => {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn validate_panorama_bridge_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    match parsed.scheme() {
+        "https" => Some(parsed.as_str().to_string()),
+        "http" => {
+            let host = parsed.host_str()?.to_ascii_lowercase();
+            if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]") {
+                Some(parsed.as_str().to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Like [`load_panorama_files`], optionally overriding the HTTPS `bridge.html` URL inside
 /// `synclock_config.vjs_c` (for local HTTPS tunnel testing or custom hosting).
 pub fn load_panorama_files_with_bridge(
@@ -50,20 +94,31 @@ pub fn load_panorama_files_with_bridge(
     bridge_url_override: Option<&str>,
 ) -> BTreeMap<String, Vec<u8>> {
     let mut out = BTreeMap::new();
-    collect_dir_recursive(dir, dir, &mut out);
+    collect_dir_recursive(dir, dir, 0, &mut out);
     let port_str = bridge_port.to_string();
+    let safe_token = js_string_escape(token);
+    let safe_bridge_url = bridge_url_override.and_then(|raw| {
+        let valid = validate_panorama_bridge_url(raw);
+        if valid.is_none() {
+            eprintln!(
+                "[synclock-panorama] ignoring invalid bridge URL override: {:?}",
+                raw.chars().take(64).collect::<String>()
+            );
+        }
+        valid.map(|u| js_string_escape(&u))
+    });
 
     let patch_text = |text: &str| -> Option<String> {
         let needs_patch = text.contains("__SYNCLOCK_PORT__")
             || text.contains("__SYNCLOCK_TOKEN__")
-            || (bridge_url_override.is_some() && text.contains(DEFAULT_PANORAMA_BRIDGE_URL));
+            || (safe_bridge_url.is_some() && text.contains(DEFAULT_PANORAMA_BRIDGE_URL));
         if !needs_patch {
             return None;
         }
         let mut patched = text
             .replace("__SYNCLOCK_PORT__", &port_str)
-            .replace("__SYNCLOCK_TOKEN__", token);
-        if let Some(url) = bridge_url_override {
+            .replace("__SYNCLOCK_TOKEN__", &safe_token);
+        if let Some(ref url) = safe_bridge_url {
             patched = patched.replace(DEFAULT_PANORAMA_BRIDGE_URL, url);
         }
         Some(patched)
@@ -71,19 +126,29 @@ pub fn load_panorama_files_with_bridge(
 
     for (path, bytes) in out.iter_mut() {
         if path.ends_with(".vjs_c") || path.ends_with(".vts_c") {
-            if let Ok(mut vrf) = VrfResource::parse(bytes) {
-                let mut changed = false;
-                for blk in &mut vrf.blocks {
-                    if &blk.tag == b"DATA"
-                        && let Ok(text) = std::str::from_utf8(&blk.data)
-                        && let Some(patched) = patch_text(text)
-                    {
-                        blk.data = patched.into_bytes();
-                        changed = true;
+            match VrfResource::parse(bytes) {
+                Ok(mut vrf) => {
+                    let mut changed = false;
+                    for blk in &mut vrf.blocks {
+                        if &blk.tag == b"DATA"
+                            && let Ok(text) = std::str::from_utf8(&blk.data)
+                            && let Some(patched) = patch_text(text)
+                        {
+                            blk.data = patched.into_bytes();
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        match vrf.serialize() {
+                            Ok(rebuilt) => *bytes = rebuilt,
+                            Err(e) => eprintln!(
+                                "[synclock-panorama] warning: failed to re-serialize patched {path}: {e}"
+                            ),
+                        }
                     }
                 }
-                if changed && let Ok(rebuilt) = vrf.serialize() {
-                    *bytes = rebuilt;
+                Err(e) => {
+                    eprintln!("[synclock-panorama] warning: failed to parse VRF {path}: {e}");
                 }
             }
         } else if let Ok(text) = std::str::from_utf8(bytes)
@@ -95,15 +160,34 @@ pub fn load_panorama_files_with_bridge(
     out
 }
 
-fn collect_dir_recursive(root: &Path, cur: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+fn collect_dir_recursive(
+    root: &Path,
+    cur: &Path,
+    depth: usize,
+    out: &mut BTreeMap<String, Vec<u8>>,
+) {
+    if depth > MAX_PANORAMA_WALK_DEPTH {
+        eprintln!(
+            "[synclock-panorama] warning: max recursion depth ({MAX_PANORAMA_WALK_DEPTH}) reached at {}",
+            cur.display()
+        );
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(cur) else {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
-            collect_dir_recursive(root, &path, out);
-        } else if let Ok(rel) = path.strip_prefix(root)
+        if ft.is_dir() {
+            collect_dir_recursive(root, &path, depth + 1, out);
+        } else if ft.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
             && let Ok(bytes) = std::fs::read(&path)
         {
             let key = rel.to_string_lossy().replace('\\', "/");
@@ -443,6 +527,7 @@ mod tests {
             "trusting an unverified peer must request immediate slice fetch"
         );
         assert!(engine.snapshot().match_state.peers[0].trusted);
+        assert_eq!(engine.snapshot().match_state.peers[0].status, "Downloading");
         let needed2 = engine.process_room_state(
             &[PeerStateWire {
                 device_id: "peer789012".into(),
@@ -452,7 +537,10 @@ mod tests {
             }],
             Instant::now() + Duration::from_secs(3),
         );
-        assert_eq!(needed2.len(), 1);
+        assert!(
+            needed2.is_empty(),
+            "peer slice already queued by FetchTrustedPeers must not re-enqueue duplicate download"
+        );
         let ok = engine
             .apply_downloaded_peer_mod("nano", &sc_sha, &sc_bytes)
             .unwrap();
@@ -1102,6 +1190,7 @@ mod tests {
                 pack_id: pack_id.clone(),
                 enabled: false,
                 slot: None,
+                override_custom: false,
             })
             .unwrap();
         let snap1 = engine.snapshot();
@@ -1121,6 +1210,7 @@ mod tests {
                 pack_id: pack_id.clone(),
                 enabled: true,
                 slot: None,
+                override_custom: false,
             })
             .unwrap();
         let snap2 = engine.snapshot();
@@ -1435,9 +1525,15 @@ mod tests {
             "audio-only export of dual mod must exclude visuals"
         );
 
-        // Verify >40 MiB slice is local-only: selectable locally (`!corrupt`), excluded from online shareables.
-        let pad_path = format!("{}__pad_dummy.txt", nano.dir_prefixes.first().unwrap_or(&"models/heroes_staging/nano/".to_string()));
-        let pad_bytes = vec![b'A'; 41 * 1024 * 1024];
+        // Verify >MAX_UNTRUSTED_VPK_BYTES (160 MiB) slice is local-only: selectable locally (`!corrupt`),
+        // excluded from online shareables.
+        let pad_path = format!(
+            "{}__pad_dummy.txt",
+            nano.dir_prefixes
+                .first()
+                .unwrap_or(&"models/heroes_staging/nano/".to_string())
+        );
+        let pad_bytes = vec![b'A'; synclock_vrf::vpk::MAX_UNTRUSTED_VPK_BYTES + 1024 * 1024];
         let oversized_bytes = build_vpk_v2_dir(
             &[
                 VpkDirSpec {
@@ -1484,7 +1580,7 @@ mod tests {
         let (roster, descs) = engine.shareable_local_mods();
         assert!(
             !roster.contains(&"nano".to_string()) && !descs.contains_key("nano"),
-            ">40 MiB mod must never be included in online shareable_local_mods"
+            ">MAX_UNTRUSTED_VPK_BYTES mod must never be included in online shareable_local_mods"
         );
         assert!(!engine.active_shareable_loadouts().contains_key("nano"));
 
@@ -1553,6 +1649,181 @@ mod tests {
             .expect("POST /api/shutdown must notify agent shutdown");
 
         handle.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn match_found_preserves_local_audio_unmodded_peers_stay_visible_and_settings_are_fast() {
+        let (Some(stock_path), Some(calico_vpk), Some(ed_vpk)) = (
+            discover_stock_vpk_path(),
+            env_test_vpk_path("SYNCLOCK_TEST_SKIN_VPK"),
+            env_test_vpk_path("SYNCLOCK_TEST_SFX_VPK"),
+        ) else {
+            return;
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "synclock_regression_fixes_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let addons = base.join("addons");
+        let library = base.join("library");
+        let cache = base.join("cache");
+        std::fs::create_dir_all(&addons).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&calico_vpk, library.join("swedish_calico.vpk")).unwrap();
+            std::os::unix::fs::symlink(&ed_vpk, library.join("ed_edd_n_eddy_sfx.vpk")).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::copy(&calico_vpk, library.join("swedish_calico.vpk")).unwrap();
+            std::fs::copy(&ed_vpk, library.join("ed_edd_n_eddy_sfx.vpk")).unwrap();
+        }
+
+        let stock = Arc::new(VpkArchive::open(&stock_path).unwrap());
+        let engine = SynclockEngine::initialize(
+            DeviceIdentity::generate(),
+            stock,
+            &addons,
+            &library,
+            base.join("settings.json"),
+            cache,
+            BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+
+        // 1. Unpublished local mods must NEVER emit fabricated /v1/slices/<digest> descriptors.
+        let mut upd_rx = engine.subscribe_loadout_updated();
+        let (pub_roster0, pub_mods0) = engine.shareable_local_mods();
+        assert!(pub_roster0.is_empty() && pub_mods0.is_empty());
+
+        let nano_loadout = engine
+            .active_shareable_loadouts()
+            .get("nano")
+            .cloned()
+            .expect("nano shareable loadout");
+        engine.register_published_descriptor(
+            nano_loadout.slice_key().unwrap(),
+            HeroModDescriptor {
+                hero_slug: "nano".into(),
+                slice_sha256: "a".repeat(64),
+                source: "r2".into(),
+                gb_mod_id: None,
+                gb_file_id: None,
+                download_url: Some(format!("https://synclock.rndaom.com/v1/slices/{}", "a".repeat(64))),
+                display_name: "Swedish Calico".into(),
+                byte_size: 1024,
+                has_visuals: true,
+                has_audio: true,
+                nsfw: false,
+                verified_sfw: false,
+            },
+        );
+        assert!(upd_rx.try_recv().is_ok(), "register_published_descriptor must broadcast loadout update");
+        let (_, pub_mods1) = engine.shareable_local_mods();
+        assert!(pub_mods1.contains_key("nano"));
+
+        // 2. Non-master settings patch while in Hideout must NOT rotate sound_gen unnecessarily.
+        let gen0 = engine.snapshot().sound_gen;
+        engine
+            .handle_ui_command(UiCommand::UpdateSettings {
+                patch: crate::config::SettingsPatch {
+                    max_download_wait_ms: Some(4000),
+                    allow_stranger_uploads: Some(true),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        assert_eq!(engine.snapshot().sound_gen, gen0);
+
+        // 3. on_match_found rotates sound_gen AND immediately populates local audio into the new gen!
+        let _ = engine.on_match_found("900001".into());
+        let match_gen = engine.snapshot().sound_gen;
+        assert_eq!(match_gen, (gen0 + 1) % 4);
+        let (active_gen, active_files) = engine
+            .bank
+            .active_hero_files("atlas")
+            .expect("atlas local audio must remain populated after on_match_found");
+        assert_eq!(active_gen, match_gen);
+        let expected_prefix = format!("sounds/synclock/atlas/r{match_gen}/sfx_");
+        assert!(
+            active_files.keys().any(|k| k.starts_with(&expected_prefix)),
+            "expected local SFX materialized in r{match_gen}, got {:?}",
+            active_files.keys().take(5).collect::<Vec<_>>()
+        );
+
+        // 4. Connected peer playing an unmodded hero (or >6 pre-roster mods) MUST stay visible in UI,
+        //    and departing peers must be pruned cleanly.
+        let mk_desc = |slug: &str, ch: char| HeroModDescriptor {
+            hero_slug: slug.into(),
+            slice_sha256: ch.to_string().repeat(64),
+            source: "r2".into(),
+            gb_mod_id: None,
+            gb_file_id: None,
+            download_url: Some(format!("https://synclock.rndaom.com/v1/slices/{}", ch.to_string().repeat(64))),
+            display_name: format!("{slug} Mod"),
+            byte_size: 2048,
+            has_visuals: false,
+            has_audio: true,
+            nsfw: false,
+            verified_sfw: false,
+        };
+        let mut many_mods = BTreeMap::new();
+        for (i, slug) in ["atlas", "bebop", "chrono", "drifter", "forge", "ghost", "haze", "inferno"]
+            .iter()
+            .enumerate()
+        {
+            many_mods.insert((*slug).to_string(), mk_desc(slug, char::from(b'1' + (i as u8))));
+        }
+
+        // Pre-roster with >6 mods -> 0 speculative fetches, 1 clean "Waiting" peer card!
+        let pre_fetch = engine.process_room_state(
+            &[PeerStateWire {
+                device_id: "win_friend".into(),
+                roster_heroes: many_mods.keys().cloned().collect(),
+                confirmed_hero: None,
+                mods: many_mods.clone(),
+            }],
+            Instant::now() + Duration::from_secs(3),
+        );
+        assert!(pre_fetch.is_empty(), ">6 pre-roster mods must wait for roster/confirm");
+        let waiting_peers = engine.snapshot().match_state.peers;
+        assert_eq!(waiting_peers.len(), 1);
+        assert_eq!(waiting_peers[0].peer_id, "win_friend");
+        assert_eq!(waiting_peers[0].status, "Waiting");
+
+        // Confirmed unmodded hero (`warden` not in `many_mods`) -> still visible as "No mod"!
+        let _ = engine.process_room_state(
+            &[PeerStateWire {
+                device_id: "win_friend".into(),
+                roster_heroes: many_mods.keys().cloned().collect(),
+                confirmed_hero: Some("warden".into()),
+                mods: many_mods,
+            }],
+            Instant::now() + Duration::from_secs(3),
+        );
+        let unmodded_peers = engine.snapshot().match_state.peers;
+        assert_eq!(unmodded_peers.len(), 1);
+        assert_eq!(unmodded_peers[0].peer_id, "win_friend");
+        assert_eq!(unmodded_peers[0].hero_slug, "warden");
+        assert_eq!(unmodded_peers[0].status, "No mod");
+
+        // Peer disconnects -> pruned from UI completely!
+        let _ = engine.process_room_state(&[], Instant::now() + Duration::from_secs(3));
+        assert!(engine.snapshot().match_state.peers.is_empty());
+
+        // 5. DirectMaterialized Windows mount keeps sound_gen pinned at 0 on match transitions.
+        engine.on_match_ended();
+        engine.set_mount_mode("direct");
+        let _ = engine.on_match_found("900002".into());
+        assert_eq!(engine.snapshot().sound_gen, 0);
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

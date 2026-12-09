@@ -85,20 +85,11 @@ pub fn patch_host_layout_scripts(stock_bytes: &[u8]) -> Result<Vec<u8>> {
         )));
     }
 
-    let styles_positions: Vec<usize> = kids
+    let insert_idx = kids
         .iter()
-        .enumerate()
-        .filter_map(|(idx, k)| {
-            (k.get("eType").and_then(Kv3Node::as_str) == Some("STYLES")).then_some(idx)
-        })
-        .collect();
-    if styles_positions.len() != 1 {
-        return Err(Error::InvalidKv3(format!(
-            "expected 1 STYLES section in host layout, found {}",
-            styles_positions.len()
-        )));
-    }
-    let styles_idx = styles_positions[0];
+        .rposition(|k| k.get("eType").and_then(Kv3Node::as_str) == Some("STYLES"))
+        .map(|last_styles| last_styles + 1)
+        .unwrap_or(0);
 
     if let Some(scripts_node) = kids
         .iter_mut()
@@ -130,7 +121,7 @@ pub fn patch_host_layout_scripts(stock_bytes: &[u8]) -> Result<Vec<u8>> {
             .map(|&p| include_ref_node(p))
             .collect();
         kids.insert(
-            styles_idx + 1,
+            insert_idx,
             Kv3Node::object(vec![
                 ("eType".into(), Kv3Node::string("SCRIPTS")),
                 ("vecChildren".into(), Kv3Node::array(includes)),

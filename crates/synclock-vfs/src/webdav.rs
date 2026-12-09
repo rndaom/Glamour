@@ -3,23 +3,30 @@
 //! static on-disk fallback helpers.
 //!
 //! Serves `pak01_dir.vpk` and `pak01_XXX.vpk` directly from `VirtualVpkBank` at both `/` and
-//! `/synclock/` (with optional `/DavWWWRoot` prefix) with `Cache-Control: no-store` and full
-//! HTTP `Range: bytes=start-end` support so Windows never requires third-party kernel minifilter
-//! drivers (no WinFsp/Dokan).
+//! `/synclock/` (with optional `/DavWWWRoot` prefix) with `Cache-Control: no-store`, dynamic
+//! `ETag`/`Last-Modified`/`Date` headers, `Expect: 100-continue`, bounded request parsing, and
+//! HTTP `Range: bytes=start-end` support.
 
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::Result;
 use crate::layout::VirtualVpkBank;
 
 const STREAM_SLICE_BYTES: usize = 256 * 1024;
-const MAX_DRAIN_REQ_BODY_BYTES: u64 = 64 * 1024;
+const MAX_REQ_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADER_COUNT: usize = 64;
+const MAX_REQ_BODY_BYTES: u64 = 64 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 32;
+
+static DIR_VPK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub struct LoopbackWebDavHandle {
     pub addr: SocketAddr,
@@ -42,7 +49,7 @@ impl LoopbackWebDavHandle {
 
     fn stop_inner(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(self.addr);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(250));
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -55,6 +62,14 @@ impl Drop for LoopbackWebDavHandle {
     }
 }
 
+struct ConnCountGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnCountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Starts a read-only loopback WebDAV server bound to `127.0.0.1:<port>` (pass `0` for ephemeral port).
 pub fn spawn_loopback_webdav(
     bank: Arc<VirtualVpkBank>,
@@ -62,26 +77,68 @@ pub fn spawn_loopback_webdav(
 ) -> Result<LoopbackWebDavHandle> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     let addr = listener.local_addr()?;
-    listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
+    let active_conns = Arc::new(AtomicUsize::new(0));
 
-    let join = thread::spawn(move || {
-        while !stop_bg.load(Ordering::SeqCst) {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let b = Arc::clone(&bank);
-                    thread::spawn(move || {
-                        let _ = handle_connection(stream, &b);
-                    });
+    let join = thread::Builder::new()
+        .name("synclock-webdav-accept".into())
+        .spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        if stop_bg.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                        if prev >= MAX_CONCURRENT_CONNS {
+                            active_conns.fetch_sub(1, Ordering::AcqRel);
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 503 Service Unavailable\r\n\
+                                 Content-Length: 0\r\n\
+                                 Connection: close\r\n\r\n"
+                            );
+                            let _ = stream.flush();
+                            let _ = stream.shutdown(Shutdown::Both);
+                            continue;
+                        }
+                        let b = Arc::clone(&bank);
+                        let conns = Arc::clone(&active_conns);
+                        let spawned = thread::Builder::new()
+                            .name("synclock-webdav-conn".into())
+                            .spawn(move || {
+                                let _guard = ConnCountGuard(conns);
+                                let _ = handle_connection(stream, &b);
+                            });
+                        if spawned.is_err() {
+                            active_conns.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => {
+                        if stop_bg.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        eprintln!("[synclock-webdav] transient accept error (retrying): {e}");
+                        thread::sleep(Duration::from_millis(10));
+                    }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(15));
-                }
-                Err(_) => break,
             }
-        }
-    });
+        })?;
 
     Ok(LoopbackWebDavHandle {
         addr,
@@ -98,8 +155,16 @@ pub fn materialize_dir_vpk_to_disk(
 ) -> Result<()> {
     let target_dir = target_dir.as_ref();
     std::fs::create_dir_all(target_dir)?;
-    let tmp = target_dir.join("pak01_dir.vpk.tmp");
-    if let Err(e) = std::fs::write(&tmp, bank.dir_vpk_bytes.as_slice()) {
+    let pid = std::process::id();
+    let seq = DIR_VPK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = target_dir.join(format!("pak01_dir.vpk.tmp.{pid}.{seq}"));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bank.dir_vpk_bytes.as_slice())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
@@ -110,28 +175,104 @@ pub fn materialize_dir_vpk_to_disk(
     Ok(())
 }
 
+enum BoundedLine {
+    Line(String),
+    Eof,
+    TooLong,
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf: Vec<u8> = Vec::with_capacity(128);
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            return Ok(BoundedLine::Line(
+                String::from_utf8_lossy(&buf).into_owned(),
+            ));
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Ok(BoundedLine::TooLong);
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(BoundedLine::Line(
+                String::from_utf8_lossy(&buf).into_owned(),
+            ));
+        }
+        if buf.len().saturating_add(available.len()) > max_bytes {
+            let consumed = available.len();
+            reader.consume(consumed);
+            return Ok(BoundedLine::TooLong);
+        }
+        buf.extend_from_slice(available);
+        let consumed = available.len();
+        reader.consume(consumed);
+    }
+}
+
+fn send_simple_status(stream: &mut TcpStream, status: &str, extra_headers: &str) -> std::io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\n\
+         {extra_headers}\
+         Content-Length: 0\r\n\
+         Connection: close\r\n\r\n"
+    )?;
+    stream.flush()?;
+    let _ = stream.shutdown(Shutdown::Write);
+    Ok(())
+}
+
 fn handle_connection(mut stream: TcpStream, bank: &VirtualVpkBank) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
 
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line)? == 0 {
-        return Ok(());
-    }
+    let req_line = match read_bounded_line(&mut reader, MAX_REQ_LINE_BYTES)? {
+        BoundedLine::Eof => return Ok(()),
+        BoundedLine::TooLong => {
+            return send_simple_status(&mut stream, "414 URI Too Long", "");
+        }
+        BoundedLine::Line(s) => s,
+    };
     let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let raw_target = parts.next().unwrap_or("/");
+    let Some(method) = parts.next() else {
+        return send_simple_status(&mut stream, "400 Bad Request", "");
+    };
+    let Some(raw_target) = parts.next() else {
+        return send_simple_status(&mut stream, "400 Bad Request", "");
+    };
 
     let mut range_header: Option<String> = None;
     let mut depth_header = String::from("1");
     let mut content_length: u64 = 0;
+    let mut expect_continue = false;
+    let mut header_count = 0usize;
+
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+        let line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)? {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => {
+                return send_simple_status(&mut stream, "431 Request Header Fields Too Large", "");
+            }
+            BoundedLine::Line(s) => s,
+        };
+        if line == "\r\n" || line == "\n" || line.is_empty() {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADER_COUNT {
+            return send_simple_status(&mut stream, "431 Request Header Fields Too Large", "");
         }
         if let Some((k, v)) = line.split_once(':') {
             let k_low = k.trim().to_ascii_lowercase();
@@ -140,22 +281,39 @@ fn handle_connection(mut stream: TcpStream, bank: &VirtualVpkBank) -> std::io::R
                 range_header = Some(val.to_string());
             } else if k_low == "depth" {
                 depth_header = val.to_string();
-            } else if k_low == "content-length"
-                && let Ok(parsed) = val.parse::<u64>()
-            {
-                content_length = parsed;
+            } else if k_low == "content-length" {
+                match val.parse::<u64>() {
+                    Ok(parsed) => content_length = parsed,
+                    Err(_) => return send_simple_status(&mut stream, "400 Bad Request", ""),
+                }
+            } else if k_low == "expect" && val.to_ascii_lowercase().contains("100-continue") {
+                expect_continue = true;
             }
         }
+    }
+
+    if content_length > MAX_REQ_BODY_BYTES {
+        return send_simple_status(&mut stream, "413 Payload Too Large", "");
+    }
+
+    // Honor `Expect: 100-continue` before draining request bodies (prevents 5s WinHTTP PROPFIND hangs).
+    if expect_continue && content_length > 0 {
+        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        stream.flush()?;
     }
 
     // Drain small request bodies (e.g., Windows WebClient PROPFIND XML payloads) before responding
     // so closing the socket never triggers a TCP RST on Windows loopback.
     if content_length > 0 {
-        let to_drain = content_length.min(MAX_DRAIN_REQ_BODY_BYTES);
         let mut sink = std::io::sink();
-        let _ = std::io::copy(&mut reader.by_ref().take(to_drain), &mut sink);
+        let _ = std::io::copy(&mut reader.by_ref().take(content_length), &mut sink);
     }
 
+    let state_ver = bank.state_version();
+    let lm_secs = bank.last_modified_unix_secs();
+    let date_secs = unix_now_secs().max(lm_secs);
+    let date_hdr = format_http_date(date_secs);
+    let lm_hdr = format_http_date(lm_secs);
     let resolved = resolve_dav_target(bank, raw_target);
 
     match method {
@@ -163,6 +321,7 @@ fn handle_connection(mut stream: TcpStream, bank: &VirtualVpkBank) -> std::io::R
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\n\
+                 Date: {date_hdr}\r\n\
                  DAV: 1\r\n\
                  MS-Author-Via: DAV\r\n\
                  Allow: OPTIONS, PROPFIND, HEAD, GET\r\n\
@@ -173,18 +332,37 @@ fn handle_connection(mut stream: TcpStream, bank: &VirtualVpkBank) -> std::io::R
         }
         "PROPFIND" => {
             let Some(target) = resolved else {
+                return send_simple_status(
+                    &mut stream,
+                    "404 Not Found",
+                    &format!("Date: {date_hdr}\r\n"),
+                );
+            };
+            if depth_header.trim().eq_ignore_ascii_case("infinity") {
+                let err_xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+                               <D:error xmlns:D=\"DAV:\"><D:propfind-finite-depth/></D:error>";
                 write!(
                     stream,
-                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 403 Forbidden\r\n\
+                     Date: {date_hdr}\r\n\
+                     Content-Type: application/xml; charset=\"utf-8\"\r\n\
+                     Content-Length: {}\r\n\
+                     Connection: close\r\n\r\n{}",
+                    err_xml.len(),
+                    err_xml
                 )?;
                 stream.flush()?;
                 let _ = stream.shutdown(Shutdown::Write);
                 return Ok(());
-            };
-            let xml = build_propfind_xml(bank, &target, &depth_header);
+            }
+            let etag = resource_etag(&target.resource, state_ver);
+            let xml = build_propfind_xml(bank, &target, &depth_header, state_ver, lm_secs);
             write!(
                 stream,
                 "HTTP/1.1 207 Multi-Status\r\n\
+                 Date: {date_hdr}\r\n\
+                 Last-Modified: {lm_hdr}\r\n\
+                 ETag: {etag}\r\n\
                  Content-Type: application/xml; charset=\"utf-8\"\r\n\
                  Cache-Control: no-store, no-cache, must-revalidate\r\n\
                  Pragma: no-cache\r\n\
@@ -197,34 +375,42 @@ fn handle_connection(mut stream: TcpStream, bank: &VirtualVpkBank) -> std::io::R
         }
         "HEAD" | "GET" => match resolved {
             Some(ResolvedTarget {
-                resource: DavResource::File {
-                    total_size, kind, ..
-                },
+                resource:
+                    ref res @ DavResource::File {
+                        total_size, kind, ..
+                    },
                 ..
             }) => {
-                let (status, start, len) = if let Some(r_hdr) = range_header.as_deref() {
-                    let Some((s, e)) = parse_range(r_hdr, total_size) else {
-                        write!(
-                            stream,
-                            "HTTP/1.1 416 Range Not Satisfiable\r\n\
-                             Content-Range: bytes */{total_size}\r\n\
-                             Content-Length: 0\r\n\
-                             Connection: close\r\n\r\n"
-                        )?;
-                        stream.flush()?;
-                        let _ = stream.shutdown(Shutdown::Write);
-                        return Ok(());
+                let etag = resource_etag(res, state_ver);
+                let (status, start, len): (&str, u64, u64) =
+                    if let Some(r_hdr) = range_header.as_deref() {
+                        match parse_range(r_hdr, total_size) {
+                            RangeDecision::Single(s, e) => {
+                                ("206 Partial Content", s, e.saturating_sub(s).saturating_add(1))
+                            }
+                            RangeDecision::FullBody => ("200 OK", 0, total_size),
+                            RangeDecision::Unsatisfiable => {
+                                return send_simple_status(
+                                    &mut stream,
+                                    "416 Range Not Satisfiable",
+                                    &format!(
+                                        "Date: {date_hdr}\r\nContent-Range: bytes */{total_size}\r\n"
+                                    ),
+                                );
+                            }
+                        }
+                    } else {
+                        ("200 OK", 0, total_size)
                     };
-                    ("206 Partial Content", s, (e - s + 1) as usize)
-                } else {
-                    ("200 OK", 0, total_size as usize)
-                };
 
                 if status.starts_with("206") {
-                    let end_inc = start + (len as u64) - 1;
+                    let end_inc = start.saturating_add(len).saturating_sub(1);
                     write!(
                         stream,
                         "HTTP/1.1 {status}\r\n\
+                         Date: {date_hdr}\r\n\
+                         Last-Modified: {lm_hdr}\r\n\
+                         ETag: {etag}\r\n\
                          Accept-Ranges: bytes\r\n\
                          Cache-Control: no-store, no-cache, must-revalidate\r\n\
                          Pragma: no-cache\r\n\
@@ -237,6 +423,9 @@ fn handle_connection(mut stream: TcpStream, bank: &VirtualVpkBank) -> std::io::R
                     write!(
                         stream,
                         "HTTP/1.1 {status}\r\n\
+                         Date: {date_hdr}\r\n\
+                         Last-Modified: {lm_hdr}\r\n\
+                         ETag: {etag}\r\n\
                          Accept-Ranges: bytes\r\n\
                          Cache-Control: no-store, no-cache, must-revalidate\r\n\
                          Pragma: no-cache\r\n\
@@ -249,50 +438,61 @@ fn handle_connection(mut stream: TcpStream, bank: &VirtualVpkBank) -> std::io::R
                 if method == "GET" && len > 0 {
                     match kind {
                         VirtualFileKind::DirVpk => {
-                            let s = start as usize;
-                            let e = (s + len).min(bank.dir_vpk_bytes.len());
-                            stream.write_all(&bank.dir_vpk_bytes[s..e])?;
+                            if let Ok(s) = usize::try_from(start)
+                                && s < bank.dir_vpk_bytes.len()
+                            {
+                                let len_usize = usize::try_from(len).unwrap_or(usize::MAX);
+                                let e = s.saturating_add(len_usize).min(bank.dir_vpk_bytes.len());
+                                stream.write_all(&bank.dir_vpk_bytes[s..e])?;
+                            }
                         }
                         VirtualFileKind::Chunk(idx) => {
                             let mut pos = start;
                             let mut remaining = len;
                             while remaining > 0 {
-                                let step = remaining.min(STREAM_SLICE_BYTES);
+                                let step = remaining.min(STREAM_SLICE_BYTES as u64) as usize;
                                 let data = bank.read_chunk(idx, pos, step);
                                 if data.is_empty() {
                                     break;
                                 }
                                 stream.write_all(&data)?;
-                                pos += data.len() as u64;
-                                remaining = remaining.saturating_sub(data.len());
+                                pos = pos.saturating_add(data.len() as u64);
+                                remaining = remaining.saturating_sub(data.len() as u64);
                             }
                         }
                     }
                 }
             }
             Some(ResolvedTarget {
-                resource: DavResource::Root | DavResource::SynclockDir,
+                resource: ref res @ (DavResource::Root | DavResource::SynclockDir),
                 ..
-            }) if method == "HEAD" => {
+            }) => {
+                let etag = resource_etag(res, state_ver);
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\n\
+                     Date: {date_hdr}\r\n\
+                     Last-Modified: {lm_hdr}\r\n\
+                     ETag: {etag}\r\n\
+                     Allow: OPTIONS, PROPFIND, HEAD, GET\r\n\
                      Cache-Control: no-store\r\n\
                      Content-Length: 0\r\n\
                      Connection: close\r\n\r\n"
                 )?;
             }
-            _ => {
-                write!(
-                    stream,
-                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                )?;
+            None => {
+                return send_simple_status(
+                    &mut stream,
+                    "404 Not Found",
+                    &format!("Date: {date_hdr}\r\n"),
+                );
             }
         },
         _ => {
             write!(
                 stream,
                 "HTTP/1.1 405 Method Not Allowed\r\n\
+                 Date: {date_hdr}\r\n\
                  Allow: OPTIONS, PROPFIND, HEAD, GET\r\n\
                  Content-Length: 0\r\n\
                  Connection: close\r\n\r\n"
@@ -329,6 +529,22 @@ struct ResolvedTarget {
     resource: DavResource,
 }
 
+fn resource_etag(resource: &DavResource, state_ver: u64) -> String {
+    match resource {
+        DavResource::Root => format!("\"synclock-root-v{state_ver}\""),
+        DavResource::SynclockDir => format!("\"synclock-dircol-v{state_ver}\""),
+        DavResource::File {
+            kind: VirtualFileKind::DirVpk,
+            total_size,
+            ..
+        } => format!("\"synclock-dir-v{state_ver}-{total_size}\""),
+        DavResource::File {
+            kind: VirtualFileKind::Chunk(idx),
+            ..
+        } => format!("\"synclock-c{:03}-v{state_ver}\"", idx + 1),
+    }
+}
+
 fn extract_request_path(raw_target: &str) -> &str {
     let without_query = raw_target.split('?').next().unwrap_or("/");
     if let Some(rest) = without_query
@@ -344,14 +560,52 @@ fn extract_request_path(raw_target: &str) -> &str {
     }
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_segment(seg: &str) -> Option<String> {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_val(bytes[i + 1])?;
+            let lo = hex_val(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.contains('\0') || decoded.contains('/') || decoded.contains('\\') {
+        return None;
+    }
+    Some(decoded)
+}
+
 fn resolve_dav_target(bank: &VirtualVpkBank, raw_target: &str) -> Option<ResolvedTarget> {
     let path = extract_request_path(raw_target);
-    let mut segments: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        if seg.is_empty() || seg == "." {
+    let mut segments: Vec<String> = Vec::new();
+    for raw_seg in path.split('/') {
+        if raw_seg.is_empty() {
             continue;
         }
-        if seg == ".." {
+        let seg = percent_decode_segment(raw_seg)?;
+        if seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.is_empty() {
             return None;
         }
         segments.push(seg);
@@ -426,50 +680,83 @@ fn resolve_vpk_filename(
     None
 }
 
-fn parse_range(header: &str, total: u64) -> Option<(u64, u64)> {
-    if total == 0 {
-        return None;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeDecision {
+    Single(u64, u64),
+    FullBody,
+    Unsatisfiable,
+}
+
+fn parse_range(header: &str, total: u64) -> RangeDecision {
+    let trimmed = header.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+        // Unknown range unit: ignore Range header and return 200 OK per RFC 9110 §14.2.
+        return RangeDecision::FullBody;
     }
-    let spec = header.trim().strip_prefix("bytes=")?;
-    // Reject multi-range specs for simplicity (Windows mrxdav only requests single ranges).
+    let spec = &trimmed[6..];
+    // Multi-range requests fall back to 200 OK full body per RFC 9110 §14.2.
     if spec.contains(',') {
-        return None;
+        return RangeDecision::FullBody;
     }
-    let (s_str, e_str) = spec.split_once('-')?;
+    if total == 0 {
+        return RangeDecision::Unsatisfiable;
+    }
+    let Some((s_str, e_str)) = spec.split_once('-') else {
+        return RangeDecision::Unsatisfiable;
+    };
     let s_trim = s_str.trim();
     let e_trim = e_str.trim();
 
     if s_trim.is_empty() {
         // Suffix byte range: `bytes=-N`
-        let suffix: u64 = e_trim.parse().ok()?;
+        let Ok(suffix) = e_trim.parse::<u64>() else {
+            return RangeDecision::Unsatisfiable;
+        };
         if suffix == 0 {
-            return None;
+            return RangeDecision::Unsatisfiable;
         }
         let start = total.saturating_sub(suffix);
-        return Some((start, total - 1));
+        return RangeDecision::Single(start, total - 1);
     }
 
-    let start: u64 = s_trim.parse().ok()?;
+    let Ok(start) = s_trim.parse::<u64>() else {
+        return RangeDecision::Unsatisfiable;
+    };
     if start >= total {
-        return None;
+        return RangeDecision::Unsatisfiable;
     }
     let end = if e_trim.is_empty() {
         total - 1
     } else {
-        e_trim.parse::<u64>().ok()?.min(total - 1)
+        let Ok(parsed_end) = e_trim.parse::<u64>() else {
+            return RangeDecision::Unsatisfiable;
+        };
+        parsed_end.min(total - 1)
     };
     if end < start {
-        return None;
+        return RangeDecision::Unsatisfiable;
     }
-    Some((start, end))
+    RangeDecision::Single(start, end)
 }
 
-fn build_propfind_xml(bank: &VirtualVpkBank, target: &ResolvedTarget, depth: &str) -> String {
+fn build_propfind_xml(
+    bank: &VirtualVpkBank,
+    target: &ResolvedTarget,
+    depth: &str,
+    state_ver: u64,
+    lm_secs: u64,
+) -> String {
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">",
     );
     let prefix = target.dav_prefix.as_str();
     let include_children = depth.trim() != "0";
+    let created_iso = format_iso8601_utc(bank.created_unix_secs());
+    let lm_http = format_http_date(lm_secs);
+    let dir_vpk_len = bank.dir_vpk_bytes.len() as u64;
+    let dir_vpk_etag = format!("\"synclock-dir-v{state_ver}-{dir_vpk_len}\"");
+    let root_etag = format!("\"synclock-root-v{state_ver}\"");
+    let synclock_etag = format!("\"synclock-dircol-v{state_ver}\"");
 
     match &target.resource {
         DavResource::Root => {
@@ -478,40 +765,75 @@ fn build_propfind_xml(bank: &VirtualVpkBank, target: &ResolvedTarget, depth: &st
             } else {
                 format!("{prefix}/")
             };
-            push_collection_prop(&mut xml, &root_href, "DavWWWRoot");
+            push_collection_prop(
+                &mut xml,
+                &root_href,
+                "DavWWWRoot",
+                &created_iso,
+                &lm_http,
+                &root_etag,
+            );
             if include_children {
-                push_collection_prop(&mut xml, &format!("{prefix}/synclock/"), "synclock");
+                push_collection_prop(
+                    &mut xml,
+                    &format!("{prefix}/synclock/"),
+                    "synclock",
+                    &created_iso,
+                    &lm_http,
+                    &synclock_etag,
+                );
                 push_file_prop(
                     &mut xml,
                     &format!("{prefix}/pak01_dir.vpk"),
                     "pak01_dir.vpk",
-                    bank.dir_vpk_bytes.len() as u64,
+                    dir_vpk_len,
+                    &created_iso,
+                    &lm_http,
+                    &dir_vpk_etag,
                 );
-                for c in &bank.chunks {
+                for (idx, c) in bank.chunks.iter().enumerate() {
+                    let etag = format!("\"synclock-c{:03}-v{state_ver}\"", idx + 1);
                     push_file_prop(
                         &mut xml,
                         &format!("{prefix}/{}", c.file_name),
                         &c.file_name,
                         c.total_size,
+                        &created_iso,
+                        &lm_http,
+                        &etag,
                     );
                 }
             }
         }
         DavResource::SynclockDir => {
-            push_collection_prop(&mut xml, &format!("{prefix}/synclock/"), "synclock");
+            push_collection_prop(
+                &mut xml,
+                &format!("{prefix}/synclock/"),
+                "synclock",
+                &created_iso,
+                &lm_http,
+                &synclock_etag,
+            );
             if include_children {
                 push_file_prop(
                     &mut xml,
                     &format!("{prefix}/synclock/pak01_dir.vpk"),
                     "pak01_dir.vpk",
-                    bank.dir_vpk_bytes.len() as u64,
+                    dir_vpk_len,
+                    &created_iso,
+                    &lm_http,
+                    &dir_vpk_etag,
                 );
-                for c in &bank.chunks {
+                for (idx, c) in bank.chunks.iter().enumerate() {
+                    let etag = format!("\"synclock-c{:03}-v{state_ver}\"", idx + 1);
                     push_file_prop(
                         &mut xml,
                         &format!("{prefix}/synclock/{}", c.file_name),
                         &c.file_name,
                         c.total_size,
+                        &created_iso,
+                        &lm_http,
+                        &etag,
                     );
                 }
             }
@@ -527,7 +849,16 @@ fn build_propfind_xml(bank: &VirtualVpkBank, target: &ResolvedTarget, depth: &st
             } else {
                 format!("{prefix}/{canonical_name}")
             };
-            push_file_prop(&mut xml, &href, canonical_name, *total_size);
+            let etag = resource_etag(&target.resource, state_ver);
+            push_file_prop(
+                &mut xml,
+                &href,
+                canonical_name,
+                *total_size,
+                &created_iso,
+                &lm_http,
+                &etag,
+            );
         }
     }
 
@@ -535,16 +866,42 @@ fn build_propfind_xml(bank: &VirtualVpkBank, target: &ResolvedTarget, depth: &st
     xml
 }
 
-fn push_collection_prop(xml: &mut String, href: &str, display_name: &str) {
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn push_collection_prop(
+    xml: &mut String,
+    href: &str,
+    display_name: &str,
+    created_iso: &str,
+    lm_http: &str,
+    etag: &str,
+) {
+    let href_esc = xml_escape(href);
+    let name_esc = xml_escape(display_name);
+    let etag_esc = xml_escape(etag);
     xml.push_str(&format!(
         "<D:response>\
-         <D:href>{href}</D:href>\
+         <D:href>{href_esc}</D:href>\
          <D:propstat>\
            <D:prop>\
-             <D:displayname>{display_name}</D:displayname>\
+             <D:displayname>{name_esc}</D:displayname>\
              <D:resourcetype><D:collection/></D:resourcetype>\
-             <D:creationdate>1970-01-01T00:00:00Z</D:creationdate>\
-             <D:getlastmodified>Thu, 01 Jan 1970 00:00:00 GMT</D:getlastmodified>\
+             <D:creationdate>{created_iso}</D:creationdate>\
+             <D:getlastmodified>{lm_http}</D:getlastmodified>\
+             <D:getetag>{etag_esc}</D:getetag>\
            </D:prop>\
            <D:status>HTTP/1.1 200 OK</D:status>\
          </D:propstat>\
@@ -552,20 +909,78 @@ fn push_collection_prop(xml: &mut String, href: &str, display_name: &str) {
     ));
 }
 
-fn push_file_prop(xml: &mut String, href: &str, display_name: &str, size: u64) {
+fn push_file_prop(
+    xml: &mut String,
+    href: &str,
+    display_name: &str,
+    size: u64,
+    created_iso: &str,
+    lm_http: &str,
+    etag: &str,
+) {
+    let href_esc = xml_escape(href);
+    let name_esc = xml_escape(display_name);
+    let etag_esc = xml_escape(etag);
     xml.push_str(&format!(
         "<D:response>\
-         <D:href>{href}</D:href>\
+         <D:href>{href_esc}</D:href>\
          <D:propstat>\
            <D:prop>\
-             <D:displayname>{display_name}</D:displayname>\
+             <D:displayname>{name_esc}</D:displayname>\
              <D:resourcetype/>\
              <D:getcontentlength>{size}</D:getcontentlength>\
-             <D:creationdate>1970-01-01T00:00:00Z</D:creationdate>\
-             <D:getlastmodified>Thu, 01 Jan 1970 00:00:00 GMT</D:getlastmodified>\
+             <D:creationdate>{created_iso}</D:creationdate>\
+             <D:getlastmodified>{lm_http}</D:getlastmodified>\
+             <D:getetag>{etag_esc}</D:getetag>\
            </D:prop>\
            <D:status>HTTP/1.1 200 OK</D:status>\
          </D:propstat>\
          </D:response>"
     ));
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn unix_secs_to_utc(secs: u64) -> (i64, u32, u32, u32, u32, u32, usize) {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = (rem / 3600) as u32;
+    let min = ((rem % 3600) / 60) as u32;
+    let sec = (rem % 60) as u32;
+    let wday = (days + 4).rem_euclid(7) as usize;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32, hour, min, sec, wday)
+}
+
+pub(crate) fn format_http_date(secs: u64) -> String {
+    const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (year, month, day, hour, min, sec, wday) = unix_secs_to_utc(secs);
+    let mon = MONTHS[(month.saturating_sub(1) as usize).min(11)];
+    format!(
+        "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+        WDAYS[wday], day, mon, year, hour, min, sec
+    )
+}
+
+pub(crate) fn format_iso8601_utc(secs: u64) -> String {
+    let (year, month, day, hour, min, sec, _) = unix_secs_to_utc(secs);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
 }

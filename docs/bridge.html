@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; connect-src http://127.0.0.1:* ws://127.0.0.1:*; base-uri 'none'; form-action 'none';">
 <title>SYNCLOCK_BOOT</title>
 </head>
 <body>
@@ -12,8 +13,9 @@
 (function () {
   "use strict";
 
-  var CHUNK_LIMIT = 1800;
-  var TITLE_PACE_MS = 25;
+  var CHUNK_LIMIT = 3000;
+  var TITLE_PACE_MS = 16;
+  var MAX_QUEUED_MSGS = 16;
   var HTTP_POLL_MS = 2500;
   var HTTP_TIMEOUT_MS = 3500;
   var WS_BACKOFF_MIN_MS = 1000;
@@ -27,9 +29,14 @@
   var wsRetryTimer = null;
   var httpPollTimer = null;
   var httpConnected = false;
+  var pollInFlight = false;
+  var pollEpoch = 0;
   var lastCmdSeq = 0;
   var outSeq = 1;
-  var titleQueue = [];
+  // Message-level queue so multi-chunk snapshots are NEVER truncated mid-message.
+  // Each item: { kind: "snapshot"|"ack"|"status"|"ready"|"other", frames: string[] }
+  var msgQueue = [];
+  var activeFrames = [];
   var titleTimer = null;
   var pendingCommands = [];
 
@@ -59,20 +66,54 @@
 
   function pumpTitles() {
     titleTimer = null;
-    if (!titleQueue.length) return;
-    document.title = titleQueue.shift();
-    if (titleQueue.length) {
+    if (!activeFrames.length) {
+      if (!msgQueue.length) return;
+      activeFrames = msgQueue.shift().frames;
+    }
+    if (activeFrames.length) {
+      document.title = activeFrames.shift();
+      // Always enforce a post-emit cooldown so back-to-back single-frame messages
+      // (SYNCLOCK_READY -> SYNCLOCK_STATUS -> state_snapshot) are never coalesced by CEF.
       titleTimer = setTimeout(pumpTitles, TITLE_PACE_MS);
     }
   }
 
-  function pushTitle(text) {
-    // Keep queue bounded so stale snapshots never back up if Panorama pauses.
-    if (titleQueue.length > 64) {
-      titleQueue.splice(0, titleQueue.length - 32);
+  function enqueueMessage(kind, frames) {
+    if (!frames || !frames.length) return;
+    // Coalesce queued state_snapshots so rapid clicks deliver the freshest complete snapshot
+    // without ever splitting an in-flight chunked message in `activeFrames`.
+    if (kind === "snapshot") {
+      for (var i = msgQueue.length - 1; i >= 0; i--) {
+        if (msgQueue[i].kind === "snapshot") {
+          msgQueue.splice(i, 1);
+        }
+      }
+    } else if (kind === "status") {
+      for (var j = msgQueue.length - 1; j >= 0; j--) {
+        if (msgQueue[j].kind === "status") {
+          msgQueue.splice(j, 1);
+        }
+      }
     }
-    titleQueue.push(text);
+    while (msgQueue.length >= MAX_QUEUED_MSGS) {
+      msgQueue.shift();
+    }
+    msgQueue.push({ kind: kind, frames: frames });
     if (!titleTimer) pumpTitles();
+  }
+
+  function pushTitle(text, kind) {
+    enqueueMessage(kind || "other", [text]);
+  }
+
+  function classifyPayloadKind(rawText) {
+    if (rawText.indexOf('"state_snapshot"') !== -1 || rawText.indexOf('"localHeroes"') !== -1) {
+      return "snapshot";
+    }
+    if (rawText.indexOf('"cmd_ack"') !== -1) {
+      return "ack";
+    }
+    return "other";
   }
 
   function sendStatus(transport, errorMsg) {
@@ -82,21 +123,24 @@
       transport: transport,
       error: errorMsg ? String(errorMsg).slice(0, 120) : ""
     };
-    pushTitle("SYNCLOCK_STATUS:" + seq + ":" + JSON.stringify(payload));
+    pushTitle("SYNCLOCK_STATUS:" + seq + ":" + JSON.stringify(payload), "status");
   }
 
   function relayAgentPayload(rawText) {
     if (typeof rawText !== "string" || !rawText) return;
+    var kind = classifyPayloadKind(rawText);
     var seq = outSeq++;
     if (rawText.length <= CHUNK_LIMIT) {
-      pushTitle("SYNCLOCK:1:" + seq + ":" + rawText);
+      enqueueMessage(kind, ["SYNCLOCK:1:" + seq + ":" + rawText]);
       return;
     }
     var total = Math.ceil(rawText.length / CHUNK_LIMIT);
+    var frames = [];
     for (var i = 0; i < total; i++) {
       var slice = rawText.slice(i * CHUNK_LIMIT, (i + 1) * CHUNK_LIMIT);
-      pushTitle("SYNCLOCK:C:" + seq + ":" + i + "/" + total + ":" + slice);
+      frames.push("SYNCLOCK:C:" + seq + ":" + i + "/" + total + ":" + slice);
     }
+    enqueueMessage(kind, frames);
   }
 
   function wsUrl() {
@@ -124,17 +168,23 @@
       clearInterval(httpPollTimer);
       httpPollTimer = null;
     }
+    pollEpoch++;
+    pollInFlight = false;
     httpConnected = false;
   }
 
   function pollHttpState() {
-    if (wsConnected || !port) return;
+    if (wsConnected || !port || pollInFlight) return;
+    pollInFlight = true;
+    var epoch = pollEpoch;
     fetchWithTimeout(httpUrl("/api/state"), { method: "GET" })
       .then(function (res) {
         if (!res.ok) throw new Error("HTTP " + res.status);
         return res.text();
       })
       .then(function (text) {
+        if (epoch !== pollEpoch) return;
+        pollInFlight = false;
         if (!wsConnected) {
           if (!httpConnected) {
             httpConnected = true;
@@ -144,6 +194,8 @@
         }
       })
       .catch(function (err) {
+        if (epoch !== pollEpoch) return;
+        pollInFlight = false;
         if (!wsConnected) {
           httpConnected = false;
           sendStatus("offline", err && err.message ? err.message : "Agent unreachable");
@@ -157,7 +209,7 @@
     httpPollTimer = setInterval(pollHttpState, HTTP_POLL_MS);
   }
 
-  function postHttpCommand(cmdJson) {
+  function postHttpCommand(cmdJson, queueOnTransportError) {
     if (!port) return;
     fetchWithTimeout(httpUrl("/api/cmd"), {
       method: "POST",
@@ -165,14 +217,41 @@
       body: cmdJson
     })
       .then(function (res) {
-        if (!res.ok) throw new Error("HTTP " + res.status);
-        return res.text();
+        return res.text().then(function (text) {
+          return { ok: res.ok, status: res.status, text: text };
+        });
       })
-      .then(function (text) {
-        if (text && text.trim()) relayAgentPayload(text);
-        else pollHttpState();
+      .then(function (resp) {
+        if (resp.ok) {
+          if (!wsConnected && !httpConnected) {
+            httpConnected = true;
+            sendStatus("http", "");
+          }
+          if (resp.text && resp.text.trim()) relayAgentPayload(resp.text);
+          else pollHttpState();
+          return;
+        }
+        if (resp.status >= 400 && resp.status < 500) {
+          var errMsg = "HTTP " + resp.status;
+          try {
+            var parsed = JSON.parse(resp.text || "{}");
+            if (parsed && typeof parsed.error === "string" && parsed.error) {
+              errMsg = parsed.error;
+            }
+          } catch (e) {}
+          relayAgentPayload(JSON.stringify({
+            type: "cmd_ack",
+            ok: false,
+            error: errMsg
+          }));
+          return;
+        }
+        throw new Error("HTTP " + resp.status);
       })
       .catch(function (err) {
+        if (queueOnTransportError && !wsConnected) {
+          if (pendingCommands.length < 16) pendingCommands.push(cmdJson);
+        }
         relayAgentPayload(JSON.stringify({
           type: "cmd_ack",
           ok: false,
@@ -247,9 +326,6 @@
       stopHttpPoll();
       sendStatus("ws", "");
       flushPendingCommands();
-      try {
-        ws.send(JSON.stringify({ cmd: "request_state" }));
-      } catch (e) {}
     };
 
     ws.onmessage = function (ev) {
@@ -279,12 +355,12 @@
       } catch (e) {}
     }
     if (httpConnected) {
-      postHttpCommand(cmdJson);
+      postHttpCommand(cmdJson, false);
       return;
     }
-    // Attempt HTTP command immediately even while offline; if agent just started, it succeeds fast.
-    if (pendingCommands.length < 16) pendingCommands.push(cmdJson);
-    postHttpCommand(cmdJson);
+    // Attempt HTTP command immediately even while offline/connecting;
+    // only queue for WS replay if the HTTP transport fails.
+    postHttpCommand(cmdJson, true);
   }
 
   function handleHash() {
@@ -320,7 +396,7 @@
   }
 
   window.addEventListener("hashchange", handleHash);
-  pushTitle("SYNCLOCK_READY:" + (outSeq++));
+  pushTitle("SYNCLOCK_READY:" + (outSeq++), "ready");
   handleHash();
 })();
 </script>

@@ -259,7 +259,8 @@ fn malicious_zip_rejection_paths_executables_bombs_and_unsupported_formats() {
     assert!(matches!(sym_err, ArchiveError::DisallowedSymlink { .. }));
     assert!(sym_err.is_hard_security_rejection());
 
-    // 5. ZIP exceeding max entry count (129 > 128) -> MUST REJECT!
+    // 5. ZIP exceeding max entry count (129 > 128) -> rejected as benign structural cap
+    //    (eligible for R2 fallback when policy permits, NOT a hard security rejection; AGT-M4).
     let names: Vec<String> = (0..=MAX_ZIP_ENTRIES)
         .map(|i| format!("junk/file_{i:03}.txt"))
         .collect();
@@ -270,7 +271,8 @@ fn malicious_zip_rejection_paths_executables_bombs_and_unsupported_formats() {
     let flood_zip = build_zip_bytes(&entries);
     let flood_err = inspect_zip_vpk_entries(&flood_zip, &limits).unwrap_err();
     assert!(matches!(flood_err, ArchiveError::TooManyEntries { .. }));
-    assert!(flood_err.is_hard_security_rejection());
+    assert!(!flood_err.is_hard_security_rejection());
+    assert!(flood_err.is_r2_fallback_eligible());
 
     // 6. Zip-bomb #1: honest header exceeding uncompressed cap (custom 2 MiB cap, 3 MiB zeros).
     let bomb_data = vec![0u8; 3 * 1024 * 1024];
@@ -1178,4 +1180,214 @@ async fn e2e_gamebanana_direct_vpk_and_redirect_loop_blocked() {
     gb_handle.abort();
     r2_handle.abort();
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn agt_m4_zip_ignores_non_vpk_sizes_and_continues_after_oversized_variant() {
+    use std::collections::BTreeSet;
+    let mut heroes = BTreeMap::new();
+    let mut asset_owners: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let model_path = "models/heroes_staging/nano/nano.vmdl_c";
+    asset_owners.insert(
+        model_path.to_string(),
+        BTreeSet::from(["nano".to_string()]),
+    );
+    heroes.insert(
+        "nano".to_string(),
+        synclock_vrf::hero_catalog::HeroInfo {
+            key: "hero_nano".into(),
+            slug: "nano".into(),
+            hero_id: 1,
+            display_name: "Calico".into(),
+            portrait_image: None,
+            dev_state: "k_eHeroDevelopmentState_Released".into(),
+            roots: synclock_vrf::remap::HeroRootPaths {
+                slug: "nano".into(),
+                model_vmdl_c: Some(model_path.into()),
+                hero_soundevents_c: None,
+                vo_soundevents_c: None,
+            },
+            dir_prefixes: vec!["models/heroes_staging/nano/".into()],
+        },
+    );
+    let catalog = HeroCatalog {
+        heroes,
+        by_id: HashMap::from([(1, "nano".to_string())]),
+        asset_owners,
+    };
+
+    let big_payload = vec![0x42u8; 32 * 1024];
+    let small_payload = vec![0x24u8; 256];
+    let big_vpk = build_vpk_v2_dir(
+        &[VpkDirSpec {
+            path: model_path.into(),
+            crc32: crc32(&big_payload),
+            archive_index: VPK_INLINE_ARCHIVE,
+            entry_offset: 0,
+            entry_length: big_payload.len() as u32,
+        }],
+        &big_payload,
+    )
+    .unwrap();
+    let small_vpk = build_vpk_v2_dir(
+        &[VpkDirSpec {
+            path: model_path.into(),
+            crc32: crc32(&small_payload),
+            archive_index: VPK_INLINE_ARCHIVE,
+            entry_offset: 0,
+            entry_length: small_payload.len() as u32,
+        }],
+        &small_payload,
+    )
+    .unwrap();
+
+    // Non-VPK preview screenshots larger than max_uncompressed_bytes must not block small VPKs,
+    // and an oversized first variant must fall through to the smaller valid variant.
+    let big_preview = vec![0xAAu8; 128 * 1024];
+    let zip_bytes = build_zip_bytes(&[
+        ("screenshots/preview_4k.png", &big_preview, CompressionMethod::Stored, None),
+        ("variant_a_4k/pak01_dir.vpk", &big_vpk, CompressionMethod::Stored, None),
+        ("variant_b_lite/pak01_dir.vpk", &small_vpk, CompressionMethod::Stored, None),
+    ]);
+
+    let limits = ArchiveLimits {
+        max_uncompressed_bytes: 64 * 1024,
+        max_final_slice_bytes: 4 * 1024,
+        ..Default::default()
+    };
+    let extracted = extract_hero_slice_from_payload(&zip_bytes, &catalog, "nano", None, &limits)
+        .expect("second compact variant must succeed after first oversized variant + large PNG");
+    assert_eq!(
+        extracted.selected_archive_entry.as_deref(),
+        Some("variant_b_lite/pak01_dir.vpk")
+    );
+    assert!(extracted.vpk_bytes.len() <= 4 * 1024);
+}
+
+#[tokio::test]
+async fn srv_c2_r2_fallback_blocked_in_streamer_sfw_and_untrusted_public_safe() {
+    let (Some(stock_path), Some(calico_path)) = (
+        discover_stock_vpk_path(),
+        env_test_vpk_path("SYNCLOCK_TEST_SKIN_VPK"),
+    ) else {
+        return;
+    };
+    let stock = Arc::new(VpkArchive::open(stock_path).unwrap());
+    let sc_bytes = Arc::new(std::fs::read(calico_path).unwrap());
+    let sc_sha = sha256_hex(&sc_bytes);
+
+    let gb_hits = Arc::new(AtomicUsize::new(0));
+    let r2_hits = Arc::new(AtomicUsize::new(0));
+
+    let gb_counter = Arc::clone(&gb_hits);
+    let gb_app = Router::new().route(
+        "/dl/404",
+        get(move || {
+            let c = Arc::clone(&gb_counter);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                StatusCode::NOT_FOUND
+            }
+        }),
+    );
+    let gb_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let gb_origin = format!("http://{}", gb_listener.local_addr().unwrap());
+    let gb_handle = tokio::spawn(async move {
+        let _ = axum::serve(gb_listener, gb_app).await;
+    });
+
+    let r2_counter = Arc::clone(&r2_hits);
+    let sc_for_r2 = Arc::clone(&sc_bytes);
+    let r2_app = Router::new().route(
+        "/v1/slices/{sha}",
+        get(move |AxumPath(_sha): AxumPath<String>| {
+            let c = Arc::clone(&r2_counter);
+            let b = Arc::clone(&sc_for_r2);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::OK, (*b).clone()).into_response()
+            }
+        }),
+    );
+    let r2_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let r2_origin = format!("http://{}", r2_listener.local_addr().unwrap());
+    let r2_handle = tokio::spawn(async move {
+        let _ = axum::serve(r2_listener, r2_app).await;
+    });
+
+    for (tag, allow_strangers, streamer_sfw) in [
+        ("public_safe_untrusted", false, false),
+        ("streamer_sfw_only", true, true),
+    ] {
+        let base = std::env::temp_dir().join(format!(
+            "synclock_srv_c2_{tag}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("addons")).unwrap();
+        std::fs::create_dir_all(base.join("library")).unwrap();
+        std::fs::create_dir_all(base.join("cache")).unwrap();
+
+        let cfg = SynclockSettings {
+            server_url: r2_origin.clone(),
+            allow_stranger_uploads: allow_strangers,
+            streamer_sfw_only: streamer_sfw,
+            ..Default::default()
+        };
+        cfg.save(&base.join("settings.json")).unwrap();
+        let engine = SynclockEngine::initialize(
+            DeviceIdentity::generate(),
+            Arc::clone(&stock),
+            &base.join("addons"),
+            &base.join("library"),
+            base.join("settings.json"),
+            base.join("cache"),
+            BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+        let client =
+            SyncClient::with_loopback_gb_mirrors(Arc::clone(&engine), &[&gb_origin]).unwrap();
+
+        let desc = HeroModDescriptor {
+            hero_slug: "nano".into(),
+            slice_sha256: sc_sha.clone(),
+            source: "gamebanana".into(),
+            gb_mod_id: Some(777),
+            gb_file_id: Some(888),
+            download_url: Some(format!("{gb_origin}/dl/404")),
+            display_name: "GameBanana Missing Mod".into(),
+            byte_size: sc_bytes.len() as u64,
+            has_visuals: true,
+            has_audio: false,
+            nsfw: false,
+            verified_sfw: true,
+        };
+        register_peer_in_engine(&engine, "nano", &desc);
+
+        let err = client
+            .fetch_and_apply_peer_mod_result(&r2_origin, "nano", &desc)
+            .await
+            .expect_err("SRV-C2: GB failure must NOT fall back to unverified R2");
+        assert!(
+            matches!(err, PeerDownloadError::Unavailable(ref msg) if msg.contains("404")),
+            "expected original GB 404 error without R2 fallback, got {err:?}"
+        );
+        // PAN-H7: failed download must NOT set missed_window = true.
+        let peer_card = &engine.snapshot().match_state.peers[0];
+        assert!(!peer_card.missed_window, "failed download must have missed_window=false");
+
+        engine.clear_crash_sentinel();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    assert_eq!(gb_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        r2_hits.load(Ordering::SeqCst),
+        0,
+        "R2 must never be queried when SRV-C2 policy disallows fallback"
+    );
+
+    gb_handle.abort();
+    r2_handle.abort();
 }

@@ -5,8 +5,15 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::io::{Read, Write as IoWrite};
+#[cfg(any(not(target_os = "linux"), test))]
+use std::net::{SocketAddr, TcpStream};
+#[cfg(not(target_os = "linux"))]
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -18,13 +25,15 @@ use synclock_vrf::sound_switch::HeroSoundSlotPlan;
 use synclock_vrf::vpk::VpkArchive;
 
 use crate::config::{SynclockSettings, default_cache_dir, default_config_dir};
-use crate::identity::{to_hex, unix_now_secs};
+use crate::identity::{short_prefix, to_hex, unix_now_secs};
 use crate::library::LocalModLibrary;
 use crate::{derive_panorama_bridge_url, load_panorama_files};
 
 const STOCK_POPUP_ESC_MENU_PATH: &str = "panorama/layout/popups/popup_esc_menu.vxml_c";
 const DEFAULT_HOST_LAYOUT_PATH: &str = "panorama/layout/hud_personal_best.vxml_c";
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_DOCTOR_HTTP_BODY_BYTES: usize = 64 * 1024;
+static DOCTOR_PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -133,8 +142,14 @@ impl Default for DoctorOptions {
             panorama_dir: None,
             config_dir: default_config_dir(),
             cache_dir: default_cache_dir(),
-            bridge_url: std::env::var("SYNCLOCK_BRIDGE_URL").ok(),
-            server_url: std::env::var("SYNCLOCK_SERVER_URL").ok(),
+            bridge_url: std::env::var("SYNCLOCK_BRIDGE_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            server_url: std::env::var("SYNCLOCK_SERVER_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             check_network: false,
         }
     }
@@ -151,13 +166,48 @@ pub fn normalize_citadel_dir(raw: PathBuf) -> PathBuf {
 }
 
 /// Parses Steam `libraryfolders.vdf` and returns candidate `steamapps/common/Deadlock/game/citadel` paths.
+///
+/// Tracks VDF block depth so numeric Steam app IDs inside `"apps" { "1422450" "..." }` blocks
+/// are ignored, and requires legacy numeric keys to hold filesystem-like paths.
 fn parse_steam_library_citadel_paths(vdf_path: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
     let Ok(raw) = std::fs::read_to_string(vdf_path) else {
-        return out;
+        return Vec::new();
     };
+    parse_steam_library_vdf_text(&raw)
+}
+
+fn parse_steam_library_vdf_text(raw: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut brace_depth: usize = 0;
+    let mut pending_section_key: Option<String> = None;
+    let mut apps_block_depth: Option<usize> = None;
+
     for line in raw.lines() {
         let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        if trimmed == "{" {
+            brace_depth += 1;
+            if apps_block_depth.is_none()
+                && pending_section_key
+                    .as_deref()
+                    .is_some_and(|k| k.eq_ignore_ascii_case("apps"))
+            {
+                apps_block_depth = Some(brace_depth);
+            }
+            pending_section_key = None;
+            continue;
+        }
+        if trimmed == "}" {
+            if apps_block_depth == Some(brace_depth) {
+                apps_block_depth = None;
+            }
+            brace_depth = brace_depth.saturating_sub(1);
+            pending_section_key = None;
+            continue;
+        }
+
         let Some(rest) = trimmed.strip_prefix('"') else {
             continue;
         };
@@ -165,10 +215,34 @@ fn parse_steam_library_citadel_paths(vdf_path: &Path) -> Vec<PathBuf> {
             continue;
         };
         let key = &rest[..k_end];
-        if !key.eq_ignore_ascii_case("path") && !key.chars().all(|c| c.is_ascii_digit()) {
+        let after_key = rest[k_end + 1..].trim_start();
+
+        // Single-quoted key header (next line has `{`).
+        if !after_key.starts_with('"') {
+            if after_key.starts_with('{') {
+                brace_depth += 1;
+                if apps_block_depth.is_none() && key.eq_ignore_ascii_case("apps") {
+                    apps_block_depth = Some(brace_depth);
+                }
+                pending_section_key = None;
+            } else {
+                pending_section_key = Some(key.to_string());
+            }
             continue;
         }
-        let after_key = rest[k_end + 1..].trim_start();
+        pending_section_key = None;
+
+        // Ignore everything inside `"apps" { ... }` (contains numeric app IDs & byte sizes).
+        if apps_block_depth.is_some() {
+            continue;
+        }
+
+        let is_path_key = key.eq_ignore_ascii_case("path");
+        let is_legacy_index_key = key.chars().all(|c| c.is_ascii_digit()) && brace_depth <= 1;
+        if !is_path_key && !is_legacy_index_key {
+            continue;
+        }
+
         let Some(val_rest) = after_key.strip_prefix('"') else {
             continue;
         };
@@ -176,7 +250,9 @@ fn parse_steam_library_citadel_paths(vdf_path: &Path) -> Vec<PathBuf> {
             continue;
         };
         let raw_val = val_rest[..v_end].replace("\\\\", "\\");
-        if raw_val.is_empty() {
+        let looks_like_path =
+            raw_val.starts_with('/') || raw_val.contains(":\\") || raw_val.contains(":/");
+        if raw_val.is_empty() || !looks_like_path {
             continue;
         }
         #[cfg(not(target_os = "windows"))]
@@ -268,9 +344,18 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     let mount_check = check_mount_backend(&citadel_dir);
     let gameinfo_check = check_gameinfo_gi(&citadel_dir);
     let panorama_check = check_panorama_ui(&discovered_panorama, stock_and_catalog.as_ref());
-    let (local_mods_check, settings) =
-        check_local_mods(&citadel_dir, opts, stock_and_catalog.as_ref());
-    let cache_check = check_cache_storage(&opts.cache_dir, settings.cache_cap_mb);
+
+    // Pre-read settings read-only and inspect `cache_storage` BEFORE scanning local mods so
+    // `doctor` remains strictly read-only and observes the true pre-existing cache state.
+    let loaded_settings = read_settings_readonly(&opts.config_dir);
+    let cache_check = check_cache_storage(&opts.cache_dir, loaded_settings.settings.cache_cap_mb);
+    let local_mods_check = check_local_mods(
+        &citadel_dir,
+        opts,
+        stock_and_catalog.as_ref(),
+        &loaded_settings,
+    );
+    let settings = loaded_settings.settings;
 
     let effective_server_url = opts
         .server_url
@@ -862,6 +947,41 @@ fn check_mount_backend(citadel_dir: &Path) -> DoctorCheck {
     }
 }
 
+/// Parses `reg query ... /v AllowDevelopmentWithoutDevLicense` output strictly.
+/// Distinguishes `0x1` / `1` from `0x10` / `0x11` and handles `\r\n` endings.
+#[cfg(any(target_os = "windows", test))]
+fn parse_windows_dev_mode_reg_output(stdout: &str) -> Option<bool> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let mut tokens = trimmed.split_whitespace();
+        let Some(name) = tokens.next() else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case("AllowDevelopmentWithoutDevLicense") {
+            continue;
+        }
+        let Some(kind) = tokens.next() else {
+            continue;
+        };
+        if !kind.eq_ignore_ascii_case("REG_DWORD") {
+            continue;
+        }
+        let Some(raw_val) = tokens.next() else {
+            continue;
+        };
+        let parsed = if let Some(hex) = raw_val
+            .strip_prefix("0x")
+            .or_else(|| raw_val.strip_prefix("0X"))
+        {
+            u32::from_str_radix(hex, 16).ok()
+        } else {
+            raw_val.parse::<u32>().ok()
+        };
+        return parsed.map(|v| v == 1);
+    }
+    None
+}
+
 #[cfg(target_os = "windows")]
 fn check_windows_developer_mode() -> Option<bool> {
     let out = std::process::Command::new("reg")
@@ -876,8 +996,8 @@ fn check_windows_developer_mode() -> Option<bool> {
     if !out.status.success() {
         return Some(false);
     }
-    let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-    Some(text.contains("0x1") || text.ends_with(" 1"))
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_windows_dev_mode_reg_output(&text)
 }
 
 #[cfg(target_os = "windows")]
@@ -1170,17 +1290,57 @@ struct DiscoveredPanorama {
     manifest_path: Option<PathBuf>,
 }
 
+fn dir_has_compiled_panorama_assets(dir: &Path, depth: usize) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = entry.path();
+        if ft.is_dir() {
+            if dir_has_compiled_panorama_assets(&p, depth + 1) {
+                return true;
+            }
+        } else if ft.is_file()
+            && p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                let low = n.to_ascii_lowercase();
+                low.ends_with(".vjs_c")
+                    || low.ends_with(".vxml_c")
+                    || low.ends_with(".vcss_c")
+                    || low.ends_with(".vts_c")
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn inspect_panorama_candidate(candidate: &Path) -> DiscoveredPanorama {
     let mut found = DiscoveredPanorama::default();
     if candidate.is_file() {
-        found.vpk_path = Some(candidate.to_path_buf());
+        if candidate
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("vpk"))
+        {
+            found.vpk_path = Some(candidate.to_path_buf());
+        }
         if let Some(parent) = candidate.parent() {
             let m = parent.join("manifest.json");
             if m.is_file() {
                 found.manifest_path = Some(m);
             }
             let f = parent.join("files");
-            if f.is_dir() {
+            if f.is_dir() && dir_has_compiled_panorama_assets(&f, 0) {
                 found.files_dir = Some(f);
             }
         }
@@ -1192,7 +1352,7 @@ fn inspect_panorama_candidate(candidate: &Path) -> DiscoveredPanorama {
     }
 
     let nested_files = candidate.join("files");
-    if nested_files.is_dir() {
+    if nested_files.is_dir() && dir_has_compiled_panorama_assets(&nested_files, 0) {
         found.files_dir = Some(nested_files);
         for vpk_name in ["synclock_ui_dir.vpk", "synclock_ui.vpk"] {
             let p = candidate.join(vpk_name);
@@ -1208,7 +1368,9 @@ fn inspect_panorama_candidate(candidate: &Path) -> DiscoveredPanorama {
         return found;
     }
 
-    found.files_dir = Some(candidate.to_path_buf());
+    if dir_has_compiled_panorama_assets(candidate, 0) {
+        found.files_dir = Some(candidate.to_path_buf());
+    }
     for dir in [Some(candidate), candidate.parent()].into_iter().flatten() {
         if found.vpk_path.is_none() {
             for vpk_name in ["synclock_ui_dir.vpk", "synclock_ui.vpk"] {
@@ -1458,36 +1620,74 @@ fn check_panorama_ui(
     }
 }
 
-fn check_local_mods(
-    citadel_dir: &Path,
-    opts: &DoctorOptions,
-    stock_and_catalog: Option<&(Arc<VpkArchive>, Arc<HeroCatalog>)>,
-) -> (DoctorCheck, SynclockSettings) {
-    let settings_path = opts.config_dir.join("settings.json");
-    let mut warnings: Vec<String> = Vec::new();
-    let mut hints: Vec<String> = Vec::new();
+struct LoadedSettingsReadonly {
+    settings: SynclockSettings,
+    config_state: &'static str,
+    warnings: Vec<String>,
+    hints: Vec<String>,
+}
 
-    let (settings, config_state) = if settings_path.is_file() {
+fn read_settings_readonly(config_dir: &Path) -> LoadedSettingsReadonly {
+    let settings_path = config_dir.join("settings.json");
+    let mut warnings = Vec::new();
+    let mut hints = Vec::new();
+    if settings_path.is_file() {
         match std::fs::read_to_string(&settings_path) {
             Ok(raw) => match serde_json::from_str::<SynclockSettings>(&raw) {
-                Ok(s) => (s, "loaded"),
+                Ok(mut s) => {
+                    s.sanitize_in_place();
+                    LoadedSettingsReadonly {
+                        settings: s,
+                        config_state: "loaded",
+                        warnings,
+                        hints,
+                    }
+                }
                 Err(e) => {
                     warnings.push(format!("settings.json parse error ({e}); using defaults"));
                     hints.push(format!(
                         "Fix or remove malformed config at {}",
                         settings_path.display()
                     ));
-                    (SynclockSettings::default(), "invalid; using defaults")
+                    LoadedSettingsReadonly {
+                        settings: SynclockSettings::default(),
+                        config_state: "invalid; using defaults",
+                        warnings,
+                        hints,
+                    }
                 }
             },
             Err(e) => {
                 warnings.push(format!("settings.json unreadable ({e}); using defaults"));
-                (SynclockSettings::default(), "unreadable; using defaults")
+                LoadedSettingsReadonly {
+                    settings: SynclockSettings::default(),
+                    config_state: "unreadable; using defaults",
+                    warnings,
+                    hints,
+                }
             }
         }
     } else {
-        (SynclockSettings::default(), "not created; using defaults")
-    };
+        LoadedSettingsReadonly {
+            settings: SynclockSettings::default(),
+            config_state: "not created; using defaults",
+            warnings,
+            hints,
+        }
+    }
+}
+
+fn check_local_mods(
+    citadel_dir: &Path,
+    opts: &DoctorOptions,
+    stock_and_catalog: Option<&(Arc<VpkArchive>, Arc<HeroCatalog>)>,
+    loaded: &LoadedSettingsReadonly,
+) -> DoctorCheck {
+    let settings_path = opts.config_dir.join("settings.json");
+    let mut warnings = loaded.warnings.clone();
+    let mut hints = loaded.hints.clone();
+    let settings = &loaded.settings;
+    let config_state = loaded.config_state;
 
     let sharing_mode = if !settings.enabled {
         "disabled"
@@ -1542,7 +1742,7 @@ fn check_local_mods(
     let total_vpks = addons_vpks.len() + library_vpks.len();
 
     for path in addons_vpks.iter().chain(library_vpks.iter()) {
-        if let Err(e) = VpkArchive::open(path) {
+        if let Err(e) = crate::library::validate_vpk_dir_header(path) {
             let name = path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -1556,6 +1756,7 @@ fn check_local_mods(
     let mut corrupt_hero_mods = 0usize;
     let mut heroes_covered = 0usize;
     let mut scan_skipped = false;
+    let mut scan_stats: Option<crate::library::ScanStats> = None;
 
     if let Some((stock, catalog)) = stock_and_catalog {
         let mut sound_plans = BTreeMap::new();
@@ -1571,15 +1772,17 @@ fn check_local_mods(
                 sound_plans.insert(slug.clone(), plan);
             }
         }
-        match LocalModLibrary::scan(
+        match LocalModLibrary::scan_with_cache_readonly(
             stock,
             catalog,
             &sound_plans,
             &addons_dir,
             &library_dir,
             &SafetyPolicy::default(),
+            Some(&opts.cache_dir),
         ) {
-            Ok(lib) => {
+            Ok((lib, stats)) => {
+                scan_stats = Some(stats);
                 heroes_covered = lib.by_hero.len();
                 for (slug, mods) in &lib.by_hero {
                     for m in mods {
@@ -1625,6 +1828,11 @@ fn check_local_mods(
             local_only_mods
         ),
     ];
+    if let Some(stats) = scan_stats {
+        detail_parts.push(format!("scan_ms={}", stats.elapsed_ms));
+        detail_parts.push(format!("cache_hits={}", stats.cache_hits));
+        detail_parts.push(format!("cache_misses={}", stats.cache_misses));
+    }
     if !warnings.is_empty() {
         let preview: Vec<&str> = warnings.iter().take(3).map(String::as_str).collect();
         let more = warnings.len().saturating_sub(preview.len());
@@ -1662,7 +1870,7 @@ fn check_local_mods(
         );
     }
 
-    let check = DoctorCheck {
+    DoctorCheck {
         id: "local_mods".into(),
         name: "Local mod library & config".into(),
         status,
@@ -1673,8 +1881,7 @@ fn check_local_mods(
         } else {
             Some(hints.join(" "))
         },
-    };
-    (check, settings)
+    }
 }
 
 fn check_cache_storage(cache_dir: &Path, cache_cap_mb: u64) -> DoctorCheck {
@@ -1751,6 +1958,44 @@ fn check_cache_storage(cache_dir: &Path, cache_cap_mb: u64) -> DoctorCheck {
     }
 }
 
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> std::result::Result<(Vec<u8>, bool), reqwest::Error> {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    while let Some(chunk) = resp.chunk().await? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            let take = max_bytes.saturating_sub(out.len());
+            out.extend_from_slice(&chunk[..take]);
+            truncated = true;
+            break;
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok((out, truncated))
+}
+
+fn validate_synclock_server_health_json(body: &[u8]) -> std::result::Result<(), String> {
+    let parsed: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
+    let ok = parsed
+        .get("ok")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let service = parsed
+        .get("service")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if ok && service == "synclock-server" {
+        Ok(())
+    } else {
+        Err(format!(
+            "unexpected health payload (expected ok=true, service='synclock-server'; got ok={ok}, service='{service}')"
+        ))
+    }
+}
+
 async fn probe_network_bridge(bridge_url: &str) -> DoctorCheck {
     let client = match reqwest::Client::builder().timeout(NETWORK_TIMEOUT).build() {
         Ok(c) => c,
@@ -1771,7 +2016,6 @@ async fn probe_network_bridge(bridge_url: &str) -> DoctorCheck {
         Ok(resp) => {
             let status_code = resp.status();
             let elapsed_ms = t0.elapsed().as_millis();
-            let body = resp.text().await.unwrap_or_default();
             if status_code != reqwest::StatusCode::OK {
                 return DoctorCheck {
                     id: "network_bridge".into(),
@@ -1784,17 +2028,37 @@ async fn probe_network_bridge(bridge_url: &str) -> DoctorCheck {
                     ),
                 };
             }
-            let valid_body = body.contains("SynclockBridge")
-                || body.to_ascii_lowercase().contains("synclock");
+            let (body_bytes, truncated) =
+                match read_bounded_body(resp, MAX_DOCTOR_HTTP_BODY_BYTES).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return DoctorCheck {
+                            id: "network_bridge".into(),
+                            name: "HTTPS bridge reachability".into(),
+                            status: DoctorStatus::Fail,
+                            summary: format!("Failed reading bridge response body: {e}"),
+                            detail: Some(format!("url={bridge_url}")),
+                            hint: Some(
+                                "Verify bridge.html hosting or pass --bridge-url <URL>.".into(),
+                            ),
+                        };
+                    }
+                };
+            let body = String::from_utf8_lossy(&body_bytes);
+            let valid_body = body.contains("SYNCLOCK_READY");
             if !valid_body {
                 return DoctorCheck {
                     id: "network_bridge".into(),
                     name: "HTTPS bridge reachability".into(),
                     status: DoctorStatus::Fail,
                     summary: format!(
-                        "HTTP 200 ({elapsed_ms} ms), but response body does not look like Synclock bridge.html"
+                        "HTTP 200 ({elapsed_ms} ms), but response body is missing SYNCLOCK_READY bridge marker"
                     ),
-                    detail: Some(format!("url={bridge_url} | bytes={}", body.len())),
+                    detail: Some(format!(
+                        "url={bridge_url} | bytes={}{}",
+                        body_bytes.len(),
+                        if truncated { " (capped at 64 KiB)" } else { "" }
+                    )),
                     hint: Some("Check the target URL or override with --bridge-url <URL>.".into()),
                 };
             }
@@ -1802,7 +2066,7 @@ async fn probe_network_bridge(bridge_url: &str) -> DoctorCheck {
                 id: "network_bridge".into(),
                 name: "HTTPS bridge reachability".into(),
                 status: DoctorStatus::Pass,
-                summary: format!("HTTP 200 OK ({elapsed_ms} ms, {} bytes)", body.len()),
+                summary: format!("HTTP 200 OK ({elapsed_ms} ms, {} bytes)", body_bytes.len()),
                 detail: Some(format!("url={bridge_url}")),
                 hint: None,
             }
@@ -1843,13 +2107,38 @@ async fn probe_network_server(server_url: &str) -> DoctorCheck {
     match client.get(&primary_url).send().await {
         Ok(resp) if resp.status() == reqwest::StatusCode::OK => {
             let elapsed_ms = t0.elapsed().as_millis();
-            DoctorCheck {
-                id: "network_server".into(),
-                name: "Sync server reachability".into(),
-                status: DoctorStatus::Pass,
-                summary: format!("HTTP 200 OK ({elapsed_ms} ms)"),
-                detail: Some(format!("url={primary_url}")),
-                hint: None,
+            match read_bounded_body(resp, MAX_DOCTOR_HTTP_BODY_BYTES).await {
+                Ok((body, _)) => match validate_synclock_server_health_json(&body) {
+                    Ok(()) => DoctorCheck {
+                        id: "network_server".into(),
+                        name: "Sync server reachability".into(),
+                        status: DoctorStatus::Pass,
+                        summary: format!("HTTP 200 OK ({elapsed_ms} ms, synclock-server verified)"),
+                        detail: Some(format!("url={primary_url}")),
+                        hint: None,
+                    },
+                    Err(reason) => DoctorCheck {
+                        id: "network_server".into(),
+                        name: "Sync server reachability".into(),
+                        status: DoctorStatus::Fail,
+                        summary: format!("HTTP 200 ({elapsed_ms} ms), but {reason}"),
+                        detail: Some(format!("url={primary_url}")),
+                        hint: Some(
+                            "Verify sync server deployment or override with --server-url <URL>."
+                                .into(),
+                        ),
+                    },
+                },
+                Err(e) => DoctorCheck {
+                    id: "network_server".into(),
+                    name: "Sync server reachability".into(),
+                    status: DoctorStatus::Fail,
+                    summary: format!("Failed reading health response: {e}"),
+                    detail: Some(format!("url={primary_url}")),
+                    hint: Some(
+                        "Verify sync server deployment or override with --server-url <URL>.".into(),
+                    ),
+                },
             }
         }
         Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
@@ -1858,13 +2147,41 @@ async fn probe_network_server(server_url: &str) -> DoctorCheck {
             match client.get(&fallback_url).send().await {
                 Ok(resp2) if resp2.status() == reqwest::StatusCode::OK => {
                     let elapsed_ms = t1.elapsed().as_millis();
-                    DoctorCheck {
-                        id: "network_server".into(),
-                        name: "Sync server reachability".into(),
-                        status: DoctorStatus::Pass,
-                        summary: format!("HTTP 200 OK ({elapsed_ms} ms)"),
-                        detail: Some(format!("url={fallback_url}")),
-                        hint: None,
+                    match read_bounded_body(resp2, MAX_DOCTOR_HTTP_BODY_BYTES).await {
+                        Ok((body, _)) => match validate_synclock_server_health_json(&body) {
+                            Ok(()) => DoctorCheck {
+                                id: "network_server".into(),
+                                name: "Sync server reachability".into(),
+                                status: DoctorStatus::Pass,
+                                summary: format!(
+                                    "HTTP 200 OK ({elapsed_ms} ms, synclock-server verified)"
+                                ),
+                                detail: Some(format!("url={fallback_url}")),
+                                hint: None,
+                            },
+                            Err(reason) => DoctorCheck {
+                                id: "network_server".into(),
+                                name: "Sync server reachability".into(),
+                                status: DoctorStatus::Fail,
+                                summary: format!("HTTP 200 ({elapsed_ms} ms), but {reason}"),
+                                detail: Some(format!("url={fallback_url}")),
+                                hint: Some(
+                                    "Verify sync server deployment or override with --server-url <URL>."
+                                        .into(),
+                                ),
+                            },
+                        },
+                        Err(e) => DoctorCheck {
+                            id: "network_server".into(),
+                            name: "Sync server reachability".into(),
+                            status: DoctorStatus::Fail,
+                            summary: format!("Failed reading /api/health response: {e}"),
+                            detail: Some(format!("url={fallback_url}")),
+                            hint: Some(
+                                "Verify sync server deployment or override with --server-url <URL>."
+                                    .into(),
+                            ),
+                        },
                     }
                 }
                 Ok(resp2) => DoctorCheck {
@@ -1941,8 +2258,8 @@ fn sha256_bytes_hex(bytes: &[u8]) -> String {
     to_hex(&hasher.finalize())
 }
 
-fn short_hash(h: &str) -> &str {
-    &h[..h.len().min(12)]
+fn short_hash(h: &str) -> String {
+    short_prefix(h, 12)
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -1965,10 +2282,11 @@ fn list_matching_vpks(dir: &Path, addons_only: bool) -> Vec<PathBuf> {
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
             p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                let low = n.to_ascii_lowercase();
                 if addons_only {
-                    n.starts_with("pak") && n.ends_with("_dir.vpk")
+                    low.starts_with("pak") && low.ends_with("_dir.vpk")
                 } else {
-                    n.ends_with(".vpk")
+                    low.ends_with(".vpk")
                 }
             })
         })
@@ -1998,8 +2316,9 @@ fn probe_dir_writable(dir: &Path) -> (bool, bool, Option<String>) {
         }
     };
 
+    let seq = DOCTOR_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
     let probe_path = target.join(format!(
-        ".synclock-doctor-probe-{}-{}",
+        ".synclock-doctor-probe-{}-{}-{seq}",
         std::process::id(),
         unix_now_secs()
     ));
@@ -2165,9 +2484,50 @@ fn is_synclock_agent_running_for(citadel_dir: &Path) -> bool {
     false
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
+fn probe_local_bridge_health(addr: SocketAddr) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let req = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        addr.port()
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+    while total < buf.len() {
+        match stream.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&buf[..total]);
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+        return false;
+    };
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(body.trim()).is_ok_and(|v| {
+        v.get("ok").and_then(|b| b.as_bool()) == Some(true)
+            && v.get("service").and_then(|s| s.as_str()) == Some("synclock-agent")
+    })
+}
+
 #[cfg(not(target_os = "linux"))]
 fn is_synclock_agent_running_for(_citadel_dir: &Path) -> bool {
-    false
+    let port: u16 = std::env::var("SYNCLOCK_BRIDGE_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(38471);
+    probe_local_bridge_health(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
 }
 
 #[cfg(test)]
@@ -2376,5 +2736,155 @@ synclock /mnt/games/Steam\\040Library/Deadlock/game/citadel/synclock fuse.synclo
             hits[0].1,
             "/mnt/games/Steam Library/Deadlock/game/citadel/synclock"
         );
+    }
+
+    #[test]
+    fn windows_dev_mode_parser_strictly_checks_dword_value() {
+        let on = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock\r\n    AllowDevelopmentWithoutDevLicense    REG_DWORD    0x1\r\n";
+        let off = "    AllowDevelopmentWithoutDevLicense    REG_DWORD    0x0\r\n";
+        let hex_16 = "    AllowDevelopmentWithoutDevLicense    REG_DWORD    0x10\r\n";
+        let hex_17 = "    AllowDevelopmentWithoutDevLicense    REG_DWORD    0x11\r\n";
+        assert_eq!(parse_windows_dev_mode_reg_output(on), Some(true));
+        assert_eq!(parse_windows_dev_mode_reg_output(off), Some(false));
+        assert_eq!(parse_windows_dev_mode_reg_output(hex_16), Some(false));
+        assert_eq!(parse_windows_dev_mode_reg_output(hex_17), Some(false));
+        assert_eq!(parse_windows_dev_mode_reg_output("unrelated output"), None);
+    }
+
+    #[test]
+    fn steam_library_vdf_parser_ignores_apps_section_numeric_ids() {
+        let vdf = r#"
+"libraryfolders"
+{
+    "0"
+    {
+        "path"      "/mnt/games/SteamLibrary"
+        "label"     ""
+        "apps"
+        {
+            "1422450"   "41234567890"
+            "730"       "50000000"
+        }
+    }
+    "1"
+    {
+        "path"      "D:\\SteamLib"
+        "apps"
+        {
+            "1422450"   "1"
+        }
+    }
+}
+"#;
+        let paths = parse_steam_library_vdf_text(vdf);
+        assert_eq!(paths.len(), 2, "must ignore numeric app IDs inside apps block: {paths:?}");
+        assert!(paths[0].to_string_lossy().contains("/mnt/games/SteamLibrary"));
+        assert!(paths[1].to_string_lossy().contains("SteamLib"));
+    }
+
+    #[test]
+    fn empty_panorama_dist_dir_is_not_treated_as_valid_files_dir() {
+        let tmp = unique_tmp_dir("empty_pano");
+        let dist = tmp.join("panorama/dist");
+        let files = dist.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+
+        let empty_found = inspect_panorama_candidate(&dist);
+        assert!(
+            empty_found.files_dir.is_none(),
+            "empty panorama/dist/files must not match"
+        );
+
+        std::fs::create_dir_all(files.join("panorama/scripts")).unwrap();
+        std::fs::write(files.join("panorama/scripts/synclock.vjs_c"), b"stub").unwrap();
+        let populated = inspect_panorama_candidate(&dist);
+        assert_eq!(populated.files_dir.as_deref(), Some(files.as_path()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn doctor_stays_strictly_readonly_on_missing_cache_dir_and_probes_health() {
+        let tmp = unique_tmp_dir("readonly_cache");
+        let missing_cache = tmp.join("uncreated_cache");
+        let opts = DoctorOptions {
+            citadel_dir: synclock_vrf::discover_deadlock_citadel_dir()
+                .unwrap_or_else(|| tmp.join("no_citadel")),
+            panorama_dir: None,
+            config_dir: tmp.join("cfg"),
+            cache_dir: missing_cache.clone(),
+            bridge_url: None,
+            server_url: None,
+            check_network: false,
+        };
+        let _report = run_doctor(&opts).await;
+        assert!(
+            !missing_cache.exists(),
+            "doctor must never create cache_dir or write scan_cache.json"
+        );
+
+        // Verify loopback bridge health probe & bounded network probes.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                let body = r#"{"ok":true,"service":"synclock-agent"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        assert!(probe_local_bridge_health(addr));
+        let _ = srv.join();
+
+        // Verify network probes reject spoofed 200 OK without markers & cap >64 KiB bodies.
+        let app = axum::Router::new()
+            .route("/bad-bridge", axum::routing::get(|| async { "<html>hello synclock</html>" }))
+            .route(
+                "/good-bridge",
+                axum::routing::get(|| async { "<title>SYNCLOCK_READY</title>" }),
+            )
+            .route(
+                "/bad-health/health",
+                axum::routing::get(|| async { r#"{"ok":true,"service":"not-synclock"}"# }),
+            )
+            .route(
+                "/good-health/health",
+                axum::routing::get(|| async { r#"{"ok":true,"service":"synclock-server"}"# }),
+            )
+            .route(
+                "/huge-bridge",
+                axum::routing::get(|| async { "A".repeat(128 * 1024) }),
+            );
+        let ax_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let ax_addr = ax_listener.local_addr().unwrap();
+        let ax_handle = tokio::spawn(async move {
+            let _ = axum::serve(ax_listener, app).await;
+        });
+
+        let bad_b = probe_network_bridge(&format!("http://{ax_addr}/bad-bridge")).await;
+        assert_eq!(bad_b.status, DoctorStatus::Fail);
+        let good_b = probe_network_bridge(&format!("http://{ax_addr}/good-bridge")).await;
+        assert_eq!(good_b.status, DoctorStatus::Pass);
+        let huge_b = probe_network_bridge(&format!("http://{ax_addr}/huge-bridge")).await;
+        assert_eq!(huge_b.status, DoctorStatus::Fail);
+        assert!(
+            huge_b.detail.as_deref().unwrap_or("").contains("65536"),
+            "huge bridge response must be capped at 64 KiB: {:?}",
+            huge_b.detail
+        );
+
+        let bad_s = probe_network_server(&format!("http://{ax_addr}/bad-health")).await;
+        assert_eq!(bad_s.status, DoctorStatus::Fail);
+        let good_s = probe_network_server(&format!("http://{ax_addr}/good-health")).await;
+        assert_eq!(good_s.status, DoctorStatus::Pass);
+
+        ax_handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

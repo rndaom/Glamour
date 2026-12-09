@@ -49,6 +49,11 @@ impl VrfResource {
                 "unsupported header version {header_version}, expected {RESOURCE_HEADER_VERSION}"
             )));
         }
+        if file_size < 16 {
+            return Err(Error::InvalidVrf(format!(
+                "file_size {file_size} smaller than 16-byte header"
+            )));
+        }
         if file_size > raw.len() {
             return Err(Error::InvalidVrf(format!(
                 "file_size {file_size} exceeds buffer length {}",
@@ -75,7 +80,11 @@ impl VrfResource {
             return Err(Error::InvalidVrf("block table exceeds file_size".into()));
         }
 
-        let mut blocks = Vec::with_capacity(block_count);
+        // First pass: validate all block bounds, reject overlapping ranges and cumulative OOM bombs
+        // before allocating any block payload buffers.
+        let mut parsed_entries: Vec<([u8; 4], usize, usize)> = Vec::with_capacity(block_count);
+        let mut non_empty_ranges: Vec<(usize, usize)> = Vec::with_capacity(block_count);
+        let mut cumulative_bytes = 0usize;
         for i in 0..block_count {
             let entry_pos = table_start + i * 12;
             let mut tag = [0u8; 4];
@@ -96,6 +105,39 @@ impl VrfResource {
                     std::str::from_utf8(&tag).unwrap_or("????")
                 )));
             }
+            if size > 0 {
+                if abs_off < table_end && abs_end > table_start {
+                    return Err(Error::InvalidVrf(format!(
+                        "block {:?} [{abs_off}..{abs_end}] overlaps VRF block table [{table_start}..{table_end}]",
+                        std::str::from_utf8(&tag).unwrap_or("????")
+                    )));
+                }
+                cumulative_bytes = cumulative_bytes
+                    .checked_add(size)
+                    .ok_or_else(|| Error::InvalidVrf("cumulative VRF block size overflow".into()))?;
+                if cumulative_bytes > raw.len() {
+                    return Err(Error::InvalidVrf(format!(
+                        "cumulative VRF block bytes {cumulative_bytes} exceeds buffer length {}",
+                        raw.len()
+                    )));
+                }
+                non_empty_ranges.push((abs_off, abs_end));
+            }
+            parsed_entries.push((tag, abs_off, abs_end));
+        }
+
+        non_empty_ranges.sort_unstable();
+        for pair in non_empty_ranges.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(Error::InvalidVrf(format!(
+                    "overlapping VRF block ranges [{}..{}] and [{}..{}]",
+                    pair[0].0, pair[0].1, pair[1].0, pair[1].1
+                )));
+            }
+        }
+
+        let mut blocks = Vec::with_capacity(block_count);
+        for (tag, abs_off, abs_end) in parsed_entries {
             blocks.push(VrfBlock {
                 tag,
                 data: raw[abs_off..abs_end].to_vec(),
@@ -110,12 +152,21 @@ impl VrfResource {
         })
     }
 
-    /// Parses the `RERL` (external resource reference list) block, if present.
+    /// Parses all `RERL` (external resource reference list) blocks, if present.
     pub fn rerl_entries(&self) -> Result<Vec<RerEntry>> {
-        let Some(blk) = self.blocks.iter().find(|b| &b.tag == b"RERL") else {
-            return Ok(Vec::new());
-        };
-        parse_rerl(&blk.data)
+        let mut out = Vec::new();
+        for blk in &self.blocks {
+            if &blk.tag == b"RERL" {
+                let entries = parse_rerl(&blk.data)?;
+                if out.len().saturating_add(entries.len()) > MAX_RERL_ENTRIES {
+                    return Err(Error::InvalidVrf(format!(
+                        "total RERL entries exceed {MAX_RERL_ENTRIES} cap"
+                    )));
+                }
+                out.extend(entries);
+            }
+        }
+        Ok(out)
     }
 
     /// Rewrites external resource paths across `RERL` (recomputing `MurmurHash64B`
@@ -148,10 +199,9 @@ impl VrfResource {
                 let mut changed = 0usize;
                 for entry in &mut entries {
                     let norm = normalize_path(&entry.path);
-                    if let Some(new_path) = path_map.get(&norm) {
-                        let new_norm = normalize_path(new_path);
+                    if let Some(new_norm) = kv3_map.get(&norm) {
                         entry.path = new_norm.clone();
-                        entry.resource_id = resource_id_hash(&new_norm);
+                        entry.resource_id = resource_id_hash(new_norm);
                         changed += 1;
                     }
                 }
@@ -298,6 +348,9 @@ pub fn serialize_rerl(entries: &[RerEntry]) -> Result<Vec<u8>> {
     let mut string_blob = Vec::new();
     let mut str_offsets = Vec::with_capacity(entries.len());
     for entry in entries {
+        if entry.path.as_bytes().contains(&0) {
+            return Err(Error::InvalidVrf("RERL path contains NUL byte".into()));
+        }
         str_offsets.push(strings_start + string_blob.len());
         string_blob.extend_from_slice(entry.path.as_bytes());
         string_blob.push(0);

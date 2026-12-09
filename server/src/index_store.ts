@@ -6,13 +6,17 @@ import {
   type HeroModDescriptor,
   type ModFlagCounts,
   type ModIndexEntry,
+  type ModSource,
   SYNCLOCK_BUNDLE_MAGIC,
   VPK_MAGIC_U32_LE,
   isAllowedGameBananaUrl,
   isValidHeroSlug,
   isValidSha256,
+  sanitizeDisplayName,
   sliceDownloadRoute,
 } from "./protocol";
+
+export const MAX_STORED_FLAG_REPORTERS = 32;
 
 export interface FlagThresholds {
   nsfw: number;
@@ -21,7 +25,10 @@ export interface FlagThresholds {
 
 export interface StoredModIndexRecord extends ModIndexEntry {
   sourceNsfw: boolean;
+  r2Stored?: boolean;
+  avPending?: boolean;
   flagReporters: Record<FlagReason, string[]>;
+  flagReporterIps?: Record<FlagReason, string[]>;
 }
 
 export interface GbIndexedFile {
@@ -31,6 +38,8 @@ export interface GbIndexedFile {
   byteSize: number;
   md5Checksum?: string;
   sha256?: string;
+  avPending?: boolean;
+  unsafe?: boolean;
 }
 
 export interface GbModMetaRecord {
@@ -38,6 +47,7 @@ export interface GbModMetaRecord {
   displayName: string;
   nsfw: boolean;
   hasContentRatings: boolean;
+  blocked?: boolean;
   categoryName?: string;
   dateModified?: number;
   files: GbIndexedFile[];
@@ -47,6 +57,85 @@ export interface GbModMetaRecord {
 export type SliceFormat = "vpk" | "synclock_bundle";
 
 export const GB_SYNC_STATE_KEY = "gb:sync:state";
+export const MULTIPART_SESSION_TTL_SECONDS = 3600;
+
+export interface MultipartUploadSession {
+  uploadId: string;
+  r2UploadId: string;
+  stagingKey: string;
+  sha256: string;
+  deviceId: string;
+  heroSlug?: string;
+  displayName?: string;
+  hasVisuals: boolean;
+  hasAudio: boolean;
+  uploaderNsfw: boolean;
+  totalBytes?: number;
+  createdAt: string;
+}
+
+export function multipartSessionKey(uploadId: string): string {
+  return `mp:${uploadId}`;
+}
+
+export async function getMultipartSession(
+  kv: KVNamespace,
+  uploadId: string,
+): Promise<MultipartUploadSession | null> {
+  if (!uploadId || uploadId.length > 128) {
+    return null;
+  }
+  const raw = await kv.get(multipartSessionKey(uploadId), "json");
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.uploadId !== "string" ||
+    typeof obj.r2UploadId !== "string" ||
+    obj.r2UploadId.length === 0 ||
+    typeof obj.stagingKey !== "string" ||
+    !obj.stagingKey.startsWith("staging/") ||
+    !isValidSha256(obj.sha256) ||
+    !isValidSha256(obj.deviceId) ||
+    typeof obj.hasVisuals !== "boolean" ||
+    typeof obj.hasAudio !== "boolean" ||
+    typeof obj.uploaderNsfw !== "boolean"
+  ) {
+    return null;
+  }
+
+  return {
+    uploadId: obj.uploadId,
+    r2UploadId: obj.r2UploadId,
+    stagingKey: obj.stagingKey,
+    sha256: obj.sha256.toLowerCase(),
+    deviceId: obj.deviceId.toLowerCase(),
+    ...(typeof obj.heroSlug === "string" ? { heroSlug: obj.heroSlug } : {}),
+    ...(typeof obj.displayName === "string" ? { displayName: obj.displayName } : {}),
+    hasVisuals: obj.hasVisuals,
+    hasAudio: obj.hasAudio,
+    uploaderNsfw: obj.uploaderNsfw,
+    ...(typeof obj.totalBytes === "number" ? { totalBytes: obj.totalBytes } : {}),
+    createdAt: typeof obj.createdAt === "string" ? obj.createdAt : new Date().toISOString(),
+  };
+}
+
+export async function putMultipartSession(
+  kv: KVNamespace,
+  session: MultipartUploadSession,
+): Promise<void> {
+  await kv.put(multipartSessionKey(session.uploadId), JSON.stringify(session), {
+    expirationTtl: MULTIPART_SESSION_TTL_SECONDS,
+  });
+}
+
+export async function deleteMultipartSession(
+  kv: KVNamespace,
+  uploadId: string,
+): Promise<void> {
+  await kv.delete(multipartSessionKey(uploadId));
+}
 
 export function modIndexKey(sha256: string): string {
   return `sha256:${sha256.toLowerCase()}`;
@@ -58,6 +147,10 @@ export function gbModKey(gbModId: number): string {
 
 export function r2SliceKey(sha256: string): string {
   return `slices/${sha256.toLowerCase()}`;
+}
+
+export function r2StagingKey(sessionId: string): string {
+  return `staging/${sessionId}`;
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
@@ -120,7 +213,7 @@ export function recomputeModSafety(
   const flagCounts = computeFlagCounts(record.flagReporters);
   const blocked = record.blocked || flagCounts.cheat >= thresholds.cheat;
   const nsfw = record.sourceNsfw || record.nsfw || flagCounts.nsfw >= thresholds.nsfw;
-  const verifiedSfw = record.source === "gamebanana" && !nsfw && !blocked;
+  const verifiedSfw = record.source === "gamebanana" && !nsfw && !blocked && !record.avPending;
 
   return {
     ...record,
@@ -155,6 +248,23 @@ export function toPublicModIndexEntry(record: StoredModIndexRecord): ModIndexEnt
   };
 }
 
+function normalizeReporterMap(raw: unknown): Record<FlagReason, string[]> {
+  const rawReporters = (raw && typeof raw === "object" && !Array.isArray(raw)
+    ? raw
+    : {}) as Partial<Record<FlagReason, unknown>>;
+  const clean = (entry: unknown): string[] =>
+    Array.isArray(entry)
+      ? entry
+          .filter((v): v is string => typeof v === "string" && v.length > 0)
+          .slice(0, MAX_STORED_FLAG_REPORTERS)
+      : [];
+  return {
+    nsfw: clean(rawReporters.nsfw),
+    broken: clean(rawReporters.broken),
+    cheat: clean(rawReporters.cheat),
+  };
+}
+
 function normalizeStoredRecord(raw: unknown): StoredModIndexRecord | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return null;
@@ -164,18 +274,8 @@ function normalizeStoredRecord(raw: unknown): StoredModIndexRecord | null {
     return null;
   }
   const source = obj.source === "gamebanana" ? "gamebanana" : "r2";
-  const rawReporters = (obj.flagReporters ?? {}) as Partial<Record<FlagReason, unknown>>;
-  const reporters: Record<FlagReason, string[]> = {
-    nsfw: Array.isArray(rawReporters.nsfw)
-      ? rawReporters.nsfw.filter((v): v is string => typeof v === "string")
-      : [],
-    broken: Array.isArray(rawReporters.broken)
-      ? rawReporters.broken.filter((v): v is string => typeof v === "string")
-      : [],
-    cheat: Array.isArray(rawReporters.cheat)
-      ? rawReporters.cheat.filter((v): v is string => typeof v === "string")
-      : [],
-  };
+  const reporters = normalizeReporterMap(obj.flagReporters);
+  const reporterIps = normalizeReporterMap(obj.flagReporterIps);
 
   const rawCounts = (obj.flagCounts ?? {}) as Partial<ModFlagCounts>;
   const flagCounts: ModFlagCounts = {
@@ -186,9 +286,19 @@ function normalizeStoredRecord(raw: unknown): StoredModIndexRecord | null {
 
   const nsfw = Boolean(obj.nsfw);
   const blocked = Boolean(obj.blocked);
+  const avPending = Boolean(obj.avPending);
   const sourceNsfw = typeof obj.sourceNsfw === "boolean" ? obj.sourceNsfw : nsfw;
+  const byteSize = typeof obj.byteSize === "number" ? obj.byteSize : undefined;
+  const r2Stored =
+    typeof obj.r2Stored === "boolean"
+      ? obj.r2Stored
+      : source === "r2" && byteSize !== undefined && byteSize > 0;
   const verifiedSfw =
-    source === "gamebanana" && !nsfw && !blocked && (obj.verifiedSfw === undefined ? true : Boolean(obj.verifiedSfw));
+    source === "gamebanana" &&
+    !nsfw &&
+    !blocked &&
+    !avPending &&
+    (obj.verifiedSfw === undefined ? true : Boolean(obj.verifiedSfw));
 
   return {
     sha256: obj.sha256.toLowerCase(),
@@ -198,15 +308,18 @@ function normalizeStoredRecord(raw: unknown): StoredModIndexRecord | null {
     ...(typeof obj.downloadUrl === "string" ? { downloadUrl: obj.downloadUrl } : {}),
     ...(typeof obj.displayName === "string" ? { displayName: obj.displayName } : {}),
     ...(typeof obj.heroSlug === "string" ? { heroSlug: obj.heroSlug } : {}),
-    ...(typeof obj.byteSize === "number" ? { byteSize: obj.byteSize } : {}),
+    ...(byteSize !== undefined ? { byteSize } : {}),
     ...(typeof obj.hasVisuals === "boolean" ? { hasVisuals: obj.hasVisuals } : {}),
     ...(typeof obj.hasAudio === "boolean" ? { hasAudio: obj.hasAudio } : {}),
     sourceNsfw,
+    r2Stored,
+    ...(avPending ? { avPending: true } : {}),
     nsfw,
     verifiedSfw,
     blocked,
     flagCounts,
     flagReporters: reporters,
+    flagReporterIps: reporterIps,
     updatedAt: typeof obj.updatedAt === "string" ? obj.updatedAt : new Date().toISOString(),
   };
 }
@@ -257,6 +370,8 @@ export interface SliceUploadMetadata {
   hasVisuals: boolean;
   hasAudio: boolean;
   uploaderNsfw: boolean;
+  /** False on deduplicated/re-upload paths so re-uploaders can never flip sourceNsfw. */
+  allowNsfwMutation?: boolean;
 }
 
 export async function upsertUploadedSliceIndex(
@@ -273,40 +388,68 @@ export async function upsertUploadedSliceIndex(
     meta.heroSlug && isValidHeroSlug(meta.heroSlug)
       ? meta.heroSlug.toLowerCase()
       : existing?.heroSlug ?? "unknown";
+  const sanitizedMetaName =
+    meta.displayName && meta.displayName.trim().length > 0
+      ? sanitizeDisplayName(meta.displayName, 64)
+      : undefined;
   const displayName =
-    meta.displayName?.trim() || existing?.displayName || `slice-${normalizedHash.slice(0, 12)}`;
+    sanitizedMetaName || existing?.displayName || `slice-${normalizedHash.slice(0, 12)}`;
 
+  const initialSourceNsfw = meta.allowNsfwMutation === false ? false : meta.uploaderNsfw;
+
+  // Never allow duplicate/re-uploaders to mutate sourceNsfw on an existing index record.
   const base: StoredModIndexRecord = existing
     ? {
         ...existing,
+        r2Stored: true,
         downloadUrl: existing.downloadUrl ?? sliceDownloadRoute(normalizedHash),
         heroSlug: existing.heroSlug && existing.heroSlug !== "unknown" ? existing.heroSlug : heroSlug,
         displayName: existing.displayName ?? displayName,
-        byteSize: meta.byteSize,
+        byteSize: existing.byteSize ?? meta.byteSize,
         hasVisuals: existing.hasVisuals ?? meta.hasVisuals,
         hasAudio: existing.hasAudio ?? meta.hasAudio,
-        sourceNsfw: existing.sourceNsfw || meta.uploaderNsfw,
+        sourceNsfw: existing.sourceNsfw,
         updatedAt: nowIso,
       }
     : {
         sha256: normalizedHash,
         source: "r2",
+        r2Stored: true,
         downloadUrl: sliceDownloadRoute(normalizedHash),
         heroSlug,
         displayName,
         byteSize: meta.byteSize,
         hasVisuals: meta.hasVisuals,
         hasAudio: meta.hasAudio,
-        sourceNsfw: meta.uploaderNsfw,
-        nsfw: meta.uploaderNsfw,
+        sourceNsfw: initialSourceNsfw,
+        nsfw: initialSourceNsfw,
         verifiedSfw: false,
         blocked: false,
         flagCounts: { nsfw: 0, broken: 0, cheat: 0 },
         flagReporters: emptyFlagReporters(),
+        flagReporterIps: emptyFlagReporters(),
         updatedAt: nowIso,
       };
 
   const finalized = recomputeModSafety(base, thresholds);
+  // Skip redundant KV writes on unchanged deduplicated uploads (saves KV write quota and
+  // avoids Cloudflare KV's 1 write/sec/key limit when multiple players share a popular mod).
+  if (
+    existing !== null &&
+    existing.r2Stored === finalized.r2Stored &&
+    existing.downloadUrl === finalized.downloadUrl &&
+    existing.heroSlug === finalized.heroSlug &&
+    existing.displayName === finalized.displayName &&
+    existing.byteSize === finalized.byteSize &&
+    existing.hasVisuals === finalized.hasVisuals &&
+    existing.hasAudio === finalized.hasAudio &&
+    existing.sourceNsfw === finalized.sourceNsfw &&
+    existing.nsfw === finalized.nsfw &&
+    existing.verifiedSfw === finalized.verifiedSfw &&
+    existing.blocked === finalized.blocked
+  ) {
+    return existing;
+  }
   await putModIndexRecord(kv, finalized);
   return finalized;
 }
@@ -331,35 +474,67 @@ export function buildDescriptorFromIndex(
   };
 }
 
+export interface RecordModFlagOptions {
+  nowIso?: string;
+  reporterIpBucket?: string | null;
+  /** Size of an existing R2 object when MOD_INDEX has no entry yet. If omitted and KV misses, returns null. */
+  r2FallbackSize?: number;
+}
+
 export async function recordModFlag(
   kv: KVNamespace,
   sha256: string,
   deviceId: string,
   reason: FlagReason,
   thresholds: FlagThresholds,
-  nowIso = new Date().toISOString(),
-): Promise<FlagResponse> {
+  optionsOrNowIso: RecordModFlagOptions | string = {},
+): Promise<FlagResponse | null> {
+  const options: RecordModFlagOptions =
+    typeof optionsOrNowIso === "string" ? { nowIso: optionsOrNowIso } : optionsOrNowIso;
+  const nowIso = options.nowIso ?? new Date().toISOString();
+  const reporterIpBucket = options.reporterIpBucket ?? null;
+
   const normalizedHash = sha256.toLowerCase();
   const normalizedDevice = deviceId.toLowerCase();
   const existing = await getModIndexRecord(kv, normalizedHash);
 
+  if (!existing && options.r2FallbackSize === undefined) {
+    // Reject flagging unknown/unbacked hashes so attackers cannot create phantom KV records.
+    return null;
+  }
+
   const record: StoredModIndexRecord = existing ?? {
     sha256: normalizedHash,
     source: "r2",
+    r2Stored: true,
+    downloadUrl: sliceDownloadRoute(normalizedHash),
+    byteSize: options.r2FallbackSize,
     sourceNsfw: false,
     nsfw: false,
     verifiedSfw: false,
     blocked: false,
     flagCounts: { nsfw: 0, broken: 0, cheat: 0 },
     flagReporters: emptyFlagReporters(),
+    flagReporterIps: emptyFlagReporters(),
     updatedAt: nowIso,
   };
 
-  const list = record.flagReporters[reason];
-  const alreadyReported = list.includes(normalizedDevice);
+  if (!record.flagReporterIps) {
+    record.flagReporterIps = emptyFlagReporters();
+  }
 
-  if (!alreadyReported) {
-    list.push(normalizedDevice);
+  const deviceList = record.flagReporters[reason];
+  const ipList = record.flagReporterIps[reason];
+  const alreadyReportedByDevice = deviceList.includes(normalizedDevice);
+  const alreadyReportedByIp =
+    reporterIpBucket !== null && ipList.includes(reporterIpBucket);
+  const atCap = deviceList.length >= MAX_STORED_FLAG_REPORTERS;
+
+  if (!alreadyReportedByDevice && !alreadyReportedByIp && !atCap) {
+    deviceList.push(normalizedDevice);
+    if (reporterIpBucket !== null && ipList.length < MAX_STORED_FLAG_REPORTERS) {
+      ipList.push(reporterIpBucket);
+    }
     record.updatedAt = nowIso;
     const updated = recomputeModSafety(record, thresholds);
     await putModIndexRecord(kv, updated);
@@ -388,8 +563,9 @@ export async function recordModFlag(
 
 /**
  * Enriches a client-submitted HeroModDescriptor with authoritative KV MOD_INDEX state.
- * Clients can never downgrade server-side NSFW flags or forge verifiedSfw.
- * Returns null if the mod is blocked (cheat threshold exceeded).
+ * Clients can never downgrade server-side NSFW flags, spoof source="gamebanana",
+ * inject untrusted downloadUrls, or forge verifiedSfw.
+ * Returns null if the mod is blocked (cheat threshold exceeded or GB mod blocked).
  */
 export async function enrichHeroModDescriptor(
   kv: KVNamespace,
@@ -401,7 +577,7 @@ export async function enrichHeroModDescriptor(
     descriptor.gbModId !== undefined ? getGbModRecord(kv, descriptor.gbModId) : Promise.resolve(null),
   ]);
 
-  if (hashRecord?.blocked) {
+  if (hashRecord?.blocked || gbRecord?.blocked) {
     return null;
   }
 
@@ -409,28 +585,65 @@ export async function enrichHeroModDescriptor(
   const indexNsfw = hashRecord?.nsfw ?? false;
   const nsfw = Boolean(descriptor.nsfw) || indexNsfw || gbNsfw;
 
-  const source = hashRecord?.source ?? descriptor.source;
-  const gbModId = hashRecord?.gbModId ?? descriptor.gbModId;
-  const gbFileId = hashRecord?.gbFileId ?? descriptor.gbFileId;
+  const effectiveGbFileId = hashRecord?.gbFileId ?? descriptor.gbFileId;
+  const matchedCleanGbFile =
+    gbRecord && !gbRecord.blocked && effectiveGbFileId !== undefined
+      ? gbRecord.files.find(
+          (f) =>
+            f.gbFileId === effectiveGbFileId &&
+            !f.avPending &&
+            !f.unsafe &&
+            isAllowedGameBananaUrl(f.downloadUrl),
+        )
+      : undefined;
 
-  const isVerifiedGameBanana =
-    source === "gamebanana" &&
-    !nsfw &&
-    ((hashRecord !== null && hashRecord.source === "gamebanana" && hashRecord.verifiedSfw) ||
-      (gbRecord !== null && !gbRecord.nsfw));
-
+  let source: ModSource;
+  let gbModId: number | undefined;
+  let gbFileId: number | undefined;
   let downloadUrl: string | undefined;
-  if (source === "r2") {
-    downloadUrl = sliceDownloadRoute(sha256);
-  } else if (hashRecord?.downloadUrl && isAllowedGameBananaUrl(hashRecord.downloadUrl)) {
-    downloadUrl = hashRecord.downloadUrl;
-  } else if (isAllowedGameBananaUrl(descriptor.downloadUrl)) {
-    downloadUrl = descriptor.downloadUrl;
-  } else if (gbRecord && gbFileId !== undefined) {
-    const matchedFile = gbRecord.files.find((f) => f.gbFileId === gbFileId);
-    if (matchedFile && isAllowedGameBananaUrl(matchedFile.downloadUrl)) {
-      downloadUrl = matchedFile.downloadUrl;
+  let verifiedSfw = false;
+
+  if (hashRecord) {
+    if (hashRecord.source === "gamebanana" && !hashRecord.avPending) {
+      source = "gamebanana";
+      gbModId = hashRecord.gbModId ?? descriptor.gbModId;
+      gbFileId = hashRecord.gbFileId ?? descriptor.gbFileId;
+      if (hashRecord.downloadUrl && isAllowedGameBananaUrl(hashRecord.downloadUrl)) {
+        downloadUrl = hashRecord.downloadUrl;
+      } else if (matchedCleanGbFile) {
+        downloadUrl = matchedCleanGbFile.downloadUrl;
+      }
+      verifiedSfw =
+        !nsfw && !hashRecord.nsfw && !hashRecord.blocked && hashRecord.verifiedSfw;
+    } else if (hashRecord.source === "gamebanana") {
+      // Pending AV scan on hash-indexed GameBanana file: cannot verify SFW or trust as GB yet.
+      source = "r2";
+      verifiedSfw = false;
+      downloadUrl = undefined;
+    } else {
+      source = "r2";
+      downloadUrl = sliceDownloadRoute(sha256);
+      verifiedSfw = false;
     }
+  } else if (descriptor.source === "gamebanana") {
+    // Only preserve source="gamebanana" when gbRecord is verified SFW/clean AND gbFileId
+    // matches an explicit clean file in gbRecord.files. Always emit canonical downloadUrl.
+    if (gbRecord && !gbRecord.nsfw && !gbRecord.blocked && matchedCleanGbFile) {
+      source = "gamebanana";
+      gbModId = gbRecord.gbModId;
+      gbFileId = matchedCleanGbFile.gbFileId;
+      downloadUrl = matchedCleanGbFile.downloadUrl;
+      verifiedSfw = !nsfw;
+    } else {
+      // Downgrade unverified GameBanana claims to R2, deny verifiedSfw, and drop untrusted downloadUrl.
+      source = "r2";
+      verifiedSfw = false;
+      downloadUrl = undefined;
+    }
+  } else {
+    source = "r2";
+    downloadUrl = sliceDownloadRoute(sha256);
+    verifiedSfw = false;
   }
 
   return {
@@ -445,6 +658,6 @@ export async function enrichHeroModDescriptor(
     hasVisuals: descriptor.hasVisuals,
     hasAudio: descriptor.hasAudio,
     nsfw,
-    verifiedSfw: isVerifiedGameBanana,
+    verifiedSfw,
   };
 }

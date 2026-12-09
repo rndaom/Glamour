@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use synclock_vrf::hero_catalog::{HeroCatalog, is_shared_global_asset};
-use synclock_vrf::vpk::{VpkArchive, normalize_path};
+use synclock_vrf::vpk::{VPK_INLINE_ARCHIVE, VpkArchive, normalize_path};
 use synclock_vrf::vrf::VrfResource;
 
 use crate::Result;
@@ -62,7 +62,7 @@ pub struct VpkClassification {
 
 /// Classifies a single `.vpk` archive into per-hero slices vs. global-only entries.
 pub fn classify_vpk(catalog: &HeroCatalog, vpk: &VpkArchive) -> Result<VpkClassification> {
-    let vpk_sha256 = file_sha256(&vpk.dir_path)?;
+    let vpk_sha256 = vpk_archive_sha256(vpk)?;
 
     let mut per_file_heroes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut global_only_entries = 0usize;
@@ -83,11 +83,11 @@ pub fn classify_vpk(catalog: &HeroCatalog, vpk: &VpkArchive) -> Result<VpkClassi
         }
     }
 
-    // Pass 2: Follow `RERL` inside any classified `.vmdl_c` / `.vmat_c` to attribute
-    // custom-named materials and textures inside the mod VPK to the owning hero(es).
+    // Pass 2: Follow `RERL` inside any classified `.vmdl_c` / `.vmesh_c` / `.vmat_c` to attribute
+    // custom-named meshes, materials, and textures inside the mod VPK to the owning hero(es).
     let initial_models_and_mats: Vec<(String, BTreeSet<String>)> = per_file_heroes
         .iter()
-        .filter(|(p, _)| p.ends_with(".vmdl_c") || p.ends_with(".vmat_c"))
+        .filter(|(p, _)| p.ends_with(".vmdl_c") || p.ends_with(".vmesh_c") || p.ends_with(".vmat_c"))
         .map(|(p, h)| (p.clone(), h.clone()))
         .collect();
 
@@ -119,7 +119,7 @@ pub fn classify_vpk(catalog: &HeroCatalog, vpk: &VpkArchive) -> Result<VpkClassi
                     ..Default::default()
                 });
             summary.total_bytes += byte_size;
-            if norm.ends_with(".vmdl_c") {
+            if norm.ends_with(".vmdl_c") || norm.ends_with(".vmesh_c") {
                 summary.model_files.push(norm.clone());
             } else if norm.ends_with(".vmat_c") {
                 summary.material_files.push(norm.clone());
@@ -163,7 +163,10 @@ pub fn scan_addons_dir(
         .filter(|p| {
             p.file_name()
                 .and_then(|s| s.to_str())
-                .is_some_and(|n| n.ends_with("_dir.vpk") && n.starts_with("pak"))
+                .is_some_and(|n| {
+                    let lower = n.to_ascii_lowercase();
+                    lower.ends_with("_dir.vpk") && lower.starts_with("pak")
+                })
         })
         .collect();
     vpk_paths.sort();
@@ -180,7 +183,8 @@ pub fn scan_addons_dir(
 }
 
 fn is_dedicated_hero_folder_path(norm: &str) -> bool {
-    norm.starts_with("models/heroes_")
+    norm.starts_with("models/heroes/")
+        || norm.starts_with("models/heroes_")
         || norm.starts_with("sounds/abilities/")
         || norm.starts_with("sounds/weapons/")
         || norm.starts_with("sounds/vo/")
@@ -235,10 +239,74 @@ fn propagate_rerl_owners(
         let entry = per_file_heroes.entry(child_c.clone()).or_default();
         let before = entry.len();
         entry.extend(owners.iter().cloned());
-        if entry.len() > before && child_c.ends_with(".vmat_c") {
+        if entry.len() > before
+            && (child_c.ends_with(".vmat_c") || child_c.ends_with(".vmesh_c"))
+        {
             propagate_rerl_owners(vpk, &child_c, owners, per_file_heroes, depth + 1);
         }
     }
+}
+
+fn vpk_archive_sha256(vpk: &VpkArchive) -> Result<String> {
+    if vpk.dir_path.as_os_str().is_empty() {
+        let mut hasher = Sha256::new();
+        hasher.update(b"synclock-vpk-mem-v1\0");
+        for (path, entry) in &vpk.entries {
+            hasher.update(path.as_bytes());
+            hasher.update([0u8]);
+            hasher.update(entry.crc32.to_le_bytes());
+            hasher.update(entry.archive_index.to_le_bytes());
+            hasher.update(entry.entry_offset.to_le_bytes());
+            hasher.update(entry.entry_length.to_le_bytes());
+            hasher.update((entry.preload.len() as u64).to_le_bytes());
+            hasher.update(&entry.preload);
+        }
+        return Ok(format_digest(hasher.finalize()));
+    }
+
+    let ext_chunks: BTreeSet<u16> = vpk
+        .entries
+        .values()
+        .map(|e| e.archive_index)
+        .filter(|&idx| idx != VPK_INLINE_ARCHIVE)
+        .collect();
+
+    if ext_chunks.is_empty() {
+        return file_sha256(&vpk.dir_path);
+    }
+
+    let mut hasher = Sha256::new();
+    stream_file_into_hasher(&vpk.dir_path, &mut hasher)?;
+    if let Some(fname) = vpk.dir_path.file_name().and_then(|s| s.to_str())
+        && fname.len() > "_dir.vpk".len()
+        && fname.to_ascii_lowercase().ends_with("_dir.vpk")
+    {
+        let prefix = &fname[..fname.len() - "_dir.vpk".len()];
+        for chunk_idx in ext_chunks {
+            let chunk_path = vpk
+                .dir_path
+                .with_file_name(format!("{prefix}_{chunk_idx:03}.vpk"));
+            if chunk_path.is_file() {
+                hasher.update(b"\0chunk:");
+                hasher.update(chunk_idx.to_le_bytes());
+                stream_file_into_hasher(&chunk_path, &mut hasher)?;
+            }
+        }
+    }
+    Ok(format_digest(hasher.finalize()))
+}
+
+fn stream_file_into_hasher(path: &Path, hasher: &mut Sha256) -> Result<()> {
+    let mut f = File::open(path)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(())
 }
 
 pub fn file_sha256(path: &Path) -> Result<String> {

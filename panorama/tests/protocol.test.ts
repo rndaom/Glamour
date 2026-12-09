@@ -34,7 +34,7 @@ describe('protocol defaults and settings normalization', () => {
     expect(DEFAULT_SETTINGS.cacheCapMb).toBe(2048);
   });
 
-  it('clamps map-load wait to 2000..5000ms and cache cap to 512..8192MB', () => {
+  it('clamps map-load wait to 1000..10000ms and cache cap to 256..32768MB matching Rust snapshot.rs', () => {
     const low = normalizeSettings({
       maxDownloadWaitMs: 500,
       cacheCapMb: 64,
@@ -42,8 +42,8 @@ describe('protocol defaults and settings normalization', () => {
       hideNsfw: false,
       streamerSfwOnly: true,
     });
-    expect(low.maxDownloadWaitMs).toBe(2000);
-    expect(low.cacheCapMb).toBe(512);
+    expect(low.maxDownloadWaitMs).toBe(1000);
+    expect(low.cacheCapMb).toBe(256);
     expect(low.vanillaWhenPeerUnmodded).toBe(true);
     expect(low.hideNsfw).toBe(false);
     expect(low.streamerSfwOnly).toBe(true);
@@ -53,8 +53,8 @@ describe('protocol defaults and settings normalization', () => {
       cacheCapMb: 99999,
       unmoddedPeerFallback: 'keep_local',
     });
-    expect(high.maxDownloadWaitMs).toBe(5000);
-    expect(high.cacheCapMb).toBe(8192);
+    expect(high.maxDownloadWaitMs).toBe(10000);
+    expect(high.cacheCapMb).toBe(32768);
     expect(high.vanillaWhenPeerUnmodded).toBe(false);
   });
 });
@@ -196,7 +196,7 @@ describe('protocol snapshot parsing and command serialization', () => {
         serializeCommand({
           cmd: 'update_settings',
           patch: {
-            maxDownloadWaitMs: 9000,
+            maxDownloadWaitMs: 15000,
             cacheCapMb: 128,
             hideNsfw: false,
             allowStrangerUploads: true,
@@ -207,8 +207,8 @@ describe('protocol snapshot parsing and command serialization', () => {
     ).toEqual({
       cmd: 'update_settings',
       patch: {
-        maxDownloadWaitMs: 5000,
-        cacheCapMb: 512,
+        maxDownloadWaitMs: 10000,
+        cacheCapMb: 256,
         hideNsfw: false,
         allowStrangerUploads: true,
         perHeroShare: { atlas: false },
@@ -299,5 +299,183 @@ describe('protocol snapshot parsing and command serialization', () => {
     expect(mods[0].safetyReason).toBe('audio loop 22s exceeds 15s cap');
     expect(mods[1].corrupt).toBe(true);
     expect(mods[1].localOnly).toBe(false);
+  });
+
+  it('normalizes syncProgress and InstalledModInfo.sliceByteSize with backwards-compatible defaults', () => {
+    const activeSnap = normalizeStateSnapshot({
+      connected: true,
+      soundGen: 0,
+      syncProgress: {
+        active: true,
+        completed: 2,
+        total: 5,
+        label: '  Freddy Fazbear  ',
+      },
+      settings: {},
+      localHeroes: [
+        {
+          slug: 'atlas',
+          displayName: 'Abrams',
+          installedMods: [
+            {
+              id: 'big_skin',
+              name: 'Big Skin',
+              hasVisuals: true,
+              hasAudio: false,
+              safetyOk: false,
+              localOnly: true,
+              sliceByteSize: 95420416,
+              nsfw: false,
+            },
+            {
+              id: 'snake_mod',
+              name: 'Snake Mod',
+              hasVisuals: true,
+              hasAudio: false,
+              safetyOk: true,
+              slice_byte_size: 1024.9,
+              nsfw: false,
+            },
+            {
+              id: 'legacy_mod',
+              name: 'Legacy Mod',
+              hasVisuals: true,
+              hasAudio: false,
+              safetyOk: true,
+              nsfw: false,
+            },
+          ],
+          activeModId: null,
+          activeSkinModId: null,
+          activeAudioModId: null,
+        },
+      ],
+      matchState: { inMatch: false, matchId: null, localHeroSlug: null, peers: [] },
+    });
+
+    expect(activeSnap.syncProgress).toEqual({
+      active: true,
+      completed: 2,
+      total: 5,
+      label: 'Freddy Fazbear',
+    });
+    expect(activeSnap.localHeroes[0].installedMods[0].sliceByteSize).toBe(95420416);
+    expect(activeSnap.localHeroes[0].installedMods[1].sliceByteSize).toBe(1024);
+    expect(activeSnap.localHeroes[0].installedMods[2].sliceByteSize).toBeUndefined();
+
+    // Snake_case sync_progress with clamped completed and blank label
+    const clampedSnap = normalizeStateSnapshot({
+      connected: true,
+      soundGen: 0,
+      sync_progress: {
+        active: true,
+        completed: 9,
+        total: 4,
+        label: '   ',
+      },
+      settings: {},
+      localHeroes: [],
+      matchState: { inMatch: false, matchId: null, localHeroSlug: null, peers: [] },
+    });
+    expect(clampedSnap.syncProgress).toEqual({
+      active: true,
+      completed: 4,
+      total: 4,
+      label: null,
+    });
+
+    // Omitted syncProgress and negative/invalid sliceByteSize degrade gracefully
+    const legacySnap = normalizeStateSnapshot({
+      connected: true,
+      soundGen: 0,
+      settings: {},
+      localHeroes: [
+        {
+          slug: 'nano',
+          displayName: 'Calico',
+          installedMods: [
+            {
+              id: 'bad_size',
+              name: 'Bad Size',
+              hasVisuals: true,
+              hasAudio: false,
+              safetyOk: true,
+              sliceByteSize: -10,
+              nsfw: false,
+            },
+          ],
+        },
+      ],
+      matchState: { inMatch: false, matchId: null, localHeroSlug: null, peers: [] },
+    });
+    expect(legacySnap.syncProgress).toBeNull();
+    expect(legacySnap.localHeroes[0].installedMods[0].sliceByteSize).toBeUndefined();
+  });
+
+  it('preserves Blocked: Streamer SFW peer status and optional visualHeroCount/audioHeroCount on globalPacks', () => {
+    const snap = normalizeStateSnapshot({
+      connected: true,
+      soundGen: 0,
+      settings: {},
+      localHeroes: [],
+      globalPacks: [
+        {
+          packId: 'pack:asym',
+          name: 'Asymmetric Pack',
+          heroCount: 18,
+          visualHeroCount: 18,
+          audioHeroCount: 12,
+          activeHeroCount: 15,
+          activeSkinCount: 15,
+          activeAudioCount: 12,
+          hasVisuals: true,
+          hasAudio: true,
+          safetyOk: true,
+          unsafeHeroCount: 0,
+          nsfw: false,
+          sourceKind: 'addons',
+        },
+        {
+          packId: 'pack:legacy',
+          name: 'Legacy Pack',
+          heroCount: 10,
+          activeHeroCount: 5,
+          activeSkinCount: 5,
+          activeAudioCount: 5,
+          hasVisuals: true,
+          hasAudio: true,
+          safetyOk: true,
+          unsafeHeroCount: 0,
+          nsfw: false,
+          sourceKind: 'library',
+        },
+      ],
+      matchState: {
+        inMatch: true,
+        matchId: '777',
+        localHeroSlug: 'atlas',
+        peers: [
+          {
+            peerId: 'p_sfw',
+            heroSlug: 'haze',
+            playerName: 'StreamerPeer',
+            modName: 'Unverified Haze',
+            sliceSha256: 'abc',
+            status: 'Blocked: Streamer SFW',
+            hidden: false,
+            muted: false,
+            trusted: false,
+            nsfw: false,
+            missedWindow: false,
+          },
+        ],
+      },
+    });
+
+    expect(snap.matchState.peers[0].status).toBe('Blocked: Streamer SFW');
+    expect(snap.globalPacks[0].visualHeroCount).toBe(18);
+    expect(snap.globalPacks[0].audioHeroCount).toBe(12);
+    expect(snap.globalPacks[1].visualHeroCount).toBeUndefined();
+    expect(snap.globalPacks[1].audioHeroCount).toBeUndefined();
   });
 });

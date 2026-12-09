@@ -1,12 +1,14 @@
 //! Pre-slotted virtual VPK layout, lazy vanilla fallback cache, and bounded map-load sync gates.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::Instant;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use synclock_vrf::remap::{
-    HeroRootPaths, RemappedHeroBundle, SLOT_ROOT_MODEL_MIN_SIZE, SLOT_ROOT_SE_SIZE,
-    SLOT_ROOT_VO_SE_SIZE, hero_generation_slots,
+    HeroRootPaths, NUM_MODEL_ROTATING_GENS, NUM_SFX_ROTATING_GENS, NUM_VO_ROTATING_GENS,
+    RemappedHeroBundle, SLOT_ROOT_MODEL_MIN_SIZE, SLOT_ROOT_SE_SIZE, SLOT_ROOT_VO_SE_SIZE,
+    hero_generation_slots,
 };
 use synclock_vrf::vpk::{
     VPK_INLINE_ARCHIVE, VpkArchive, VpkDirSpec, build_vpk_v2_dir, crc32, normalize_path,
@@ -15,7 +17,9 @@ use synclock_vrf::vpk::{
 use crate::{Error, Result};
 
 const CHUNK_ALIGN: u64 = 4096;
-const VANILLA_CACHE_MAX_ENTRIES: usize = 128;
+const VANILLA_CACHE_MAX_ENTRIES: usize = 512;
+const VANILLA_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+const MAX_SINGLE_READ_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct VirtualSlot {
@@ -40,6 +44,9 @@ pub struct HeroChunkLayout {
 pub struct HeroActiveState {
     pub label: String,
     pub generation: u8,
+    pub model_gen: u8,
+    pub sfx_gen: u8,
+    pub vo_gen: u8,
     pub files: HashMap<String, Arc<Vec<u8>>>,
 }
 
@@ -48,6 +55,9 @@ impl HeroActiveState {
         Self {
             label: "vanilla".into(),
             generation: 0,
+            model_gen: 0,
+            sfx_gen: 0,
+            vo_gen: 0,
             files: HashMap::new(),
         }
     }
@@ -57,26 +67,59 @@ impl HeroActiveState {
         generation: u8,
         files: BTreeMap<String, Vec<u8>>,
     ) -> Self {
-        let map = files
+        let map: HashMap<String, Arc<Vec<u8>>> = files
+            .into_iter()
+            .map(|(k, v)| (normalize_path(&k), Arc::new(v)))
+            .collect();
+        let (model_gen, sfx_gen, vo_gen) = infer_subsystem_gens(map.keys(), generation);
+        Self {
+            label: label.into(),
+            generation,
+            model_gen,
+            sfx_gen,
+            vo_gen,
+            files: map,
+        }
+    }
+
+    pub fn from_files_with_gens(
+        label: impl Into<String>,
+        model_gen: u8,
+        sfx_gen: u8,
+        vo_gen: u8,
+        files: BTreeMap<String, Vec<u8>>,
+    ) -> Self {
+        let map: HashMap<String, Arc<Vec<u8>>> = files
             .into_iter()
             .map(|(k, v)| (normalize_path(&k), Arc::new(v)))
             .collect();
         Self {
             label: label.into(),
-            generation,
+            generation: sfx_gen,
+            model_gen,
+            sfx_gen,
+            vo_gen,
             files: map,
         }
     }
 
-    pub fn from_bundle(label: impl Into<String>, generation: u8, bundle: &RemappedHeroBundle) -> Self {
-        let files = bundle
+    pub fn from_bundle(
+        label: impl Into<String>,
+        generation: u8,
+        bundle: &RemappedHeroBundle,
+    ) -> Self {
+        let files: HashMap<String, Arc<Vec<u8>>> = bundle
             .files
             .iter()
             .map(|(k, v)| (normalize_path(k), Arc::new(v.clone())))
             .collect();
+        let (model_gen, sfx_gen, vo_gen) = infer_subsystem_gens(files.keys(), generation);
         Self {
             label: label.into(),
             generation,
+            model_gen,
+            sfx_gen,
+            vo_gen,
             files,
         }
     }
@@ -95,8 +138,107 @@ pub struct ReadLogEntry {
 
 #[derive(Debug, Clone)]
 struct HeroSyncGate {
+    token: u64,
     deadline: Instant,
     missed_window: bool,
+}
+
+struct VanillaLruCache {
+    entries: HashMap<String, (Arc<Vec<u8>>, u64)>,
+    order: VecDeque<(String, u64)>,
+    total_bytes: usize,
+    max_bytes: usize,
+    max_entries: usize,
+    seq: u64,
+}
+
+impl VanillaLruCache {
+    fn new(max_bytes: usize, max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            max_bytes,
+            max_entries,
+            seq: 0,
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<Arc<Vec<u8>>> {
+        let (arc, next_seq) = {
+            let entry = self.entries.get_mut(key)?;
+            self.seq = self.seq.wrapping_add(1);
+            entry.1 = self.seq;
+            (Arc::clone(&entry.0), self.seq)
+        };
+        self.order.push_back((key.to_string(), next_seq));
+        if self.order.len() > self.entries.len().saturating_mul(4).saturating_add(64) {
+            self.compact_order();
+        }
+        Some(arc)
+    }
+
+    fn insert(&mut self, key: String, val: Arc<Vec<u8>>) {
+        let val_len = val.len();
+        if self.max_bytes == 0 || self.max_entries == 0 || val_len > self.max_bytes {
+            return;
+        }
+        if let Some((old_val, _)) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_val.len());
+        }
+        while !self.entries.is_empty()
+            && (self.total_bytes.saturating_add(val_len) > self.max_bytes
+                || self.entries.len() >= self.max_entries)
+        {
+            if !self.evict_one() {
+                break;
+            }
+        }
+        if self.total_bytes.saturating_add(val_len) > self.max_bytes {
+            return;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        self.total_bytes = self.total_bytes.saturating_add(val_len);
+        self.entries.insert(key.clone(), (val, seq));
+        self.order.push_back((key, seq));
+    }
+
+    fn evict_one(&mut self) -> bool {
+        while let Some((old_key, old_seq)) = self.order.pop_front() {
+            let matches = self
+                .entries
+                .get(&old_key)
+                .is_some_and(|(_, cur_seq)| *cur_seq == old_seq);
+            if matches
+                && let Some((removed, _)) = self.entries.remove(&old_key)
+            {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+                return true;
+            }
+        }
+        // Fallback if order deque drained while entries remain.
+        let oldest_key = self
+            .entries
+            .iter()
+            .min_by_key(|(_, (_, s))| *s)
+            .map(|(k, _)| k.clone());
+        if let Some(k) = oldest_key
+            && let Some((removed, _)) = self.entries.remove(&k)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            return true;
+        }
+        false
+    }
+
+    fn compact_order(&mut self) {
+        self.order.retain(|(k, s)| {
+            self.entries
+                .get(k)
+                .is_some_and(|(_, cur_seq)| *cur_seq == *s)
+        });
+    }
 }
 
 pub struct VirtualVpkBank {
@@ -104,9 +246,15 @@ pub struct VirtualVpkBank {
     pub chunks: Vec<HeroChunkLayout>,
     stock: Arc<VpkArchive>,
     active: RwLock<HashMap<String, HeroActiveState>>,
-    vanilla_cache: RwLock<HashMap<String, Arc<Vec<u8>>>>,
+    vanilla_cache: Mutex<VanillaLruCache>,
     sync_gates: Mutex<HashMap<String, HeroSyncGate>>,
     sync_cv: Condvar,
+    next_sync_token: AtomicU64,
+    active_sync_count: AtomicUsize,
+    state_version: AtomicU64,
+    created_unix_secs: u64,
+    last_modified_secs: AtomicU64,
+    vo_soundevents_by_hero: HashMap<String, String>,
     read_log: RwLock<Vec<ReadLogEntry>>,
     verbose_reads: bool,
 }
@@ -162,9 +310,19 @@ impl VirtualVpkBank {
     ) -> Result<Self> {
         let mut dir_specs = Vec::new();
         let mut inline_data = Vec::new();
+        let mut static_inline_norm: HashSet<String> =
+            HashSet::with_capacity(static_inline_files.len());
 
         for (raw_path, bytes) in static_inline_files {
             let norm = normalize_path(raw_path);
+            if norm.is_empty() {
+                return Err(Error::Layout("static inline file path cannot be empty".into()));
+            }
+            if !static_inline_norm.insert(norm.clone()) {
+                return Err(Error::Layout(format!(
+                    "duplicate normalized static inline file '{norm}'"
+                )));
+            }
             let entry_offset = u32::try_from(inline_data.len())
                 .map_err(|_| Error::Layout("inline static data exceeded 4 GiB".into()))?;
             let entry_length = u32::try_from(bytes.len())
@@ -179,53 +337,84 @@ impl VirtualVpkBank {
             inline_data.extend_from_slice(bytes);
         }
 
+        let mut norm_extra_fallbacks: HashMap<String, HashMap<String, String>> =
+            HashMap::with_capacity(extra_vanilla_fallbacks.len());
+        for (raw_slug, map) in extra_vanilla_fallbacks {
+            let slug = normalize_slug(raw_slug);
+            let entry = norm_extra_fallbacks.entry(slug).or_default();
+            for (slot_p, stock_p) in map {
+                entry.insert(normalize_path(slot_p), normalize_path(stock_p));
+            }
+        }
+
         let mut chunks = Vec::with_capacity(heroes.len());
         let mut active_map = HashMap::with_capacity(heroes.len());
+        let mut seen_slugs: HashSet<String> = HashSet::with_capacity(heroes.len());
+        let mut vo_soundevents_by_hero: HashMap<String, String> = HashMap::new();
 
         for (idx, hero) in heroes.iter().enumerate() {
-            let archive_index = (idx + 1) as u16;
+            let norm_slug = normalize_slug(&hero.slug);
+            if norm_slug.is_empty() {
+                return Err(Error::Layout("hero slug cannot be empty".into()));
+            }
+            if !seen_slugs.insert(norm_slug.clone()) {
+                return Err(Error::Layout(format!(
+                    "duplicate normalized hero slug '{norm_slug}'"
+                )));
+            }
+
+            let archive_index = u16::try_from(idx + 1).map_err(|_| {
+                Error::Layout("hero count exceeds VPK 16-bit archive_index limit".into())
+            })?;
+            if archive_index == VPK_INLINE_ARCHIVE {
+                return Err(Error::Layout(
+                    "hero count collided with VPK_INLINE_ARCHIVE sentinel".into(),
+                ));
+            }
             let file_name = format!("pak01_{archive_index:03}.vpk");
             let mut offset: u64 = 0;
             let mut slots = Vec::new();
-            let mut vanilla_stock_paths = extra_vanilla_fallbacks
-                .get(&hero.slug)
-                .cloned()
+            let mut vanilla_stock_paths = norm_extra_fallbacks
+                .remove(&norm_slug)
                 .unwrap_or_default();
 
-            let mut push_slot = |path: String, length: u32, vanilla_stock_path: Option<String>| -> Result<()> {
-                let norm = normalize_path(&path);
-                let off_u32 = u32::try_from(offset).map_err(|_| {
-                    Error::Layout(format!(
-                        "chunk '{file_name}' exceeded 4 GiB offset at '{norm}'"
-                    ))
-                })?;
-                if offset + (length as u64) > (i32::MAX as u64) {
-                    return Err(Error::Layout(format!(
-                        "chunk '{file_name}' exceeded 2 GiB safe signed offset limit at '{norm}'"
-                    )));
-                }
-                dir_specs.push(VpkDirSpec {
-                    path: norm.clone(),
-                    crc32: 0,
-                    archive_index,
-                    entry_offset: off_u32,
-                    entry_length: length,
-                });
-                slots.push(VirtualSlot {
-                    path: norm.clone(),
-                    offset,
-                    length,
-                });
-                if let Some(sp) = vanilla_stock_path {
-                    vanilla_stock_paths.insert(norm, normalize_path(&sp));
-                }
-                offset = align_up_u64(offset + length as u64, CHUNK_ALIGN);
-                Ok(())
-            };
+            let mut push_slot =
+                |path: String, length: u32, vanilla_stock_path: Option<String>| -> Result<()> {
+                    let norm = normalize_path(&path);
+                    let off_u32 = u32::try_from(offset).map_err(|_| {
+                        Error::Layout(format!(
+                            "chunk '{file_name}' exceeded 4 GiB offset at '{norm}'"
+                        ))
+                    })?;
+                    if offset + (length as u64) > (i32::MAX as u64) {
+                        return Err(Error::Layout(format!(
+                            "chunk '{file_name}' exceeded 2 GiB safe signed offset limit at '{norm}'"
+                        )));
+                    }
+                    dir_specs.push(VpkDirSpec {
+                        path: norm.clone(),
+                        crc32: 0,
+                        archive_index,
+                        entry_offset: off_u32,
+                        entry_length: length,
+                    });
+                    slots.push(VirtualSlot {
+                        path: norm.clone(),
+                        offset,
+                        length,
+                    });
+                    if let Some(sp) = vanilla_stock_path {
+                        vanilla_stock_paths.insert(norm, normalize_path(&sp));
+                    }
+                    offset = align_up_u64(offset + length as u64, CHUNK_ALIGN);
+                    Ok(())
+                };
 
             if let Some(model_path) = &hero.model_vmdl_c {
                 let norm = normalize_path(model_path);
-                if let Some(entry) = stock.get(&norm) {
+                if !static_inline_norm.contains(&norm)
+                    && let Some(entry) = stock.get(&norm)
+                {
                     let vanilla_len = (entry.preload.len() + entry.entry_length as usize) as u32;
                     let slot_len = vanilla_len
                         .saturating_add(4 * 1024 * 1024)
@@ -235,7 +424,7 @@ impl VirtualVpkBank {
             }
             if let Some(se_path) = &hero.hero_soundevents_c {
                 let norm = normalize_path(se_path);
-                if !static_inline_files.contains_key(&norm)
+                if !static_inline_norm.contains(&norm)
                     && let Some(entry) = stock.get(&norm)
                 {
                     let vanilla_len = (entry.preload.len() + entry.entry_length as usize) as u32;
@@ -247,7 +436,8 @@ impl VirtualVpkBank {
             }
             if let Some(vo_path) = &hero.vo_soundevents_c {
                 let norm = normalize_path(vo_path);
-                if !static_inline_files.contains_key(&norm)
+                vo_soundevents_by_hero.insert(norm_slug.clone(), norm.clone());
+                if !static_inline_norm.contains(&norm)
                     && let Some(entry) = stock.get(&norm)
                 {
                     let vanilla_len = (entry.preload.len() + entry.entry_length as usize) as u32;
@@ -259,54 +449,145 @@ impl VirtualVpkBank {
             }
 
             for gen_idx in 0..num_generations {
-                for (slot_path, slot_len) in hero_generation_slots(&hero.slug, gen_idx) {
+                for (slot_path, slot_len) in hero_generation_slots(&norm_slug, gen_idx) {
                     push_slot(slot_path, slot_len, None)?;
                 }
             }
 
             chunks.push(HeroChunkLayout {
-                slug: hero.slug.clone(),
+                slug: norm_slug.clone(),
                 archive_index,
                 file_name,
                 total_size: offset,
                 slots,
                 vanilla_stock_paths,
             });
-            active_map.insert(hero.slug.clone(), HeroActiveState::vanilla());
+            active_map.insert(norm_slug, HeroActiveState::vanilla());
         }
 
         let dir_vpk_bytes = Arc::new(build_vpk_v2_dir(&dir_specs, &inline_data)?);
+        let now_secs = unix_now_secs();
         Ok(Self {
             dir_vpk_bytes,
             chunks,
             stock,
             active: RwLock::new(active_map),
-            vanilla_cache: RwLock::new(HashMap::new()),
+            vanilla_cache: Mutex::new(VanillaLruCache::new(
+                VANILLA_CACHE_MAX_BYTES,
+                VANILLA_CACHE_MAX_ENTRIES,
+            )),
             sync_gates: Mutex::new(HashMap::new()),
             sync_cv: Condvar::new(),
+            next_sync_token: AtomicU64::new(0),
+            active_sync_count: AtomicUsize::new(0),
+            state_version: AtomicU64::new(1),
+            created_unix_secs: now_secs,
+            last_modified_secs: AtomicU64::new(now_secs),
+            vo_soundevents_by_hero,
             read_log: RwLock::new(Vec::new()),
             verbose_reads,
         })
     }
 
+    /// Monotonic counter incremented on every hero state mutation (for HTTP ETag / cache busting).
+    pub fn state_version(&self) -> u64 {
+        self.state_version.load(Ordering::Acquire)
+    }
+
+    /// Creation Unix timestamp (UTC seconds) of this virtual VPK bank.
+    pub fn created_unix_secs(&self) -> u64 {
+        self.created_unix_secs
+    }
+
+    /// Strictly non-decreasing last-modified Unix timestamp (UTC seconds), bumped on every mutation.
+    pub fn last_modified_unix_secs(&self) -> u64 {
+        self.last_modified_secs.load(Ordering::Acquire)
+    }
+
+    fn bump_state_version(&self) {
+        self.state_version.fetch_add(1, Ordering::AcqRel);
+        let now = unix_now_secs();
+        loop {
+            let prev = self.last_modified_secs.load(Ordering::Acquire);
+            let next = now.max(prev.saturating_add(1));
+            if self
+                .last_modified_secs
+                .compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+    }
+
+    /// Fast non-blocking check indicating whether `chunk_idx` currently has an active unexpired
+    /// `HeroSyncGate` that would block `read_chunk`. Lock-free in the common case when no hero
+    /// is syncing.
+    pub fn is_chunk_syncing(&self, chunk_idx: usize) -> bool {
+        if self.active_sync_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let Some(chunk) = self.chunks.get(chunk_idx) else {
+            return false;
+        };
+        let gates = lock_or_recover(&self.sync_gates);
+        gates
+            .get(&chunk.slug)
+            .is_some_and(|g| !g.missed_window && Instant::now() < g.deadline)
+    }
+
+    /// Fast non-blocking check indicating whether `slug` currently has an active unexpired sync gate.
+    pub fn is_hero_syncing(&self, slug: &str) -> bool {
+        if self.active_sync_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let norm = normalize_slug(slug);
+        let gates = lock_or_recover(&self.sync_gates);
+        gates
+            .get(&norm)
+            .is_some_and(|g| !g.missed_window && Instant::now() < g.deadline)
+    }
+
     /// Registers a bounded wait gate on `slug` until `deadline` (e.g. 3.5 s on match load).
     /// Any `read_chunk` call on `slug` waits until `complete_hero_sync(slug)` or `deadline`.
+    ///
+    /// If an incomplete gate is already active for `slug` (deadline still in the future and not
+    /// yet missed), its deadline is NOT extended (preventing starvation from repeated room_state
+    /// broadcasts). Arming a new gate or replacing an expired one assigns a monotonic token and
+    /// notifies waiting readers.
     pub fn begin_hero_sync(&self, slug: &str, deadline: Instant) {
-        let mut gates = self.sync_gates.lock().expect("sync_gates lock poisoned");
-        gates.insert(
-            slug.to_string(),
-            HeroSyncGate {
-                deadline,
-                missed_window: false,
-            },
-        );
+        let norm = normalize_slug(slug);
+        let now = Instant::now();
+        {
+            let mut gates = lock_or_recover(&self.sync_gates);
+            if let Some(existing) = gates.get(&norm)
+                && !existing.missed_window
+                && now < existing.deadline
+            {
+                return;
+            }
+            let token = self.next_sync_token.fetch_add(1, Ordering::AcqRel) + 1;
+            gates.insert(
+                norm,
+                HeroSyncGate {
+                    token,
+                    deadline,
+                    missed_window: false,
+                },
+            );
+            self.active_sync_count.store(gates.len(), Ordering::Release);
+        }
+        self.sync_cv.notify_all();
     }
 
     /// Releases the wait gate on `slug` and returns whether Deadlock already timed out waiting for it.
     pub fn complete_hero_sync(&self, slug: &str) -> bool {
+        let norm = normalize_slug(slug);
         let missed = {
-            let mut gates = self.sync_gates.lock().expect("sync_gates lock poisoned");
-            gates.remove(slug).is_some_and(|g| g.missed_window)
+            let mut gates = lock_or_recover(&self.sync_gates);
+            let res = gates.remove(&norm).is_some_and(|g| g.missed_window);
+            self.active_sync_count.store(gates.len(), Ordering::Release);
+            res
         };
         self.sync_cv.notify_all();
         missed
@@ -315,31 +596,50 @@ impl VirtualVpkBank {
     /// Clears all pending sync gates (e.g. on match abort/disconnect).
     pub fn clear_all_sync_gates(&self) {
         {
-            let mut gates = self.sync_gates.lock().expect("sync_gates lock poisoned");
+            let mut gates = lock_or_recover(&self.sync_gates);
             gates.clear();
+            self.active_sync_count.store(0, Ordering::Release);
         }
         self.sync_cv.notify_all();
     }
 
     fn wait_if_syncing(&self, slug: &str) {
-        let mut gates = self.sync_gates.lock().expect("sync_gates lock poisoned");
-        loop {
-            let Some(gate) = gates.get_mut(slug) else {
-                return;
-            };
-            let now = Instant::now();
-            if now >= gate.deadline {
-                gate.missed_window = true;
-                return;
+        if self.active_sync_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut gates = lock_or_recover(&self.sync_gates);
+        let expected_token = match gates.get_mut(slug) {
+            Some(gate) => {
+                let now = Instant::now();
+                if now >= gate.deadline {
+                    gate.missed_window = true;
+                    return;
+                }
+                gate.token
             }
-            let remaining = gate.deadline - now;
+            None => return,
+        };
+        loop {
+            let remaining = match gates.get_mut(slug) {
+                Some(gate) if gate.token == expected_token => {
+                    let now = Instant::now();
+                    if now >= gate.deadline {
+                        gate.missed_window = true;
+                        return;
+                    }
+                    gate.deadline - now
+                }
+                _ => return,
+            };
             let (new_gates, wait_res) = self
                 .sync_cv
                 .wait_timeout(gates, remaining)
-                .expect("sync_cv wait poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             gates = new_gates;
             if wait_res.timed_out() {
-                if let Some(g) = gates.get_mut(slug) {
+                if let Some(g) = gates.get_mut(slug)
+                    && g.token == expected_token
+                {
                     g.missed_window = true;
                 }
                 return;
@@ -347,33 +647,43 @@ impl VirtualVpkBank {
         }
     }
 
-    pub fn set_hero_state(&self, slug: &str, state: HeroActiveState) -> Result<()> {
+    pub fn set_hero_state(&self, slug: &str, mut state: HeroActiveState) -> Result<()> {
+        let norm_slug = normalize_slug(slug);
         let chunk = self
             .chunks
             .iter()
-            .find(|c| c.slug == slug)
+            .find(|c| c.slug == norm_slug)
             .ok_or_else(|| Error::Layout(format!("unknown hero slug '{slug}'")))?;
-        for (path, bytes) in &state.files {
+        let mut normalized_files = HashMap::with_capacity(state.files.len());
+        for (path, bytes) in state.files {
+            let norm_path = normalize_path(&path);
             let slot = chunk
                 .slots
                 .iter()
-                .find(|s| &s.path == path)
-                .ok_or_else(|| Error::Layout(format!("path '{path}' not in hero '{slug}' layout")))?;
+                .find(|s| s.path == norm_path)
+                .ok_or_else(|| {
+                    Error::Layout(format!("path '{norm_path}' not in hero '{norm_slug}' layout"))
+                })?;
             if bytes.len() > slot.length as usize {
                 return Err(Error::Layout(format!(
-                    "file '{path}' ({} bytes) exceeds declared slot length {}",
+                    "file '{norm_path}' ({} bytes) exceeds declared slot length {}",
                     bytes.len(),
                     slot.length
                 )));
             }
+            normalized_files.insert(norm_path, bytes);
         }
-        let mut guard = self.active.write().expect("active state lock poisoned");
-        guard.insert(slug.to_string(), state);
+        state.files = normalized_files;
+        {
+            let mut guard = write_or_recover(&self.active);
+            guard.insert(norm_slug, state);
+        }
+        self.bump_state_version();
         Ok(())
     }
 
-    /// Merges additional files (e.g., a new sound generation) into a hero's active state
-    /// without wiping already-active visual or audio entries for other generations.
+    /// Merges additional files (e.g., a new visual or sound generation) into a hero's active state
+    /// without wiping already-active visual or audio entries for other subsystems.
     pub fn merge_hero_files(
         &self,
         slug: &str,
@@ -381,18 +691,22 @@ impl VirtualVpkBank {
         generation: u8,
         extra_files: BTreeMap<String, Vec<u8>>,
     ) -> Result<()> {
+        let norm_slug = normalize_slug(slug);
         let chunk = self
             .chunks
             .iter()
-            .find(|c| c.slug == slug)
+            .find(|c| c.slug == norm_slug)
             .ok_or_else(|| Error::Layout(format!("unknown hero slug '{slug}'")))?;
-        for (path, bytes) in &extra_files {
-            let norm = normalize_path(path);
+        let mut norm_extra = Vec::with_capacity(extra_files.len());
+        for (path, bytes) in extra_files {
+            let norm = normalize_path(&path);
             let slot = chunk
                 .slots
                 .iter()
                 .find(|s| s.path == norm)
-                .ok_or_else(|| Error::Layout(format!("path '{norm}' not in hero '{slug}' layout")))?;
+                .ok_or_else(|| {
+                    Error::Layout(format!("path '{norm}' not in hero '{norm_slug}' layout"))
+                })?;
             if bytes.len() > slot.length as usize {
                 return Err(Error::Layout(format!(
                     "file '{norm}' ({} bytes) exceeds declared slot length {}",
@@ -400,21 +714,184 @@ impl VirtualVpkBank {
                     slot.length
                 )));
             }
+            norm_extra.push((norm, bytes));
         }
-        let mut guard = self.active.write().expect("active state lock poisoned");
-        let entry = guard
-            .entry(slug.to_string())
-            .or_insert_with(HeroActiveState::vanilla);
-        entry.label = label.into();
-        entry.generation = generation;
-        for (k, v) in extra_files {
-            entry.files.insert(normalize_path(&k), Arc::new(v));
+
+        let mut inferred_model: Option<u8> = None;
+        let mut inferred_sfx: Option<u8> = None;
+        let mut inferred_vo: Option<u8> = None;
+        for (p, _) in &norm_extra {
+            if let Some(g) = extract_model_slot_gen(p) {
+                inferred_model = Some(g);
+            } else if let Some(g) = extract_sfx_slot_gen(p) {
+                inferred_sfx = Some(g);
+            } else if let Some(g) = extract_vo_slot_gen(p) {
+                inferred_vo = Some(g);
+            }
         }
+
+        {
+            let mut guard = write_or_recover(&self.active);
+            let entry = guard
+                .entry(norm_slug)
+                .or_insert_with(HeroActiveState::vanilla);
+            entry.label = label.into();
+            entry.generation = generation;
+            if let Some(g) = inferred_model {
+                entry.model_gen = g;
+            }
+            if let Some(g) = inferred_sfx {
+                entry.sfx_gen = g;
+            }
+            if let Some(g) = inferred_vo {
+                entry.vo_gen = g;
+            }
+            for (k, v) in norm_extra {
+                entry.files.insert(k, Arc::new(v));
+            }
+        }
+        self.bump_state_version();
         Ok(())
     }
 
+    /// Atomically replaces a hero's SFX files for `sound_gen` (pruning all stale previous SFX
+    /// generations `sounds/synclock/<slug>/r*/sfx_*` and non-VO hero `.vsndevts_c` so RAM does not
+    /// leak across rotations) while preserving all currently mounted visual files (`.vmdl_c`,
+    /// `.vmesh_c`, `.vmat_c`, `.vtex_c`) AND preserving active VO files (`vo_*` and VO
+    /// `.vsndevts_c`) unless new VO files are explicitly supplied in `audio_files`.
+    pub fn replace_hero_audio_gen(
+        &self,
+        slug: &str,
+        label: impl Into<String>,
+        sound_gen: u8,
+        audio_files: BTreeMap<String, Vec<u8>>,
+    ) -> Result<()> {
+        let norm_slug = normalize_slug(slug);
+        let chunk = self
+            .chunks
+            .iter()
+            .find(|c| c.slug == norm_slug)
+            .ok_or_else(|| Error::Layout(format!("unknown hero slug '{slug}'")))?;
+        let mut norm_audio = Vec::with_capacity(audio_files.len());
+        for (path, bytes) in audio_files {
+            let norm = normalize_path(&path);
+            let slot = chunk
+                .slots
+                .iter()
+                .find(|s| s.path == norm)
+                .ok_or_else(|| {
+                    Error::Layout(format!("path '{norm}' not in hero '{norm_slug}' layout"))
+                })?;
+            if bytes.len() > slot.length as usize {
+                return Err(Error::Layout(format!(
+                    "file '{norm}' ({} bytes) exceeds declared slot length {}",
+                    bytes.len(),
+                    slot.length
+                )));
+            }
+            norm_audio.push((norm, bytes));
+        }
+
+        let vo_se_path = self.vo_soundevents_by_hero.get(&norm_slug).map(String::as_str);
+        let mut supplies_sfx = false;
+        let mut supplies_vo = false;
+        let mut inferred_sfx_gen: Option<u8> = None;
+        let mut inferred_vo_gen: Option<u8> = None;
+        for (p, _) in &norm_audio {
+            if let Some(g) = extract_sfx_slot_gen(p) {
+                supplies_sfx = true;
+                inferred_sfx_gen = Some(g);
+            } else if let Some(g) = extract_vo_slot_gen(p) {
+                supplies_vo = true;
+                inferred_vo_gen = Some(g);
+            } else if is_vo_soundevent_path(p, vo_se_path) {
+                supplies_vo = true;
+            } else if p.ends_with(".vsndevts_c") {
+                supplies_sfx = true;
+            }
+        }
+
+        {
+            let mut guard = write_or_recover(&self.active);
+            let entry = guard
+                .entry(norm_slug.clone())
+                .or_insert_with(HeroActiveState::vanilla);
+            entry.files.retain(|path, _| {
+                if is_hero_sfx_slot_path(path, &norm_slug) {
+                    return false;
+                }
+                if is_hero_vo_slot_path(path, &norm_slug) {
+                    return !supplies_vo;
+                }
+                if path.ends_with(".vsndevts_c") {
+                    if is_vo_soundevent_path(path, vo_se_path) {
+                        return !supplies_vo;
+                    }
+                    return false;
+                }
+                true
+            });
+            for (k, v) in norm_audio {
+                entry.files.insert(k, Arc::new(v));
+            }
+            if supplies_sfx || !supplies_vo {
+                entry.sfx_gen = inferred_sfx_gen.unwrap_or(sound_gen % NUM_SFX_ROTATING_GENS);
+            }
+            if supplies_vo {
+                entry.vo_gen = inferred_vo_gen.unwrap_or(sound_gen % NUM_VO_ROTATING_GENS);
+            }
+            entry.generation = sound_gen;
+            entry.label = if entry.files.is_empty() {
+                "vanilla".into()
+            } else {
+                label.into()
+            };
+        }
+        self.bump_state_version();
+        Ok(())
+    }
+
+    /// Returns true if `slug` currently has an active modded override mounted at `path`.
+    pub fn has_active_file(&self, slug: &str, path: &str) -> bool {
+        let norm_slug = normalize_slug(slug);
+        let norm = normalize_path(path);
+        let guard = read_or_recover(&self.active);
+        guard
+            .get(&norm_slug)
+            .is_some_and(|st| st.files.contains_key(&norm))
+    }
+
+    /// Returns a snapshot of `(active_generation, active_files)` for `slug` when any modded
+    /// overrides are mounted, or `None` when `slug` is pure vanilla.
+    pub fn active_hero_files(&self, slug: &str) -> Option<(u8, BTreeMap<String, Vec<u8>>)> {
+        let norm_slug = normalize_slug(slug);
+        let guard = read_or_recover(&self.active);
+        let st = guard.get(&norm_slug)?;
+        if st.files.is_empty() {
+            return None;
+        }
+        let files = st
+            .files
+            .iter()
+            .map(|(k, v)| (k.clone(), (**v).clone()))
+            .collect();
+        Some((st.generation, files))
+    }
+
+    /// Returns a full cloned `HeroActiveState` (including independent `model_gen`, `sfx_gen`,
+    /// `vo_gen`) when `slug` has any active overrides, or `None` when pure vanilla.
+    pub fn active_hero_state(&self, slug: &str) -> Option<HeroActiveState> {
+        let norm_slug = normalize_slug(slug);
+        let guard = read_or_recover(&self.active);
+        let st = guard.get(&norm_slug)?;
+        if st.files.is_empty() {
+            return None;
+        }
+        Some(st.clone())
+    }
+
     pub fn active_status(&self) -> Vec<(String, String, u8, usize)> {
-        let guard = self.active.read().expect("active state lock poisoned");
+        let guard = read_or_recover(&self.active);
         self.chunks
             .iter()
             .map(|c| {
@@ -428,43 +905,100 @@ impl VirtualVpkBank {
     }
 
     pub fn recent_reads(&self, max: usize) -> Vec<ReadLogEntry> {
-        let guard = self.read_log.read().expect("read log lock poisoned");
+        let guard = read_or_recover(&self.read_log);
         let start = guard.len().saturating_sub(max);
         guard[start..].to_vec()
     }
 
+    /// Directly resolves the exact unpadded payload bytes for `(chunk_idx, slot_path)` from either
+    /// active overrides or lazy vanilla stock fallback WITHOUT touching `read_log` and WITHOUT
+    /// waiting on `HeroSyncGate`.
+    pub fn read_slot_exact_bytes(&self, chunk_idx: usize, slot_path: &str) -> Option<Arc<Vec<u8>>> {
+        let chunk = self.chunks.get(chunk_idx)?;
+        let norm = normalize_path(slot_path);
+        let slot = chunk.slots.iter().find(|s| s.path == norm)?;
+        if slot.length == 0 {
+            return None;
+        }
+        let active_override = {
+            let guard = read_or_recover(&self.active);
+            guard
+                .get(&chunk.slug)
+                .and_then(|st| st.files.get(&norm).cloned())
+        };
+        let payload = active_override.or_else(|| {
+            chunk
+                .vanilla_stock_paths
+                .get(&norm)
+                .and_then(|sp| self.load_vanilla_lazy(sp))
+        })?;
+        if payload.is_empty() {
+            return None;
+        }
+        let cap = slot.length as usize;
+        if payload.len() > cap {
+            Some(Arc::new(payload[..cap].to_vec()))
+        } else {
+            Some(payload)
+        }
+    }
+
     fn load_vanilla_lazy(&self, stock_path_c: &str) -> Option<Arc<Vec<u8>>> {
-        if let Ok(cache) = self.vanilla_cache.read()
-            && let Some(hit) = cache.get(stock_path_c)
         {
-            return Some(Arc::clone(hit));
+            let mut cache = lock_or_recover(&self.vanilla_cache);
+            if let Some(hit) = cache.get(stock_path_c) {
+                return Some(hit);
+            }
         }
         let bytes = self.stock.read_entry(stock_path_c).ok()?;
         let arc = Arc::new(bytes);
-        if let Ok(mut cache) = self.vanilla_cache.write() {
-            if cache.len() >= VANILLA_CACHE_MAX_ENTRIES {
-                cache.clear();
-            }
+        {
+            let mut cache = lock_or_recover(&self.vanilla_cache);
             cache.insert(stock_path_c.to_string(), Arc::clone(&arc));
         }
         Some(arc)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_vanilla_cache_budget(&self, max_bytes: usize, max_entries: usize) {
+        let mut cache = lock_or_recover(&self.vanilla_cache);
+        cache.max_bytes = max_bytes;
+        cache.max_entries = max_entries;
+        while !cache.entries.is_empty()
+            && (cache.total_bytes > cache.max_bytes || cache.entries.len() > cache.max_entries)
+        {
+            if !cache.evict_one() {
+                break;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn vanilla_cache_stats(&self) -> (usize, usize) {
+        let cache = lock_or_recover(&self.vanilla_cache);
+        (cache.entries.len(), cache.total_bytes)
+    }
+
     /// Reads exact bytes `[offset .. min(offset + size, total_size))` from virtual chunk `chunk_idx`.
     /// Waits up to the hero's sync deadline if a peer download is in progress, then serves exact
     /// zero-padded `EntryLength` bytes (never returning a short read).
+    /// Returns an empty `Vec` if `chunk_idx` is out of bounds or `offset >= total_size`.
     pub fn read_chunk(&self, chunk_idx: usize, offset: u64, size: usize) -> Vec<u8> {
-        let chunk = &self.chunks[chunk_idx];
+        let Some(chunk) = self.chunks.get(chunk_idx) else {
+            return Vec::new();
+        };
         if offset >= chunk.total_size || size == 0 {
             return Vec::new();
         }
         self.wait_if_syncing(&chunk.slug);
 
-        let to_read = ((chunk.total_size - offset) as usize).min(size);
+        let to_read = (chunk.total_size - offset)
+            .min(size as u64)
+            .min(MAX_SINGLE_READ_BYTES as u64) as usize;
         let mut out = vec![0u8; to_read];
 
         let state = {
-            let guard = self.active.read().expect("active state lock poisoned");
+            let guard = read_or_recover(&self.active);
             guard
                 .get(&chunk.slug)
                 .cloned()
@@ -472,14 +1006,14 @@ impl VirtualVpkBank {
         };
 
         let mut cur_off = offset;
-        let end_off = offset + to_read as u64;
+        let end_off = offset.saturating_add(to_read as u64);
         let mut idx = chunk
             .slots
-            .partition_point(|s| s.offset + (s.length as u64) <= cur_off);
+            .partition_point(|s| s.offset.saturating_add(s.length as u64) <= cur_off);
 
         while idx < chunk.slots.len() && cur_off < end_off {
             let slot = &chunk.slots[idx];
-            let slot_end = slot.offset + (slot.length as u64);
+            let slot_end = slot.offset.saturating_add(slot.length as u64);
             if slot.offset >= end_off {
                 break;
             }
@@ -535,12 +1069,11 @@ impl VirtualVpkBank {
                         entry.read_len
                     );
                 }
-                if let Ok(mut log) = self.read_log.write() {
-                    if log.len() >= 1024 {
-                        log.drain(..256);
-                    }
-                    log.push(entry);
+                let mut log = write_or_recover(&self.read_log);
+                if log.len() >= 1024 {
+                    log.drain(..256);
                 }
+                log.push(entry);
             }
 
             cur_off = overlap_end;
@@ -549,6 +1082,127 @@ impl VirtualVpkBank {
 
         out
     }
+}
+
+pub(crate) fn normalize_slug(slug: &str) -> String {
+    slug.trim().to_ascii_lowercase()
+}
+
+pub(crate) fn extract_model_slot_gen(path: &str) -> Option<u8> {
+    let rest = path.strip_prefix("models/synclock/")?;
+    let (_, after_slug) = rest.split_once('/')?;
+    let gen_str = after_slug.strip_prefix('r')?.split_once('/')?.0;
+    gen_str.parse::<u8>().ok()
+}
+
+pub(crate) fn extract_sfx_slot_gen(path: &str) -> Option<u8> {
+    let rest = path.strip_prefix("sounds/synclock/")?;
+    let (_, after_slug) = rest.split_once('/')?;
+    let (gen_part, file_part) = after_slug.split_once('/')?;
+    if !file_part.starts_with("sfx_") {
+        return None;
+    }
+    gen_part.strip_prefix('r')?.parse::<u8>().ok()
+}
+
+pub(crate) fn extract_vo_slot_gen(path: &str) -> Option<u8> {
+    let rest = path.strip_prefix("sounds/synclock/")?;
+    let (_, after_slug) = rest.split_once('/')?;
+    let (gen_part, file_part) = after_slug.split_once('/')?;
+    if !file_part.starts_with("vo_") {
+        return None;
+    }
+    gen_part.strip_prefix('r')?.parse::<u8>().ok()
+}
+
+fn is_hero_sfx_slot_path(path: &str, norm_slug: &str) -> bool {
+    let Some(rest) = path.strip_prefix("sounds/synclock/") else {
+        return false;
+    };
+    let Some((slug, after_slug)) = rest.split_once('/') else {
+        return false;
+    };
+    if slug != norm_slug {
+        return false;
+    }
+    let Some((gen_part, file_part)) = after_slug.split_once('/') else {
+        return false;
+    };
+    gen_part.starts_with('r')
+        && gen_part.len() > 1
+        && gen_part[1..].bytes().all(|b| b.is_ascii_digit())
+        && file_part.starts_with("sfx_")
+}
+
+fn is_hero_vo_slot_path(path: &str, norm_slug: &str) -> bool {
+    let Some(rest) = path.strip_prefix("sounds/synclock/") else {
+        return false;
+    };
+    let Some((slug, after_slug)) = rest.split_once('/') else {
+        return false;
+    };
+    if slug != norm_slug {
+        return false;
+    }
+    let Some((gen_part, file_part)) = after_slug.split_once('/') else {
+        return false;
+    };
+    gen_part.starts_with('r')
+        && gen_part.len() > 1
+        && gen_part[1..].bytes().all(|b| b.is_ascii_digit())
+        && file_part.starts_with("vo_")
+}
+
+pub(crate) fn is_vo_soundevent_path(path: &str, known_vo_se: Option<&str>) -> bool {
+    if !path.ends_with(".vsndevts_c") {
+        return false;
+    }
+    if known_vo_se == Some(path) {
+        return true;
+    }
+    path.starts_with("soundevents/vo/") || path.contains("/generated_vo_")
+}
+
+fn infer_subsystem_gens<'a, I>(paths: I, fallback_gen: u8) -> (u8, u8, u8)
+where
+    I: Iterator<Item = &'a String>,
+{
+    let mut model_gen: Option<u8> = None;
+    let mut sfx_gen: Option<u8> = None;
+    let mut vo_gen: Option<u8> = None;
+    for p in paths {
+        if let Some(g) = extract_model_slot_gen(p) {
+            model_gen = Some(g);
+        } else if let Some(g) = extract_sfx_slot_gen(p) {
+            sfx_gen = Some(g);
+        } else if let Some(g) = extract_vo_slot_gen(p) {
+            vo_gen = Some(g);
+        }
+    }
+    (
+        model_gen.unwrap_or(fallback_gen % NUM_MODEL_ROTATING_GENS),
+        sfx_gen.unwrap_or(fallback_gen % NUM_SFX_ROTATING_GENS),
+        vo_gen.unwrap_or(fallback_gen % NUM_VO_ROTATING_GENS),
+    )
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn read_or_recover<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    rw.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_or_recover<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    rw.write().unwrap_or_else(|e| e.into_inner())
 }
 
 fn align_up_u64(n: u64, align: u64) -> u64 {

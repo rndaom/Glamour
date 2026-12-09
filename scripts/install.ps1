@@ -90,7 +90,7 @@ function Resolve-CitadelDir {
             $vdfPath = Join-Path $root $vdfRel
             if (Test-Path $vdfPath) {
                 foreach ($line in (Get-Content -Path $vdfPath -ErrorAction SilentlyContinue)) {
-                    if ($line -match '^\s*"path"\s+"([^"]+)"') {
+                    if ($line -match '^\s*"path"\s+"([^"]+)"' -or $line -match '^\s*"\d+"\s+"([A-Za-z]:[^"]+)"') {
                         $libPath = ($Matches[1] -replace '\\\\', '\').TrimEnd('\')
                         $candidates.Add((Join-Path $libPath "steamapps\common\Deadlock\game\citadel"))
                     }
@@ -143,6 +143,56 @@ function Escape-PsSingleQuoted {
     return $Value -replace "'", "''"
 }
 
+function Test-WindowsDeveloperMode {
+    try {
+        $regPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock"
+        if (-not (Test-Path $regPath)) {
+            return $false
+        }
+        $props = Get-ItemProperty -Path $regPath -Name "AllowDevelopmentWithoutDevLicense" -ErrorAction SilentlyContinue
+        if ($null -ne $props -and $props.AllowDevelopmentWithoutDevLicense -eq 1) {
+            return $true
+        }
+    } catch {
+        # ignore inaccessible registry key
+    }
+    return $false
+}
+
+function Test-IsAdministrator {
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        if ($null -eq $identity) {
+            return $false
+        }
+        $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        return $false
+    }
+}
+
+function Get-WebClientServiceStatus {
+    try {
+        $svc = Get-Service -Name "WebClient" -ErrorAction SilentlyContinue
+        if ($null -eq $svc) {
+            return @{ Present = $false; Status = "Missing"; Disabled = $false }
+        }
+        $disabled = $false
+        try {
+            if ($null -ne $svc.StartType -and $svc.StartType.ToString() -eq "Disabled") {
+                $disabled = $true
+            }
+        } catch {
+            # StartType may be unavailable on older .NET runtimes
+        }
+        $statusText = if ($null -ne $svc.Status) { $svc.Status.ToString() } else { "Unknown" }
+        return @{ Present = $true; Status = $statusText; Disabled = $disabled }
+    } catch {
+        return @{ Present = $false; Status = "Unknown"; Disabled = $false }
+    }
+}
+
 $DetectedCitadel = Resolve-CitadelDir -ExplicitPath $CitadelDir
 
 if ($Uninstall) {
@@ -166,25 +216,46 @@ if ($Uninstall) {
         Write-Host "Note: Deadlock game\citadel not detected; pass -CitadelDir <PATH> if gameinfo.gi still needs cleanup."
     }
 
+    $PrefixRemoved = $false
     if (Test-Path $Prefix) {
         Assert-SafeRemoveDir -TargetPath $Prefix
         Remove-Item -Path $Prefix -Recurse -Force
+        $PrefixRemoved = $true
         Write-Host "Removed $Prefix"
     } else {
         Write-Host "Install directory already absent: $Prefix"
     }
 
     if ($Purge) {
-        if (Test-Path $ConfigDir) {
+        $removedPaths = @{}
+        if ($PrefixRemoved) {
+            $removedPaths[[System.IO.Path]::GetFullPath($Prefix).TrimEnd('\')] = $true
+        }
+
+        $fullConfig = [System.IO.Path]::GetFullPath($ConfigDir).TrimEnd('\')
+        if (-not $removedPaths.ContainsKey($fullConfig) -and (Test-Path $ConfigDir)) {
             Assert-SafeRemoveDir -TargetPath $ConfigDir
             Remove-Item -Path $ConfigDir -Recurse -Force
+            $removedPaths[$fullConfig] = $true
             Write-Host "Purged config and mod library: $ConfigDir"
         }
-        $cacheDir = Join-Path $DefaultPrefix "Cache"
-        if (-not $CustomConfigDir -and (Test-Path $cacheDir)) {
-            Assert-SafeRemoveDir -TargetPath $cacheDir
-            Remove-Item -Path $cacheDir -Recurse -Force
-            Write-Host "Purged download cache: $cacheDir"
+
+        if (-not $CustomConfigDir) {
+            foreach ($cacheCand in @(
+                (Join-Path $DefaultPrefix "Cache"),
+                (Join-Path $DefaultPrefix "cache")
+            )) {
+                $fullCache = [System.IO.Path]::GetFullPath($cacheCand).TrimEnd('\')
+                if ($removedPaths.ContainsKey($fullCache)) {
+                    continue
+                }
+                if (Test-Path $cacheCand) {
+                    Assert-SafeRemoveDir -TargetPath $cacheCand
+                    Remove-Item -Path $cacheCand -Recurse -Force
+                    $removedPaths[$fullCache] = $true
+                    Write-Host "Purged download cache: $cacheCand"
+                }
+            }
         }
     } elseif (Test-Path (Join-Path $ConfigDir "library")) {
         Write-Host "Kept your solo library and settings in: $ConfigDir"
@@ -234,7 +305,8 @@ New-Item -ItemType Directory -Path $LibraryDir -Force | Out-Null
 $ConfigDir = (Resolve-Path $ConfigDir).Path
 $LibraryDir = Join-Path $ConfigDir "library"
 
-Copy-Item -Path $AgentSrc -Destination (Join-Path $Prefix "synclock-agent.exe") -Force
+$InstalledAgent = Join-Path $Prefix "synclock-agent.exe"
+Copy-Item -Path $AgentSrc -Destination $InstalledAgent -Force
 
 $PanoramaDest = Join-Path $Prefix "panorama\dist\files"
 if (Test-Path $PanoramaDest) {
@@ -243,12 +315,26 @@ if (Test-Path $PanoramaDest) {
 New-Item -ItemType Directory -Path $PanoramaDest -Force | Out-Null
 Copy-Item -Path (Join-Path $PanoramaSrc "*") -Destination $PanoramaDest -Recurse -Force
 
+$ManifestSrc = Join-Path (Split-Path -Parent $PanoramaSrc) "manifest.json"
+$ManifestDest = Join-Path (Split-Path -Parent $PanoramaDest) "manifest.json"
+if (Test-Path $ManifestSrc) {
+    Copy-Item -Path $ManifestSrc -Destination $ManifestDest -Force
+} elseif (Test-Path $ManifestDest) {
+    Remove-Item -Path $ManifestDest -Force
+}
+
 Copy-Item -Path $CmdSrc -Destination (Join-Path $Prefix "synclock-launch.cmd") -Force
 
 $ps1Content = Get-Content -Raw -Path $Ps1Src
+$escapedAgent = Escape-PsSingleQuoted $InstalledAgent
 $ps1Content = $ps1Content.Replace(
-    '$PanoramaDir = Join-Path $RepoRoot "panorama\dist\files"',
-    '$PanoramaDir = if ($env:SYNCLOCK_PANORAMA_DIR) { $env:SYNCLOCK_PANORAMA_DIR } else { Join-Path $ScriptDir "panorama\dist\files" }'
+    '$InstalledAgentBin = ""',
+    "`$InstalledAgentBin = '$escapedAgent'"
+)
+$escapedPanorama = Escape-PsSingleQuoted $PanoramaDest
+$ps1Content = $ps1Content.Replace(
+    '$InstalledPanoramaDir = ""',
+    "`$InstalledPanoramaDir = '$escapedPanorama'"
 )
 
 if ($DetectedCitadel) {
@@ -256,6 +342,14 @@ if ($DetectedCitadel) {
     $ps1Content = $ps1Content.Replace(
         '$InstalledCitadelDir = ""',
         "`$InstalledCitadelDir = '$escapedCitadel'"
+    )
+}
+
+if ($CustomConfigDir) {
+    $escapedConfig = Escape-PsSingleQuoted $ConfigDir
+    $ps1Content = $ps1Content.Replace(
+        '$InstalledConfigDir = ""',
+        "`$InstalledConfigDir = '$escapedConfig'"
     )
 }
 
@@ -288,6 +382,15 @@ if ($parseErrors -and $parseErrors.Count -gt 0) {
 
 Write-Host "Installed Synclock to: $Prefix"
 Write-Host "Solo mod library dir:  $LibraryDir"
+if ($CustomConfigDir) {
+    Write-Host "Config dir (embedded): $ConfigDir"
+}
+if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
+    Write-Host "Sync server URL:       $ServerUrl"
+}
+if (-not [string]::IsNullOrWhiteSpace($BridgeUrl)) {
+    Write-Host "Bridge URL:            $BridgeUrl"
+}
 
 if ($DetectedCitadel) {
     Write-Host "Deadlock citadel dir:  $DetectedCitadel"
@@ -312,3 +415,37 @@ Write-Host "  `"C:\...\sbc-launch.cmd`" `"$Prefix\synclock-launch.cmd`" %command
 Write-Host ""
 Write-Host "Drop optional extra solo-switcher .vpk mods into:"
 Write-Host "  $LibraryDir"
+Write-Host ""
+Write-Host "Verify your setup any time with:"
+if ($CustomConfigDir) {
+    Write-Host "  `"$Prefix\synclock-agent.exe`" doctor --config-dir `"$ConfigDir`""
+} else {
+    Write-Host "  `"$Prefix\synclock-agent.exe`" doctor"
+}
+
+$DevModeEnabled = Test-WindowsDeveloperMode
+$IsElevated = Test-IsAdministrator
+$WebClientInfo = Get-WebClientServiceStatus
+
+if (-not $DevModeEnabled -and -not $IsElevated) {
+    Write-Host ""
+    Write-Host "Notice: Synclock installed cleanly; Windows Developer Mode is currently OFF."
+    Write-Host "  Synclock will use live-refreshed DirectMaterialized VPK mode (no Developer Mode"
+    Write-Host "  required; solo swaps and peer skins refresh on disk and apply on next map reload"
+    Write-Host "  or Deadlock restart)."
+    Write-Host "  To allow Synclock to probe loopback WebDAV mount mode, enable Developer Mode:"
+    Write-Host "  Windows Settings -> System -> For developers -> Developer Mode -> On"
+    Write-Host "  Quick open:     Press Win+R and run: ms-settings:developers"
+}
+
+if ($WebClientInfo.Present -and $WebClientInfo.Disabled) {
+    Write-Host ""
+    Write-Host "Note: Windows WebClient service is Disabled; Synclock will use live-refreshed DirectMaterialized VPK mode."
+    Write-Host "  (Windows WebClient also enforces a default 50 MB file-size cap; Synclock probes a real"
+    Write-Host "  chunk read at launch and falls back to DirectMaterialized automatically if rejected.)"
+} elseif (-not $WebClientInfo.Present -and $WebClientInfo.Status -eq "Missing") {
+    Write-Host ""
+    Write-Host "Note: Windows WebClient service was not found; Synclock will use live-refreshed DirectMaterialized VPK mode."
+}
+
+exit 0

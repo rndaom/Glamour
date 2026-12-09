@@ -34,20 +34,13 @@ export class SoundGenDispatcher {
     const normalized = Math.max(SOUND_GEN_MIN, Math.min(SOUND_GEN_MAX, Math.round(generation)));
     const force = Boolean(options?.force);
 
-    // Deadlock boots with citadel_fake_number_of_games_played == 0.
-    // On first sync at gen 0, record state without spamming an unnecessary command.
-    if (!force && this.lastAppliedGen === null && normalized === 0) {
-      this.lastAppliedGen = 0;
-      return false;
-    }
-
     if (!force && this.lastAppliedGen === normalized) {
       return false;
     }
 
-    this.lastAppliedGen = normalized;
     try {
       this.dispatch('CitadelConCommand', `${SOUND_GEN_CONVAR} ${normalized}`);
+      this.lastAppliedGen = normalized;
       return true;
     } catch {
       return false;

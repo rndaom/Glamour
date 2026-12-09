@@ -12,9 +12,13 @@
  *   X-Synclock-Sig    : 128-char hex 64-byte Ed25519 signature
  *
  * Action + payload_sha256 pairs:
- *   PUT /v1/slices/:sha256  -> action = "put_slice", payloadSha256 = :sha256 (SHA-256 of raw slice bytes)
- *   POST /v1/flag           -> action = "flag",      payloadSha256 = SHA-256 of raw JSON request body
- *   WS join                 -> action = "join",      payloadSha256 = SHA-256 of UTF-8 matchId
+ *   PUT  /v1/slices/:sha256                                -> action = "put_slice",          payloadSha256 = :sha256 (SHA-256 of raw slice bytes)
+ *   POST /v1/slices/:sha256/multipart/init                 -> action = "multipart_init",     payloadSha256 = SHA-256(`${sha256}:${bodySha256}`)
+ *   PUT  /v1/slices/:sha256/multipart/:uploadId/part/:num  -> action = "multipart_part",     payloadSha256 = SHA-256(`${sha256}:${uploadId}:${partNumber}:${partSha256}`)
+ *   POST /v1/slices/:sha256/multipart/:uploadId/complete   -> action = "multipart_complete", payloadSha256 = SHA-256(`${sha256}:${uploadId}:${bodySha256}`)
+ *   DELETE /v1/slices/:sha256/multipart/:uploadId          -> action = "multipart_abort",    payloadSha256 = SHA-256(`${sha256}:${uploadId}`)
+ *   POST /v1/flag                                          -> action = "flag",               payloadSha256 = SHA-256 of raw JSON request body
+ *   WS join                                                -> action = "join",               payloadSha256 = SHA-256 of UTF-8 matchId
  */
 
 export const SERVICE_NAME = "synclock-server" as const;
@@ -22,6 +26,7 @@ export const SERVICE_NAME = "synclock-server" as const;
 export const AUTH_HEADER_PUBKEY = "X-Synclock-PubKey";
 export const AUTH_HEADER_TS = "X-Synclock-Ts";
 export const AUTH_HEADER_SIG = "X-Synclock-Sig";
+export const AUTH_HEADER_SERVER_TIME = "X-Synclock-Server-Time";
 
 export const SLICE_HEADER_HERO = "X-Synclock-Hero";
 export const SLICE_HEADER_NAME = "X-Synclock-Name";
@@ -30,7 +35,16 @@ export const SLICE_HEADER_HAS_AUDIO = "X-Synclock-Has-Audio";
 export const SLICE_HEADER_NSFW = "X-Synclock-Nsfw";
 
 export const AUTH_REPLAY_WINDOW_SECONDS = 300;
-export const MAX_SLICE_BYTES = 40 * 1024 * 1024;
+/** Maximum total slice size accepted across single-PUT or multipart upload (160 MiB). */
+export const MAX_SLICE_BYTES = 160 * 1024 * 1024;
+/** Maximum single-request PUT /v1/slices/:sha256 body size (32 MiB) to match Rust and keep Worker RAM bounded. */
+export const MAX_SINGLE_PUT_BYTES = 32 * 1024 * 1024;
+/** Maximum size of a single multipart part upload (8 MiB, matching Rust client; 20 × 8 MiB = 160 MiB cap with zero per-part KV writes). */
+export const MAX_MULTIPART_PART_BYTES = 8 * 1024 * 1024;
+/** Minimum size of non-final Cloudflare R2 multipart parts (5 MiB). */
+export const MIN_MULTIPART_PART_BYTES = 5 * 1024 * 1024;
+/** Maximum number of parts permitted for a single multipart slice upload (20 × 8 MiB = 160 MiB). */
+export const MAX_MULTIPART_PARTS = 20;
 export const MAX_JSON_BODY_BYTES = 16 * 1024;
 export const MAX_ROOM_PEERS = 12;
 export const MAX_MODS_PER_PEER = 64;
@@ -48,6 +62,10 @@ export const GAMEBANANA_DEADLOCK_GAME_ID = 20948;
 
 export const AUTH_ACTIONS = {
   PUT_SLICE: "put_slice",
+  MULTIPART_INIT: "multipart_init",
+  MULTIPART_PART: "multipart_part",
+  MULTIPART_COMPLETE: "multipart_complete",
+  MULTIPART_ABORT: "multipart_abort",
   FLAG: "flag",
   MATCH_JOIN: "join",
 } as const;
@@ -171,6 +189,43 @@ export interface UploadSliceResponse {
   entry: ModIndexEntry;
 }
 
+export interface MultipartInitRequest {
+  totalBytes?: number;
+}
+
+export type MultipartInitResponse =
+  | {
+      deduplicated: true;
+      descriptor: HeroModDescriptor;
+      entry: ModIndexEntry;
+    }
+  | {
+      deduplicated: false;
+      uploadId: string;
+      maxPartBytes: number;
+      minPartBytes: number;
+      maxSliceBytes: number;
+    };
+
+export interface MultipartPartResponse {
+  partNumber: number;
+  etag: string;
+  byteSize: number;
+}
+
+export interface MultipartCompletePart {
+  partNumber: number;
+  etag: string;
+}
+
+export interface MultipartCompleteRequest {
+  parts: MultipartCompletePart[];
+}
+
+export interface MultipartAbortResponse {
+  aborted: boolean;
+}
+
 export interface FlagRequest {
   sha256: string;
   reason: FlagReason;
@@ -230,8 +285,13 @@ export function sanitizeDisplayName(value: string, maxLen = 64): string {
   return cleaned || "Unnamed";
 }
 
+const GB_DL_PATH_RE = /^\/dl\/\d+\/?$/;
+
 export function isAllowedGameBananaUrl(value: unknown): value is string {
   if (typeof value !== "string" || value.length === 0 || value.length > 512) {
+    return false;
+  }
+  if (/[\u0000-\u001f\u007f\\]/.test(value)) {
     return false;
   }
   try {
@@ -243,10 +303,42 @@ export function isAllowedGameBananaUrl(value: unknown): value is string {
       return false;
     }
     const host = parsed.hostname.toLowerCase();
-    return (
-      host === "files.gamebanana.com" ||
-      (host === "gamebanana.com" && parsed.pathname.startsWith("/dl/"))
-    );
+    if (host === "gamebanana.com") {
+      if (parsed.search || parsed.hash || value.includes("?") || value.includes("#")) {
+        return false;
+      }
+      return GB_DL_PATH_RE.test(parsed.pathname);
+    }
+    if (host === "files.gamebanana.com") {
+      if (parsed.pathname.length <= 1) {
+        return false;
+      }
+      // Check raw path BEFORE URL dot-segment normalization as well as parsed & decoded forms.
+      const schemeIdx = value.indexOf("://");
+      const afterScheme = schemeIdx === -1 ? "" : value.slice(schemeIdx + 3);
+      const rawPathIdx = afterScheme.indexOf("/");
+      const rawPathWithSuffix = rawPathIdx === -1 ? "" : afterScheme.slice(rawPathIdx);
+      const rawPath = rawPathWithSuffix.split(/[?#]/, 1)[0] ?? "";
+
+      let decodedRawPath: string;
+      let decodedParsedPath: string;
+      try {
+        decodedRawPath = decodeURIComponent(rawPath);
+        decodedParsedPath = decodeURIComponent(parsed.pathname);
+      } catch {
+        return false;
+      }
+      for (const variant of [rawPath, decodedRawPath, parsed.pathname, decodedParsedPath]) {
+        if (variant.includes("\\") || variant.includes("\0")) {
+          return false;
+        }
+        if (variant.split("/").some((seg) => seg === "." || seg === "..")) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }

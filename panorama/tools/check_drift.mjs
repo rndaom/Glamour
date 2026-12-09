@@ -36,9 +36,11 @@ export const HOST_LAYOUT_PATH = 'panorama/layout/hud_personal_best.vxml_c';
 export const HOST_PANEL_NAME = 'CitadelHudPersonalBest';
 export const HOST_SCRIPT_NAMES = ['synclock_config', 'synclock'];
 
-// Stock Escape menu and root HUD layouts queried at runtime by SynclockEscapeUi and SynclockRosterWatcher.
+// Stock Escape menu, root HUD, and TopBar layouts queried at runtime by SynclockEscapeUi and SynclockRosterWatcher.
 export const ESCAPE_MENU_LAYOUT_PATH = 'panorama/layout/hud_escape_menu.vxml_c';
 export const HUD_LAYOUT_PATH = 'panorama/layout/hud.vxml_c';
+export const TOP_BAR_LAYOUT_PATH = 'panorama/layout/citadel_hud_top_bar.vxml_c';
+export const TOP_BAR_PLAYER_LAYOUT_PATH = 'panorama/layout/citadel_hud_top_bar_player.vxml_c';
 
 export const GAME_GUESSES = [
   path.join(os.homedir(), '.local/share/Steam/steamapps/common/Deadlock'),
@@ -82,6 +84,25 @@ export const DEFAULT_WATCHED_LAYOUT_ANCHORS = {
     `panel:${HOST_PANEL_NAME}`,
     'panel_id:CitadelHudEscapeMenu#EscapeMenu',
     'panel_id:CitadelHudTopBar#TopBar',
+  ],
+  [TOP_BAR_LAYOUT_PATH]: [
+    'block:LaCo',
+    'block:DATA',
+    'ast:ROOT',
+    'top_panel:CitadelHudTopBar',
+    'panel:CitadelHudTopBarTeam',
+    'panel_id:CitadelHudTopBarTeam#TeamFriendly',
+    'panel_id:CitadelHudTopBarTeam#TeamEnemy',
+  ],
+  [TOP_BAR_PLAYER_LAYOUT_PATH]: [
+    'block:LaCo',
+    'block:DATA',
+    'ast:ROOT',
+    'top_panel:CitadelHudTopBarPlayer',
+    'panel_id:CitadelHeroBadge#HeroBadge',
+    'id:HeroBadge',
+    'class:PlayerName',
+    'class:HeroName',
   ],
 };
 
@@ -163,7 +184,7 @@ export function readClientVersion(gameDir) {
 
 /** Patch a stock Source 2 .vxml_c buffer with additional script includes only (preserving all stock panels/styles). */
 export function patchHostLayoutScripts(stockBuf, expectedPanelName, scriptNames) {
-  const { blocks } = readResourceBlocks(stockBuf);
+  const { resourceVersion, blocks } = readResourceBlocks(stockBuf);
   const kinds = blocks.map((b) => b.type);
   const blockMap = new Map(blocks.map((b) => [b.type, b.data]));
   if (!blockMap.has('LaCo') || !blockMap.has('DATA')) {
@@ -196,7 +217,17 @@ export function patchHostLayoutScripts(stockBuf, expectedPanelName, scriptNames)
       existingScripts.vecChildren = existingScripts.child ? [existingScripts.child] : [];
       delete existingScripts.child;
     }
-    existingScripts.vecChildren.push(...includes);
+    const present = new Set(
+      existingScripts.vecChildren
+        .map((item) => item?.child?.name)
+        .filter((name) => typeof name === 'string'),
+    );
+    for (const inc of includes) {
+      if (!present.has(inc.child.name)) {
+        existingScripts.vecChildren.push(inc);
+        present.add(inc.child.name);
+      }
+    }
   } else {
     kids.splice(kids.indexOf(styleNodes[0]) + 1, 0, {
       eType: 'SCRIPTS',
@@ -215,7 +246,7 @@ export function patchHostLayoutScripts(stockBuf, expectedPanelName, scriptNames)
   newData.writeUInt32LE(zlib.crc32(laco) >>> 0, 0);
   blockMap.set('DATA', newData);
   blockMap.set('LaCo', laco);
-  return buildResource(3, kinds.map((k) => [k, blockMap.get(k)]));
+  return buildResource(resourceVersion, kinds.map((k) => [k, blockMap.get(k)]));
 }
 
 /** Verify a patched .vxml_c buffer round-trips cleanly with all expected SCRIPTS includes and matching CRC32. */
@@ -562,10 +593,9 @@ export function checkDrift({
       ...Object.keys(watchedBuffers),
     ]);
     for (const layoutPath of [...layoutPaths].sort()) {
-      if (!Object.prototype.hasOwnProperty.call(watchedBuffers, layoutPath)) {
-        continue;
-      }
-      const rawBuf = watchedBuffers[layoutPath];
+      const rawBuf = Object.prototype.hasOwnProperty.call(watchedBuffers, layoutPath)
+        ? watchedBuffers[layoutPath]
+        : null;
       const spec = baselineWatched[layoutPath];
       const watchAnchors = Array.isArray(spec?.required_anchors)
         ? spec.required_anchors
@@ -804,15 +834,19 @@ if (path.resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
   const argVal = (flag) => {
     const idx = args.indexOf(flag);
-    return idx >= 0 ? args[idx + 1] : undefined;
+    if (idx < 0) return undefined;
+    const next = args[idx + 1];
+    if (next === undefined || next.startsWith('--')) {
+      throw new Error(`Flag ${flag} requires a value`);
+    }
+    return next;
   };
   const jsonOutput = args.includes('--json');
   const allowMissingGame = args.includes('--allow-missing-game');
-  const baselinePath = argVal('--baseline')
-    ? path.resolve(argVal('--baseline'))
-    : DEFAULT_BASELINE_PATH;
 
   try {
+    const baselineArg = argVal('--baseline');
+    const baselinePath = baselineArg ? path.resolve(baselineArg) : DEFAULT_BASELINE_PATH;
     const gameDir = findGameDir(argVal('--game'));
     if (!gameDir) {
       const payload = {

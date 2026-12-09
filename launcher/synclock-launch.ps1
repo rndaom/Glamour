@@ -53,18 +53,20 @@ function Find-SteamCitadelCandidates {
 
     foreach ($root in $steamRoots) {
         [void]$out.Add((Join-Path $root "steamapps\common\Deadlock\game\citadel"))
-        $vdf = Join-Path $root "steamapps\libraryfolders.vdf"
-        if (Test-Path $vdf) {
-            try {
-                foreach ($line in (Get-Content -Path $vdf -ErrorAction Stop)) {
-                    if ($line -match '^\s*"path"\s+"([^"]+)"') {
-                        $libPath = ($Matches[1] -replace '\\\\', '\').TrimEnd('\')
-                        if ($libPath) {
-                            [void]$out.Add((Join-Path $libPath "steamapps\common\Deadlock\game\citadel"))
+        foreach ($vdfRel in @("steamapps\libraryfolders.vdf", "config\libraryfolders.vdf")) {
+            $vdf = Join-Path $root $vdfRel
+            if (Test-Path $vdf) {
+                try {
+                    foreach ($line in (Get-Content -Path $vdf -ErrorAction Stop)) {
+                        if ($line -match '^\s*"path"\s+"([^"]+)"' -or $line -match '^\s*"\d+"\s+"([A-Za-z]:[^"]+)"') {
+                            $libPath = ($Matches[1] -replace '\\\\', '\').TrimEnd('\')
+                            if ($libPath) {
+                                [void]$out.Add((Join-Path $libPath "steamapps\common\Deadlock\game\citadel"))
+                            }
                         }
                     }
-                }
-            } catch {}
+                } catch {}
+            }
         }
     }
     return $out
@@ -82,14 +84,36 @@ if ($GameCmd.Count -eq 0) {
     exit 2
 }
 
-$AgentBin = Join-Path $ScriptDir "synclock-agent.exe"
-if (-not (Test-Path $AgentBin)) {
-    $AgentBin = Join-Path $RepoRoot "target\release\synclock-agent.exe"
-}
+# Populated by scripts/install.ps1 when installed; overridden by SYNCLOCK_* env vars.
+$InstalledAgentBin = ""
+$InstalledPanoramaDir = ""
 $InstalledCitadelDir = ""
+$InstalledConfigDir = ""
 $InstalledServerUrl = ""
 $InstalledBridgeUrl = ""
-$PanoramaDir = Join-Path $RepoRoot "panorama\dist\files"
+
+$AgentBin = if ($env:SYNCLOCK_AGENT_BIN) {
+    $env:SYNCLOCK_AGENT_BIN
+} elseif ($InstalledAgentBin) {
+    $InstalledAgentBin
+} elseif (Test-Path (Join-Path $ScriptDir "synclock-agent.exe")) {
+    Join-Path $ScriptDir "synclock-agent.exe"
+} elseif (Test-Path (Join-Path $RepoRoot "synclock-agent.exe")) {
+    Join-Path $RepoRoot "synclock-agent.exe"
+} else {
+    Join-Path $RepoRoot "target\release\synclock-agent.exe"
+}
+
+$PanoramaDir = if ($env:SYNCLOCK_PANORAMA_DIR) {
+    $env:SYNCLOCK_PANORAMA_DIR
+} elseif ($InstalledPanoramaDir) {
+    $InstalledPanoramaDir
+} elseif (Test-Path (Join-Path $ScriptDir "panorama\dist\files")) {
+    Join-Path $ScriptDir "panorama\dist\files"
+} else {
+    Join-Path $RepoRoot "panorama\dist\files"
+}
+
 $BridgePort = if ($env:SYNCLOCK_BRIDGE_PORT) { $env:SYNCLOCK_BRIDGE_PORT } else { "38471" }
 
 $CitadelDir = $env:DEADLOCK_CITADEL_DIR
@@ -125,6 +149,7 @@ if (-not (Test-Path $LogDir)) {
     New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
 }
 $AgentLog = Join-Path $LogDir "synclock-agent.log"
+$AgentOutLog = Join-Path $LogDir "synclock-agent-out.log"
 $LauncherLog = Join-Path $LogDir "synclock-launcher.log"
 $ReadyFile = Join-Path $env:TEMP ("synclock-ready-" + $PID + ".json")
 $AgentProc = $null
@@ -137,6 +162,7 @@ function Write-LauncherLog([string]$Message) {
     } catch {}
 }
 
+$EffectiveConfigDir = if ($env:SYNCLOCK_CONFIG_DIR) { $env:SYNCLOCK_CONFIG_DIR } else { $InstalledConfigDir }
 $EffectiveServerUrl = if ($env:SYNCLOCK_SERVER_URL) { $env:SYNCLOCK_SERVER_URL } else { $InstalledServerUrl }
 $EffectiveBridgeUrl = if ($env:SYNCLOCK_BRIDGE_URL) { $env:SYNCLOCK_BRIDGE_URL } else { $InstalledBridgeUrl }
 $Exe = $GameCmd[0]
@@ -148,7 +174,7 @@ if (-not ($Rest -contains "-condebug")) {
     $Rest += "-condebug"
 }
 $RestArgLine = ($Rest | ForEach-Object { Format-WinArg $_ }) -join " "
-Write-LauncherLog ("launch | argc={0} | citadel={1} | agent={2} | target={3} | rest={4}" -f $args.Length, $CitadelDir, $AgentBin, $Exe, $RestArgLine)
+Write-LauncherLog ("launch | argc={0} | citadel={1} | config={2} | agent={3} | target={4} | rest={5}" -f $args.Length, $CitadelDir, $EffectiveConfigDir, $AgentBin, $Exe, $RestArgLine)
 
 try {
     if ($CitadelDir -and (Test-Path $AgentBin)) {
@@ -157,6 +183,9 @@ try {
             if (Test-Path $PanoramaDir) {
                 $AgentArgs += @("--panorama-dir", $PanoramaDir)
             }
+            if ($EffectiveConfigDir) {
+                $AgentArgs += @("--config-dir", $EffectiveConfigDir)
+            }
             if ($EffectiveServerUrl) {
                 $AgentArgs += @("--server-url", $EffectiveServerUrl)
             }
@@ -164,7 +193,7 @@ try {
                 $AgentArgs += @("--bridge-url", $EffectiveBridgeUrl)
             }
             $AgentArgLine = ($AgentArgs | ForEach-Object { Format-WinArg $_ }) -join " "
-            $AgentProc = Start-Process -FilePath $AgentBin -ArgumentList $AgentArgLine -RedirectStandardError $AgentLog -NoNewWindow -PassThru -ErrorAction Stop
+            $AgentProc = Start-Process -FilePath $AgentBin -ArgumentList $AgentArgLine -RedirectStandardOutput $AgentOutLog -RedirectStandardError $AgentLog -NoNewWindow -PassThru -ErrorAction Stop
             for ($i = 0; $i -lt 300; $i++) {
                 if ((Test-Path $ReadyFile) -and ((Get-Item $ReadyFile).Length -gt 0)) { break }
                 if (-not $AgentProc -or $AgentProc.HasExited) { break }
@@ -199,11 +228,12 @@ try {
     }
 } finally {
     if ($AgentProc -and -not $AgentProc.HasExited) {
+        $cleanFlag = if ($ExitCode -eq 0) { "true" } else { "false" }
         if ((Test-Path $ReadyFile) -and ((Get-Item $ReadyFile).Length -gt 0)) {
             try {
                 $readyInfo = Get-Content -Raw -Path $ReadyFile | ConvertFrom-Json
                 if ($readyInfo -and $readyInfo.port -and $readyInfo.token) {
-                    $shutdownUrl = "http://127.0.0.1:$($readyInfo.port)/api/shutdown?token=$($readyInfo.token)"
+                    $shutdownUrl = "http://127.0.0.1:$($readyInfo.port)/api/shutdown?token=$($readyInfo.token)&clean=$cleanFlag"
                     Invoke-WebRequest -UseBasicParsing -Method Post -Uri $shutdownUrl -TimeoutSec 2 | Out-Null
                     $null = $AgentProc.WaitForExit(3000)
                 }

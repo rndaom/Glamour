@@ -92,20 +92,78 @@ export function bootstrapSynclock(): {
   });
 
   let wasConnected = false;
+  let forcedRosterDuringConnect = false;
+  let lastInMatch = false;
+  let lastMatchId: string | null = null;
+  const matchRescanTimers: Array<ReturnType<typeof $.Schedule>> = [];
+
+  const clearMatchRescanTimers = (): void => {
+    while (matchRescanTimers.length > 0) {
+      const handle = matchRescanTimers.pop();
+      if (handle !== undefined) {
+        try {
+          $.CancelScheduled(handle);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+
+  const triggerMatchRosterRescan = (): void => {
+    clearMatchRescanTimers();
+    roster.scanNow(true);
+    for (const delay of [2.0, 5.0]) {
+      try {
+        matchRescanTimers.push(
+          $.Schedule(delay, () => {
+            roster.scanNow(true);
+          }),
+        );
+      } catch {
+        // ignore outside Panorama
+      }
+    }
+  };
+
   const unsubSound = bridge.onSoundGen((gen) => {
     convar.sync(gen);
   });
   const unsubState = bridge.onState((snap) => {
+    let resolvedFallback = false;
     if (snap.heroIdMap) {
-      roster.setHeroIdMap(snap.heroIdMap);
+      resolvedFallback = roster.setHeroIdMap(snap.heroIdMap);
+    }
+    const inMatch = snap.matchState.inMatch;
+    const matchId = snap.matchState.matchId;
+    const enteredMatch = inMatch && (!lastInMatch || (matchId !== null && matchId !== lastMatchId));
+    lastInMatch = inMatch;
+    lastMatchId = matchId;
+    if (enteredMatch) {
+      if (!wasConnected && snap.connected) {
+        forcedRosterDuringConnect = true;
+      }
+      triggerMatchRosterRescan();
+    } else {
+      if (!inMatch) {
+        clearMatchRescanTimers();
+      }
+      if (resolvedFallback) {
+        roster.scanNow(false);
+      }
     }
   });
   const unsubStatus = bridge.onStatus((status) => {
     if (status.connected && !wasConnected) {
       wasConnected = true;
-      roster.scanNow(true);
+      if (forcedRosterDuringConnect) {
+        forcedRosterDuringConnect = false;
+      } else {
+        roster.scanNow(true);
+      }
     } else if (!status.connected) {
       wasConnected = false;
+      forcedRosterDuringConnect = false;
     }
   });
 
@@ -119,6 +177,7 @@ export function bootstrapSynclock(): {
   }
 
   const cleanup = (): void => {
+    clearMatchRescanTimers();
     unsubSound();
     unsubState();
     unsubStatus();

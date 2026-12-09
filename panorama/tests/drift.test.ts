@@ -14,6 +14,8 @@ import {
   HOST_LAYOUT_PATH,
   HOST_PANEL_NAME,
   HUD_LAYOUT_PATH,
+  TOP_BAR_LAYOUT_PATH,
+  TOP_BAR_PLAYER_LAYOUT_PATH,
   checkDrift,
   checkVpkDrift,
   createBaselineFromVpk,
@@ -201,7 +203,86 @@ function makeHudLayout({
   });
 }
 
-function makeBaseline(hostBuf: Buffer, escBuf: Buffer, hudBuf: Buffer, clientVersion = '6899') {
+function makeTopBarLayout({ includeEnemyTeam = true } = {}) {
+  const children: unknown[] = [
+    {
+      eType: 'PANEL',
+      name: 'CitadelHudTopBarTeam',
+      child: attr('id', 'TeamFriendly'),
+    },
+  ];
+  if (includeEnemyTeam) {
+    children.push({
+      eType: 'PANEL',
+      name: 'CitadelHudTopBarTeam',
+      child: attr('id', 'TeamEnemy'),
+    });
+  }
+  return buildLayoutResource('citadel_hud_top_bar', {
+    eType: 'ROOT',
+    vecChildren: [
+      {
+        eType: 'STYLES',
+        vecChildren: [
+          {
+            eType: 'INCLUDE',
+            child: { eType: 'REFERENCE_COMPILED', name: 'panorama/styles/citadel_hud_top_bar.vcss' },
+          },
+        ],
+      },
+      {
+        eType: 'PANEL',
+        name: 'CitadelHudTopBar',
+        vecChildren: children,
+      },
+    ],
+  });
+}
+
+function makeTopBarPlayerLayout({ includeHeroBadge = true } = {}) {
+  const children: unknown[] = [
+    { eType: 'PANEL', name: 'Label', child: attr('class', 'PlayerName') },
+    { eType: 'PANEL', name: 'Label', child: attr('class', 'HeroName') },
+  ];
+  if (includeHeroBadge) {
+    children.push({
+      eType: 'PANEL',
+      name: 'CitadelHeroBadge',
+      child: attr('id', 'HeroBadge'),
+    });
+  }
+  return buildLayoutResource('citadel_hud_top_bar_player', {
+    eType: 'ROOT',
+    vecChildren: [
+      {
+        eType: 'STYLES',
+        vecChildren: [
+          {
+            eType: 'INCLUDE',
+            child: {
+              eType: 'REFERENCE_COMPILED',
+              name: 'panorama/styles/citadel_hud_top_bar_player.vcss',
+            },
+          },
+        ],
+      },
+      {
+        eType: 'PANEL',
+        name: 'CitadelHudTopBarPlayer',
+        vecChildren: children,
+      },
+    ],
+  });
+}
+
+function makeBaseline(
+  hostBuf: Buffer,
+  escBuf: Buffer,
+  hudBuf: Buffer,
+  clientVersion = '6899',
+  topBarBuf = makeTopBarLayout(),
+  topBarPlayerBuf = makeTopBarPlayerLayout(),
+) {
   return {
     schema_version: 1,
     client_version: clientVersion,
@@ -218,6 +299,14 @@ function makeBaseline(hostBuf: Buffer, escBuf: Buffer, hudBuf: Buffer, clientVer
         sha256: sha256Hex(hudBuf),
         required_anchors: [...DEFAULT_WATCHED_LAYOUT_ANCHORS[HUD_LAYOUT_PATH]],
       },
+      [TOP_BAR_LAYOUT_PATH]: {
+        sha256: sha256Hex(topBarBuf),
+        required_anchors: [...DEFAULT_WATCHED_LAYOUT_ANCHORS[TOP_BAR_LAYOUT_PATH]],
+      },
+      [TOP_BAR_PLAYER_LAYOUT_PATH]: {
+        sha256: sha256Hex(topBarPlayerBuf),
+        required_anchors: [...DEFAULT_WATCHED_LAYOUT_ANCHORS[TOP_BAR_PLAYER_LAYOUT_PATH]],
+      },
     },
   };
 }
@@ -229,6 +318,8 @@ function writeSyntheticGameDir(
     hostBuf = makeHostLayout(),
     escBuf = makeEscapeMenuLayout(),
     hudBuf = makeHudLayout(),
+    topBarBuf = makeTopBarLayout(),
+    topBarPlayerBuf = makeTopBarPlayerLayout(),
   } = {},
 ) {
   const citadel = path.join(rootDir, 'game', 'citadel');
@@ -238,9 +329,11 @@ function writeSyntheticGameDir(
     [HOST_LAYOUT_PATH]: hostBuf,
     [ESCAPE_MENU_LAYOUT_PATH]: escBuf,
     [HUD_LAYOUT_PATH]: hudBuf,
+    [TOP_BAR_LAYOUT_PATH]: topBarBuf,
+    [TOP_BAR_PLAYER_LAYOUT_PATH]: topBarPlayerBuf,
   });
   fs.writeFileSync(path.join(citadel, 'pak01_dir.vpk'), vpkBuf);
-  return { citadel, hostBuf, escBuf, hudBuf };
+  return { citadel, hostBuf, escBuf, hudBuf, topBarBuf, topBarPlayerBuf };
 }
 
 describe('Deadlock Panorama stock layout drift detection', () => {
@@ -248,7 +341,9 @@ describe('Deadlock Panorama stock layout drift detection', () => {
     const hostBuf = makeHostLayout();
     const escBuf = makeEscapeMenuLayout();
     const hudBuf = makeHudLayout();
-    const baseline = makeBaseline(hostBuf, escBuf, hudBuf, '6899');
+    const topBarBuf = makeTopBarLayout();
+    const topBarPlayerBuf = makeTopBarPlayerLayout();
+    const baseline = makeBaseline(hostBuf, escBuf, hudBuf, '6899', topBarBuf, topBarPlayerBuf);
 
     const result = checkDrift({
       stockBytes: hostBuf,
@@ -257,6 +352,8 @@ describe('Deadlock Panorama stock layout drift detection', () => {
       watchedBuffers: {
         [ESCAPE_MENU_LAYOUT_PATH]: escBuf,
         [HUD_LAYOUT_PATH]: hudBuf,
+        [TOP_BAR_LAYOUT_PATH]: topBarBuf,
+        [TOP_BAR_PLAYER_LAYOUT_PATH]: topBarPlayerBuf,
       },
     });
 
@@ -275,6 +372,8 @@ describe('Deadlock Panorama stock layout drift detection', () => {
       watchedBuffers: {
         [ESCAPE_MENU_LAYOUT_PATH]: escBuf,
         [HUD_LAYOUT_PATH]: hudBuf,
+        [TOP_BAR_LAYOUT_PATH]: topBarBuf,
+        [TOP_BAR_PLAYER_LAYOUT_PATH]: topBarPlayerBuf,
       },
     });
     expect(sameBytesNewVersion.status).toBe('MATCH');
@@ -285,7 +384,16 @@ describe('Deadlock Panorama stock layout drift detection', () => {
     const baseHost = makeHostLayout();
     const baseEsc = makeEscapeMenuLayout();
     const baseHud = makeHudLayout();
-    const baseline = makeBaseline(baseHost, baseEsc, baseHud, '6899');
+    const baseTopBar = makeTopBarLayout();
+    const baseTopBarPlayer = makeTopBarPlayerLayout();
+    const baseline = makeBaseline(
+      baseHost,
+      baseEsc,
+      baseHud,
+      '6899',
+      baseTopBar,
+      baseTopBarPlayer,
+    );
 
     // Valve adds a label and an existing stock script to hud_personal_best.vxml_c.
     const patchedByValveHost = makeHostLayout({
@@ -299,6 +407,8 @@ describe('Deadlock Panorama stock layout drift detection', () => {
       watchedBuffers: {
         [ESCAPE_MENU_LAYOUT_PATH]: baseEsc,
         [HUD_LAYOUT_PATH]: baseHud,
+        [TOP_BAR_LAYOUT_PATH]: baseTopBar,
+        [TOP_BAR_PLAYER_LAYOUT_PATH]: baseTopBarPlayer,
       },
     });
 
@@ -318,6 +428,8 @@ describe('Deadlock Panorama stock layout drift detection', () => {
       watchedBuffers: {
         [ESCAPE_MENU_LAYOUT_PATH]: patchedByValveEsc,
         [HUD_LAYOUT_PATH]: baseHud,
+        [TOP_BAR_LAYOUT_PATH]: baseTopBar,
+        [TOP_BAR_PLAYER_LAYOUT_PATH]: baseTopBarPlayer,
       },
     });
 
@@ -376,11 +488,20 @@ describe('Deadlock Panorama stock layout drift detection', () => {
     expect(failedPatch.errors.join(' ')).toContain('simulated KV3 encode failure');
   });
 
-  it('classifies broken Escape menu or root HUD mount anchors as DRIFT_BREAKING (exit 2)', () => {
+  it('classifies broken Escape menu, root HUD, TopBar, or omitted baseline watched layouts as DRIFT_BREAKING (exit 2)', () => {
     const baseHost = makeHostLayout();
     const baseEsc = makeEscapeMenuLayout();
     const baseHud = makeHudLayout();
-    const baseline = makeBaseline(baseHost, baseEsc, baseHud);
+    const baseTopBar = makeTopBarLayout();
+    const baseTopBarPlayer = makeTopBarPlayerLayout();
+    const baseline = makeBaseline(
+      baseHost,
+      baseEsc,
+      baseHud,
+      '6899',
+      baseTopBar,
+      baseTopBarPlayer,
+    );
 
     const brokenEsc = checkDrift({
       stockBytes: baseHost,
@@ -389,6 +510,8 @@ describe('Deadlock Panorama stock layout drift detection', () => {
       watchedBuffers: {
         [ESCAPE_MENU_LAYOUT_PATH]: makeEscapeMenuLayout({ includeSubOptions: false }),
         [HUD_LAYOUT_PATH]: baseHud,
+        [TOP_BAR_LAYOUT_PATH]: baseTopBar,
+        [TOP_BAR_PLAYER_LAYOUT_PATH]: baseTopBarPlayer,
       },
     });
     expect(brokenEsc.status).toBe('DRIFT_BREAKING');
@@ -403,12 +526,48 @@ describe('Deadlock Panorama stock layout drift detection', () => {
       watchedBuffers: {
         [ESCAPE_MENU_LAYOUT_PATH]: baseEsc,
         [HUD_LAYOUT_PATH]: makeHudLayout({ includePersonalBest: false }),
+        [TOP_BAR_LAYOUT_PATH]: baseTopBar,
+        [TOP_BAR_PLAYER_LAYOUT_PATH]: baseTopBarPlayer,
       },
     });
     expect(unmountedHostInHud.status).toBe('DRIFT_BREAKING');
     expect(unmountedHostInHud.exitCode).toBe(2);
     expect(unmountedHostInHud.missingAnchors).toContain(
       `${HUD_LAYOUT_PATH} -> panel:${HOST_PANEL_NAME}`,
+    );
+
+    const brokenTopBarPlayer = checkDrift({
+      stockBytes: baseHost,
+      baseline,
+      clientVersion: '7000',
+      watchedBuffers: {
+        [ESCAPE_MENU_LAYOUT_PATH]: baseEsc,
+        [HUD_LAYOUT_PATH]: baseHud,
+        [TOP_BAR_LAYOUT_PATH]: baseTopBar,
+        [TOP_BAR_PLAYER_LAYOUT_PATH]: makeTopBarPlayerLayout({ includeHeroBadge: false }),
+      },
+    });
+    expect(brokenTopBarPlayer.status).toBe('DRIFT_BREAKING');
+    expect(brokenTopBarPlayer.exitCode).toBe(2);
+    expect(brokenTopBarPlayer.missingAnchors).toContain(
+      `${TOP_BAR_PLAYER_LAYOUT_PATH} -> id:HeroBadge`,
+    );
+
+    // Omitting a baseline-watched layout key from watchedBuffers must NOT silently skip it!
+    const omittedWatchedEntry = checkDrift({
+      stockBytes: baseHost,
+      baseline,
+      clientVersion: '7000',
+      watchedBuffers: {
+        [ESCAPE_MENU_LAYOUT_PATH]: baseEsc,
+        [HUD_LAYOUT_PATH]: baseHud,
+        [TOP_BAR_LAYOUT_PATH]: baseTopBar,
+      },
+    });
+    expect(omittedWatchedEntry.status).toBe('DRIFT_BREAKING');
+    expect(omittedWatchedEntry.exitCode).toBe(2);
+    expect(omittedWatchedEntry.missingAnchors).toContain(
+      `${TOP_BAR_PLAYER_LAYOUT_PATH} -> vpk_entry:${TOP_BAR_PLAYER_LAYOUT_PATH}`,
     );
 
     const missingWatchedEntry = checkDrift({
@@ -418,6 +577,8 @@ describe('Deadlock Panorama stock layout drift detection', () => {
       watchedBuffers: {
         [ESCAPE_MENU_LAYOUT_PATH]: null,
         [HUD_LAYOUT_PATH]: baseHud,
+        [TOP_BAR_LAYOUT_PATH]: baseTopBar,
+        [TOP_BAR_PLAYER_LAYOUT_PATH]: baseTopBarPlayer,
       },
     });
     expect(missingWatchedEntry.status).toBe('DRIFT_BREAKING');
@@ -485,6 +646,8 @@ describe('Deadlock Panorama stock layout drift detection', () => {
       [HOST_LAYOUT_PATH]: makeHostLayout(),
       [ESCAPE_MENU_LAYOUT_PATH]: makeEscapeMenuLayout(),
       [HUD_LAYOUT_PATH]: hudBuf,
+      [TOP_BAR_LAYOUT_PATH]: makeTopBarLayout(),
+      [TOP_BAR_PLAYER_LAYOUT_PATH]: makeTopBarPlayerLayout(),
     });
     const vpkIndex = parseVpkBuffer(vpkBuf, 'memory_dir.vpk');
     const createdBaseline = createBaselineFromVpk({ vpkIndex, clientVersion: '6899' });
@@ -500,8 +663,18 @@ describe('Deadlock Panorama stock layout drift detection', () => {
       const distMatch = path.join(tmpRoot, 'dist-match');
       const baselinePath = path.join(tmpRoot, 'stock_baseline.json');
 
-      const { hostBuf, escBuf, hudBuf } = writeSyntheticGameDir(gameDir, { clientVersion: '6899' });
-      const initialBaseline = makeBaseline(hostBuf, escBuf, hudBuf, '6899');
+      const { hostBuf, escBuf, hudBuf, topBarBuf, topBarPlayerBuf } = writeSyntheticGameDir(
+        gameDir,
+        { clientVersion: '6899' },
+      );
+      const initialBaseline = makeBaseline(
+        hostBuf,
+        escBuf,
+        hudBuf,
+        '6899',
+        topBarBuf,
+        topBarPlayerBuf,
+      );
       fs.writeFileSync(baselinePath, `${JSON.stringify(initialBaseline, null, 2)}\n`, 'utf8');
 
       // 1. MATCH build
@@ -524,7 +697,14 @@ describe('Deadlock Panorama stock layout drift detection', () => {
       const compatHost = makeHostLayout({
         extraChildren: [{ eType: 'PANEL', name: 'Label', child: attr('text', 'Patch 6910') }],
       });
-      writeSyntheticGameDir(gameDir, { clientVersion: '6910', hostBuf: compatHost, escBuf, hudBuf });
+      writeSyntheticGameDir(gameDir, {
+        clientVersion: '6910',
+        hostBuf: compatHost,
+        escBuf,
+        hudBuf,
+        topBarBuf,
+        topBarPlayerBuf,
+      });
 
       const distCompat = path.join(tmpRoot, 'dist-compat');
       const compatBuild = await buildSynclockPanorama({
@@ -556,6 +736,8 @@ describe('Deadlock Panorama stock layout drift detection', () => {
         hostBuf: compatHost,
         escBuf: breakingEsc,
         hudBuf,
+        topBarBuf,
+        topBarPlayerBuf,
       });
       const distBreaking = path.join(tmpRoot, 'dist-breaking');
       let caughtError: (Error & { exitCode?: number }) | null = null;

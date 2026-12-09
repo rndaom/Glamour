@@ -160,5 +160,8 @@ export function portraitImageForHero(slug: string, localHeroes?: readonly LocalH
   }
   if (!norm) return 's2r://panorama/images/heroes/generic_vertical_psd.vtex';
   if (HERO_SLUG_TO_PORTRAIT_IMAGE[norm]) return HERO_SLUG_TO_PORTRAIT_IMAGE[norm];
+  if (!HERO_SLUG_TO_DISPLAY_NAME[norm]) {
+    return 's2r://panorama/images/heroes/generic_vertical_psd.vtex';
+  }
   return `s2r://panorama/images/heroes/${norm}_card_psd.vtex`;
 }

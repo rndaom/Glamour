@@ -855,4 +855,1008 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    fn unique_test_dir(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "synclock_vfs_{tag}_{}_{}",
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn build_synthetic_in_memory_vpk(files: &[(&str, &[u8])]) -> VpkArchive {
+        use synclock_vrf::vpk::{VPK_INLINE_ARCHIVE, VpkDirSpec, build_vpk_v2_dir, crc32};
+
+        let mut inline = Vec::new();
+        let mut specs = Vec::new();
+        for &(path, bytes) in files {
+            let off = inline.len() as u32;
+            inline.extend_from_slice(bytes);
+            specs.push(VpkDirSpec {
+                path: path.to_string(),
+                crc32: crc32(bytes),
+                archive_index: VPK_INLINE_ARCHIVE,
+                entry_offset: off,
+                entry_length: bytes.len() as u32,
+            });
+        }
+        VpkArchive::from_bytes(build_vpk_v2_dir(&specs, &inline).unwrap()).unwrap()
+    }
+
+    fn build_synthetic_soundevent_vrf(sound_paths: &[&str]) -> Vec<u8> {
+        use synclock_vrf::kv3_ast::{Kv3Document, Kv3Node};
+        use synclock_vrf::vrf::{RESOURCE_HEADER_VERSION, VrfBlock};
+
+        let entries: Vec<(String, Kv3Node)> = sound_paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (format!("cue_{i}"), Kv3Node::string(*p)))
+            .collect();
+        let kv3_bytes = Kv3Document {
+            format_guid: [0u8; 16],
+            comp_method: 0,
+            root: Kv3Node::object(entries),
+        }
+        .serialize(false)
+        .unwrap();
+        VrfResource {
+            header_version: RESOURCE_HEADER_VERSION,
+            resource_version: 1,
+            blocks: vec![VrfBlock {
+                tag: *b"DATA",
+                data: kv3_bytes,
+            }],
+            trailing_data: Vec::new(),
+        }
+        .serialize()
+        .unwrap()
+    }
+
+    #[test]
+    fn vfs_05_hero_sync_gate_non_extending_deadline_and_token_timeout_race() {
+        use std::time::{Duration, Instant};
+
+        let stock = build_synthetic_in_memory_vpk(&[]);
+        let hero = HeroRootPaths {
+            slug: "nano".into(),
+            model_vmdl_c: None,
+            hero_soundevents_c: None,
+            vo_soundevents_c: None,
+        };
+        let bank = Arc::new(VirtualVpkBank::build(&stock, &[hero], 2, false).unwrap());
+
+        // 1. Repeated `begin_hero_sync` on an already-active incomplete gate MUST NOT extend deadline.
+        let t0 = Instant::now();
+        bank.begin_hero_sync("NANO", t0 + Duration::from_millis(60));
+        assert!(bank.is_hero_syncing("nano"));
+        assert!(bank.is_chunk_syncing(0));
+        std::thread::sleep(Duration::from_millis(15));
+        // Repeated room_state broadcast trying to push deadline 5s into the future is ignored.
+        bank.begin_hero_sync("nano", Instant::now() + Duration::from_secs(5));
+        bank.begin_hero_sync("Nano", Instant::now() + Duration::from_secs(10));
+
+        let bytes = bank.read_chunk(0, 0, 16);
+        let elapsed = t0.elapsed();
+        assert_eq!(bytes.len(), 16);
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "active HeroSyncGate deadline must not be extended by repeated begin_hero_sync (elapsed={elapsed:?})"
+        );
+        assert!(
+            bank.complete_hero_sync("nano"),
+            "original timed-out gate must report missed_window=true"
+        );
+        assert!(!bank.is_chunk_syncing(0));
+
+        // 2. Token race: a waiter timing out on Gate #1 MUST NEVER mark a freshly re-armed Gate #2 as missed_window!
+        for _ in 0..12 {
+            bank.begin_hero_sync("nano", Instant::now() + Duration::from_millis(20));
+            let b_reader = Arc::clone(&bank);
+            let reader = std::thread::spawn(move || {
+                let _ = b_reader.read_chunk(0, 0, 16);
+            });
+            std::thread::sleep(Duration::from_millis(18));
+            // Complete Gate #1 and immediately re-arm Gate #2 with a generous 5s deadline.
+            let _ = bank.complete_hero_sync("nano");
+            bank.begin_hero_sync("nano", Instant::now() + Duration::from_secs(5));
+            reader.join().unwrap();
+            // Gate #2 has NOT expired, so completing it must report missed_window=false!
+            assert!(
+                !bank.complete_hero_sync("nano"),
+                "late timeout from prior sync gate must not clobber newly re-armed gate's missed_window"
+            );
+        }
+    }
+
+    #[test]
+    fn vfs_02_read_slot_exact_bytes_bypasses_read_log_and_sync_gate() {
+        use std::collections::{BTreeMap, HashMap};
+        use std::time::{Duration, Instant};
+
+        use crate::windows_mount::materialize_compact_fallback;
+
+        let stock_sfx = b"STOCK_VANILLA_SFX_BYTES_EXACT_1234567890".to_vec();
+        let stock = build_synthetic_in_memory_vpk(&[("sounds/hero/nano/cast.vsnd_c", &stock_sfx)]);
+        let nano = HeroRootPaths {
+            slug: "nano".into(),
+            model_vmdl_c: None,
+            hero_soundevents_c: None,
+            vo_soundevents_c: None,
+        };
+        let mut extra_fallbacks = HashMap::new();
+        let mut nano_fb = HashMap::new();
+        nano_fb.insert(
+            "sounds/synclock/nano/r0/sfx_sm_001.vsnd_c".to_string(),
+            "sounds/hero/nano/cast.vsnd_c".to_string(),
+        );
+        extra_fallbacks.insert("nano".to_string(), nano_fb);
+
+        let bank = Arc::new(
+            VirtualVpkBank::build_with_options(
+                Arc::new(stock),
+                &[nano],
+                &BTreeMap::new(),
+                &extra_fallbacks,
+                2,
+                false,
+            )
+            .unwrap(),
+        );
+
+        let mod_sfx = b"MODDED_EXACT_SFX_BYTES".to_vec();
+        let mut active = BTreeMap::new();
+        active.insert(
+            "sounds/synclock/nano/r0/sfx_sm_000.vsnd_c".to_string(),
+            mod_sfx.clone(),
+        );
+        bank.set_hero_state("nano", HeroActiveState::from_files("mod@r0", 0, active))
+            .unwrap();
+
+        // Arm a 5-second HeroSyncGate on nano!
+        bank.begin_hero_sync("nano", Instant::now() + Duration::from_secs(5));
+
+        let t0 = Instant::now();
+        let got_active = bank
+            .read_slot_exact_bytes(0, "sounds/synclock/nano/r0/sfx_sm_000.vsnd_c")
+            .unwrap();
+        let got_vanilla = bank
+            .read_slot_exact_bytes(0, "sounds/synclock/nano/r0/sfx_sm_001.vsnd_c")
+            .unwrap();
+        let got_empty = bank.read_slot_exact_bytes(0, "sounds/synclock/nano/r0/sfx_sm_002.vsnd_c");
+        let got_oob = bank.read_slot_exact_bytes(99, "sounds/synclock/nano/r0/sfx_sm_000.vsnd_c");
+
+        let out_dir = unique_test_dir("vfs02_compact");
+        let report = materialize_compact_fallback(&bank, &out_dir).unwrap();
+        let elapsed = t0.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "read_slot_exact_bytes & materialize_compact_fallback must not block on HeroSyncGate (elapsed={elapsed:?})"
+        );
+        assert_eq!(got_active.as_slice(), mod_sfx.as_slice());
+        assert_eq!(got_vanilla.as_slice(), stock_sfx.as_slice());
+        assert!(got_empty.is_none());
+        assert!(got_oob.is_none());
+        assert!(
+            bank.recent_reads(64).is_empty(),
+            "read_slot_exact_bytes must not pollute read_log"
+        );
+
+        let compact = VpkArchive::open(&report.dir_vpk_path).unwrap();
+        assert_eq!(
+            compact
+                .read_entry("sounds/synclock/nano/r0/sfx_sm_000.vsnd_c")
+                .unwrap(),
+            mod_sfx
+        );
+        assert_eq!(
+            compact
+                .read_entry("sounds/synclock/nano/r0/sfx_sm_001.vsnd_c")
+                .unwrap(),
+            stock_sfx
+        );
+
+        bank.clear_all_sync_gates();
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vfs_03_04_11_fuse_edge_cases_statfs_and_nonblocking_sync_gate() {
+        use std::ffi::CString;
+        use std::time::{Duration, Instant};
+
+        use crate::fuse_fs::{DIR_VPK_INO, ROOT_INO};
+
+        let stock = build_synthetic_in_memory_vpk(&[]);
+        let heroes = vec![
+            HeroRootPaths {
+                slug: "nano".into(),
+                model_vmdl_c: None,
+                hero_soundevents_c: None,
+                vo_soundevents_c: None,
+            },
+            HeroRootPaths {
+                slug: "abrams".into(),
+                model_vmdl_c: None,
+                hero_soundevents_c: None,
+                vo_soundevents_c: None,
+            },
+        ];
+        let bank = Arc::new(VirtualVpkBank::build(&stock, &heroes, 2, false).unwrap());
+
+        // Unit checks for FUSE edge-case invariants (always run even without /dev/fuse).
+        let fs = SynclockFuseFs::new(Arc::clone(&bank));
+        assert!(
+            fs.attr_for_ino(0).is_none(),
+            "ino == 0 must return None instead of underflowing"
+        );
+        assert_eq!(fs.check_open_ino(ROOT_INO), Err(libc::EISDIR));
+        assert_eq!(fs.check_open_ino(DIR_VPK_INO), Ok(()));
+        assert_eq!(fs.check_open_ino(0), Err(libc::ENOENT));
+        assert_eq!(fs.check_readdir_args(ROOT_INO, -1), Err(libc::EINVAL));
+        assert_eq!(fs.check_readdir_args(DIR_VPK_INO, 0), Err(libc::ENOTDIR));
+        assert_eq!(fs.check_readdir_args(ROOT_INO, 0), Ok(0));
+        assert!(fs.dir_vpk_read_slice(u64::MAX, u32::MAX as usize).is_empty());
+
+        // Live FUSE3 checks when /dev/fuse is accessible.
+        if !Path::new("/dev/fuse").exists() {
+            return;
+        }
+        let mountpoint = unique_test_dir("vfs03_fuse");
+        let session = match SynclockFuseFs::spawn_mount(Arc::clone(&bank), &mountpoint) {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&mountpoint);
+                return;
+            }
+        };
+
+        // 1. statfs returns sensible non-zero filesystem stats (for Wine/Proton GetDiskFreeSpaceExW).
+        let c_mp = CString::new(mountpoint.to_str().unwrap()).unwrap();
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_mp.as_ptr(), &mut st) };
+        assert_eq!(rc, 0, "statvfs on FUSE3 mount failed");
+        assert!(st.f_blocks > 0);
+        assert_eq!(st.f_bsize, 4096);
+        assert_eq!(st.f_namemax, 255);
+
+        // 2. Spawning a second mount on the same live mountpoint is rejected instead of hijacking it.
+        assert!(
+            SynclockFuseFs::spawn_mount(Arc::clone(&bank), &mountpoint).is_err(),
+            "active live FUSE mount must not be blindly unmounted by a second spawn_mount"
+        );
+
+        // 3. Non-blocking HeroSyncGate: holding a 2s sync gate on hero 0 (pak01_001.vpk) MUST NOT
+        //    stall reads of pak01_dir.vpk, hero 1 (pak01_002.vpk), metadata, or readdir!
+        let mut abrams_files = std::collections::BTreeMap::new();
+        let abrams_payload = b"ABRAMS_NONBLOCKING_READ_PAYLOAD".to_vec();
+        abrams_files.insert(
+            "models/synclock/abrams/r0/mat_00.vmat_c".to_string(),
+            abrams_payload.clone(),
+        );
+        bank.set_hero_state(
+            "abrams",
+            HeroActiveState::from_files("abrams@r0", 0, abrams_files),
+        )
+        .unwrap();
+
+        bank.begin_hero_sync("nano", Instant::now() + Duration::from_secs(2));
+        let nano_path = mountpoint.join("pak01_001.vpk");
+        let blocked_reader = std::thread::spawn(move || {
+            let mut f = File::open(&nano_path).unwrap();
+            let mut buf = [0u8; 32];
+            f.read_exact(&mut buf).unwrap();
+            buf
+        });
+
+        // Give the background thread time to enter the FUSE read handler on pak01_001.vpk.
+        std::thread::sleep(Duration::from_millis(40));
+
+        let t_probe = Instant::now();
+        let dir_bytes = std::fs::read(mountpoint.join("pak01_dir.vpk")).unwrap();
+        assert_eq!(dir_bytes.as_slice(), bank.dir_vpk_bytes.as_slice());
+
+        let mut abrams_f = File::open(mountpoint.join("pak01_002.vpk")).unwrap();
+        let mut abrams_buf = vec![0u8; abrams_payload.len()];
+        abrams_f.read_exact(&mut abrams_buf).unwrap();
+        assert_eq!(abrams_buf, abrams_payload);
+
+        let entries: Vec<String> = std::fs::read_dir(&mountpoint)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(entries.contains(&"pak01_dir.vpk".to_string()));
+        assert!(entries.contains(&"pak01_001.vpk".to_string()));
+        assert!(entries.contains(&"pak01_002.vpk".to_string()));
+
+        assert!(
+            t_probe.elapsed() < Duration::from_millis(400),
+            "pak01_dir.vpk / other hero / readdir stalled while nano HeroSyncGate was armed ({:?})",
+            t_probe.elapsed()
+        );
+
+        // Release nano's sync gate and verify the blocked worker finishes immediately.
+        let t_release = Instant::now();
+        assert!(!bank.complete_hero_sync("nano"));
+        let _nano_bytes = blocked_reader.join().unwrap();
+        assert!(
+            t_release.elapsed() < Duration::from_millis(500),
+            "blocked FUSE worker did not wake promptly on complete_hero_sync"
+        );
+
+        drop(abrams_f);
+        drop(session);
+        let _ = std::fs::remove_dir_all(&mountpoint);
+    }
+
+    #[test]
+    fn vfs_06_09_subsystems_vo_only_sfx_r2_visual_update_normalization_oob_and_lru_cache() {
+        use std::collections::{BTreeMap, HashMap};
+
+        use crate::windows_mount::materialize_compact_fallback;
+
+        let stock_sfx_a = vec![0xAAu8; 90];
+        let stock_sfx_b = vec![0xBBu8; 90];
+        let stock_sfx_c = vec![0xCCu8; 90];
+        let stock_vo_a = vec![0xDDu8; 64];
+        let stock_model = vec![0x11u8; 128];
+        let stock = build_synthetic_in_memory_vpk(&[
+            ("models/heroes/nano/nano.vmdl_c", &stock_model),
+            ("sounds/hero/nano/a.vsnd_c", &stock_sfx_a),
+            ("sounds/hero/nano/b.vsnd_c", &stock_sfx_b),
+            ("sounds/hero/nano/c.vsnd_c", &stock_sfx_c),
+            ("sounds/vo/abrams/line0.vsnd_c", &stock_vo_a),
+        ]);
+
+        let nano_sfx_se = build_synthetic_soundevent_vrf(&[
+            "sounds/synclock/nano/r0/sfx_sm_000.vsnd",
+            "sounds/synclock/nano/r2/sfx_sm_000.vsnd",
+        ]);
+        let nano_vo_se =
+            build_synthetic_soundevent_vrf(&["sounds/synclock/nano/r0/vo_sm_000.vsnd"]);
+        let abrams_sfx_se =
+            build_synthetic_soundevent_vrf(&["sounds/synclock/abrams/r0/sfx_sm_000.vsnd"]);
+        let abrams_vo_se =
+            build_synthetic_soundevent_vrf(&["sounds/synclock/abrams/r0/vo_sm_000.vsnd"]);
+        let haze_sfx_se =
+            build_synthetic_soundevent_vrf(&["sounds/synclock/haze/r0/sfx_sm_000.vsnd"]);
+
+        let mut static_inline = BTreeMap::new();
+        static_inline.insert("panorama/layout/synclock.xml".to_string(), b"<root/>".to_vec());
+        static_inline.insert("soundevents/hero/nano.vsndevts_c".to_string(), nano_sfx_se);
+        static_inline.insert(
+            "soundevents/vo/generated_vo_hero_nano.vsndevts_c".to_string(),
+            nano_vo_se,
+        );
+        static_inline.insert("soundevents/hero/abrams.vsndevts_c".to_string(), abrams_sfx_se);
+        static_inline.insert(
+            "soundevents/vo/generated_vo_hero_abrams.vsndevts_c".to_string(),
+            abrams_vo_se,
+        );
+        static_inline.insert("soundevents/hero/haze.vsndevts_c".to_string(), haze_sfx_se);
+
+        let heroes = vec![
+            HeroRootPaths {
+                slug: "Nano".into(), // mixed case to test slug normalization
+                model_vmdl_c: Some("models/heroes/nano/nano.vmdl_c".into()),
+                hero_soundevents_c: Some("soundevents/hero/nano.vsndevts_c".into()),
+                vo_soundevents_c: Some("soundevents/vo/generated_vo_hero_nano.vsndevts_c".into()),
+            },
+            HeroRootPaths {
+                slug: "abrams".into(),
+                model_vmdl_c: None,
+                hero_soundevents_c: Some("soundevents/hero/abrams.vsndevts_c".into()),
+                vo_soundevents_c: Some("soundevents/vo/generated_vo_hero_abrams.vsndevts_c".into()),
+            },
+            HeroRootPaths {
+                slug: "haze".into(),
+                model_vmdl_c: None,
+                hero_soundevents_c: Some("soundevents/hero/haze.vsndevts_c".into()),
+                vo_soundevents_c: None,
+            },
+        ];
+
+        // Duplicate normalized hero slugs must be rejected cleanly.
+        let dup_heroes = vec![
+            HeroRootPaths {
+                slug: "Nano".into(),
+                model_vmdl_c: None,
+                hero_soundevents_c: None,
+                vo_soundevents_c: None,
+            },
+            HeroRootPaths {
+                slug: "nano".into(),
+                model_vmdl_c: None,
+                hero_soundevents_c: None,
+                vo_soundevents_c: None,
+            },
+        ];
+        assert!(VirtualVpkBank::build(&stock, &dup_heroes, 2, false).is_err());
+
+        // Duplicate normalized static_inline_files must be rejected cleanly.
+        let mut dup_static = BTreeMap::new();
+        dup_static.insert("Panorama/UI.xml".to_string(), b"a".to_vec());
+        dup_static.insert("panorama\\ui.xml".to_string(), b"b".to_vec());
+        assert!(VirtualVpkBank::build_with_static(&stock, &heroes, &dup_static, 2, false).is_err());
+
+        // Static inline colliding with model_vmdl_c must not fail build_vpk_v2_dir.
+        let mut static_with_model = BTreeMap::new();
+        static_with_model.insert(
+            "Models\\Heroes\\Nano\\Nano.vmdl_c".to_string(),
+            b"static_model".to_vec(),
+        );
+        assert!(
+            VirtualVpkBank::build_with_static(&stock, &heroes, &static_with_model, 2, false)
+                .is_ok()
+        );
+
+        let mut extra_fallbacks = HashMap::new();
+        let mut nano_fb = HashMap::new();
+        for g in 0..4u8 {
+            nano_fb.insert(
+                format!("sounds/synclock/nano/r{g}/sfx_sm_001.vsnd_c"),
+                "sounds/hero/nano/a.vsnd_c".to_string(),
+            );
+        }
+        nano_fb.insert(
+            "sounds/synclock/nano/r0/sfx_sm_002.vsnd_c".to_string(),
+            "sounds/hero/nano/b.vsnd_c".to_string(),
+        );
+        nano_fb.insert(
+            "sounds/synclock/nano/r0/sfx_sm_003.vsnd_c".to_string(),
+            "sounds/hero/nano/c.vsnd_c".to_string(),
+        );
+        extra_fallbacks.insert("NANO".to_string(), nano_fb);
+
+        let mut abrams_fb = HashMap::new();
+        abrams_fb.insert(
+            "sounds/synclock/abrams/r0/vo_sm_001.vsnd_c".to_string(),
+            "sounds/vo/abrams/line0.vsnd_c".to_string(),
+        );
+        extra_fallbacks.insert("abrams".to_string(), abrams_fb);
+
+        let bank = Arc::new(
+            VirtualVpkBank::build_with_options(
+                Arc::new(stock),
+                &heroes,
+                &static_inline,
+                &extra_fallbacks,
+                4,
+                false,
+            )
+            .unwrap(),
+        );
+
+        // OOB chunk_idx must return empty Vec instead of panicking.
+        assert!(bank.read_chunk(999, 0, 64).is_empty());
+
+        // Verify .vmesh_c slot tier from synclock-vrf/remap.rs is present in layout!
+        assert!(
+            bank.chunks[0]
+                .slots
+                .iter()
+                .any(|s| s.path == "models/synclock/nano/r0/mesh_00.vmesh_c")
+        );
+
+        // Mount Nano: skin@r0 (with .vmesh_c) + VO@r0 + SFX@r0.
+        let mut nano_init = BTreeMap::new();
+        nano_init.insert("models/synclock/nano/r0/mesh_00.vmesh_c".into(), b"MESH_R0".to_vec());
+        nano_init.insert("models/synclock/nano/r0/mat_00.vmat_c".into(), b"MAT_R0".to_vec());
+        nano_init.insert("sounds/synclock/nano/r0/sfx_sm_000.vsnd_c".into(), b"SFX_R0".to_vec());
+        nano_init.insert("sounds/synclock/nano/r0/vo_sm_000.vsnd_c".into(), b"VO_R0".to_vec());
+        bank.set_hero_state("NANO", HeroActiveState::from_files("nano-all@r0", 0, nano_init))
+            .unwrap();
+
+        // Rotate SFX r0 -> r2 via replace_hero_audio_gen (SFX-only):
+        // - Must prune stale r0/sfx_sm_000.vsnd_c (no RAM leak)
+        // - Must preserve visuals (mesh_00, mat_00) and model_gen=0
+        // - Must preserve active VO (r0/vo_sm_000.vsnd_c) and vo_gen=0!
+        let mut nano_sfx_r2 = BTreeMap::new();
+        nano_sfx_r2.insert("sounds/synclock/nano/r2/sfx_sm_000.vsnd_c".into(), b"SFX_R2".to_vec());
+        bank.replace_hero_audio_gen("Nano", "nano-sfx@r2", 2, nano_sfx_r2)
+            .unwrap();
+
+        assert!(
+            !bank.has_active_file("nano", "sounds/synclock/nano/r0/sfx_sm_000.vsnd_c"),
+            "stale r0 SFX must be pruned on rotation to r2"
+        );
+        assert!(bank.has_active_file("nano", "sounds/synclock/nano/r2/sfx_sm_000.vsnd_c"));
+        assert!(bank.has_active_file("nano", "models/synclock/nano/r0/mesh_00.vmesh_c"));
+        assert!(
+            bank.has_active_file("nano", "sounds/synclock/nano/r0/vo_sm_000.vsnd_c"),
+            "replace_hero_audio_gen must not wipe VO when no VO files were supplied"
+        );
+        let st_nano = bank.active_hero_state("nano").unwrap();
+        assert_eq!(st_nano.model_gen, 0);
+        assert_eq!(st_nano.sfx_gen, 2);
+        assert_eq!(st_nano.vo_gen, 0);
+
+        // Update Nano visuals to r1 via merge_hero_files: MUST NOT clobber sfx_gen=2!
+        let mut nano_vis_r1 = BTreeMap::new();
+        nano_vis_r1.insert("models/synclock/nano/r1/mat_00.vmat_c".into(), b"MAT_R1".to_vec());
+        bank.merge_hero_files("nano", "nano-vis@r1", 1, nano_vis_r1)
+            .unwrap();
+        let st_nano_after_vis = bank.active_hero_state("nano").unwrap();
+        assert_eq!(st_nano_after_vis.model_gen, 1);
+        assert_eq!(st_nano_after_vis.sfx_gen, 2);
+        assert_eq!(st_nano_after_vis.vo_gen, 0);
+
+        // Mount Abrams as VO-only @ r0!
+        let mut abrams_vo = BTreeMap::new();
+        abrams_vo.insert(
+            "sounds/synclock/abrams/r0/vo_sm_000.vsnd_c".into(),
+            b"ABRAMS_VO_MOD".to_vec(),
+        );
+        bank.set_hero_state("abrams", HeroActiveState::from_files("abrams-vo@r0", 0, abrams_vo))
+            .unwrap();
+
+        // Materialize compact fallback and inspect every file!
+        let out_dir = unique_test_dir("vfs06_compact");
+        let report = materialize_compact_fallback(&bank, &out_dir).unwrap();
+        let vpk = VpkArchive::open(&report.dir_vpk_path).unwrap();
+
+        // Nano: SFX soundevent kept even though visual update changed model_gen/generation to 1!
+        assert!(vpk.contains("soundevents/hero/nano.vsndevts_c"));
+        assert!(vpk.contains("soundevents/vo/generated_vo_hero_nano.vsndevts_c"));
+        assert_eq!(
+            vpk.read_entry("sounds/synclock/nano/r2/sfx_sm_000.vsnd_c").unwrap(),
+            b"SFX_R2"
+        );
+        // Vanilla SFX fallback cues packed for BOTH r0 (initial ConVar) AND r2 (sfx_gen), NOT r1/r3!
+        assert_eq!(
+            vpk.read_entry("sounds/synclock/nano/r0/sfx_sm_001.vsnd_c").unwrap(),
+            stock_sfx_a
+        );
+        assert_eq!(
+            vpk.read_entry("sounds/synclock/nano/r2/sfx_sm_001.vsnd_c").unwrap(),
+            stock_sfx_a
+        );
+        assert!(!vpk.contains("sounds/synclock/nano/r1/sfx_sm_001.vsnd_c"));
+        assert!(!vpk.contains("sounds/synclock/nano/r3/sfx_sm_001.vsnd_c"));
+
+        // Abrams (VO-only): VO soundevent + VO mod + VO fallback kept; unmodded SFX soundevent omitted!
+        assert!(vpk.contains("soundevents/vo/generated_vo_hero_abrams.vsndevts_c"));
+        assert_eq!(
+            vpk.read_entry("sounds/synclock/abrams/r0/vo_sm_000.vsnd_c").unwrap(),
+            b"ABRAMS_VO_MOD"
+        );
+        assert_eq!(
+            vpk.read_entry("sounds/synclock/abrams/r0/vo_sm_001.vsnd_c").unwrap(),
+            stock_vo_a
+        );
+        assert!(
+            !vpk.contains("soundevents/hero/abrams.vsndevts_c"),
+            "VO-only hero must omit unmodded ability SFX soundevent so stock SFX plays"
+        );
+
+        // Haze (vanilla): omitted cleanly!
+        assert!(!vpk.contains("soundevents/hero/haze.vsndevts_c"));
+
+        // Test byte-bounded LRU vanilla_cache: budget 200 bytes for three 90-byte stock sounds.
+        bank.set_vanilla_cache_budget(200, 64);
+        assert_eq!(
+            bank.read_slot_exact_bytes(0, "sounds/synclock/nano/r0/sfx_sm_001.vsnd_c")
+                .unwrap()
+                .as_slice(),
+            stock_sfx_a.as_slice()
+        );
+        assert_eq!(
+            bank.read_slot_exact_bytes(0, "sounds/synclock/nano/r0/sfx_sm_002.vsnd_c")
+                .unwrap()
+                .as_slice(),
+            stock_sfx_b.as_slice()
+        );
+        assert_eq!(bank.vanilla_cache_stats(), (2, 180));
+        // Touch A again so B becomes least-recently-used.
+        let _ = bank.read_slot_exact_bytes(0, "sounds/synclock/nano/r0/sfx_sm_001.vsnd_c");
+        // Reading C (90B) exceeds 200B budget -> evicts 1 entry (B), keeping 2 entries (180B <= 200B)!
+        assert_eq!(
+            bank.read_slot_exact_bytes(0, "sounds/synclock/nano/r0/sfx_sm_003.vsnd_c")
+                .unwrap()
+                .as_slice(),
+            stock_sfx_c.as_slice()
+        );
+        let (cnt, bytes) = bank.vanilla_cache_stats();
+        assert_eq!(cnt, 2, "LRU must evict oldest entry instead of clearing entire cache");
+        assert!(bytes <= 200, "vanilla cache bytes ({bytes}) exceeded budget 200");
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn vfs_01_12_windows_mount_chunk_probe_reg_parser_refresh_and_locked_classification() {
+        use std::collections::BTreeMap;
+
+        use crate::windows_mount::{
+            PrepareOutcome, WindowsMountMode, WindowsMountSession, parse_reg_dword_value,
+            prepare_mountpoint_for_mount, probe_dir_and_chunk_read,
+        };
+
+        // 1. Registry FileSizeLimitInBytes parsing.
+        let reg_out = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters\r\n    FileSizeLimitInBytes    REG_DWORD    0x2faf080\r\n";
+        assert_eq!(
+            parse_reg_dword_value(reg_out, "FileSizeLimitInBytes"),
+            Some(50_000_000)
+        );
+        assert_eq!(parse_reg_dword_value(reg_out, "OtherKey"), None);
+
+        // 2. Direct chunk probe checks pak01_dir.vpk AND opens+reads 64 bytes of pak01_001.vpk.
+        let probe_dir = unique_test_dir("vfs01_probe");
+        std::fs::write(probe_dir.join("pak01_dir.vpk"), vec![1u8; 128]).unwrap();
+        // Missing chunk fails with diagnostic error.
+        let err_missing =
+            probe_dir_and_chunk_read(&probe_dir, 128, Some(("pak01_001.vpk", 256))).unwrap_err();
+        assert!(err_missing.contains("pak01_001.vpk"));
+        // Wrong chunk size fails.
+        std::fs::write(probe_dir.join("pak01_001.vpk"), vec![2u8; 100]).unwrap();
+        let err_size =
+            probe_dir_and_chunk_read(&probe_dir, 128, Some(("pak01_001.vpk", 256))).unwrap_err();
+        assert!(err_size.contains("size mismatch"));
+        // Valid chunk passes 64-byte read probe.
+        std::fs::write(probe_dir.join("pak01_001.vpk"), vec![2u8; 256]).unwrap();
+        assert!(probe_dir_and_chunk_read(&probe_dir, 128, Some(("pak01_001.vpk", 256))).is_ok());
+
+        // 3. mount_with_probe_connector passes chunk info & falls back cleanly on chunk failure.
+        let stock = build_synthetic_in_memory_vpk(&[]);
+        let hero = HeroRootPaths {
+            slug: "nano".into(),
+            model_vmdl_c: None,
+            hero_soundevents_c: None,
+            vo_soundevents_c: None,
+        };
+        let bank = Arc::new(VirtualVpkBank::build(&stock, &[hero], 2, false).unwrap());
+        let citadel = unique_test_dir("vfs01_citadel");
+
+        let mut session = WindowsMountSession::mount_with_probe_connector(
+            Arc::clone(&bank),
+            &citadel,
+            |_mp, _unc, dir_len, chunk_probe| {
+                assert_eq!(dir_len, bank.dir_vpk_bytes.len() as u64);
+                let (cname, csize) = chunk_probe.expect("chunk probe must be passed");
+                assert_eq!(cname, "pak01_001.vpk");
+                assert_eq!(csize, bank.chunks[0].total_size);
+                Err("WebClient FileSizeLimitInBytes rejected pak01_001.vpk".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(session.mode(), &WindowsMountMode::DirectMaterialized);
+        assert!(
+            session
+                .fallback_reason()
+                .unwrap()
+                .contains("FileSizeLimitInBytes")
+        );
+
+        // Repeated refresh_materialized updates disk atomically with no leftover temp files!
+        for iter in 0..3u8 {
+            let mut files = BTreeMap::new();
+            let payload = format!("LIVE_REFRESH_PAYLOAD_{iter}").into_bytes();
+            files.insert("models/synclock/nano/r0/mat_00.vmat_c".into(), payload.clone());
+            bank.set_hero_state("nano", HeroActiveState::from_files("swap", 0, files))
+                .unwrap();
+            let rep = session.refresh_materialized().unwrap().unwrap();
+            let vpk = VpkArchive::open(&rep.dir_vpk_path).unwrap();
+            assert_eq!(
+                vpk.read_entry("models/synclock/nano/r0/mat_00.vmat_c").unwrap(),
+                payload
+            );
+            // Verify zero stray .tmp.* files remain.
+            let tmp_leftovers: Vec<_> = std::fs::read_dir(session.mountpoint())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+                .collect();
+            assert!(tmp_leftovers.is_empty());
+        }
+        drop(session);
+
+        // 4. prepare_mountpoint_for_mount cleans unique temp files (`pak01_dir.vpk.tmp.<pid>.<seq>`).
+        let mp_tmp_clean = citadel.join("synclock_tmp_cleanup");
+        std::fs::create_dir_all(&mp_tmp_clean).unwrap();
+        std::fs::write(mp_tmp_clean.join("pak01_dir.vpk.tmp.99999.7"), b"stale").unwrap();
+        assert_eq!(
+            prepare_mountpoint_for_mount(&mp_tmp_clean).unwrap(),
+            PrepareOutcome::Clean
+        );
+        assert!(!mp_tmp_clean.exists());
+
+        // 5. Locked/unremovable pak01_dir.vpk must NOT be misclassified as ExistingUserFiles!
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let mp_locked = citadel.join("synclock_locked");
+            std::fs::create_dir_all(&mp_locked).unwrap();
+            std::fs::write(mp_locked.join("pak01_dir.vpk"), b"locked").unwrap();
+            std::fs::set_permissions(&mp_locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let outcome = prepare_mountpoint_for_mount(&mp_locked).unwrap();
+            std::fs::set_permissions(&mp_locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                matches!(outcome, PrepareOutcome::LockedSynclockFiles(_)),
+                "locked pak01_dir.vpk must be classified as LockedSynclockFiles, got {outcome:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&probe_dir);
+        let _ = std::fs::remove_dir_all(&citadel);
+    }
+
+    #[test]
+    fn vfs_07_10_webdav_hardening_limits_100_continue_dynamic_etag_range_and_percent_decoding() {
+        use std::collections::BTreeMap;
+        use std::io::Write;
+        use std::net::TcpStream;
+
+        use crate::webdav::{format_http_date, format_iso8601_utc, spawn_loopback_webdav};
+
+        // Date formatting exact vectors.
+        assert_eq!(format_http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(format_http_date(1_700_000_000), "Tue, 14 Nov 2023 22:13:20 GMT");
+        assert_eq!(format_iso8601_utc(1_709_164_800), "2024-02-29T00:00:00Z");
+
+        let stock = build_synthetic_in_memory_vpk(&[]);
+        let hero = HeroRootPaths {
+            slug: "nano".into(),
+            model_vmdl_c: None,
+            hero_soundevents_c: None,
+            vo_soundevents_c: None,
+        };
+        let bank = Arc::new(VirtualVpkBank::build(&stock, &[hero], 2, false).unwrap());
+        let dav = spawn_loopback_webdav(Arc::clone(&bank), 0).unwrap();
+
+        let http_req = |req: &str| -> (String, Vec<u8>) {
+            let mut s = TcpStream::connect(dav.addr).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).unwrap();
+            let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            (
+                String::from_utf8(resp[..split].to_vec()).unwrap(),
+                resp[split + 4..].to_vec(),
+            )
+        };
+        let extract_header = |hdrs: &str, name: &str| -> Option<String> {
+            let needle = format!("{}:", name.to_ascii_lowercase());
+            hdrs.lines().find_map(|l| {
+                if l.to_ascii_lowercase().starts_with(&needle) {
+                    Some(l[needle.len()..].trim().to_string())
+                } else {
+                    None
+                }
+            })
+        };
+
+        // 1. Oversized request line (> 8 KiB) -> 414 URI Too Long.
+        let huge_path = "a".repeat(9000);
+        let (st_414, _) = http_req(&format!("GET /{huge_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
+        assert!(st_414.contains("414 URI Too Long"), "got: {st_414}");
+
+        // 2. Oversized header line (> 8 KiB) -> 431.
+        let huge_val = "x".repeat(9000);
+        let (st_431a, _) = http_req(&format!(
+            "GET /synclock/pak01_dir.vpk HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Big: {huge_val}\r\n\r\n"
+        ));
+        assert!(st_431a.contains("431 Request Header Fields Too Large"));
+
+        // 3. Too many headers (> 64) -> 431.
+        let mut many_hdrs = String::from("GET /synclock/pak01_dir.vpk HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+        for i in 0..70 {
+            many_hdrs.push_str(&format!("X-H{i}: v\r\n"));
+        }
+        many_hdrs.push_str("\r\n");
+        let (st_431b, _) = http_req(&many_hdrs);
+        assert!(st_431b.contains("431 Request Header Fields Too Large"));
+
+        // 4. Oversized Content-Length (> 64 KiB) -> 413 Payload Too Large.
+        let (st_413, _) = http_req(
+            "PROPFIND /synclock/ HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 999999\r\n\r\n",
+        );
+        assert!(st_413.contains("413 Payload Too Large"));
+
+        // 5. Expect: 100-continue sends `HTTP/1.1 100 Continue` BEFORE receiving request body!
+        {
+            let body = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\"><D:allprop/></D:propfind>";
+            let mut s = TcpStream::connect(dav.addr).unwrap();
+            s.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            write!(
+                s,
+                "PROPFIND /synclock/ HTTP/1.1\r\nHost: 127.0.0.1\r\nDepth: 1\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            s.flush().unwrap();
+            let mut interim = [0u8; 25];
+            s.read_exact(&mut interim).unwrap();
+            assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+            s.write_all(body.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut rest = String::new();
+            s.read_to_string(&mut rest).unwrap();
+            assert!(rest.contains("207 Multi-Status"));
+            assert!(rest.contains("<D:getetag>"));
+            assert!(!rest.contains("1970"));
+        }
+
+        // 6. Dynamic ETag and Last-Modified bump across hero swap (never 1970!).
+        let (h1, _) = http_req("HEAD /synclock/pak01_001.vpk HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let etag1 = extract_header(&h1, "ETag").expect("ETag header missing");
+        let lm1 = extract_header(&h1, "Last-Modified").expect("Last-Modified header missing");
+        assert!(extract_header(&h1, "Date").is_some());
+        assert!(!lm1.contains("1970"));
+
+        let mut mod_files = BTreeMap::new();
+        mod_files.insert("models/synclock/nano/r0/mat_00.vmat_c".into(), b"SWAP_BYTES_01234567".to_vec());
+        bank.set_hero_state("nano", HeroActiveState::from_files("swap@r0", 0, mod_files))
+            .unwrap();
+
+        let (h2, _) = http_req("HEAD /synclock/pak01_001.vpk HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let etag2 = extract_header(&h2, "ETag").unwrap();
+        let lm2 = extract_header(&h2, "Last-Modified").unwrap();
+        assert_ne!(etag1, etag2, "ETag must change after hero swap");
+        assert_ne!(lm1, lm2, "Last-Modified must advance after hero swap");
+
+        let (pf_hdr, pf_body) = http_req(
+            "PROPFIND /synclock/pak01_001.vpk HTTP/1.1\r\nHost: 127.0.0.1\r\nDepth: 0\r\n\r\n",
+        );
+        let pf_xml = String::from_utf8(pf_body).unwrap();
+        assert!(pf_hdr.contains("207 Multi-Status"));
+        assert!(pf_xml.contains(&format!("<D:getlastmodified>{lm2}</D:getlastmodified>")));
+        assert!(pf_xml.contains("<D:getetag>&quot;synclock-c001-v2&quot;</D:getetag>"));
+
+        // 7. Case-insensitive Range & Multi-range -> 200 OK per RFC 9110.
+        let (ci_hdr, ci_body) = http_req(
+            "GET /synclock/pak01_dir.vpk HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: BYTES=0-7\r\n\r\n",
+        );
+        assert!(ci_hdr.contains("206 Partial Content"));
+        assert_eq!(ci_body.as_slice(), &bank.dir_vpk_bytes[..8]);
+
+        let (mr_hdr, mr_body) = http_req(
+            "GET /synclock/pak01_dir.vpk HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-3, 6-9\r\n\r\n",
+        );
+        assert!(mr_hdr.contains("200 OK"), "multi-range must return 200 OK full body");
+        assert_eq!(mr_body.as_slice(), bank.dir_vpk_bytes.as_slice());
+
+        // 8. GET /synclock/ returns 200 OK cleanly; PROPFIND Depth: infinity returns 403 Forbidden.
+        let (dir_get, _) = http_req("GET /synclock/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(dir_get.contains("200 OK"));
+        let (inf_hdr, _) = http_req(
+            "PROPFIND /synclock/ HTTP/1.1\r\nHost: 127.0.0.1\r\nDepth: infinity\r\n\r\n",
+        );
+        assert!(inf_hdr.contains("403 Forbidden"));
+
+        // 9. Percent-encoded valid filename succeeds; traversal/NUL/backslash rejected with 404.
+        let (enc_ok_hdr, enc_ok_body) = http_req(
+            "GET /synclock/pak01%5Fdir.vpk HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        assert!(enc_ok_hdr.contains("200 OK"));
+        assert_eq!(enc_ok_body.as_slice(), bank.dir_vpk_bytes.as_slice());
+
+        for bad in [
+            "/synclock/%2e%2e/pak01_dir.vpk",
+            "/synclock/pak01_dir.vpk%00",
+            "/synclock/..%5cpak01_dir.vpk",
+            "/synclock/%2e%2e%2fpak01_dir.vpk",
+            "/synclock/pak01%ZZdir.vpk",
+        ] {
+            let (hdr, _) = http_req(&format!("GET {bad} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
+            assert!(hdr.contains("404 Not Found"), "expected 404 for {bad}, got: {hdr}");
+        }
+
+        dav.stop();
+    }
+
+    #[test]
+    fn vfs_08_gameinfo_structural_scoping_quotes_comments_crlf_backslashes_and_backup_recovery() {
+        use crate::gameinfo::recover_gameinfo_from_backup;
+
+        let dir = unique_test_dir("vfs08_gameinfo");
+        let complex_gi = concat!(
+            "\"GameInfo\"\r\n",
+            "{\r\n",
+            "\tPGIVersion \"REAL_PGI\"\r\n",
+            "\tToolsEnvironment\r\n",
+            "\t{\r\n",
+            "\t\tGame citadel/addons\r\n",
+            "\t\tGame citadel/synclock\r\n",
+            "\t}\r\n",
+            "\tOtherSection\r\n",
+            "\t{\r\n",
+            "\t\tSearchPaths\r\n",
+            "\t\t{\r\n",
+            "\t\t\tGame citadel/addons\r\n",
+            "\t\t}\r\n",
+            "\t}\r\n",
+            "\tFileSystem\r\n",
+            "\t{\r\n",
+            "\t\tSearchPaths\r\n",
+            "\t\t{\r\n",
+            "\t\t\t// Game citadel/synclock\r\n",
+            "\t\t\t/*\r\n",
+            "\t\t\tGame citadel/addons\r\n",
+            "\t\t\tGame citadel/synclock\r\n",
+            "\t\t\t*/\r\n",
+            "\t\t\t\"Game+Mod\"\t\"citadel\\addons\" // user mods\r\n",
+            "\t\t\tGame\tcitadel\r\n",
+            "\t\t}\r\n",
+            "\t}\r\n",
+            "}\r\n",
+        );
+        std::fs::write(dir.join("gameinfo.gi"), complex_gi).unwrap();
+
+        let res = install_synclock_search_path(&dir, "2026-12-09").unwrap();
+        assert!(matches!(res, PatchOutcome::Installed { backup_path: Some(_) }));
+
+        let patched = std::fs::read_to_string(dir.join("gameinfo.gi")).unwrap();
+        assert!(patched.contains("\r\n"), "CRLF line endings must be preserved");
+        // The inserted line MUST appear inside FileSystem -> SearchPaths right before `"Game+Mod" "citadel\addons"`.
+        let fs_pos = patched.find("FileSystem").unwrap();
+        let inserted_pos = patched[fs_pos..]
+            .find("Game\t\t\t\tcitadel/synclock")
+            .expect("synclock line must be inserted inside FileSystem::SearchPaths")
+            + fs_pos;
+        let anchor_pos = patched.find("\"Game+Mod\"\t\"citadel\\addons\"").unwrap();
+        assert!(inserted_pos < anchor_pos);
+
+        // Idempotent second install.
+        assert_eq!(
+            install_synclock_search_path(&dir, "2026-12-09").unwrap(),
+            PatchOutcome::AlreadyInstalled
+        );
+
+        // Clean removal removes ONLY the inserted FileSystem::SearchPaths line, preserving comments & ToolsEnvironment!
+        assert!(remove_synclock_search_path(&dir).unwrap());
+        let restored = std::fs::read_to_string(dir.join("gameinfo.gi")).unwrap();
+        assert_eq!(restored, complex_gi);
+
+        // Also recognizes quoted/backslash existing synclock line inside SearchPaths.
+        let quoted_synclock = complex_gi.replace(
+            "\"Game+Mod\"\t\"citadel\\addons\"",
+            "\"Game\"\t\"citadel\\\\synclock\"\r\n\t\t\t\"Game+Mod\"\t\"citadel\\addons\"",
+        );
+        std::fs::write(dir.join("gameinfo.gi"), &quoted_synclock).unwrap();
+        assert_eq!(
+            install_synclock_search_path(&dir, "2026-12-09").unwrap(),
+            PatchOutcome::AlreadyInstalled
+        );
+        assert!(remove_synclock_search_path(&dir).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("gameinfo.gi")).unwrap(),
+            complex_gi
+        );
+
+        // Missing anchor: must fail WITHOUT creating any stray backup file!
+        let no_anchor_dir = unique_test_dir("vfs08_no_anchor");
+        let no_anchor = "\"GameInfo\"\n{\n\tFileSystem\n\t{\n\t\tSearchPaths\n\t\t{\n\t\t\tMod other\n\t\t}\n\t}\n}\n";
+        std::fs::write(no_anchor_dir.join("gameinfo.gi"), no_anchor).unwrap();
+        assert!(install_synclock_search_path(&no_anchor_dir, "2026-12-09").is_err());
+        assert!(
+            !no_anchor_dir.join("gameinfo.gi.bak-2026-12-09").exists(),
+            "failed anchor lookup must not leave behind a backup file"
+        );
+
+        // Backup recovery: valid gameinfo.gi is untouched; truncated/empty recovers newest valid backup.
+        assert!(!recover_gameinfo_from_backup(&dir).unwrap());
+        let older_bak = "\"GameInfo\"\n{\n\tPGIVersion \"OLD\"\n\tFileSystem\n\t{\n\t\tSearchPaths\n\t\t{\n\t\t\tGame citadel\n\t\t}\n\t}\n}\n";
+        std::fs::write(dir.join("gameinfo.gi.bak-2026-12-01"), older_bak).unwrap();
+        // Truncate gameinfo.gi as if power loss occurred mid-write.
+        std::fs::write(dir.join("gameinfo.gi"), "").unwrap();
+        assert!(recover_gameinfo_from_backup(&dir).unwrap());
+        let recovered = std::fs::read_to_string(dir.join("gameinfo.gi")).unwrap();
+        assert!(
+            recovered.contains("REAL_PGI"),
+            "must recover newest backup (2026-12-09), not older (2026-12-01)"
+        );
+        // No backup available -> returns Ok(false).
+        std::fs::write(no_anchor_dir.join("gameinfo.gi"), "{ truncated").unwrap();
+        assert!(!recover_gameinfo_from_backup(&no_anchor_dir).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&no_anchor_dir);
+    }
 }

@@ -12,6 +12,31 @@
     "top_section:STYLES"
   ],
   "watched_layouts": {
+    "panorama/layout/citadel_hud_top_bar.vxml_c": {
+      "sha256": "df42e70c1eac5a72f5875f86dc4d24c4322340d04674522377be9cf9e1b56da9",
+      "required_anchors": [
+        "block:LaCo",
+        "block:DATA",
+        "ast:ROOT",
+        "top_panel:CitadelHudTopBar",
+        "panel:CitadelHudTopBarTeam",
+        "panel_id:CitadelHudTopBarTeam#TeamFriendly",
+        "panel_id:CitadelHudTopBarTeam#TeamEnemy"
+      ]
+    },
+    "panorama/layout/citadel_hud_top_bar_player.vxml_c": {
+      "sha256": "45dbd813fa5a662338199c1288b1b4eb76ce246eede7d0e01a6d1359ae687ed0",
+      "required_anchors": [
+        "block:LaCo",
+        "block:DATA",
+        "ast:ROOT",
+        "top_panel:CitadelHudTopBarPlayer",
+        "panel_id:CitadelHeroBadge#HeroBadge",
+        "id:HeroBadge",
+        "class:PlayerName",
+        "class:HeroName"
+      ]
+    },
     "panorama/layout/hud.vxml_c": {
       "sha256": "954c7454c7a19846ad7108664eec4862e0a0cb4b5eddb947e1f36b4fc108cccc",
       "required_anchors": [

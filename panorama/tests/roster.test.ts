@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { portraitImageForHero } from '../src/heroes';
 import {
   SynclockRosterWatcher,
   readTopBarRoster,
@@ -94,6 +95,47 @@ describe('roster reader and diffing', () => {
     // Forced report (e.g., on bridge reconnect) always sends current roster.
     expect(watcher.scanNow(true)).toBe(true);
     expect(reports).toHaveLength(3);
+
+    watcher.stop();
+    expect(env.unhandledHandlerCount('GlobalClassChanged')).toBe(0);
+  });
+
+  it('skips hidden/collapsed TopBar slots, suppresses empty forced roster before TopBar populates, and falls back to generic portrait for unknown hero slugs', () => {
+    const env = createMockPanoramaEnv();
+    const reports: Array<unknown> = [];
+    const watcher = new SynclockRosterWatcher({
+      api: env.api,
+      rootPanel: env.contextPanel,
+      onReport: (cmd) => reports.push(cmd),
+    });
+
+    watcher.start();
+    // Forced scan while TopBar has zero visible players must NOT spam empty report_roster.
+    expect(watcher.scanNow(true)).toBe(false);
+    expect(reports).toHaveLength(0);
+
+    const team = env.topBar.appendChild(new MockPanel('CitadelHudTopBarTeam'));
+    addTopBarPlayer(team, { heroId: 6, playerName: 'VisibleAbrams', isLocal: true });
+    const hiddenByFlag = addTopBarPlayer(team, { heroId: 16, playerName: 'HiddenSlot' });
+    hiddenByFlag.visible = false;
+    const collapsedSlot = addTopBarPlayer(team, { heroId: 1, playerName: 'CollapsedSlot' });
+    collapsedSlot.style.visibility = 'collapse';
+    addTopBarPlayer(team, { heroId: 13, playerName: '' });
+
+    const roster = readTopBarRoster(env.hudRoot);
+    expect(roster.players).toEqual([
+      { heroSlug: 'atlas', heroId: 6, playerName: 'VisibleAbrams', isLocal: true, team: 'ally' },
+      { heroSlug: 'haze', heroId: 13, playerName: '', isLocal: false, team: 'ally' },
+    ]);
+
+    expect(portraitImageForHero('hero_999')).toBe(
+      's2r://panorama/images/heroes/generic_vertical_psd.vtex',
+    );
+    expect(portraitImageForHero('future_unmapped_hero')).toBe(
+      's2r://panorama/images/heroes/generic_vertical_psd.vtex',
+    );
+    expect(portraitImageForHero('atlas')).toBe('s2r://panorama/images/heroes/bull_card_psd.vtex');
+    expect(portraitImageForHero('nano')).toBe('s2r://panorama/images/heroes/nano_card_psd.vtex');
 
     watcher.stop();
   });

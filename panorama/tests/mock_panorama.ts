@@ -8,6 +8,7 @@ export class MockPanel implements PanoramaPanel {
   hittest = true;
   hittestchildren = true;
   acceptsfocus = true;
+  acceptsinput = false;
   heroid?: number;
   actuallayoutheight = 0;
   actualuiscale_y = 1;
@@ -21,18 +22,22 @@ export class MockPanel implements PanoramaPanel {
   urls: string[] = [];
   imageSrc = '';
   imageScaling = '';
+  maxChars?: number;
   scrollToTopCount = 0;
   valid = true;
   private onLoadLayout?: (host: MockPanel, layoutPath: string) => boolean;
+  private onDeleteAsync?: (panel: MockPanel) => void;
 
   constructor(
     paneltype: string,
     id = '',
     onLoadLayout?: (host: MockPanel, layoutPath: string) => boolean,
+    onDeleteAsync?: (panel: MockPanel) => void,
   ) {
     this.paneltype = paneltype;
     this.id = id;
     this.onLoadLayout = onLoadLayout;
+    this.onDeleteAsync = onDeleteAsync;
   }
 
   IsValid(): boolean {
@@ -122,12 +127,27 @@ export class MockPanel implements PanoramaPanel {
     this.children = [];
   }
 
-  DeleteAsync(): void {
-    this.valid = false;
+  destroyNow(): void {
+    const invalidateTree = (node: MockPanel): void => {
+      node.valid = false;
+      for (const child of node.children) {
+        invalidateTree(child);
+      }
+      node.children = [];
+    };
+    invalidateTree(this);
     if (this.parent) {
       this.parent.children = this.parent.children.filter((c) => c !== this);
       this.parent = null;
     }
+  }
+
+  DeleteAsync(): void {
+    if (this.onDeleteAsync) {
+      this.onDeleteAsync(this);
+      return;
+    }
+    this.destroyNow();
   }
 
   MoveChildBefore(child: PanoramaPanel, target: PanoramaPanel): void {
@@ -147,6 +167,10 @@ export class MockPanel implements PanoramaPanel {
 
   SetAttributeString(name: string, value: string): void {
     this.attrs.set(name, value);
+  }
+
+  SetMaxChars(maxChars: number): void {
+    this.maxChars = maxChars;
   }
 
   SetURL(url: string): void {
@@ -173,6 +197,10 @@ export interface ScheduledJob {
   cancelled: boolean;
 }
 
+export interface MockPanoramaEnvOptions {
+  deferDeleteAsync?: boolean;
+}
+
 export interface MockPanoramaEnv {
   api: PanoramaDollar;
   hudRoot: MockPanel;
@@ -185,12 +213,17 @@ export interface MockPanoramaEnv {
   scheduled: ScheduledJob[];
   emitHtmlTitle: (panel: PanoramaPanel, title: string) => void;
   emitGlobalClass: (className: string) => void;
+  unhandledHandlerCount: (eventName: string) => number;
   flushScheduled: () => void;
+  flushDeferredDeletes: () => void;
 }
 
-export function populateSynclockDrawerLayout(host: MockPanel): boolean {
+export function populateSynclockDrawerLayout(
+  host: MockPanel,
+  onDeleteAsync?: (panel: MockPanel) => void,
+): boolean {
   const mk = (type: string, id: string, parent: MockPanel): MockPanel =>
-    parent.appendChild(new MockPanel(type, id));
+    parent.appendChild(new MockPanel(type, id, undefined, onDeleteAsync));
 
   const overlay = mk('Panel', '', host);
   mk('Panel', 'SynclockBackdrop', overlay);
@@ -214,41 +247,62 @@ export function populateSynclockDrawerLayout(host: MockPanel): boolean {
   return true;
 }
 
-export function createMockPanoramaEnv(): MockPanoramaEnv {
+export function createMockPanoramaEnv(options: MockPanoramaEnvOptions = {}): MockPanoramaEnv {
+  const deferredDeletes: MockPanel[] = [];
+  const onDeleteAsync = options.deferDeleteAsync
+    ? (panel: MockPanel): void => {
+        if (!deferredDeletes.includes(panel)) {
+          deferredDeletes.push(panel);
+        }
+      }
+    : undefined;
+
   const onLoadLayout = (host: MockPanel, layoutPath: string): boolean => {
     if (layoutPath.includes('synclock_drawer.xml')) {
-      return populateSynclockDrawerLayout(host);
+      return populateSynclockDrawerLayout(host, onDeleteAsync);
     }
     return true;
   };
 
-  const hudRoot = new MockPanel('CitadelHud', 'Hud', onLoadLayout);
-  const hudCore = hudRoot.appendChild(new MockPanel('Panel', 'HudCore', onLoadLayout));
+  const hudRoot = new MockPanel('CitadelHud', 'Hud', onLoadLayout, onDeleteAsync);
+  const hudCore = hudRoot.appendChild(new MockPanel('Panel', 'HudCore', onLoadLayout, onDeleteAsync));
   const contextPanel = hudCore.appendChild(
-    new MockPanel('CitadelHudPersonalBest', 'PersonalBest', onLoadLayout),
+    new MockPanel('CitadelHudPersonalBest', 'PersonalBest', onLoadLayout, onDeleteAsync),
   );
-  const topBar = hudCore.appendChild(new MockPanel('CitadelHudTopBar', 'TopBar', onLoadLayout));
+  const topBar = hudCore.appendChild(
+    new MockPanel('CitadelHudTopBar', 'TopBar', onLoadLayout, onDeleteAsync),
+  );
 
   const escapeMenu = hudRoot.appendChild(
-    new MockPanel('CitadelHudEscapeMenu', 'EscapeMenu', onLoadLayout),
+    new MockPanel('CitadelHudEscapeMenu', 'EscapeMenu', onLoadLayout, onDeleteAsync),
   );
-  const subOptions = escapeMenu.appendChild(new MockPanel('Panel', 'SubOptions', onLoadLayout));
-  const feedbackRow = subOptions.appendChild(new MockPanel('Panel', '', onLoadLayout));
+  const subOptions = escapeMenu.appendChild(
+    new MockPanel('Panel', 'SubOptions', onLoadLayout, onDeleteAsync),
+  );
+  const feedbackRow = subOptions.appendChild(
+    new MockPanel('Panel', '', onLoadLayout, onDeleteAsync),
+  );
   feedbackRow.AddClass('FeedbackRow');
-  const settingsRow = subOptions.appendChild(new MockPanel('Panel', '', onLoadLayout));
+  const settingsRow = subOptions.appendChild(
+    new MockPanel('Panel', '', onLoadLayout, onDeleteAsync),
+  );
   settingsRow.AddClass('SettingsRow');
-  subOptions.appendChild(new MockPanel('Button', 'quit', onLoadLayout));
+  subOptions.appendChild(new MockPanel('Button', 'quit', onLoadLayout, onDeleteAsync));
 
   const dispatched: Array<{ eventName: string; args: unknown[] }> = [];
   const scheduled: ScheduledJob[] = [];
   let nextScheduleId = 1;
+  let nextUnhandledId = 1;
   const htmlTitleHandlers = new Map<PanoramaPanel, Array<(...args: unknown[]) => void>>();
-  const unhandledHandlers = new Map<string, Array<(...args: unknown[]) => void>>();
+  const unhandledHandlers = new Map<
+    string,
+    Array<{ id: number; handler: (...args: unknown[]) => void }>
+  >();
 
   const api: PanoramaDollar = {
     GetContextPanel: () => contextPanel,
     CreatePanel: (panelType, parent, id) => {
-      const p = new MockPanel(panelType, id, onLoadLayout);
+      const p = new MockPanel(panelType, id, onLoadLayout, onDeleteAsync);
       (parent as MockPanel).appendChild(p);
       return p;
     },
@@ -279,9 +333,19 @@ export function createMockPanoramaEnv(): MockPanoramaEnv {
       }
     },
     RegisterForUnhandledEvent: (eventName, handler) => {
+      const id = nextUnhandledId++;
       const list = unhandledHandlers.get(eventName) ?? [];
-      list.push(handler);
+      list.push({ id, handler });
       unhandledHandlers.set(eventName, list);
+      return id;
+    },
+    UnregisterForUnhandledEvent: (eventName, handlerId) => {
+      const list = unhandledHandlers.get(eventName);
+      if (!list) return;
+      unhandledHandlers.set(
+        eventName,
+        list.filter((entry) => entry.id !== handlerId),
+      );
     },
     Msg: () => {},
   };
@@ -302,12 +366,19 @@ export function createMockPanoramaEnv(): MockPanoramaEnv {
     },
     emitGlobalClass: (className) => {
       const list = unhandledHandlers.get('GlobalClassChanged') ?? [];
-      for (const fn of list) fn(className);
+      for (const entry of list.slice()) entry.handler(className);
     },
+    unhandledHandlerCount: (eventName) => (unhandledHandlers.get(eventName) ?? []).length,
     flushScheduled: () => {
       const pending = scheduled.splice(0, scheduled.length);
       for (const job of pending) {
         if (!job.cancelled) job.cb();
+      }
+    },
+    flushDeferredDeletes: () => {
+      const pending = deferredDeletes.splice(0, deferredDeletes.length);
+      for (const panel of pending) {
+        panel.destroyNow();
       }
     },
   };

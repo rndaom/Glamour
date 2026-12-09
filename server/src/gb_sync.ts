@@ -1,7 +1,9 @@
 import {
   GB_SYNC_STATE_KEY,
+  type FlagThresholds,
   type GbIndexedFile,
   type GbModMetaRecord,
+  type StoredModIndexRecord,
   emptyFlagReporters,
   gbModKey,
   getGbModRecord,
@@ -24,12 +26,17 @@ const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_PAGES = 5;
 const DEFAULT_PER_PAGE = 50;
 const DEFAULT_MAX_PROFILE_FETCHES = 25;
+/** Cap per-cron KV writes so initial catalog backfill never exhausts Cloudflare KV's 1,000/day free tier. */
+const DEFAULT_MAX_KV_WRITES = 150;
+export const MAX_GB_JSON_BYTES = 5 * 1024 * 1024;
+const MAX_GB_REDIRECTS = 3;
+const ALLOWED_GB_API_HOSTS = new Set(["gamebanana.com", "www.gamebanana.com"]);
 
 /** GameBanana API v11 Mod/Index rejects `_nPerpage > 50` with HTTP 400 INVALID_PERPAGE. */
 export const GB_MAX_PER_PAGE = 50;
 
-const UNSAFE_FILE_EXT_RE =
-  /\.(exe|msi|msp|bat|cmd|com|scr|pif|vbs|vbe|ps1|dll|sys|cpl|hta|appimage)$/i;
+/** Strict allowlist of safe Deadlock mod package/archive extensions. */
+const ALLOWED_ARCHIVE_EXT_RE = /\.(vpk|zip|7z|rar)$/i;
 const GB_DL_PATH_RE = /^\/dl\/\d+\/?$/;
 const UNSAFE_ANALYSIS_RESULTS = new Set(["contains_exe", "infected", "malware", "virus"]);
 const UNSAFE_AV_RESULTS = new Set(["infected", "malware", "virus", "flagged", "suspicious"]);
@@ -63,6 +70,7 @@ export interface GbProfileParseResult {
   hasContentRatings: boolean;
   contentRatings: string[];
   files: GbIndexedFile[];
+  hasPendingAvFiles: boolean;
   isObsolete: boolean;
   isWithheld: boolean;
   isTrashed: boolean;
@@ -76,8 +84,10 @@ export interface GbSyncOptions {
   gameId?: number;
   maxPages?: number;
   perPage?: number;
+  startPage?: number;
   fetchProfiles?: boolean;
   maxProfileFetches?: number;
+  maxKvWrites?: number;
   forceRefresh?: boolean;
   timeoutMs?: number;
   fetchFn?: typeof fetch;
@@ -87,7 +97,9 @@ export interface GbSyncOptions {
 export interface GbSyncResult {
   gameId: number;
   pagesFetched: number;
+  nextStartPage: number;
   modsIndexed: number;
+  kvWrites: number;
   profilesFetched: number;
   nsfwCount: number;
   skippedCount: number;
@@ -207,12 +219,19 @@ export function isGbRecordNsfw(raw: Record<string, unknown>): boolean {
   return false;
 }
 
+export function isGbFileAvPending(fileObj: Record<string, unknown>): boolean {
+  const avState = asNonEmptyString(fileObj._sAvState)?.toLowerCase();
+  const analysisState = asNonEmptyString(fileObj._sAnalysisState)?.toLowerCase();
+  return avState === "pending" || analysisState === "pending";
+}
+
 export function isUnsafeGbFile(fileObj: Record<string, unknown>, fileName: string): boolean {
   if (fileObj._bContainsExe === true) {
     return true;
   }
 
-  if (UNSAFE_FILE_EXT_RE.test(fileName.trim())) {
+  // Strict allowlist: only VPK and standard mod archives (.vpk, .zip, .7z, .rar) are permitted.
+  if (!ALLOWED_ARCHIVE_EXT_RE.test(fileName.trim())) {
     return true;
   }
 
@@ -277,9 +296,84 @@ function formatCategoryLabel(categoryName?: string, subCategoryName?: string): s
   return categoryName ?? subCategoryName;
 }
 
+function areGbFilesEqual(a: GbIndexedFile[], b: GbIndexedFile[]): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    const fa = a[i]!;
+    const fb = b[i]!;
+    if (
+      fa.gbFileId !== fb.gbFileId ||
+      fa.fileName !== fb.fileName ||
+      fa.downloadUrl !== fb.downloadUrl ||
+      fa.byteSize !== fb.byteSize ||
+      fa.md5Checksum !== fb.md5Checksum ||
+      fa.sha256 !== fb.sha256 ||
+      Boolean(fa.avPending) !== Boolean(fb.avPending) ||
+      Boolean(fa.unsafe) !== Boolean(fb.unsafe)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isGbModRecordSemanticallyEqual(a: GbModMetaRecord, b: GbModMetaRecord): boolean {
+  return (
+    a.gbModId === b.gbModId &&
+    a.displayName === b.displayName &&
+    a.nsfw === b.nsfw &&
+    a.hasContentRatings === b.hasContentRatings &&
+    Boolean(a.blocked) === Boolean(b.blocked) &&
+    a.categoryName === b.categoryName &&
+    a.dateModified === b.dateModified &&
+    areGbFilesEqual(a.files, b.files)
+  );
+}
+
+function isModIndexRecordSemanticallyEqual(
+  a: StoredModIndexRecord,
+  b: StoredModIndexRecord,
+): boolean {
+  return (
+    a.sha256 === b.sha256 &&
+    a.source === b.source &&
+    a.gbModId === b.gbModId &&
+    a.gbFileId === b.gbFileId &&
+    a.downloadUrl === b.downloadUrl &&
+    a.displayName === b.displayName &&
+    a.heroSlug === b.heroSlug &&
+    a.byteSize === b.byteSize &&
+    a.hasVisuals === b.hasVisuals &&
+    a.hasAudio === b.hasAudio &&
+    a.sourceNsfw === b.sourceNsfw &&
+    Boolean(a.r2Stored) === Boolean(b.r2Stored) &&
+    Boolean(a.avPending) === Boolean(b.avPending) &&
+    a.nsfw === b.nsfw &&
+    a.verifiedSfw === b.verifiedSfw &&
+    a.blocked === b.blocked &&
+    a.flagCounts.nsfw === b.flagCounts.nsfw &&
+    a.flagCounts.broken === b.flagCounts.broken &&
+    a.flagCounts.cheat === b.flagCounts.cheat
+  );
+}
+
 export function parseGbIndexResponse(json: unknown): GbIndexPage {
   const root = asObject(json);
-  if (!root || !Array.isArray(root._aRecords)) {
+  if (!root) {
+    throw new Error("Invalid GameBanana Mod/Index payload");
+  }
+
+  const errorCode = asNonEmptyString(root._sErrorCode);
+  if (errorCode) {
+    const errorMessage = asNonEmptyString(root._sErrorMessage);
+    throw new Error(
+      `GameBanana Mod/Index error (${errorCode})${errorMessage ? `: ${errorMessage}` : ""}`,
+    );
+  }
+
+  if (!Array.isArray(root._aRecords)) {
     throw new Error("Invalid GameBanana Mod/Index payload");
   }
 
@@ -449,6 +543,7 @@ export function parseGbProfileFiles(json: unknown): GbProfileParseResult {
       const sha256 = isValidSha256(fileObj._sSha256Checksum)
         ? fileObj._sSha256Checksum.toLowerCase()
         : undefined;
+      const avPending = isGbFileAvPending(fileObj);
 
       seenFileIds.add(gbFileId);
       files.push({
@@ -458,6 +553,7 @@ export function parseGbProfileFiles(json: unknown): GbProfileParseResult {
         byteSize: Math.trunc(byteSize),
         ...(md5Checksum ? { md5Checksum } : {}),
         ...(sha256 ? { sha256 } : {}),
+        ...(avPending ? { avPending: true } : {}),
       });
     }
   }
@@ -467,6 +563,7 @@ export function parseGbProfileFiles(json: unknown): GbProfileParseResult {
     hasContentRatings,
     contentRatings,
     files,
+    hasPendingAvFiles: files.some((f) => f.avPending === true),
     isObsolete,
     isWithheld,
     isTrashed,
@@ -477,26 +574,129 @@ export function parseGbProfileFiles(json: unknown): GbProfileParseResult {
   };
 }
 
+function isAllowedGbApiUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+      return false;
+    }
+    if (parsed.port && parsed.port !== "443") {
+      return false;
+    }
+    return ALLOWED_GB_API_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+async function readJsonResponseBounded(response: Response, maxBytes: number): Promise<unknown> {
+  const contentLengthRaw = response.headers?.get?.("Content-Length");
+  if (contentLengthRaw !== null && contentLengthRaw !== undefined && /^\d+$/.test(contentLengthRaw.trim())) {
+    if (Number.parseInt(contentLengthRaw.trim(), 10) > maxBytes) {
+      throw new Error(`GameBanana response exceeds ${maxBytes} byte limit`);
+    }
+  }
+
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        if (!value || value.byteLength === 0) {
+          continue;
+        }
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          throw new Error(`GameBanana response exceeds ${maxBytes} byte limit`);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    const combined =
+      chunks.length === 1
+        ? chunks[0]!
+        : (() => {
+            const out = new Uint8Array(total);
+            let offset = 0;
+            for (const c of chunks) {
+              out.set(c, offset);
+              offset += c.byteLength;
+            }
+            return out;
+          })();
+    return JSON.parse(new TextDecoder().decode(combined));
+  }
+
+  const text = await response.text();
+  if (new TextEncoder().encode(text).byteLength > maxBytes) {
+    throw new Error(`GameBanana response exceeds ${maxBytes} byte limit`);
+  }
+  return JSON.parse(text);
+}
+
 export async function fetchJsonWithTimeout(
   url: string,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   fetchFn: typeof fetch = fetch,
+  maxBytes = MAX_GB_JSON_BYTES,
 ): Promise<unknown> {
+  if (!isAllowedGbApiUrl(url)) {
+    throw new Error(`Blocked disallowed GameBanana API URL: ${url}`);
+  }
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetchFn(url, {
-      method: "GET",
-      headers: {
-        Accept: "application/json",
-        "User-Agent": "synclock-server/0.1",
-      },
-      signal: controller.signal,
-    });
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status} from ${url}`);
+    let currentUrl = url;
+    for (let redirects = 0; redirects <= MAX_GB_REDIRECTS; redirects++) {
+      const response = await fetchFn(currentUrl, {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          "User-Agent": "synclock-server/0.1",
+        },
+        redirect: "manual",
+        signal: controller.signal,
+      });
+
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers?.get?.("Location");
+        if (!location) {
+          throw new Error(`HTTP ${response.status} redirect without Location from ${currentUrl}`);
+        }
+        let nextUrl: string;
+        try {
+          nextUrl = new URL(location, currentUrl).toString();
+        } catch {
+          throw new Error(`Invalid redirect Location from ${currentUrl}`);
+        }
+        if (!isAllowedGbApiUrl(nextUrl)) {
+          throw new Error(`Blocked off-host redirect to ${nextUrl}`);
+        }
+        if (redirects === MAX_GB_REDIRECTS) {
+          throw new Error(`Too many redirects from ${url}`);
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status} from ${currentUrl}`);
+      }
+
+      return await readJsonResponseBounded(response, maxBytes);
     }
-    return await response.json();
+
+    throw new Error(`Too many redirects from ${url}`);
   } finally {
     clearTimeout(timer);
   }
@@ -535,21 +735,74 @@ async function handleUnavailableCachedMod(
   gbModId: number,
   cached: GbModMetaRecord | null,
   knownNsfw: boolean,
+  thresholds: FlagThresholds,
   nowIso: string,
-): Promise<void> {
+): Promise<number> {
+  let writes = 0;
+
+  // Revoke any hash-indexed sha256:<hash> records associated with this removed/withheld mod.
+  if (cached) {
+    for (const file of cached.files) {
+      if (!file.sha256) {
+        continue;
+      }
+      const existingHash = await getModIndexRecord(kv, file.sha256);
+      if (!existingHash) {
+        continue;
+      }
+      const markNsfw = existingHash.sourceNsfw || knownNsfw || cached.nsfw;
+      const revoked = recomputeModSafety(
+        {
+          ...existingHash,
+          sourceNsfw: markNsfw,
+          nsfw: existingHash.nsfw || markNsfw,
+          verifiedSfw: false,
+          blocked: true,
+          updatedAt: nowIso,
+        },
+        thresholds,
+      );
+      if (!isModIndexRecordSemanticallyEqual(existingHash, revoked)) {
+        await putModIndexRecord(kv, revoked);
+        writes++;
+      }
+    }
+  }
+
   if (cached && (knownNsfw || cached.nsfw)) {
     // Keep NSFW block marker active with no downloadable files for players who still own the file.
-    await putGbModRecord(kv, {
+    const nextRecord: GbModMetaRecord = {
       ...cached,
       nsfw: true,
       hasContentRatings: cached.hasContentRatings || knownNsfw,
       files: [],
       updatedAt: nowIso,
-    });
+    };
+    if (!isGbModRecordSemanticallyEqual(cached, nextRecord)) {
+      await putGbModRecord(kv, nextRecord);
+      writes++;
+    }
   } else if (cached) {
     // Revoke stale SFW verification if the mod was withheld/trashed/made private.
     await kv.delete(gbModKey(gbModId));
   }
+
+  return writes;
+}
+
+async function readPrevNextStartPage(kv: KVNamespace): Promise<number> {
+  try {
+    const raw = await kv.get(GB_SYNC_STATE_KEY, "json");
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      const candidate = (raw as Record<string, unknown>).nextStartPage;
+      if (typeof candidate === "number" && Number.isInteger(candidate) && candidate >= 1) {
+        return candidate;
+      }
+    }
+  } catch {
+    // Ignore malformed prior sync state.
+  }
+  return 1;
 }
 
 export async function syncGameBananaDeadlockMods(
@@ -564,20 +817,50 @@ export async function syncGameBananaDeadlockMods(
     0,
     Math.trunc(options.maxProfileFetches ?? DEFAULT_MAX_PROFILE_FETCHES),
   );
+  const envWriteCap = env.GB_SYNC_MAX_KV_WRITES ? Number.parseInt(env.GB_SYNC_MAX_KV_WRITES, 10) : NaN;
+  const maxKvWrites = Math.max(
+    0,
+    Math.trunc(
+      options.maxKvWrites ??
+        (Number.isFinite(envWriteCap) && envWriteCap >= 0 ? envWriteCap : DEFAULT_MAX_KV_WRITES),
+    ),
+  );
   const forceRefresh = options.forceRefresh ?? false;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const fetchFn = options.fetchFn ?? fetch;
   const nowIso = options.nowIso ?? new Date().toISOString();
   const thresholds = resolveFlagThresholds(env);
 
+  const prevNextStartPage =
+    options.startPage !== undefined
+      ? clampPage(options.startPage)
+      : await readPrevNextStartPage(env.MOD_INDEX);
+
+  // Always check page 1 for fresh updates, then advance the rolling catalog cursor across
+  // subsequent pages so scheduled runs traverse the entire Deadlock catalog over time.
+  const pagePlan: number[] = [];
+  if (maxPages >= 1) {
+    pagePlan.push(1);
+    const cursorStart = prevNextStartPage > 1 ? prevNextStartPage : 2;
+    for (let offset = 0; offset < maxPages - 1; offset++) {
+      pagePlan.push(cursorStart + offset);
+    }
+  }
+
   let pagesFetched = 0;
   let modsIndexed = 0;
+  let kvWrites = 0;
   let profilesFetched = 0;
   let nsfwCount = 0;
   let skippedCount = 0;
+  let nextStartPage = prevNextStartPage;
   const errors: string[] = [];
+  let reachedCatalogEnd = false;
+  let hitError = false;
+  let hitWriteBudget = false;
+  let lastDeepPageVisited: number | null = null;
 
-  for (let page = 1; page <= maxPages; page++) {
+  for (const page of pagePlan) {
     let parsedPage: GbIndexPage;
     try {
       const json = await fetchJsonWithTimeout(
@@ -587,10 +870,15 @@ export async function syncGameBananaDeadlockMods(
       );
       parsedPage = parseGbIndexResponse(json);
       pagesFetched++;
+      if (page > 1) {
+        lastDeepPageVisited = page;
+      }
     } catch (error) {
       errors.push(
         `page ${page}: ${error instanceof Error ? error.message : String(error)}`,
       );
+      hitError = true;
+      nextStartPage = page > 1 ? page : prevNextStartPage;
       break;
     }
 
@@ -598,17 +886,19 @@ export async function syncGameBananaDeadlockMods(
       for (const unavailableId of parsedPage.unavailableModIds) {
         skippedCount++;
         const cachedUnavailable = await getGbModRecord(env.MOD_INDEX, unavailableId);
-        await handleUnavailableCachedMod(
+        kvWrites += await handleUnavailableCachedMod(
           env.MOD_INDEX,
           unavailableId,
           cachedUnavailable,
           false,
+          thresholds,
           nowIso,
         );
       }
     }
 
     if (parsedPage.rawRecordCount === 0) {
+      reachedCatalogEnd = true;
       break;
     }
 
@@ -619,6 +909,7 @@ export async function syncGameBananaDeadlockMods(
       }
 
       const cached = await getGbModRecord(env.MOD_INDEX, summary.gbModId);
+      const cachedHasPendingAv = Boolean(cached?.files.some((f) => f.avPending === true));
       let nsfw = summary.nsfw;
       let hasContentRatings = summary.hasContentRatings;
       let files: GbIndexedFile[] = cached?.files ?? [];
@@ -634,6 +925,7 @@ export async function syncGameBananaDeadlockMods(
         profilesFetched < maxProfileFetches &&
         (forceRefresh ||
           !cached ||
+          cachedHasPendingAv ||
           (summary.dateModified !== undefined && cached.dateModified !== summary.dateModified));
 
       if (needsProfile) {
@@ -653,11 +945,12 @@ export async function syncGameBananaDeadlockMods(
           } else if (profile.isWithheld || profile.isTrashed || profile.isPrivate) {
             skippedCount++;
             skipRecord = true;
-            await handleUnavailableCachedMod(
+            kvWrites += await handleUnavailableCachedMod(
               env.MOD_INDEX,
               summary.gbModId,
               cached,
               nsfw || profile.nsfw,
+              thresholds,
               nowIso,
             );
           } else {
@@ -684,15 +977,19 @@ export async function syncGameBananaDeadlockMods(
         hasContentRatings = hasContentRatings || cached.hasContentRatings;
       }
 
-      // Only advance stored dateModified once a needed profile fetch succeeds so quota-deferred
-      // or transiently failing mods are automatically retried on the next sync run.
+      // Only advance stored dateModified once a needed profile fetch succeeds AND all files have
+      // completed AV/analysis scanning so quota-deferred, transiently failing, or pending-AV mods
+      // are automatically retried on the next sync run.
+      const hasPendingAvFiles = files.some((f) => f.avPending === true);
       const profileStillPending =
-        fetchProfiles && summary.hasFiles && !summary.isObsolete && !profileFetchedThisRun;
+        (fetchProfiles && summary.hasFiles && !summary.isObsolete && !profileFetchedThisRun) ||
+        hasPendingAvFiles;
       const storedDateModified = profileStillPending
         ? cached?.dateModified
         : summary.dateModified ?? cached?.dateModified;
 
-      const formattedCategory = formatCategoryLabel(categoryName, subCategoryName);
+      const formattedCategory =
+        formatCategoryLabel(categoryName, subCategoryName) ?? cached?.categoryName;
       const metaRecord: GbModMetaRecord = {
         gbModId: summary.gbModId,
         displayName: summary.displayName,
@@ -703,7 +1000,16 @@ export async function syncGameBananaDeadlockMods(
         files,
         updatedAt: nowIso,
       };
-      await putGbModRecord(env.MOD_INDEX, metaRecord);
+
+      // Skip redundant KV writes when the stored record is semantically unchanged.
+      if (!cached || !isGbModRecordSemanticallyEqual(cached, metaRecord)) {
+        if (kvWrites >= maxKvWrites) {
+          hitWriteBudget = true;
+          break;
+        }
+        await putGbModRecord(env.MOD_INDEX, metaRecord);
+        kvWrites++;
+      }
 
       // Propagate GameBanana metadata + NSFW flags to any hash-indexed files.
       for (const file of files) {
@@ -722,6 +1028,7 @@ export async function syncGameBananaDeadlockMods(
                 displayName: existingHash.displayName ?? summary.displayName,
                 byteSize: file.byteSize,
                 sourceNsfw: existingHash.sourceNsfw || nsfw,
+                ...(file.avPending ? { avPending: true } : { avPending: undefined }),
                 updatedAt: nowIso,
               }
             : {
@@ -733,22 +1040,31 @@ export async function syncGameBananaDeadlockMods(
                 displayName: summary.displayName,
                 byteSize: file.byteSize,
                 sourceNsfw: nsfw,
+                ...(file.avPending ? { avPending: true } : {}),
                 nsfw,
-                verifiedSfw: !nsfw,
+                verifiedSfw: !nsfw && !file.avPending,
                 blocked: false,
                 flagCounts: { nsfw: 0, broken: 0, cheat: 0 },
                 flagReporters: emptyFlagReporters(),
+                flagReporterIps: emptyFlagReporters(),
                 updatedAt: nowIso,
               },
           thresholds,
         );
-        await putModIndexRecord(env.MOD_INDEX, updatedHash);
+        if (!existingHash || !isModIndexRecordSemanticallyEqual(existingHash, updatedHash)) {
+          await putModIndexRecord(env.MOD_INDEX, updatedHash);
+          kvWrites++;
+        }
       }
 
       modsIndexed++;
       if (nsfw) {
         nsfwCount++;
       }
+    }
+
+    if (hitWriteBudget) {
+      break;
     }
 
     const effectivePerPage = parsedPage.perPage ?? perPage;
@@ -758,14 +1074,27 @@ export async function syncGameBananaDeadlockMods(
       !parsedPage.hasExplicitCompleteFlag && parsedPage.rawRecordCount < effectivePerPage;
 
     if (parsedPage.isComplete || reachedRecordTotal || shortImplicitPage) {
+      reachedCatalogEnd = true;
       break;
+    }
+  }
+
+  if (!hitError && !hitWriteBudget) {
+    if (reachedCatalogEnd) {
+      nextStartPage = 1;
+    } else if (lastDeepPageVisited !== null) {
+      nextStartPage = lastDeepPageVisited + 1;
+    } else if (pagesFetched >= 1) {
+      nextStartPage = prevNextStartPage > 1 ? prevNextStartPage : 2;
     }
   }
 
   const result: GbSyncResult = {
     gameId,
     pagesFetched,
+    nextStartPage,
     modsIndexed,
+    kvWrites,
     profilesFetched,
     nsfwCount,
     skippedCount,

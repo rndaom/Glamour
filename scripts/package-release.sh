@@ -73,6 +73,7 @@ fi
 
 AGENT_BIN="$REPO_ROOT/target/release/synclock-agent"
 PANORAMA_FILES="$REPO_ROOT/panorama/dist/files"
+PANORAMA_MANIFEST="$REPO_ROOT/panorama/dist/manifest.json"
 LAUNCHER_SH="$REPO_ROOT/launcher/synclock-launch.sh"
 INSTALL_SH="$REPO_ROOT/scripts/install.sh"
 README_MD="$REPO_ROOT/README.md"
@@ -101,6 +102,9 @@ mkdir -p "$STAGE_DIR/panorama/dist/files" "$STAGE_DIR/launcher" "$STAGE_DIR/scri
 
 install -m 0755 "$AGENT_BIN" "$STAGE_DIR/synclock-agent"
 cp -R "$PANORAMA_FILES"/. "$STAGE_DIR/panorama/dist/files/"
+if [[ -f "$PANORAMA_MANIFEST" ]]; then
+  install -m 0644 "$PANORAMA_MANIFEST" "$STAGE_DIR/panorama/dist/manifest.json"
+fi
 install -m 0755 "$LAUNCHER_SH" "$STAGE_DIR/launcher/synclock-launch.sh"
 install -m 0755 "$INSTALL_SH" "$STAGE_DIR/scripts/install.sh"
 cp "$README_MD" "$STAGE_DIR/README.md"

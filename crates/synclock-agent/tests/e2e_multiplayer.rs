@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! End-to-end two-peer integration test covering the entire Synclock pipeline:
 //! 1. Compiled Panorama UI embedding (`panorama/dist/files/panorama/scripts/synclock_config.vjs_c`
 //!    VRF `DATA` port+token patching + VPK roundtrip).

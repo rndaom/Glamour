@@ -1,8 +1,28 @@
 import { describe, expect, it } from 'vitest';
 import { SoundGenDispatcher } from '../src/convar';
+import { bootstrapSynclock } from '../src/index';
 import { SynclockBridge } from '../src/synclock_bridge';
 import { SynclockEscapeUi } from '../src/synclock_ui';
-import { MockPanel, createMockPanoramaEnv } from './mock_panorama';
+import { MockPanel, type MockPanoramaEnv, createMockPanoramaEnv } from './mock_panorama';
+
+function drainBridgeOutbound(env: MockPanoramaEnv): void {
+  let ran = true;
+  while (ran) {
+    ran = false;
+    for (let i = 0; i < env.scheduled.length; ) {
+      const job = env.scheduled[i];
+      if (job.delay === 0.05) {
+        env.scheduled.splice(i, 1);
+        if (!job.cancelled) {
+          ran = true;
+          job.cb();
+        }
+      } else {
+        i += 1;
+      }
+    }
+  }
+}
 
 function setupUiEnv() {
   const env = createMockPanoramaEnv();
@@ -194,6 +214,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       args: [rescanBtn],
     });
     rescanBtn.trigger('onactivate');
+    drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({ cmd: 'rescan_library' });
 
     // Switching filter to "All" shows unmodded hero portraits too
@@ -216,6 +237,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
 
     // Select skin mod -> sends slot: "skin"
     skinBtn.trigger('onactivate');
+    drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
       cmd: 'select_local_mod',
       heroSlug: 'atlas',
@@ -225,6 +247,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
 
     // Select audio mod -> sends slot: "audio"
     audioBtn.trigger('onactivate');
+    drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
       cmd: 'select_local_mod',
       heroSlug: 'atlas',
@@ -264,36 +287,46 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
 
     // 2. Current Match tab: Hero portrait, Trust Peer, Mute SFX, Hide Skin, Flag NSFW, 2-step Reconnect
     ui.selectTab('match');
-    const peerImg = env.escapeMenu.FindChildTraverse('SynclockPeerImg_peer_1') as MockPanel;
+    const peerImg = env.escapeMenu.FindChildTraverse('SynclockPeerImg_peer_1__nano') as MockPanel;
     expect(peerImg.imageSrc).toBe('s2r://panorama/images/heroes/nano_card_psd.vtex');
 
-    const trustBtn = env.escapeMenu.FindChildTraverse('SynclockTrust_peer_1') as MockPanel;
+    // Blocked peer with missedWindow=true must NOT show LATE or ReconnectBox!
+    const blockedReconBox = env.escapeMenu.FindChildTraverse('SynclockReconnectBox') as MockPanel;
+    expect(blockedReconBox.style.visibility).toBe('collapse');
+    const blockedMissedTag = env.escapeMenu.FindChildTraverse('SynclockPeerMissed_peer_1__nano') as MockPanel;
+    expect(blockedMissedTag.style.visibility).toBe('collapse');
+
+    const trustBtn = env.escapeMenu.FindChildTraverse('SynclockTrust_peer_1__nano') as MockPanel;
     expect(trustBtn.BHasClass('SynclockActionTrustPrompt')).toBe(true);
     trustBtn.trigger('onactivate');
+    drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
       cmd: 'set_peer_override',
       peerId: 'peer_1',
       trusted: true,
     });
 
-    const muteBtn = env.escapeMenu.FindChildTraverse('SynclockMute_peer_1') as MockPanel;
+    const muteBtn = env.escapeMenu.FindChildTraverse('SynclockMute_peer_1__nano') as MockPanel;
     muteBtn.trigger('onactivate');
+    drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
       cmd: 'set_peer_override',
       peerId: 'peer_1',
       muted: true,
     });
 
-    const hideBtn = env.escapeMenu.FindChildTraverse('SynclockHide_peer_1') as MockPanel;
+    const hideBtn = env.escapeMenu.FindChildTraverse('SynclockHide_peer_1__nano') as MockPanel;
     hideBtn.trigger('onactivate');
+    drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
       cmd: 'set_peer_override',
       peerId: 'peer_1',
       hidden: true,
     });
 
-    const flagBtn = env.escapeMenu.FindChildTraverse('SynclockFlag_peer_1') as MockPanel;
+    const flagBtn = env.escapeMenu.FindChildTraverse('SynclockFlag_peer_1__nano') as MockPanel;
     flagBtn.trigger('onactivate');
+    drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
       cmd: 'flag_mod',
       sliceSha256: 'deadbeef01',
@@ -306,6 +339,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       'SynclockSet_allowStrangerUploads',
     ) as MockPanel;
     strangerToggle.trigger('onactivate');
+    drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
       cmd: 'update_settings',
       patch: { allowStrangerUploads: true },
@@ -315,6 +349,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       'SynclockSet_streamerSfwOnly',
     ) as MockPanel;
     streamerToggle.trigger('onactivate');
+    drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
       cmd: 'update_settings',
       patch: { streamerSfwOnly: true },
@@ -322,15 +357,29 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
 
     const cache4gb = env.escapeMenu.FindChildTraverse('SynclockSet_cacheCapMb_4096') as MockPanel;
     cache4gb.trigger('onactivate');
+    drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
       cmd: 'update_settings',
       patch: { cacheCapMb: 4096 },
     });
 
-    const preferLocalBtn = env.escapeMenu.FindChildTraverse(
-      'SynclockHeroPreferLocal_atlas',
+    // Per-hero sharing lives strictly inside each hero's page under My Mods (not Settings)
+    expect(env.escapeMenu.FindChildTraverse('SynclockHeroPrefsHeader')).toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('SynclockHeroPreferLocal_atlas')).toBeNull();
+
+    ui.selectTab('solo');
+    ui.selectHeroDetail('atlas');
+    const detailShareBtn = env.escapeMenu.FindChildTraverse(
+      'SynclockDetailShare_atlas',
     ) as MockPanel;
-    preferLocalBtn.trigger('onactivate');
+    const seeOthersBtn = env.escapeMenu.FindChildTraverse(
+      'SynclockDetailSeeOthers_atlas',
+    ) as MockPanel;
+    expect(detailShareBtn.BHasClass('SynclockOn')).toBe(true);
+    expect(seeOthersBtn.BHasClass('SynclockOn')).toBe(true);
+
+    seeOthersBtn.trigger('onactivate');
+    drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
       cmd: 'update_settings',
       patch: {
@@ -338,8 +387,22 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       },
     });
 
+    detailShareBtn.trigger('onactivate');
+    drainBridgeOutbound(env);
+    expect(lastSentCommand(htmlPanel)).toEqual({
+      cmd: 'update_settings',
+      patch: {
+        perHeroShare: { atlas: false },
+      },
+    });
+
     // 4. Reconnect to Load requires 2 clicks so stray clicks never disconnect mid-match
+    env.emitHtmlTitle(
+      htmlPanel,
+      'SYNCLOCK:1:5:' + JSON.stringify(makeSnapshot('abrams_skin', 'ed_sfx', 1, true, 'Loaded')),
+    );
     ui.selectTab('match');
+    expect(blockedReconBox.style.visibility).toBe('visible');
     const reconBtn1 = env.escapeMenu.FindChildTraverse('SynclockReconnectBtn') as MockPanel;
     reconBtn1.trigger('onactivate');
     expect(
@@ -466,6 +529,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
 
     // Clicking Disable All emits select_global_pack { packId: 'pack:ed44', enabled: false }
     edOffBtn.trigger('onactivate');
+    drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
       cmd: 'select_global_pack',
       packId: 'pack:ed44',
@@ -476,6 +540,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     const clothOnBtn = env.escapeMenu.FindChildTraverse('SynclockGlobalOn_pack:cloth38') as MockPanel;
     expect(clothOnBtn.style.visibility).toBe('visible');
     clothOnBtn.trigger('onactivate');
+    drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
       cmd: 'select_global_pack',
       packId: 'pack:cloth38',
@@ -717,16 +782,29 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
 
     const localOnlyTag = env.escapeMenu.FindChildTraverse('SynclockSkinBtn_loc_forge_pak09_big') as MockPanel;
     expect(localOnlyTag).not.toBeNull();
-    expect(localOnlyTag.text).toBe('LOCAL ONLY');
+    expect(localOnlyTag.text).toBe('LOCAL ONLY · 48 MiB');
+    const localOnlyReason = env.escapeMenu.FindChildTraverse(
+      'SynclockSkinBtn_reason_forge_pak09_big',
+    ) as MockPanel;
+    expect(localOnlyReason).not.toBeNull();
+    expect(localOnlyReason.text).toContain('48.0 MiB');
+    expect(localOnlyReason.text).toContain('locally for you');
 
     const localOnlyBtn = env.escapeMenu.FindChildTraverse('SynclockSkinBtn_forge_pak09_big') as MockPanel;
     localOnlyBtn.trigger('onactivate');
+    drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
       cmd: 'select_local_mod',
       heroSlug: 'forge',
       modId: 'pak09_big',
       slot: 'skin',
     });
+
+    // Settings stays uncluttered (no per-hero sharing list)
+    ui.selectTab('settings');
+    expect(env.escapeMenu.FindChildTraverse('SynclockHeroPref_forge')).toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('SynclockHeroPref_atlas')).toBeNull();
+    ui.selectTab('solo');
 
     const corruptTag = env.escapeMenu.FindChildTraverse('SynclockSkinBtn_blk_forge_corrupt_skin') as MockPanel;
     expect(corruptTag).not.toBeNull();
@@ -736,5 +814,1078 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     const corruptBtn = env.escapeMenu.FindChildTraverse('SynclockSkinBtn_forge_corrupt_skin') as MockPanel;
     corruptBtn.trigger('onactivate');
     expect(htmlPanel.urls.length).toBe(sentCountBefore);
+  });
+
+  it('patches Settings toggles in-place and renders Waiting/No-mod peers with working Allow button', () => {
+    const { env, ui, htmlPanel } = setupUiEnv();
+    const mkSnap = (hideNsfw: boolean, trusted: boolean) => ({
+      connected: true,
+      soundGen: 0,
+      settings: {
+        enabled: true,
+        hideNsfw,
+        streamerSfwOnly: false,
+        allowStrangerUploads: false,
+        vanillaWhenPeerUnmodded: false,
+        maxDownloadWaitMs: 3500,
+        cacheCapMb: 2048,
+        perHeroShare: {},
+        perHeroPreferLocal: {},
+      },
+      localHeroes: [
+        {
+          slug: 'atlas',
+          heroId: 6,
+          displayName: 'Abrams',
+          installedMods: [],
+          activeModId: null,
+          activeSkinModId: null,
+          activeAudioModId: null,
+          shareEnabled: true,
+          preferLocal: false,
+        },
+      ],
+      globalPacks: [],
+      matchState: {
+        inMatch: true,
+        matchId: '151110530',
+        localHeroSlug: 'atlas',
+        currentMap: 'street_test',
+        canQuickReloadSkin: false,
+        pendingSkinReload: false,
+        peers: [
+          {
+            peerId: 'win_friend',
+            heroSlug: '',
+            playerName: 'Player win_fr',
+            modName: '',
+            sliceSha256: '',
+            status: 'Waiting',
+            hidden: false,
+            muted: false,
+            trusted,
+            nsfw: false,
+            missedWindow: false,
+          },
+        ],
+      },
+    });
+
+    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_READY:1');
+    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
+    env.emitHtmlTitle(htmlPanel, `SYNCLOCK:1:3:${JSON.stringify(mkSnap(true, false))}`);
+    ui.open();
+
+    // 1. Settings toggle preserves panel identity across snapshots and toggles live state cleanly.
+    ui.selectTab('settings');
+    const nsfwBtnBefore = env.escapeMenu.FindChildTraverse('SynclockSet_hideNsfw') as MockPanel;
+    expect(nsfwBtnBefore).not.toBeNull();
+    expect(nsfwBtnBefore.BHasClass('SynclockOn')).toBe(true);
+
+    nsfwBtnBefore.trigger('onactivate');
+    drainBridgeOutbound(env);
+    expect(lastSentCommand(htmlPanel)).toEqual({
+      cmd: 'update_settings',
+      patch: { hideNsfw: false },
+    });
+
+    env.emitHtmlTitle(htmlPanel, `SYNCLOCK:1:4:${JSON.stringify(mkSnap(false, false))}`);
+    const nsfwBtnAfter = env.escapeMenu.FindChildTraverse('SynclockSet_hideNsfw') as MockPanel;
+    expect(nsfwBtnAfter).toBe(nsfwBtnBefore); // patched in-place, not recreated!
+    expect(nsfwBtnAfter.BHasClass('SynclockOn')).toBe(false);
+
+    // Second click must read live value (false -> true), never stale closure!
+    nsfwBtnAfter.trigger('onactivate');
+    drainBridgeOutbound(env);
+    expect(lastSentCommand(htmlPanel)).toEqual({
+      cmd: 'update_settings',
+      patch: { hideNsfw: true },
+    });
+
+    // 2. Waiting unconfirmed peer renders in This Match with Allow button working.
+    ui.selectTab('match');
+    const trustBtn = env.escapeMenu.FindChildTraverse('SynclockTrust_win_friend__') as MockPanel;
+    expect(trustBtn).not.toBeNull();
+    trustBtn.trigger('onactivate');
+    drainBridgeOutbound(env);
+    expect(lastSentCommand(htmlPanel)).toEqual({
+      cmd: 'set_peer_override',
+      peerId: 'win_friend',
+      trusted: true,
+    });
+  });
+
+  it('patches Match tab peers in-place without recreating DOM nodes and reads live click state', () => {
+    const { env, ui, htmlPanel } = setupUiEnv();
+    const baseSettings = {
+      enabled: true,
+      hideNsfw: true,
+      streamerSfwOnly: false,
+      allowStrangerUploads: false,
+      vanillaWhenPeerUnmodded: false,
+      maxDownloadWaitMs: 3500,
+      cacheCapMb: 2048,
+      perHeroShare: {},
+      perHeroPreferLocal: {},
+    };
+    const mkMatchSnap = (
+      peers: Array<Record<string, unknown>>,
+      inMatch = true,
+      matchId: string | null = '9001',
+    ) => ({
+      type: 'state_snapshot',
+      connected: true,
+      soundGen: 0,
+      settings: baseSettings,
+      localHeroes: [
+        {
+          slug: 'nano',
+          heroId: 16,
+          displayName: 'Calico',
+          installedMods: [],
+          activeModId: null,
+          activeSkinModId: null,
+          activeAudioModId: null,
+          shareEnabled: true,
+          preferLocal: false,
+        },
+        {
+          slug: 'atlas',
+          heroId: 6,
+          displayName: 'Abrams',
+          installedMods: [],
+          activeModId: null,
+          activeSkinModId: null,
+          activeAudioModId: null,
+          shareEnabled: true,
+          preferLocal: false,
+        },
+      ],
+      globalPacks: [],
+      matchState: {
+        inMatch,
+        matchId,
+        localHeroSlug: 'atlas',
+        currentMap: 'street_test',
+        canQuickReloadSkin: false,
+        pendingSkinReload: false,
+        peers,
+      },
+    });
+
+    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_READY:1');
+    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
+    env.emitHtmlTitle(
+      htmlPanel,
+      `SYNCLOCK:1:3:${JSON.stringify(
+        mkMatchSnap([
+          {
+            peerId: 'peer_1',
+            heroSlug: 'nano',
+            playerName: 'RivalPlayer',
+            modName: 'Cyber Calico',
+            sliceSha256: '',
+            status: 'Blocked: Unverified Upload',
+            hidden: false,
+            muted: false,
+            trusted: false,
+            nsfw: false,
+            missedWindow: false,
+          },
+        ]),
+      )}`,
+    );
+
+    ui.open();
+    ui.selectTab('match');
+
+    const peerCard = env.escapeMenu.FindChildTraverse('SynclockPeer_peer_1__nano') as MockPanel;
+    const statusBadge = env.escapeMenu.FindChildTraverse('SynclockPeerStatus_peer_1__nano') as MockPanel;
+    const modLbl = env.escapeMenu.FindChildTraverse('SynclockPeerMod_peer_1__nano') as MockPanel;
+    const missedTag = env.escapeMenu.FindChildTraverse('SynclockPeerMissed_peer_1__nano') as MockPanel;
+    const hintLbl = env.escapeMenu.FindChildTraverse('SynclockPeerHint_peer_1__nano') as MockPanel;
+    const reconBox = env.escapeMenu.FindChildTraverse('SynclockReconnectBox') as MockPanel;
+    const trustBtn = env.escapeMenu.FindChildTraverse('SynclockTrust_peer_1__nano') as MockPanel;
+    const trustLbl = env.escapeMenu.FindChildTraverse('SynclockTrustLbl_peer_1__nano') as MockPanel;
+    const hideBtn = env.escapeMenu.FindChildTraverse('SynclockHide_peer_1__nano') as MockPanel;
+    const hideLbl = env.escapeMenu.FindChildTraverse('SynclockHideLbl_peer_1__nano') as MockPanel;
+    const muteBtn = env.escapeMenu.FindChildTraverse('SynclockMute_peer_1__nano') as MockPanel;
+    const muteLbl = env.escapeMenu.FindChildTraverse('SynclockMuteLbl_peer_1__nano') as MockPanel;
+    const flagBtn = env.escapeMenu.FindChildTraverse('SynclockFlag_peer_1__nano') as MockPanel;
+    const flagLbl = env.escapeMenu.FindChildTraverse('SynclockFlagLbl_peer_1__nano') as MockPanel;
+
+    expect(statusBadge.text).toBe('Needs Approval');
+    expect(statusBadge.BHasClass('SynclockStatusWarn')).toBe(true);
+    expect(missedTag.style.visibility).toBe('collapse');
+    expect(reconBox.style.visibility).toBe('collapse');
+    expect(hintLbl.style.visibility).toBe('visible');
+    expect(trustLbl.text).toBe('Allow');
+    expect(flagBtn.BHasClass('SynclockDisabled')).toBe(true);
+
+    // Push updated peer state with same structural key (inMatch, matchId, peerId + heroSlug).
+    env.emitHtmlTitle(
+      htmlPanel,
+      `SYNCLOCK:1:4:${JSON.stringify(
+        mkMatchSnap([
+          {
+            peerId: 'peer_1',
+            heroSlug: 'nano',
+            playerName: 'RivalPlayer',
+            modName: 'Cyber Calico v2',
+            sliceSha256: 'cafebabe99',
+            status: 'Loaded',
+            hidden: true,
+            muted: true,
+            trusted: true,
+            nsfw: false,
+            missedWindow: true,
+          },
+        ]),
+      )}`,
+    );
+
+    // DOM nodes must be preserved in-place (not destroyed/recreated).
+    expect(env.escapeMenu.FindChildTraverse('SynclockPeer_peer_1__nano')).toBe(peerCard);
+    expect(env.escapeMenu.FindChildTraverse('SynclockTrust_peer_1__nano')).toBe(trustBtn);
+    expect(env.escapeMenu.FindChildTraverse('SynclockHide_peer_1__nano')).toBe(hideBtn);
+    expect(env.escapeMenu.FindChildTraverse('SynclockMute_peer_1__nano')).toBe(muteBtn);
+    expect(env.escapeMenu.FindChildTraverse('SynclockFlag_peer_1__nano')).toBe(flagBtn);
+    expect(peerCard.valid).toBe(true);
+
+    // All badges, labels, classes, and hints updated in-place.
+    expect(statusBadge.text).toBe('Active');
+    expect(statusBadge.BHasClass('SynclockStatusLoaded')).toBe(true);
+    expect(statusBadge.BHasClass('SynclockStatusWarn')).toBe(false);
+    expect(modLbl.text).toBe('Cyber Calico v2');
+    expect(missedTag.style.visibility).toBe('visible');
+    expect(reconBox.style.visibility).toBe('visible');
+    expect(hintLbl.style.visibility).toBe('collapse');
+    expect(trustBtn.BHasClass('SynclockActionTrusted')).toBe(true);
+    expect(trustBtn.BHasClass('SynclockActionTrustPrompt')).toBe(false);
+    expect(trustLbl.text).toBe('Allowed');
+    expect(hideBtn.BHasClass('SynclockActionActive')).toBe(true);
+    expect(hideLbl.text).toBe('Show Skin');
+    expect(muteBtn.BHasClass('SynclockActionActive')).toBe(true);
+    expect(muteLbl.text).toBe('Unmute SFX');
+    expect(flagBtn.BHasClass('SynclockDisabled')).toBe(false);
+
+    // Click handlers must read LIVE peer state (not stale closure values from initial build).
+    trustBtn.trigger('onactivate');
+    drainBridgeOutbound(env);
+    expect(lastSentCommand(htmlPanel)).toEqual({
+      cmd: 'set_peer_override',
+      peerId: 'peer_1',
+      trusted: false,
+    });
+    hideBtn.trigger('onactivate');
+    drainBridgeOutbound(env);
+    expect(lastSentCommand(htmlPanel)).toEqual({
+      cmd: 'set_peer_override',
+      peerId: 'peer_1',
+      hidden: false,
+    });
+    muteBtn.trigger('onactivate');
+    drainBridgeOutbound(env);
+    expect(lastSentCommand(htmlPanel)).toEqual({
+      cmd: 'set_peer_override',
+      peerId: 'peer_1',
+      muted: false,
+    });
+    flagBtn.trigger('onactivate');
+    drainBridgeOutbound(env);
+    expect(lastSentCommand(htmlPanel)).toEqual({
+      cmd: 'flag_mod',
+      sliceSha256: 'cafebabe99',
+      reason: 'nsfw',
+    });
+    expect(env.escapeMenu.FindChildTraverse('SynclockPeer_peer_1__nano')).toBe(peerCard);
+    expect(flagLbl.text).toBe('Reported');
+    expect(flagBtn.BHasClass('SynclockDisabled')).toBe(true);
+
+    // Adding a second peer changes structural key and rebuilds peer container cleanly.
+    env.emitHtmlTitle(
+      htmlPanel,
+      `SYNCLOCK:1:5:${JSON.stringify(
+        mkMatchSnap([
+          {
+            peerId: 'peer_1',
+            heroSlug: 'nano',
+            playerName: 'RivalPlayer',
+            modName: 'Cyber Calico v2',
+            sliceSha256: 'cafebabe99',
+            status: 'Loaded',
+            hidden: false,
+            muted: false,
+            trusted: true,
+            nsfw: false,
+            missedWindow: false,
+          },
+          {
+            peerId: 'peer_2',
+            heroSlug: 'atlas',
+            playerName: 'SecondPeer',
+            modName: 'Detective Abrams',
+            sliceSha256: '11223344',
+            status: 'Downloading',
+            hidden: false,
+            muted: false,
+            trusted: false,
+            nsfw: false,
+            missedWindow: false,
+          },
+        ]),
+      )}`,
+    );
+    expect(peerCard.valid).toBe(false);
+    expect(env.escapeMenu.FindChildTraverse('SynclockPeer_peer_1__nano')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('SynclockPeer_peer_2__atlas')).not.toBeNull();
+  });
+
+  it('displays concise LOCAL ONLY reasons from sliceByteSize and safetyReason with inline local explanation', () => {
+    const { env, ui, htmlPanel } = setupUiEnv();
+    const snap = {
+      type: 'state_snapshot',
+      connected: true,
+      soundGen: 0,
+      settings: {
+        enabled: true,
+        hideNsfw: true,
+        streamerSfwOnly: false,
+        allowStrangerUploads: false,
+        vanillaWhenPeerUnmodded: false,
+        maxDownloadWaitMs: 3500,
+        cacheCapMb: 2048,
+        perHeroShare: {},
+        perHeroPreferLocal: {},
+      },
+      localHeroes: [
+        {
+          slug: 'forge',
+          heroId: 7,
+          displayName: 'McGinnis',
+          installedMods: [
+            {
+              id: 'oversized_91',
+              name: 'Mega Mecha Skin',
+              hasVisuals: true,
+              hasAudio: false,
+              safetyOk: false,
+              skinSafetyOk: false,
+              audioSafetyOk: true,
+              localOnly: true,
+              corrupt: false,
+              sliceByteSize: 91 * 1024 * 1024,
+              safetyReason: 'Slice 91.0 MiB exceeds 40 MiB online sync cap',
+              nsfw: false,
+            },
+            {
+              id: 'size_only_mod',
+              name: 'Huge Model',
+              hasVisuals: true,
+              hasAudio: false,
+              safetyOk: false,
+              localOnly: true,
+              corrupt: false,
+              sliceByteSize: 172 * 1024 * 1024,
+              nsfw: false,
+            },
+            {
+              id: 'tiny_no_reason',
+              name: 'Tiny Local Mod',
+              hasVisuals: true,
+              hasAudio: false,
+              safetyOk: false,
+              localOnly: true,
+              corrupt: false,
+              sliceByteSize: 2 * 1024 * 1024,
+              nsfw: false,
+            },
+            {
+              id: 'vram_heavy',
+              name: '4K PBR Skin',
+              hasVisuals: true,
+              hasAudio: false,
+              safetyOk: false,
+              localOnly: true,
+              corrupt: false,
+              sliceByteSize: 14 * 1024 * 1024,
+              safetyReason: 'estimated hero texture VRAM 280 MiB exceeds 256 MiB cap',
+              nsfw: false,
+            },
+            {
+              id: 'raw_bytes_limit',
+              name: 'Raw Byte Limit Skin',
+              hasVisuals: true,
+              hasAudio: false,
+              safetyOk: false,
+              localOnly: true,
+              corrupt: false,
+              safetyReason: 'bundle size 180000000 bytes exceeds 167772160 byte limit',
+              nsfw: false,
+            },
+            {
+              id: 'long_audio',
+              name: 'Extended Voice Pack',
+              hasVisuals: false,
+              hasAudio: true,
+              safetyOk: false,
+              skinSafetyOk: true,
+              audioSafetyOk: false,
+              localOnly: true,
+              corrupt: false,
+              safetyReason: 'audio loop 22s exceeds 15s cap',
+              nsfw: false,
+            },
+          ],
+          activeModId: null,
+          activeSkinModId: null,
+          activeAudioModId: null,
+          shareEnabled: true,
+          preferLocal: false,
+        },
+      ],
+      globalPacks: [],
+      matchState: {
+        inMatch: false,
+        matchId: null,
+        localHeroSlug: 'forge',
+        peers: [],
+      },
+    };
+
+    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_READY:1');
+    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
+    env.emitHtmlTitle(htmlPanel, `SYNCLOCK:1:3:${JSON.stringify(snap)}`);
+
+    ui.open();
+    ui.selectHeroDetail('forge');
+
+    const badge91 = env.escapeMenu.FindChildTraverse(
+      'SynclockSkinBtn_loc_forge_oversized_91',
+    ) as MockPanel;
+    expect(badge91.text).toBe('LOCAL ONLY · 91 MiB');
+    const reason91 = env.escapeMenu.FindChildTraverse(
+      'SynclockSkinBtn_reason_forge_oversized_91',
+    ) as MockPanel;
+    expect(reason91.text).toContain('Slice 91.0 MiB exceeds 40 MiB online sync cap');
+    expect(reason91.text).toContain('locally for you');
+
+    const btn91 = env.escapeMenu.FindChildTraverse('SynclockSkinBtn_forge_oversized_91') as MockPanel;
+    btn91.trigger('onmouseover');
+    expect(env.dispatched).toContainEqual({
+      eventName: 'CitadelUIShowTextTooltip',
+      args: [btn91, reason91.text],
+    });
+
+    const badge172 = env.escapeMenu.FindChildTraverse(
+      'SynclockSkinBtn_loc_forge_size_only_mod',
+    ) as MockPanel;
+    expect(badge172.text).toBe('LOCAL ONLY · 172 MiB');
+
+    // Tiny sliceByteSize with missing safetyReason must NOT falsely claim exceeding 160 MiB cap!
+    const badgeTiny = env.escapeMenu.FindChildTraverse(
+      'SynclockSkinBtn_loc_forge_tiny_no_reason',
+    ) as MockPanel;
+    expect(badgeTiny.text).toBe('LOCAL ONLY');
+    const reasonTiny = env.escapeMenu.FindChildTraverse(
+      'SynclockSkinBtn_reason_forge_tiny_no_reason',
+    ) as MockPanel;
+    expect(reasonTiny.text).toBe('Not synced online · Still works locally for you.');
+
+    // VRAM safety reason must NOT be misformatted as the 14 MiB compressed file size!
+    const badgeVram = env.escapeMenu.FindChildTraverse(
+      'SynclockSkinBtn_loc_forge_vram_heavy',
+    ) as MockPanel;
+    expect(badgeVram.text).toBe('LOCAL ONLY · VRAM 280 MiB');
+
+    // validator.rs:205 raw byte limit reason formats cleanly as MiB!
+    const badgeBytes = env.escapeMenu.FindChildTraverse(
+      'SynclockSkinBtn_loc_forge_raw_bytes_limit',
+    ) as MockPanel;
+    expect(badgeBytes.text).toBe('LOCAL ONLY · 172 MiB');
+    const reasonBytes = env.escapeMenu.FindChildTraverse(
+      'SynclockSkinBtn_reason_forge_raw_bytes_limit',
+    ) as MockPanel;
+    expect(reasonBytes.text).toContain('Bundle 172 MiB exceeds 160 MiB');
+
+    const audioBadge = env.escapeMenu.FindChildTraverse(
+      'SynclockAudioBtn_loc_forge_long_audio',
+    ) as MockPanel;
+    expect(audioBadge.text).toBe('LOCAL ONLY · audio loop 22s exceeds 15s cap');
+    const audioReason = env.escapeMenu.FindChildTraverse(
+      'SynclockAudioBtn_reason_forge_long_audio',
+    ) as MockPanel;
+    expect(audioReason.text).toContain('audio loop 22s exceeds 15s cap');
+    expect(audioReason.text).toContain('locally for you');
+  });
+
+  it('filters heroes and installed mods live in My Mods -> All and preserves TextEntry across snapshots', () => {
+    const { env, ui, htmlPanel } = setupUiEnv();
+    const mkSnap = (extraHeroes: Array<Record<string, unknown>> = []) => ({
+      type: 'state_snapshot',
+      connected: true,
+      soundGen: 0,
+      settings: {
+        enabled: true,
+        hideNsfw: true,
+        streamerSfwOnly: false,
+        allowStrangerUploads: false,
+        vanillaWhenPeerUnmodded: false,
+        maxDownloadWaitMs: 3500,
+        cacheCapMb: 2048,
+        perHeroShare: {},
+        perHeroPreferLocal: {},
+      },
+      localHeroes: [
+        {
+          slug: 'atlas',
+          heroId: 6,
+          displayName: 'Abrams',
+          installedMods: [
+            {
+              id: 'detective',
+              name: 'Detective Abrams',
+              hasVisuals: true,
+              hasAudio: false,
+              safetyOk: true,
+              nsfw: false,
+            },
+          ],
+          activeModId: 'detective',
+          activeSkinModId: 'detective',
+          activeAudioModId: null,
+          shareEnabled: true,
+          preferLocal: false,
+        },
+        {
+          slug: 'nano',
+          heroId: 16,
+          displayName: 'Calico',
+          installedMods: [
+            {
+              id: 'cyber',
+              name: 'Cyber Calico',
+              hasVisuals: true,
+              hasAudio: false,
+              safetyOk: true,
+              nsfw: false,
+            },
+          ],
+          activeModId: null,
+          activeSkinModId: null,
+          activeAudioModId: null,
+          shareEnabled: true,
+          preferLocal: false,
+        },
+        {
+          slug: 'chrono',
+          heroId: 10,
+          displayName: 'Paradox',
+          installedMods: [],
+          activeModId: null,
+          activeSkinModId: null,
+          activeAudioModId: null,
+          shareEnabled: true,
+          preferLocal: false,
+        },
+        ...extraHeroes,
+      ],
+      globalPacks: [],
+      matchState: { inMatch: false, matchId: null, localHeroSlug: null, peers: [] },
+    });
+
+    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_READY:1');
+    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
+    env.emitHtmlTitle(htmlPanel, `SYNCLOCK:1:3:${JSON.stringify(mkSnap())}`);
+    ui.open();
+
+    // Search bar only appears in My Mods -> All, not Modded
+    expect(ui.getHeroFilter()).toBe('modded');
+    expect(env.escapeMenu.FindChildTraverse('SynclockAllSearchInput')).toBeNull();
+
+    ui.setHeroFilter('all');
+    const searchInput = env.escapeMenu.FindChildTraverse('SynclockAllSearchInput') as MockPanel;
+    const clearBtn = env.escapeMenu.FindChildTraverse('SynclockAllSearchClear') as MockPanel;
+    const placeholder = env.escapeMenu.FindChildTraverse('SynclockAllSearchPlaceholder') as MockPanel;
+    expect(searchInput).not.toBeNull();
+    expect(searchInput.paneltype).toBe('TextEntry');
+    expect(searchInput.acceptsinput).toBe(true);
+    expect(searchInput.maxChars).toBe(64);
+    expect(clearBtn.style.visibility).toBe('collapse');
+    expect(placeholder.style.visibility).toBe('visible');
+
+    // Filter by installed mod name (case-insensitive)
+    searchInput.text = 'CyBeR';
+    searchInput.trigger('ontextentrychange');
+    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_nano')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_atlas')).toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_chrono')).toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('SynclockSearchMod_nano_cyber')).not.toBeNull();
+    expect(clearBtn.style.visibility).toBe('visible');
+    expect(placeholder.style.visibility).toBe('collapse');
+
+    // Snapshot refresh preserves TextEntry instance (no blur/recreate) and keeps filter active
+    env.emitHtmlTitle(
+      htmlPanel,
+      `SYNCLOCK:1:4:${JSON.stringify(
+        mkSnap([
+          {
+            slug: 'wraith',
+            heroId: 20,
+            displayName: 'Wraith',
+            installedMods: [
+              {
+                id: 'cyber_wraith',
+                name: 'Cyber Wraith',
+                hasVisuals: true,
+                hasAudio: false,
+                safetyOk: true,
+                nsfw: false,
+              },
+            ],
+            activeModId: null,
+            activeSkinModId: null,
+            activeAudioModId: null,
+            shareEnabled: true,
+            preferLocal: false,
+          },
+        ]),
+      )}`,
+    );
+    expect(env.escapeMenu.FindChildTraverse('SynclockAllSearchInput')).toBe(searchInput);
+    expect(searchInput.valid).toBe(true);
+    expect(searchInput.text).toBe('CyBeR');
+    expect(ui.getAllSearchQuery()).toBe('CyBeR');
+    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_nano')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_wraith')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_atlas')).toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('SynclockSearchMod_wraith_cyber_wraith')).not.toBeNull();
+
+    // Filter by hero slug ("chrono" -> Paradox)
+    searchInput.text = 'chrono';
+    searchInput.trigger('ontextentrychange');
+    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_chrono')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_nano')).toBeNull();
+
+    // Filter by hero display name ("abrams")
+    searchInput.text = 'abrams';
+    searchInput.trigger('ontextentrychange');
+    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_atlas')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_chrono')).toBeNull();
+
+    // Clear button resets query and restores full roster while preserving TextEntry node
+    clearBtn.trigger('onactivate');
+    expect(env.escapeMenu.FindChildTraverse('SynclockAllSearchInput')).toBe(searchInput);
+    expect(searchInput.text).toBe('');
+    expect(ui.getAllSearchQuery()).toBe('');
+    expect(clearBtn.style.visibility).toBe('collapse');
+    expect(placeholder.style.visibility).toBe('visible');
+    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_atlas')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_nano')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_chrono')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_wraith')).not.toBeNull();
+  });
+
+  it('shows live syncProgress in footer and toggles Windows direct-mount banner by mountMode', () => {
+    const { env, ui, htmlPanel } = setupUiEnv();
+    const mkSnap = (opts: {
+      mountMode?: string | null;
+      syncProgress?: { active: boolean; completed: number; total: number; label?: string | null } | null;
+      enabled?: boolean;
+    }) => ({
+      type: 'state_snapshot',
+      connected: true,
+      soundGen: 0,
+      ...(opts.mountMode !== undefined ? { mountMode: opts.mountMode } : {}),
+      ...(opts.syncProgress !== undefined ? { syncProgress: opts.syncProgress } : {}),
+      settings: {
+        enabled: opts.enabled ?? true,
+        hideNsfw: true,
+        streamerSfwOnly: false,
+        allowStrangerUploads: false,
+        vanillaWhenPeerUnmodded: false,
+        maxDownloadWaitMs: 3500,
+        cacheCapMb: 2048,
+        perHeroShare: {},
+        perHeroPreferLocal: {},
+      },
+      localHeroes: [],
+      globalPacks: [],
+      matchState: { inMatch: false, matchId: null, localHeroSlug: null, peers: [] },
+    });
+
+    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_READY:1');
+    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
+    env.emitHtmlTitle(
+      htmlPanel,
+      `SYNCLOCK:1:3:${JSON.stringify(
+        mkSnap({
+          mountMode: 'direct',
+          syncProgress: { active: true, completed: 2, total: 5, label: 'Freddy Fazbear' },
+        }),
+      )}`,
+    );
+    ui.open();
+
+    const statusText = env.escapeMenu.FindChildTraverse('SynclockStatusText') as MockPanel;
+    const foot = env.escapeMenu.FindChildTraverse('SynclockFoot') as MockPanel;
+    const directBanner = env.escapeMenu.FindChildTraverse('SynclockDirectMountBanner') as MockPanel;
+    const directText = env.escapeMenu.FindChildTraverse('SynclockDirectMountText') as MockPanel;
+
+    // Active sync progress with label + direct mount banner visible
+    expect(statusText.text).toBe('Syncing 2/5 · Freddy Fazbear');
+    expect(foot.BHasClass('SynclockFootSyncing')).toBe(true);
+    expect(directBanner.style.visibility).toBe('visible');
+    expect(directText.text).toBe(
+      'Static mount mode (Windows Developer Mode off): live hot-swap & mid-match peer mods require enabling Settings -> System -> For developers -> Developer Mode.',
+    );
+
+    // Active sync progress without label + fuse hides direct banner
+    env.emitHtmlTitle(
+      htmlPanel,
+      `SYNCLOCK:1:4:${JSON.stringify(
+        mkSnap({
+          mountMode: 'fuse',
+          syncProgress: { active: true, completed: 3, total: 5, label: null },
+        }),
+      )}`,
+    );
+    expect(statusText.text).toBe('Syncing 3/5');
+    expect(directBanner.style.visibility).toBe('collapse');
+
+    // Sync progress inactive restores normal footer status; webdav hides direct banner
+    env.emitHtmlTitle(
+      htmlPanel,
+      `SYNCLOCK:1:5:${JSON.stringify(
+        mkSnap({
+          mountMode: 'webdav',
+          syncProgress: { active: false, completed: 5, total: 5, label: 'Done' },
+        }),
+      )}`,
+    );
+    expect(statusText.text).toBe('Ready · Live Sync On');
+    expect(foot.BHasClass('SynclockFootSyncing')).toBe(false);
+    expect(directBanner.style.visibility).toBe('collapse');
+
+    // mountMode 'none' and omitted hide banner; total=0 or null syncProgress keeps normal footer
+    env.emitHtmlTitle(
+      htmlPanel,
+      `SYNCLOCK:1:6:${JSON.stringify(
+        mkSnap({
+          mountMode: 'none',
+          syncProgress: { active: true, completed: 0, total: 0, label: 'Empty' },
+        }),
+      )}`,
+    );
+    expect(statusText.text).toBe('Ready · Live Sync On');
+    expect(directBanner.style.visibility).toBe('collapse');
+
+    env.emitHtmlTitle(
+      htmlPanel,
+      `SYNCLOCK:1:7:${JSON.stringify(mkSnap({ syncProgress: null, enabled: false }))}`,
+    );
+    expect(statusText.text).toBe('Ready · Sync Paused');
+    expect(directBanner.style.visibility).toBe('collapse');
+
+    // Rust pre-formatted syncProgress labels must NOT duplicate "Syncing X/Y · Syncing X/Y..."
+    env.emitHtmlTitle(
+      htmlPanel,
+      `SYNCLOCK:1:8:${JSON.stringify(
+        mkSnap({
+          mountMode: 'fuse',
+          syncProgress: {
+            active: true,
+            completed: 2,
+            total: 44,
+            label: 'Synced 2/44 (Detective Abrams)',
+          },
+        }),
+      )}`,
+    );
+    expect(statusText.text).toBe('Synced 2/44 (Detective Abrams)');
+  });
+
+  it('survives same-tick hot-reload when DeleteAsync(0) is deferred to the next frame (PAN-C2)', () => {
+    const env = createMockPanoramaEnv({ deferDeleteAsync: true });
+    const g = globalThis as Record<string, unknown>;
+    g.$ = env.api;
+    g.SynclockConfig = {
+      bridgeUrl: 'https://synclock.example/bridge.html',
+      port: 38471,
+      token: 'tok-hot',
+    };
+
+    try {
+      const first = bootstrapSynclock();
+      env.hudRoot.AddClass('ShowEscapeMenu');
+      first.ui.open();
+
+      const oldRow = env.subOptions.FindChildTraverse('SynclockMenuRow') as MockPanel;
+      const oldHost = env.escapeMenu.FindChildTraverse('SynclockHost') as MockPanel;
+      const oldBridge = env.hudRoot.FindChildTraverse('SynclockBridgeHtml') as MockPanel;
+      expect(oldRow).not.toBeNull();
+      expect(oldHost).not.toBeNull();
+      expect(oldBridge).not.toBeNull();
+
+      // Hot-reload on the same frame BEFORE Source 2 executes DeleteAsync(0)!
+      const second = bootstrapSynclock();
+      second.ui.open();
+
+      const newBtn = env.subOptions.FindChildTraverse('SynclockMenuButton') as MockPanel;
+      const newHost = env.escapeMenu.FindChildTraverse('SynclockHost') as MockPanel;
+      const newDrawer = env.escapeMenu.FindChildTraverse('SynclockDrawer') as MockPanel;
+      const newBridge = env.hudRoot.FindChildTraverse('SynclockBridgeHtml') as MockPanel;
+      expect(newBtn).not.toBeNull();
+      expect(newHost).not.toBe(oldHost);
+      expect(newBridge).not.toBe(oldBridge);
+
+      // Next frame: Source 2 flushes deferred DeleteAsync(0) calls.
+      env.flushDeferredDeletes();
+
+      // Old panels are destroyed, while ALL new panels remain valid and bound!
+      expect(oldRow.valid).toBe(false);
+      expect(oldHost.valid).toBe(false);
+      expect(oldBridge.valid).toBe(false);
+      expect(newBtn.valid).toBe(true);
+      expect(newHost.valid).toBe(true);
+      expect(newDrawer.valid).toBe(true);
+      expect(newBridge.valid).toBe(true);
+      expect(env.subOptions.FindChildTraverse('SynclockMenuButton')).toBe(newBtn);
+      expect(env.escapeMenu.FindChildTraverse('SynclockHost')).toBe(newHost);
+      expect(env.hudRoot.FindChildTraverse('SynclockBridgeHtml')).toBe(newBridge);
+
+      second.cleanup();
+      env.flushDeferredDeletes();
+    } finally {
+      delete g.$;
+      delete g.SynclockConfig;
+    }
+  });
+
+  it('handles speculative multi-slot peers, Blocked: Streamer SFW, cmd_ack Saving->Saved notices, Global Pack mini-toggles, direct-mode Apply Skin Now hiding, Matching Mods global active pill, and tooltip cleanup', () => {
+    const { env, ui, htmlPanel } = setupUiEnv();
+    const snap = {
+      type: 'state_snapshot',
+      connected: true,
+      soundGen: 0,
+      mountMode: 'direct',
+      settings: {
+        enabled: true,
+        hideNsfw: true,
+        streamerSfwOnly: true,
+        allowStrangerUploads: false,
+        vanillaWhenPeerUnmodded: false,
+        maxDownloadWaitMs: 3500,
+        cacheCapMb: 2048,
+        perHeroShare: {},
+        perHeroPreferLocal: {},
+      },
+      localHeroes: [
+        {
+          slug: 'atlas',
+          heroId: 6,
+          displayName: 'Abrams',
+          installedMods: [
+            {
+              id: 'global:overhaul:atlas',
+              name: 'Noir Cell-Shaded Hero Pack',
+              hasVisuals: true,
+              hasAudio: true,
+              safetyOk: true,
+              nsfw: false,
+              packId: 'pack:overhaul18',
+              packHeroCount: 18,
+            },
+          ],
+          // Abrams locally overrides the pack -> not active on Abrams, but pack IS active on 15 other heroes!
+          activeModId: null,
+          activeSkinModId: null,
+          activeAudioModId: null,
+          shareEnabled: true,
+          preferLocal: false,
+        },
+      ],
+      globalPacks: [
+        {
+          packId: 'pack:overhaul18',
+          name: 'Noir Cell-Shaded Hero Pack',
+          heroCount: 18,
+          visualHeroCount: 18,
+          audioHeroCount: 12,
+          activeHeroCount: 15,
+          activeSkinCount: 15,
+          activeAudioCount: 12,
+          hasVisuals: true,
+          hasAudio: true,
+          safetyOk: false,
+          unsafeHeroCount: 2,
+          nsfw: false,
+          sourceKind: 'addons',
+        },
+      ],
+      matchState: {
+        inMatch: true,
+        matchId: '555',
+        localHeroSlug: 'atlas',
+        currentMap: 'dl_hideout',
+        canQuickReloadSkin: true,
+        pendingSkinReload: true,
+        peers: [
+          {
+            peerId: 'peer_spec',
+            heroSlug: 'atlas',
+            playerName: 'SpeculativePlayer',
+            modName: 'Abrams Spec Mod',
+            sliceSha256: 'aaaa1111',
+            status: 'Loaded',
+            hidden: false,
+            muted: false,
+            trusted: true,
+            nsfw: false,
+            missedWindow: false,
+          },
+          {
+            peerId: 'peer_spec',
+            heroSlug: 'nano',
+            playerName: 'SpeculativePlayer',
+            modName: 'Calico Spec Mod',
+            sliceSha256: 'bbbb2222',
+            status: 'Loaded',
+            hidden: false,
+            muted: false,
+            trusted: true,
+            nsfw: false,
+            missedWindow: false,
+          },
+          {
+            peerId: 'peer_sfw',
+            heroSlug: 'haze',
+            playerName: 'UnverifiedPlayer',
+            modName: 'Sketchy Haze',
+            sliceSha256: 'cccc3333',
+            status: 'Blocked: Streamer SFW',
+            hidden: false,
+            muted: false,
+            trusted: false,
+            nsfw: false,
+            missedWindow: true,
+          },
+        ],
+      },
+    };
+
+    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_READY:1');
+    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
+    env.emitHtmlTitle(htmlPanel, `SYNCLOCK:1:3:${JSON.stringify(snap)}`);
+    drainBridgeOutbound(env);
+
+    ui.open();
+    drainBridgeOutbound(env);
+
+    // 1. PAN-M2: passive cmd_ack from request_state on open() MUST NOT flash "Saved"!
+    const statusText = env.escapeMenu.FindChildTraverse('SynclockStatusText') as MockPanel;
+    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK:1:4:{"type":"cmd_ack","ok":true,"soundGen":0}');
+    expect(statusText.text).toBe('Ready · Live Sync On');
+
+    // 2. PAN-L3: footer counts unique Loaded peers ("1 Player Synced", not 3 raw speculative rows!)
+    const genLabel = env.escapeMenu.FindChildTraverse('SynclockGenLabel') as MockPanel;
+    expect(genLabel.text).toBe('1 Player Synced');
+
+    // 3. PAN-M5 effective getHeroFilter(): with only universal packs, defaults cleanly to 'global'
+    expect(ui.getHeroFilter()).toBe('global');
+
+    // 4. PAN-M4: Apply Skin Now banner stays collapsed in mountMode === 'direct'
+    const reloadBanner = env.escapeMenu.FindChildTraverse('SynclockSkinReloadBanner') as MockPanel;
+    expect(reloadBanner.style.visibility).toBe('collapse');
+
+    // 5. PAN-M3 + PAN-H8: Global Pack LOCAL ONLY tag has hittest=true and Visuals/Audio mini-toggles
+    //    display accurate asymmetric totals (15/18, 12/12) and toggle OFF cleanly when > 0 active!
+    const localOnlyBadge = env.escapeMenu.FindChildTraverse(
+      'SynclockGlobalLocalOnly_pack:overhaul18',
+    ) as MockPanel;
+    expect(localOnlyBadge).not.toBeNull();
+    expect(localOnlyBadge.hittest).toBe(true);
+    localOnlyBadge.trigger('onmouseover');
+    expect(
+      env.dispatched.some(
+        (d) =>
+          d.eventName === 'CitadelUIShowTextTooltip' &&
+          d.args[0] === localOnlyBadge &&
+          String(d.args[1]).includes('2 hero slice(s)'),
+      ),
+    ).toBe(true);
+
+    const skinLbl = env.escapeMenu.FindChildTraverse('SynclockGlobalSkinLbl_pack:overhaul18') as MockPanel;
+    const audioLbl = env.escapeMenu.FindChildTraverse('SynclockGlobalAudioLbl_pack:overhaul18') as MockPanel;
+    expect(skinLbl.text).toBe('Visuals: 15/18');
+    expect(audioLbl.text).toBe('Audio: 12/12');
+
+    const skinToggle = env.escapeMenu.FindChildTraverse('SynclockGlobalSkin_pack:overhaul18') as MockPanel;
+    skinToggle.trigger('onactivate');
+    drainBridgeOutbound(env);
+    expect(lastSentCommand(htmlPanel)).toEqual({
+      cmd: 'select_global_pack',
+      packId: 'pack:overhaul18',
+      enabled: false,
+      slot: 'skin',
+    });
+
+    const audioToggle = env.escapeMenu.FindChildTraverse('SynclockGlobalAudio_pack:overhaul18') as MockPanel;
+    audioToggle.trigger('onactivate');
+    drainBridgeOutbound(env);
+    expect(lastSentCommand(htmlPanel)).toEqual({
+      cmd: 'select_global_pack',
+      packId: 'pack:overhaul18',
+      enabled: false,
+      slot: 'audio',
+    });
+
+    // 6. PAN-M5 Matching Mods universal pack shows ACTIVE from state.globalPacks even when hero overrides it
+    ui.setHeroFilter('all');
+    const searchInput = env.escapeMenu.FindChildTraverse('SynclockAllSearchInput') as MockPanel;
+    searchInput.text = 'noir';
+    searchInput.trigger('ontextentrychange');
+    const matchedBtn = env.escapeMenu.FindChildTraverse(
+      'SynclockSearchMod_atlas_global:overhaul:atlas',
+    ) as MockPanel;
+    expect(matchedBtn).not.toBeNull();
+    expect(matchedBtn.BHasClass('SynclockSelected')).toBe(true);
+
+    // 7. PAN-H6 + PAN-H4 + PAN-H7: Multi-slot speculative peers get distinct IDs & exact Report NSFW hash,
+    //    and Blocked: Streamer SFW renders warn badge without LATE/ReconnectBox!
+    ui.selectTab('match');
+    const matchCount = env.escapeMenu.FindChildTraverse('SynclockMatchCount') as MockPanel;
+    expect(matchCount.text).toBe('2 Players'); // unique peerIds: peer_spec + peer_sfw
+
+    const sfwStatus = env.escapeMenu.FindChildTraverse('SynclockPeerStatus_peer_sfw__haze') as MockPanel;
+    expect(sfwStatus.text).toBe('Blocked (Streamer SFW)');
+    expect(sfwStatus.BHasClass('SynclockStatusWarn')).toBe(true);
+    const sfwMissed = env.escapeMenu.FindChildTraverse('SynclockPeerMissed_peer_sfw__haze') as MockPanel;
+    expect(sfwMissed.style.visibility).toBe('collapse');
+    const reconBox = env.escapeMenu.FindChildTraverse('SynclockReconnectBox') as MockPanel;
+    expect(reconBox.style.visibility).toBe('collapse');
+
+    const flagNano = env.escapeMenu.FindChildTraverse('SynclockFlag_peer_spec__nano') as MockPanel;
+    flagNano.trigger('onactivate');
+    drainBridgeOutbound(env);
+    expect(lastSentCommand(htmlPanel)).toEqual({
+      cmd: 'flag_mod',
+      sliceSha256: 'bbbb2222',
+      reason: 'nsfw',
+    });
+
+    // 8. PAN-M2: user settings edit transitions "Saving..." -> "Saved" on cmd_ack { ok: true }!
+    ui.selectTab('settings');
+    const hideNsfwBtn = env.escapeMenu.FindChildTraverse('SynclockSet_hideNsfw') as MockPanel;
+    hideNsfwBtn.trigger('onactivate');
+    drainBridgeOutbound(env);
+    expect(statusText.text).toBe('Saving...');
+    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK:1:5:{"type":"cmd_ack","ok":true,"soundGen":0}');
+    expect(statusText.text).toBe('Saved');
+
+    // 9. PAN-L5: closing drawer dispatches CitadelUIHideTextTooltip
+    env.dispatched.length = 0;
+    ui.close();
+    expect(env.dispatched.some((d) => d.eventName === 'CitadelUIHideTextTooltip')).toBe(true);
   });
 });

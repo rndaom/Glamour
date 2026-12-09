@@ -12,7 +12,7 @@
  *
  * Usage:
  *   node tools/build.mjs [--game <DeadlockDir>] [--no-game] [--bridge-url <https://...>]
- *                        [--port <47821>] [--token <secret>] [--baseline <path>]
+ *                        [--port <38471>] [--token <secret>] [--baseline <path>]
  *                        [--update-baseline]
  */
 import { build } from 'esbuild';
@@ -243,6 +243,17 @@ export async function buildSynclockPanorama(options = {}) {
     throw new Error('--update-baseline cannot be combined with --no-game');
   }
 
+  let validatedPort = DEFAULT_PORT;
+  if (options.port !== undefined) {
+    const parsedPort = Number(options.port);
+    if (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535) {
+      throw new Error(
+        `Invalid --port "${String(options.port)}": expected integer in 1024..65535`,
+      );
+    }
+    validatedPort = parsedPort;
+  }
+
   let clientVersion = 'unknown';
   let hostLayoutPatched = false;
   let baselineUpdated = false;
@@ -334,7 +345,7 @@ export async function buildSynclockPanorama(options = {}) {
 
   const configSource = buildConfigScriptSource({
     bridgeUrl: options.bridgeUrl ?? DEFAULT_BRIDGE_URL,
-    port: options.port ?? DEFAULT_PORT,
+    port: validatedPort,
     token: options.token ?? '',
   });
   const configOut = path.join(distDir, 'synclock_config.js');
@@ -450,20 +461,39 @@ if (path.resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
   const argVal = (flag) => {
     const idx = args.indexOf(flag);
-    return idx >= 0 ? args[idx + 1] : undefined;
+    if (idx < 0) return undefined;
+    const next = args[idx + 1];
+    if (next === undefined || next.startsWith('--')) {
+      throw new Error(`Flag ${flag} requires a value`);
+    }
+    return next;
   };
-  const portRaw = argVal('--port');
-  const baselineArg = argVal('--baseline');
-  buildSynclockPanorama({
-    game: argVal('--game'),
-    noGame: args.includes('--no-game'),
-    bridgeUrl: argVal('--bridge-url'),
-    port: portRaw ? Number(portRaw) : undefined,
-    token: argVal('--token'),
-    baselinePath: baselineArg ? path.resolve(baselineArg) : undefined,
-    updateBaseline: args.includes('--update-baseline'),
-  }).catch((err) => {
-    console.error(`Synclock Panorama build failed: ${err.message}`);
-    process.exit(typeof err?.exitCode === 'number' ? err.exitCode : 1);
-  });
+  Promise.resolve()
+    .then(() => {
+      const portRaw = argVal('--port');
+      let parsedPort;
+      if (portRaw !== undefined) {
+        if (!/^\d+$/.test(portRaw.trim())) {
+          throw new Error(`Invalid --port "${portRaw}": expected integer in 1024..65535`);
+        }
+        parsedPort = Number(portRaw.trim());
+        if (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535) {
+          throw new Error(`Invalid --port "${portRaw}": expected integer in 1024..65535`);
+        }
+      }
+      const baselineArg = argVal('--baseline');
+      return buildSynclockPanorama({
+        game: argVal('--game'),
+        noGame: args.includes('--no-game'),
+        bridgeUrl: argVal('--bridge-url'),
+        port: parsedPort,
+        token: argVal('--token'),
+        baselinePath: baselineArg ? path.resolve(baselineArg) : undefined,
+        updateBaseline: args.includes('--update-baseline'),
+      });
+    })
+    .catch((err) => {
+      console.error(`Synclock Panorama build failed: ${err.message}`);
+      process.exit(typeof err?.exitCode === 'number' ? err.exitCode : 1);
+    });
 }

@@ -286,45 +286,6 @@
   font-size: 11px;
   color: #FFEFD773;
 }
-.SynclockSectionHeaderRow {
-  width: 100%;
-  flow-children: right;
-  margin-top: 14px;
-  margin-bottom: 6px;
-  padding-bottom: 4px;
-  border-bottom: 1px solid #D4B47526;
-}
-.SynclockSectionTitleInline {
-  width: fill-parent-flow( 1.0 );
-  vertical-align: center;
-  font-family: block;
-  font-size: 12px;
-  letter-spacing: 1.8px;
-  text-transform: uppercase;
-  color: #D4B475;
-}
-.SynclockTinyLinkBtn {
-  width: fit-children;
-  height: 20px;
-  padding: 0px 7px;
-  vertical-align: center;
-  border-radius: 2px;
-  border: 1px solid #D4B47544;
-  background-color: #12140F;
-}
-.SynclockTinyLinkBtn:hover {
-  border-color: #D4B475;
-  background-color: #23251D;
-  sound: soundMainMenuHover;
-}
-.SynclockTinyLinkLabel {
-  vertical-align: center;
-  font-family: block;
-  font-size: 10px;
-  letter-spacing: 1px;
-  text-transform: uppercase;
-  color: #FFEFD7B8;
-}
 
 /* ---- Solo Live Switcher Portrait Grid & Detail Picker ---- */
 .SynclockFilterBar {
@@ -371,15 +332,6 @@
 }
 .SynclockFilterBtn.SynclockSelected .SynclockFilterLabel {
   color: #0E100C;
-}
-.SynclockGridSummary {
-  vertical-align: center;
-  margin-right: 8px;
-  font-family: block;
-  font-size: 11px;
-  letter-spacing: 1.3px;
-  text-transform: uppercase;
-  color: #62E59B;
 }
 .SynclockRescanBtn {
   width: fit-children;
@@ -863,22 +815,6 @@
   font-size: 12px;
   color: #FFEFD766;
 }
-.SynclockDetailSyncRow {
-  width: 100%;
-  flow-children: right;
-  margin-top: 10px;
-  padding-top: 8px;
-  border-top: 1px solid #D4B47526;
-}
-.SynclockDetailSyncLabel {
-  width: fill-parent-flow( 1.0 );
-  vertical-align: center;
-  font-family: block;
-  font-size: 11px;
-  letter-spacing: 1.4px;
-  text-transform: uppercase;
-  color: #D4B475;
-}
 
 .SynclockModList {
   width: 100%;
@@ -936,10 +872,6 @@
   border: 1px solid #D4B47555;
   color: #D4B475;
   background-color: #0E100C88;
-}
-.SynclockTagAudio {
-  border-color: #62E59B66;
-  color: #62E59B;
 }
 .SynclockTagGood {
   border-color: #4DC28088;
@@ -1352,20 +1284,7 @@
   color: #0E100C;
 }
 
-/* ---- Per-hero sync prefs inside Settings ---- */
-.SynclockHeroPrefRow {
-  width: 100%;
-  flow-children: right;
-  padding: 7px 0px;
-  border-bottom: 1px solid #D4B47514;
-}
-.SynclockHeroPrefName {
-  width: fill-parent-flow( 1.0 );
-  vertical-align: center;
-  font-family: sans;
-  font-size: 13px;
-  color: #FFEFD7D9;
-}
+/* ---- Compact slot toggles (used by Global Packs) ---- */
 .SynclockMiniToggle {
   width: 124px;
   height: 24px;
@@ -1417,6 +1336,9 @@
   background-color: #4DC280;
   transform: rotateZ( 45deg );
 }
+#SynclockFoot.SynclockFootSyncing #SynclockStatusGem {
+  background-color: #D4B475;
+}
 #SynclockFoot.SynclockFootOffline #SynclockStatusGem {
   background-color: #FFB13D;
 }
@@ -1430,6 +1352,9 @@
   white-space: nowrap;
   text-overflow: shrink;
   color: #FFEFD780;
+}
+#SynclockFoot.SynclockFootSyncing #SynclockStatusText {
+  color: #E2C68C;
 }
 #SynclockFoot.SynclockFootOffline #SynclockStatusText {
   color: #FFB13D;

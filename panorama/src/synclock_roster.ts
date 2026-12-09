@@ -23,6 +23,18 @@ function isPanelValid(p: PanoramaPanel | null | undefined): p is PanoramaPanel {
   return !!(p && (!p.IsValid || p.IsValid()));
 }
 
+function isPanelVisible(p: PanoramaPanel | null | undefined): boolean {
+  if (!isPanelValid(p)) return false;
+  try {
+    if (p.visible === false) return false;
+    const vis = typeof p.style?.visibility === 'string' ? p.style.visibility.trim().toLowerCase() : '';
+    if (vis === 'collapse' || vis === 'hidden') return false;
+  } catch {
+    return false;
+  }
+  return true;
+}
+
 function hasClass(p: PanoramaPanel | null | undefined, cls: string): boolean {
   try {
     return isPanelValid(p) && p.BHasClass(cls);
@@ -162,12 +174,12 @@ export function readTopBarRoster(
   const topBar = hudRoot.id === 'TopBar' ? hudRoot : findChild(hudRoot, 'TopBar');
   if (!isPanelValid(topBar)) return { localHeroSlug: null, players: [] };
 
-  const teamPanels = findByType(topBar, 'CitadelHudTopBarTeam');
+  const teamPanels = findByType(topBar, 'CitadelHudTopBarTeam').filter((t) => isPanelVisible(t));
   let localTeamIndex = -1;
   const teamPlayerLists: PanoramaPanel[][] = [];
 
   for (let t = 0; t < teamPanels.length; t++) {
-    const pList = findByType(teamPanels[t], 'CitadelHudTopBarPlayer');
+    const pList = findByType(teamPanels[t], 'CitadelHudTopBarPlayer').filter((p) => isPanelVisible(p));
     teamPlayerLists.push(pList);
     if (localTeamIndex < 0 && pList.some((p) => hasClass(p, 'LocalPlayer'))) {
       localTeamIndex = t;
@@ -224,7 +236,9 @@ export class SynclockRosterWatcher {
   private dynamicHeroIdMap: Record<string, string> | null = null;
   private lastSig: string | null = null;
   private lastRoster: RosterSnapshot = { localHeroSlug: null, players: [] };
+  private hasReportedNonEmpty = false;
   private pollTimer: PanoramaScheduleHandle | number | null = null;
+  private globalClassHandle: number | null = null;
   private running = false;
 
   constructor(options: RosterWatcherOptions) {
@@ -239,7 +253,7 @@ export class SynclockRosterWatcher {
     this.running = true;
 
     try {
-      this.api.RegisterForUnhandledEvent('GlobalClassChanged', (className: unknown) => {
+      const handle = this.api.RegisterForUnhandledEvent('GlobalClassChanged', (className: unknown) => {
         if (!this.running) return;
         const name = String(className ?? '');
         if (
@@ -252,6 +266,9 @@ export class SynclockRosterWatcher {
           this.scanNow(false);
         }
       });
+      if (typeof handle === 'number') {
+        this.globalClassHandle = handle;
+      }
     } catch {
       // tolerate environments without GlobalClassChanged
     }
@@ -262,6 +279,14 @@ export class SynclockRosterWatcher {
 
   stop(): void {
     this.running = false;
+    if (this.globalClassHandle !== null) {
+      try {
+        this.api.UnregisterForUnhandledEvent?.('GlobalClassChanged', this.globalClassHandle);
+      } catch {
+        // ignore
+      }
+      this.globalClassHandle = null;
+    }
     if (this.pollTimer !== null) {
       try {
         this.api.CancelScheduled(this.pollTimer);
@@ -272,8 +297,14 @@ export class SynclockRosterWatcher {
     }
   }
 
-  setHeroIdMap(map: Record<string, string> | null | undefined): void {
-    this.dynamicHeroIdMap = map && Object.keys(map).length > 0 ? map : null;
+  setHeroIdMap(map: Record<string, string> | null | undefined): boolean {
+    const next = map && Object.keys(map).length > 0 ? map : null;
+    this.dynamicHeroIdMap = next;
+    if (!next) return false;
+    return (
+      (this.lastRoster.localHeroSlug !== null && /^hero_\d+$/.test(this.lastRoster.localHeroSlug)) ||
+      this.lastRoster.players.some((p) => /^hero_\d+$/.test(p.heroSlug))
+    );
   }
 
   getLastRoster(): RosterSnapshot {
@@ -291,12 +322,15 @@ export class SynclockRosterWatcher {
     if (!forceReport && !changed) {
       return false;
     }
-    // Skip emitting an initial empty roster before entering a match.
-    if (!forceReport && this.lastSig === null && snap.players.length === 0) {
+    // Never spam an empty roster before TopBar has ever populated with players.
+    if (snap.players.length === 0 && !this.hasReportedNonEmpty) {
       this.lastSig = sig;
       return false;
     }
 
+    if (snap.players.length > 0) {
+      this.hasReportedNonEmpty = true;
+    }
     this.lastSig = sig;
     this.onReport({
       cmd: 'report_roster',

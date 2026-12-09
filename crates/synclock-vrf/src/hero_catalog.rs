@@ -57,10 +57,36 @@ impl HeroCatalog {
             .as_object()
             .ok_or_else(|| Error::InvalidKv3("heroes.vdata_c root is not an object".into()))?;
 
+        // Collect all active hero slugs up front so a Valve copy-paste bug in `heroes.vdata_c`
+        // (e.g. `hero_frank` / `hero_priest` inheriting `soundevents/hero/warden.vsndevts`) can
+        // never steal another hero's soundevents or directory aliases, and so localization loading
+        // can accept hero slugs containing `_` that are actual active heroes.
+        let mut active_slugs = BTreeSet::new();
+        for (key, node) in entries {
+            if !key.starts_with("hero_") || key == "hero_base" {
+                continue;
+            }
+            if node
+                .get("m_bDisabled")
+                .and_then(kv3_as_bool)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if node
+                .get("m_HeroID")
+                .and_then(kv3_as_u32)
+                .is_some_and(|id| id > 0)
+            {
+                let slug = key.strip_prefix("hero_").unwrap_or(key).to_ascii_lowercase();
+                active_slugs.insert(slug);
+            }
+        }
+
         let localized_names = stock
             .dir_path
             .parent()
-            .map(load_localized_hero_names)
+            .map(|dir| load_localized_hero_names(dir, &active_slugs))
             .unwrap_or_default();
 
         let mut heroes = BTreeMap::new();
@@ -84,6 +110,7 @@ impl HeroCatalog {
             if hero_id == 0 {
                 continue;
             }
+            let slug = key.strip_prefix("hero_").unwrap_or(key).to_ascii_lowercase();
             let dev_state = node
                 .get("m_eHeroDevelopmentState")
                 .and_then(Kv3Node::as_str)
@@ -95,22 +122,50 @@ impl HeroCatalog {
                 .and_then(Kv3Node::as_str)
                 .map(|s| ensure_compiled_suffix(&normalize_path(s)))
                 .filter(|p| stock.contains(p));
-            let hero_soundevents_c = node
+
+            // Prefer `soundevents/hero/<slug>.vsndevts_c` when present in stock VPK so newer
+            // heroes whose `m_hGameSoundEventScript` is omitted or copy-pasted from another hero
+            // (e.g. `drifter`, `frank`, `priest`) still bind to their own soundevent file.
+            let direct_hero_se = format!("soundevents/hero/{slug}.vsndevts_c");
+            let vdata_hero_se = node
                 .get("m_hGameSoundEventScript")
                 .and_then(Kv3Node::as_str)
                 .map(|s| ensure_compiled_suffix(&normalize_path(s)))
-                .filter(|p| stock.contains(p));
-            let vo_soundevents_c = node
+                .filter(|p| stock.contains(p))
+                .filter(|p| {
+                    let stem = p
+                        .strip_prefix("soundevents/hero/")
+                        .and_then(|s| s.strip_suffix(".vsndevts_c"));
+                    !stem.is_some_and(|st| st != slug && active_slugs.contains(st))
+                });
+            let hero_soundevents_c = if stock.contains(&direct_hero_se) {
+                Some(direct_hero_se)
+            } else {
+                vdata_hero_se
+            };
+
+            let direct_vo_se = format!("soundevents/vo/generated_vo_hero_{slug}.vsndevts_c");
+            let vdata_vo_se = node
                 .get("m_hGeneratedVOEventScript")
                 .and_then(Kv3Node::as_str)
                 .map(|s| ensure_compiled_suffix(&normalize_path(s)))
-                .filter(|p| stock.contains(p));
+                .filter(|p| stock.contains(p))
+                .filter(|p| {
+                    let stem = p
+                        .strip_prefix("soundevents/vo/generated_vo_hero_")
+                        .and_then(|s| s.strip_suffix(".vsndevts_c"));
+                    !stem.is_some_and(|st| st != slug && active_slugs.contains(st))
+                });
+            let vo_soundevents_c = if stock.contains(&direct_vo_se) {
+                Some(direct_vo_se)
+            } else {
+                vdata_vo_se
+            };
 
             if model_vmdl_c.is_none() && hero_soundevents_c.is_none() {
                 continue;
             }
 
-            let slug = key.trim_start_matches("hero_").to_ascii_lowercase();
             let mut prefixes = BTreeSet::new();
             let mut register_asset = |path_c: &str, slug_name: &str| {
                 if is_shared_global_asset(path_c) {
@@ -170,23 +225,31 @@ impl HeroCatalog {
                 }
             }
 
-            // Add canonical alias prefixes for ability/weapon/vo/particle folders.
+            // Add canonical alias prefixes for ability/weapon/vo/particle folders,
+            // never stealing another active hero's canonical slug.
             let mut aliases = BTreeSet::new();
             aliases.insert(slug.clone());
             if let Some(se_path) = &hero_soundevents_c
                 && let Some(stem) = se_path
                     .strip_prefix("soundevents/hero/")
                     .and_then(|s| s.strip_suffix(".vsndevts_c"))
+                && (stem == slug || !active_slugs.contains(stem))
             {
                 aliases.insert(stem.to_string());
             }
             if let Some(m_path) = &model_vmdl_c {
                 let parts: Vec<&str> = m_path.split('/').collect();
-                if parts.len() >= 3 && (parts[1] == "heroes_wip" || parts[1] == "heroes_staging") {
+                if parts.len() >= 3
+                    && (parts[1] == "heroes"
+                        || parts[1] == "heroes_wip"
+                        || parts[1] == "heroes_staging")
+                    && (parts[2] == slug || !active_slugs.contains(parts[2]))
+                {
                     aliases.insert(parts[2].to_string());
                 }
             }
             for alias in aliases {
+                prefixes.insert(format!("models/heroes/{alias}/"));
                 prefixes.insert(format!("models/heroes_wip/{alias}/"));
                 prefixes.insert(format!("models/heroes_staging/{alias}/"));
                 prefixes.insert(format!("sounds/abilities/{alias}/"));
@@ -224,6 +287,45 @@ impl HeroCatalog {
             heroes.insert(slug, info);
         }
 
+        // Prevent cross-hero ownership bleed when hero B's stock soundevent or model happens to
+        // reuse a file living inside hero A's dedicated hero folder (e.g. `sounds/abilities/abrams/...`
+        // reused by `ratking`). Keeping only primary directory owners ensures single-hero mods are
+        // never misclassified as multi-hero global packs.
+        for (asset_path, owners) in &mut asset_owners {
+            if owners.len() <= 1 {
+                continue;
+            }
+            let primary_dir_owners: BTreeSet<String> = owners
+                .iter()
+                .filter(|slug| {
+                    heroes.get(*slug).is_some_and(|info| {
+                        info.dir_prefixes
+                            .iter()
+                            .any(|prefix| asset_path.starts_with(prefix))
+                    })
+                })
+                .cloned()
+                .collect();
+            if !primary_dir_owners.is_empty() && primary_dir_owners.len() < owners.len() {
+                *owners = primary_dir_owners;
+            }
+        }
+
+        // Ensure no two heroes claim the exact same root VPK path (e.g. `genericperson` and
+        // `targetdummy` both pointing at `models/heroes_wip/gen_man/gen_man.vmdl_c`), which would
+        // otherwise emit duplicate entries in a virtual VPK directory.
+        deduplicate_root_field(&mut heroes, |r| &r.model_vmdl_c, |r| &mut r.model_vmdl_c);
+        deduplicate_root_field(
+            &mut heroes,
+            |r| &r.hero_soundevents_c,
+            |r| &mut r.hero_soundevents_c,
+        );
+        deduplicate_root_field(
+            &mut heroes,
+            |r| &r.vo_soundevents_c,
+            |r| &mut r.vo_soundevents_c,
+        );
+
         Ok(Self {
             heroes,
             by_id,
@@ -254,6 +356,41 @@ impl HeroCatalog {
     }
 }
 
+fn deduplicate_root_field(
+    heroes: &mut BTreeMap<String, HeroInfo>,
+    get_ref: impl Fn(&HeroRootPaths) -> &Option<String>,
+    get_mut: impl Fn(&mut HeroRootPaths) -> &mut Option<String>,
+) {
+    let mut by_path: HashMap<String, Vec<String>> = HashMap::new();
+    for (slug, info) in heroes.iter() {
+        if let Some(p) = get_ref(&info.roots) {
+            by_path.entry(p.clone()).or_default().push(slug.clone());
+        }
+    }
+    for (path, mut claimants) in by_path {
+        if claimants.len() <= 1 {
+            continue;
+        }
+        claimants.sort_by(|a, b| {
+            let key = |s: &str| {
+                let is_debug = heroes
+                    .get(s)
+                    .is_some_and(|h| h.dev_state.contains("DebugOnly"));
+                let matches_slug = path.contains(&format!("/{s}/"))
+                    || path.contains(&format!("/{s}."))
+                    || path.contains(&format!("_{s}."));
+                (is_debug, !matches_slug)
+            };
+            key(a).cmp(&key(b)).then_with(|| a.cmp(b))
+        });
+        for loser in &claimants[1..] {
+            if let Some(info) = heroes.get_mut(loser) {
+                *get_mut(&mut info.roots) = None;
+            }
+        }
+    }
+}
+
 fn kv3_as_bool(node: &Kv3Node) -> Option<bool> {
     match node.value {
         Kv3Value::Bool(b) => Some(b),
@@ -271,14 +408,42 @@ fn kv3_as_u32(node: &Kv3Node) -> Option<u32> {
     }
 }
 
-fn load_localized_hero_names(citadel_dir: &std::path::Path) -> HashMap<String, String> {
+fn read_text_with_bom(path: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read(path).ok()?;
+    if raw.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = raw[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    if raw.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = raw[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    let slice = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
+fn load_localized_hero_names(
+    citadel_dir: &std::path::Path,
+    active_slugs: &BTreeSet<String>,
+) -> HashMap<String, String> {
     let mut names = HashMap::new();
     let candidates = [
-        citadel_dir.join("resource/localization/citadel_gc_hero_names/citadel_gc_hero_names_english.txt"),
+        citadel_dir
+            .join("resource/localization/citadel_gc_hero_names/citadel_gc_hero_names_english.txt"),
         citadel_dir.join("resource/localization/citadel_heroes/citadel_heroes_english.txt"),
     ];
     for path in candidates {
-        let Ok(raw) = std::fs::read_to_string(&path) else {
+        let Some(raw) = read_text_with_bom(&path) else {
             continue;
         };
         for line in raw.lines() {
@@ -289,30 +454,56 @@ fn load_localized_hero_names(citadel_dir: &std::path::Path) -> HashMap<String, S
             let Some((key, value)) = parse_kv_pair(trimmed) else {
                 continue;
             };
-            let key_clean = key.strip_suffix(":n").unwrap_or(key);
-            let Some(slug) = key_clean.strip_prefix("hero_") else {
+            let key_clean = key.strip_suffix(":n").unwrap_or(&key);
+            let Some(slug_raw) = key_clean.strip_prefix("hero_") else {
                 continue;
             };
-            // Skip secondary localization tokens like hero_atlas_search, hero_atlas_lore, hero_atlas_sort.
-            if slug.is_empty() || slug.contains('_') {
+            let slug_lower = slug_raw.to_ascii_lowercase();
+            // Skip secondary localization tokens like hero_atlas_search, hero_atlas_lore, hero_atlas_sort,
+            // while allowing real active hero slugs that contain underscores.
+            if slug_lower.is_empty()
+                || (slug_lower.contains('_') && !active_slugs.contains(&slug_lower))
+            {
                 continue;
             }
-            names
-                .entry(slug.to_ascii_lowercase())
-                .or_insert_with(|| value.to_string());
+            names.entry(slug_lower).or_insert(value);
         }
     }
     names
 }
 
-fn parse_kv_pair(line: &str) -> Option<(&str, &str)> {
-    let rest = line.strip_prefix('"')?;
-    let k_end = rest.find('"')?;
-    let key = &rest[..k_end];
-    let after_key = rest[k_end + 1..].trim_start();
-    let val_rest = after_key.strip_prefix('"')?;
-    let v_end = val_rest.find('"')?;
-    let val = &val_rest[..v_end];
+fn parse_quoted_token(input: &str) -> Option<(String, &str)> {
+    let mut chars = input.char_indices();
+    if chars.next()?.1 != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut escaped = false;
+    for (idx, ch) in chars {
+        if escaped {
+            match ch {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                other => out.push(other),
+            }
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some((out, &input[idx + 1..]));
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn parse_kv_pair(line: &str) -> Option<(String, String)> {
+    let (key, rest) = parse_quoted_token(line)?;
+    let (val, _) = parse_quoted_token(rest.trim_start())?;
     Some((key, val))
 }
 
@@ -437,7 +628,9 @@ fn ensure_compiled_suffix(path: &str) -> String {
 
 fn hero_root_dir(model_path: &str) -> Option<String> {
     let parts: Vec<&str> = model_path.split('/').collect();
-    if parts.len() >= 4 && (parts[1] == "heroes_wip" || parts[1] == "heroes_staging") {
+    if parts.len() >= 4
+        && (parts[1] == "heroes" || parts[1] == "heroes_wip" || parts[1] == "heroes_staging")
+    {
         return Some(format!("{}/{}/{}/", parts[0], parts[1], parts[2]));
     }
     None
@@ -493,7 +686,7 @@ pub fn is_shared_global_asset(norm: &str) -> bool {
         || norm.starts_with("models/foliage/")
         || norm.starts_with("models/npc/")
         || norm.starts_with("models/npc_units/")
-        || norm.starts_with("models/props")
+        || norm.starts_with("models/props/")
         || norm.starts_with("models/test/")
         || norm.starts_with("particles/upgrades/")
         || norm.starts_with("particles/items/")

@@ -9,7 +9,7 @@
  *
  * Usage:
  *   node panorama/tools/preview/render.mjs [--out <dir>] [--game <DeadlockDir>] [--no-game]
- *                                          [--keep-html] [--only <scenarioId>]
+ *                                          [--keep-html] [--only <scenarioId>] [--strict]
  */
 import { build as esbuild } from 'esbuild';
 import { execFileSync } from 'node:child_process';
@@ -22,6 +22,7 @@ import {
   buildDeadlockFontFaces,
   PANORAMA_LAYOUT_SCRIPT,
   translatePanoramaCss,
+  translatePanoramaGradient,
 } from './css_translate.mjs';
 import { extractPreviewAssets, findDeadlockDir } from './vtex.mjs';
 
@@ -91,6 +92,8 @@ class PreviewPanel {
     this.hittest = true;
     this.hittestchildren = true;
     this.acceptsfocus = true;
+    this.acceptsinput = false;
+    this.maxChars = 0;
     this.style = {};
     this.parent = null;
     this.children = [];
@@ -193,6 +196,9 @@ class PreviewPanel {
   SetAttributeString(name, value) {
     this.attrs.set(name, String(value));
   }
+  SetMaxChars(maxChars) {
+    this.maxChars = Number(maxChars) || 0;
+  }
   SetURL() {}
   SetImage(src) {
     this.imageSrc = String(src || '');
@@ -286,7 +292,8 @@ function createPreviewPanoramaEnv() {
         htmlTitleHandlers.set(panel, list);
       }
     },
-    RegisterForUnhandledEvent: () => {},
+    RegisterForUnhandledEvent: () => 0,
+    UnregisterForUnhandledEvent: () => {},
     Msg: () => {},
   };
 
@@ -318,7 +325,14 @@ function camelToKebab(k) {
 /** Serialize a PreviewPanel subtree to HTML with inline Panorama style bindings preserved. */
 function panelToHtml(panel, assets) {
   if (!panel || !panel.valid) return '';
-  const tag = panel.paneltype === 'Label' ? 'span' : panel.paneltype === 'Image' ? 'img' : 'div';
+  const tag =
+    panel.paneltype === 'Label'
+      ? 'span'
+      : panel.paneltype === 'Image'
+        ? 'img'
+        : panel.paneltype === 'TextEntry'
+          ? 'input'
+          : 'div';
   const attrs = [`data-paneltype="${escapeHtml(panel.paneltype)}"`];
   if (panel.id) attrs.push(`id="${escapeHtml(panel.id)}"`);
   const cls = [...panel.classes].join(' ');
@@ -327,13 +341,35 @@ function panelToHtml(panel, assets) {
   const inlineCss = [];
   for (const [k, rawV] of Object.entries(panel.style || {})) {
     if (rawV === undefined || rawV === null || rawV === '') continue;
-    const v = String(rawV);
+    const v = translatePanoramaGradient(String(rawV));
     if (k === 'visibility') attrs.push(`data-inline-vis="${escapeHtml(v)}"`);
     else if (k === 'flowChildren') attrs.push(`data-inline-flow="${escapeHtml(v)}"`);
     else if (k === 'horizontalAlign') attrs.push(`data-inline-ha="${escapeHtml(v)}"`);
     else if (k === 'verticalAlign') attrs.push(`data-inline-va="${escapeHtml(v)}"`);
     else if (k === 'ignoreParentFlow' && v === 'true') attrs.push('data-inline-ipf="1"');
-    else inlineCss.push(`${camelToKebab(k)}: ${v}`);
+    else if (k === 'width' || k === 'height') {
+      const fillM = /^fill-parent-flow\(\s*([\d.]+)\s*\)$/i.exec(v);
+      if (fillM) {
+        inlineCss.push(
+          k === 'width' ? `--fill-w: ${fillM[1]}` : `--fill-h: ${fillM[1]}`,
+          `flex: ${fillM[1]} 1 0px`,
+          k === 'width' ? 'min-width: 0px' : 'min-height: 0px',
+        );
+      } else if (v === 'fit-children') {
+        inlineCss.push(k === 'width' ? '--fit-w: 1' : '--fit-h: 1', `${k}: fit-content`);
+      } else {
+        if (k === 'width' && v === '100%') inlineCss.push('--pct-w: 100');
+        inlineCss.push(`${camelToKebab(k)}: ${v}`);
+      }
+    } else if (k === 'overflow') {
+      if (v === 'noclip') inlineCss.push('overflow: visible');
+      else if (v === 'clip') inlineCss.push('overflow: hidden');
+      else inlineCss.push(`overflow: ${v}`);
+    } else if (k === 'backgroundColor' && v.includes('-gradient(')) {
+      inlineCss.push(`background-image: ${v}`);
+    } else {
+      inlineCss.push(`${camelToKebab(k)}: ${v}`);
+    }
   }
 
   if (tag === 'img') {
@@ -347,6 +383,21 @@ function panelToHtml(panel, assets) {
     }
     if (inlineCss.length) attrs.push(`style="${escapeHtml(inlineCss.join('; '))}"`);
     return `<img ${attrs.join(' ')} />`;
+  }
+
+  if (tag === 'input') {
+    attrs.push('type="text"', 'readonly');
+    if (panel.text) attrs.push(`value="${escapeHtml(panel.text)}"`);
+    const placeholderAttr = panel.attrs?.get('placeholder');
+    const hasSiblingPlaceholder = Boolean(
+      panel.parent?.children?.some((c) => c !== panel && c.classes?.has('SynclockSearchPlaceholder')),
+    );
+    if (placeholderAttr && !hasSiblingPlaceholder) {
+      attrs.push(`placeholder="${escapeHtml(placeholderAttr)}"`);
+    }
+    inlineCss.push('appearance: none', 'outline: none', 'font-family: "DeadlockSans", "Helvetica Neue", "Arial", sans-serif');
+    if (inlineCss.length) attrs.push(`style="${escapeHtml(inlineCss.join('; '))}"`);
+    return `<input ${attrs.join(' ')} />`;
   }
 
   if (inlineCss.length) attrs.push(`style="${escapeHtml(inlineCss.join('; '))}"`);
@@ -605,6 +656,8 @@ function buildPreviewSnapshot(runtime) {
         packId: 'pack:overhaul18',
         name: 'Noir Cell-Shaded Hero Pack',
         heroCount: 18,
+        visualHeroCount: 18,
+        audioHeroCount: 12,
         activeHeroCount: 15,
         activeSkinCount: 15,
         activeAudioCount: 12,
@@ -717,6 +770,80 @@ const SCENARIOS = [
     },
   },
   {
+    id: '02b_hero_detail_local_only_direct',
+    title: 'My Mods — LOCAL ONLY Detail Rows, Direct Mount Banner & Active Sync Progress',
+    resolutions: [{ width: 1280, height: 800, label: '1280x800' }],
+    snapshotPatch: (snap) => ({
+      ...snap,
+      mountMode: 'direct',
+      syncProgress: {
+        active: true,
+        completed: 2,
+        total: 5,
+        label: 'Synced 2/5 (Noir Detective Trenchcoat)',
+      },
+      localHeroes: snap.localHeroes.map((h) =>
+        h.slug !== 'atlas'
+          ? h
+          : {
+              ...h,
+              installedMods: [
+                ...h.installedMods,
+                {
+                  id: 'abrams_4k_vram',
+                  name: '4K Ultra PBR Coat',
+                  hasVisuals: true,
+                  hasAudio: false,
+                  safetyOk: false,
+                  skinSafetyOk: false,
+                  audioSafetyOk: true,
+                  localOnly: true,
+                  corrupt: false,
+                  sliceByteSize: 18 * 1024 * 1024,
+                  safetyReason: 'estimated hero texture VRAM 280 MiB exceeds 256 MiB cap',
+                  nsfw: false,
+                },
+                {
+                  id: 'abrams_giant_bundle',
+                  name: 'Full Cinema Asset Bundle',
+                  hasVisuals: true,
+                  hasAudio: false,
+                  safetyOk: false,
+                  skinSafetyOk: false,
+                  audioSafetyOk: true,
+                  localOnly: true,
+                  corrupt: false,
+                  sliceByteSize: 180_000_000,
+                  safetyReason: 'bundle size 180000000 bytes exceeds 167772160 byte limit',
+                  nsfw: false,
+                },
+              ],
+            },
+      ),
+      matchState: {
+        ...snap.matchState,
+        inMatch: false,
+        currentMap: 'dl_hideout',
+        canQuickReloadSkin: true,
+        pendingSkinReload: true,
+      },
+    }),
+    apply(ui) {
+      ui.selectTab('solo');
+      ui.selectHeroDetail('atlas');
+    },
+  },
+  {
+    id: '02c_hero_detail_sharing',
+    title: 'My Mods — Hero Detail Scrolled to Match Sharing Toggles',
+    resolutions: [{ width: 1280, height: 800, label: '1280x800' }],
+    scrollBodiesTop: 200,
+    apply(ui) {
+      ui.selectTab('solo');
+      ui.selectHeroDetail('atlas');
+    },
+  },
+  {
     id: '03_this_match',
     title: 'This Match — Live Peers & Reconnect Banner',
     apply(ui) {
@@ -724,16 +851,65 @@ const SCENARIOS = [
     },
   },
   {
+    id: '03b_this_match_streamer_sfw',
+    title: 'This Match — Streamer SFW Block & Non-Reloadable Blocked Filtering',
+    resolutions: [{ width: 1280, height: 800, label: '1280x800' }],
+    snapshotPatch: (snap) => ({
+      ...snap,
+      settings: {
+        ...snap.settings,
+        streamerSfwOnly: true,
+      },
+      matchState: {
+        ...snap.matchState,
+        peers: [
+          ...snap.matchState.peers.slice(0, 2),
+          {
+            peerId: 'peer_streamer_blk',
+            heroSlug: 'haze',
+            playerName: 'ShadowStep',
+            modName: 'Unverified Custom Haze',
+            sliceSha256: 'a1b2c3d4e5f60004',
+            status: 'Blocked: Streamer SFW',
+            hidden: false,
+            muted: false,
+            trusted: false,
+            nsfw: false,
+            missedWindow: true,
+          },
+        ],
+      },
+    }),
+    apply(ui) {
+      ui.selectTab('match');
+    },
+  },
+  {
     id: '04_settings',
-    title: 'Settings — Safety, Match Behavior & Per-Hero Sharing',
+    title: 'Settings — Safety & Match Behavior',
     apply(ui) {
       ui.selectTab('settings');
     },
   },
   {
     id: '04b_settings_scrolled',
-    title: 'Settings — Scrolled to Match Behavior & Per-Hero Sharing',
-    scrollBodiesTop: 480,
+    title: 'Settings — Scrolled to Match Behavior',
+    scrollBodiesTop: 320,
+    apply(ui) {
+      ui.selectTab('settings');
+    },
+  },
+  {
+    id: '04c_settings_master_off',
+    title: 'Settings — SynclockMasterOff Dimmed State',
+    resolutions: [{ width: 1280, height: 800, label: '1280x800' }],
+    snapshotPatch: (snap) => ({
+      ...snap,
+      settings: {
+        ...snap.settings,
+        enabled: false,
+      },
+    }),
     apply(ui) {
       ui.selectTab('settings');
     },
@@ -1015,13 +1191,19 @@ function renderWithChromium(browserBin, htmlPath, outPng, width, height) {
 function parseCliArgs(argv) {
   const getVal = (flag) => {
     const i = argv.indexOf(flag);
-    return i >= 0 ? argv[i + 1] : undefined;
+    if (i < 0) return undefined;
+    const next = argv[i + 1];
+    if (next === undefined || next.startsWith('--')) {
+      throw new Error(`Flag ${flag} requires a value`);
+    }
+    return next;
   };
   return {
     outDir: path.resolve(getVal('--out') || path.join(HERE, 'out')),
     gameArg: getVal('--game'),
     noGame: argv.includes('--no-game'),
     keepHtml: argv.includes('--keep-html'),
+    strict: argv.includes('--strict'),
     only: getVal('--only') || null,
   };
 }
@@ -1067,6 +1249,8 @@ async function main() {
     : SCENARIOS;
 
   const report = [];
+  const hardFailures = [];
+  const strictFailures = [];
   for (const scenario of selectedScenarios) {
     const hostHtml = renderScenarioDom(runtime, snapshot, scenario, assets);
     const resList = scenario.resolutions || RESOLUTIONS;
@@ -1090,14 +1274,32 @@ async function main() {
       const d = metrics?.drawer;
       const b = metrics?.bodies;
       const flags = [];
-      if (d && d.bottomOverflowPx > 0) flags.push(`BOTTOM_CLIP:+${d.bottomOverflowPx}px`);
-      else if (d && d.bottomWithCorner > res.height) {
+      if (d && d.bottomOverflowPx > 0) {
+        flags.push(`BOTTOM_CLIP:+${d.bottomOverflowPx}px`);
+        hardFailures.push(`${fileBase}: BOTTOM_CLIP +${d.bottomOverflowPx}px`);
+      } else if (d && d.bottomWithCorner > res.height) {
         flags.push(`CORNER_CLIP:+${d.bottomWithCorner - res.height}px`);
+        hardFailures.push(`${fileBase}: CORNER_CLIP +${d.bottomWithCorner - res.height}px`);
+      }
+      if (d && d.rightOverflowPx > 0) {
+        flags.push(`RIGHT_CLIP:+${d.rightOverflowPx}px`);
+        hardFailures.push(`${fileBase}: RIGHT_CLIP +${d.rightOverflowPx}px`);
       }
       if (b && b.overflowY > 0) flags.push(`scrollY:+${b.overflowY}px`);
-      if (metrics?.clippedTexts?.length) flags.push(`clippedText:${metrics.clippedTexts.length}`);
-      if (metrics?.crampedButtons?.length) flags.push(`crampedBtn:${metrics.crampedButtons.length}`);
-      if (metrics?.tightSiblingGaps?.length) flags.push(`tightGap:${metrics.tightSiblingGaps.length}`);
+      if (metrics?.clippedTexts?.length) {
+        flags.push(`clippedText:${metrics.clippedTexts.length}`);
+        hardFailures.push(
+          `${fileBase}: ${metrics.clippedTexts.length} clipped text(s): ${metrics.clippedTexts.map((c) => `${c.id}="${c.text}"`).join(', ')}`,
+        );
+      }
+      if (metrics?.crampedButtons?.length) {
+        flags.push(`crampedBtn:${metrics.crampedButtons.length}`);
+        strictFailures.push(`${fileBase}: ${metrics.crampedButtons.length} cramped button(s)`);
+      }
+      if (metrics?.tightSiblingGaps?.length) {
+        flags.push(`tightGap:${metrics.tightSiblingGaps.length}`);
+        strictFailures.push(`${fileBase}: ${metrics.tightSiblingGaps.length} tight sibling gap(s)`);
+      }
       if (metrics?.shrunkLabels?.length) flags.push(`shrunkLbl:${metrics.shrunkLabels.length}`);
 
       console.log(
@@ -1120,6 +1322,12 @@ async function main() {
 
   if (opts.keepHtml) {
     fs.writeFileSync(path.join(opts.outDir, 'qa_metrics.json'), `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+  }
+
+  const failures = opts.strict ? [...hardFailures, ...strictFailures] : hardFailures;
+  if (failures.length > 0) {
+    console.error(`[preview] QA regression(s) detected:\n  - ${failures.join('\n  - ')}`);
+    process.exit(1);
   }
 }
 

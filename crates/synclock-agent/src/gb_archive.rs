@@ -2,11 +2,10 @@
 //! slicing for untrusted GameBanana and peer mod downloads.
 
 use std::io::{Cursor, Read};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use synclock_safety::classifier::classify_vpk;
 use synclock_vrf::hero_catalog::HeroCatalog;
+use synclock_vrf::slice_codec::SYNC_MAGIC;
 use synclock_vrf::vpk::{
     MAX_UNTRUSTED_VPK_BYTES, VPK_INLINE_ARCHIVE, VPK_SIGNATURE, VpkArchive, VpkDirSpec,
     build_vpk_v2_dir, crc32,
@@ -18,6 +17,8 @@ use crate::identity::sha256_hex;
 
 /// Source / Source 2 VPK little-endian magic (`0x55AA1234` -> `[0x34, 0x12, 0xAA, 0x55]`).
 pub const VPK_MAGIC: [u8; 4] = VPK_SIGNATURE.to_le_bytes();
+/// Synclock `SYNC` v1 zstd wire bundle magic (`"SYNC"`).
+pub const SYNC_BUNDLE_MAGIC: [u8; 4] = SYNC_MAGIC;
 /// ZIP local file header magic (`PK\x03\x04`).
 pub const ZIP_LOCAL_FILE_MAGIC: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
 /// Empty ZIP end-of-central-directory magic (`PK\x05\x06`).
@@ -29,12 +30,12 @@ pub const SEVEN_ZIP_MAGIC: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
 /// RAR (v4/v5) archive magic prefix (`52 61 72 21`, ASCII `"Rar!"`).
 pub const RAR_MAGIC: [u8; 4] = [0x52, 0x61, 0x72, 0x21];
 
-/// Maximum compressed download size accepted from GameBanana CDN (64 MiB).
-pub const MAX_GB_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum direct pre-sliced VPK download size (matches `MAX_UNTRUSTED_VPK_BYTES` = 40 MiB).
+/// Maximum compressed download size accepted from GameBanana CDN (192 MiB).
+pub const MAX_GB_ARCHIVE_BYTES: usize = 192 * 1024 * 1024;
+/// Maximum direct pre-sliced VPK download size (matches `MAX_UNTRUSTED_VPK_BYTES` = 160 MiB).
 pub const MAX_DIRECT_SLICE_BYTES: usize = MAX_UNTRUSTED_VPK_BYTES;
-/// Maximum total uncompressed bytes read across a ZIP archive (64 MiB).
-pub const MAX_ZIP_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum total uncompressed bytes read across a ZIP archive (192 MiB).
+pub const MAX_ZIP_UNCOMPRESSED_BYTES: usize = 192 * 1024 * 1024;
 /// Maximum number of entries allowed in an untrusted ZIP archive.
 pub const MAX_ZIP_ENTRIES: usize = 128;
 /// Minimum decompressed entry size (1 MiB) before applying the zip-bomb compression ratio guard.
@@ -52,11 +53,10 @@ const DISALLOWED_ARCHIVE_EXTENSIONS: &[&str] = &[
     "com", "pif", "hta", "cpl", "sys", "appimage",
 ];
 
-static TEMP_VPK_SEQ: AtomicU64 = AtomicU64::new(1);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PayloadFormat {
     Vpk,
+    SyncBundle,
     Zip,
     SevenZip,
     Rar,
@@ -67,6 +67,8 @@ pub enum PayloadFormat {
 pub fn detect_payload_format(bytes: &[u8]) -> PayloadFormat {
     if bytes.starts_with(&VPK_MAGIC) {
         PayloadFormat::Vpk
+    } else if bytes.starts_with(&SYNC_BUNDLE_MAGIC) {
+        PayloadFormat::SyncBundle
     } else if bytes.starts_with(&ZIP_LOCAL_FILE_MAGIC)
         || bytes.starts_with(&ZIP_EMPTY_MAGIC)
         || bytes.starts_with(&ZIP_SPANNED_MAGIC)
@@ -160,13 +162,16 @@ pub enum ArchiveError {
 
 impl ArchiveError {
     /// Returns true for security policy violations (malicious ZIP paths, executable payloads,
-    /// symlinks, zip bombs, entry floods) that must block immediately rather than silently
+    /// symlinks, encrypted archives, zip bombs) that must block immediately rather than silently
     /// falling back to another source.
+    ///
+    /// Benign structural caps (e.g. `TooManyEntries` on large mod packs, oversized multi-hero
+    /// archives, `.7z`/`.rar`, split multi-chunk VPKs) return `false` so R2 fallback may recover
+    /// when permitted by user policy (AGT-M4).
     pub fn is_hard_security_rejection(&self) -> bool {
         matches!(
             self,
-            Self::TooManyEntries { .. }
-                | Self::UnsafePath { .. }
+            Self::UnsafePath { .. }
                 | Self::DisallowedExecutable { .. }
                 | Self::DisallowedSymlink { .. }
                 | Self::EncryptedEntry { .. }
@@ -398,17 +403,16 @@ pub fn inspect_zip_vpk_entries(
             });
         }
 
-        declared_total = declared_total.saturating_add(raw_entry.size());
-        if declared_total > limits.max_uncompressed_bytes as u64 {
-            return Err(ArchiveError::UncompressedSizeExceeded {
-                limit: limits.max_uncompressed_bytes,
-            });
-        }
-
         if !is_dir
             && !is_ignored_metadata_entry(&clean_path)
             && clean_path.to_ascii_lowercase().ends_with(".vpk")
         {
+            declared_total = declared_total.saturating_add(raw_entry.size());
+            if declared_total > limits.max_uncompressed_bytes as u64 {
+                return Err(ArchiveError::UncompressedSizeExceeded {
+                    limit: limits.max_uncompressed_bytes,
+                });
+            }
             vpk_entries.push((idx, clean_path));
         }
     }
@@ -474,33 +478,9 @@ pub fn inspect_zip_vpk_entries(
     Ok(out)
 }
 
-struct TempVpkFile {
-    path: PathBuf,
-}
-
-impl TempVpkFile {
-    fn write(bytes: &[u8]) -> Result<Self, std::io::Error> {
-        let seq = TEMP_VPK_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("synclock_untrusted_{pid}_{seq}.vpk"));
-        std::fs::write(&path, bytes)?;
-        Ok(Self { path })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempVpkFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-/// Opens an untrusted VPK byte buffer safely (strict inline-only `0x7FFF`, path & bounds checks),
-/// classifies it with `synclock_safety::classifier::classify_vpk`, and builds a deterministic
-/// single-hero inline VPK v2 containing strictly `target_hero_slug`'s files.
+/// Opens an untrusted VPK byte buffer strictly in memory (inline-only `0x7FFF`, path & bounds
+/// checks, zero `/tmp` writes), classifies it with `synclock_safety::classifier::classify_vpk`,
+/// and builds a deterministic single-hero inline VPK v2 containing strictly `target_hero_slug`'s files.
 pub fn slice_vpk_bytes_for_hero(
     vpk_bytes: &[u8],
     catalog: &HeroCatalog,
@@ -519,8 +499,10 @@ pub fn slice_vpk_bytes_for_hero(
         });
     }
 
-    let tmp = TempVpkFile::write(vpk_bytes)?;
-    let vpk = match VpkArchive::open_untrusted_inline(tmp.path(), limits.max_uncompressed_bytes) {
+    let vpk = match VpkArchive::open_untrusted_inline_from_bytes(
+        vpk_bytes.to_vec(),
+        limits.max_uncompressed_bytes,
+    ) {
         Ok(v) => v,
         Err(e) => {
             let msg = e.to_string();
@@ -627,6 +609,7 @@ pub fn extract_hero_slice_from_payload(
 
     let format = detect_payload_format(raw_bytes);
     match format {
+        PayloadFormat::SyncBundle => Err(ArchiveError::UnsupportedArchiveFormat { format: "sync" }),
         PayloadFormat::SevenZip => Err(ArchiveError::UnsupportedArchiveFormat { format: "7z" }),
         PayloadFormat::Rar => Err(ArchiveError::UnsupportedArchiveFormat { format: "rar" }),
         PayloadFormat::Unknown => Err(ArchiveError::UnknownPayloadFormat),
@@ -683,6 +666,7 @@ pub fn extract_hero_slice_from_payload(
             let mut candidates: Vec<(ExtractedZipVpk, SlicedVpkResult)> = Vec::new();
             let mut saw_split_chunk = false;
             let mut saw_any_valid_vpk = false;
+            let mut saw_oversized: Option<ArchiveError> = None;
             let mut last_invalid_err: Option<ArchiveError> = None;
 
             for entry in extracted {
@@ -710,7 +694,8 @@ pub fn extract_hero_slice_from_payload(
                         saw_any_valid_vpk = true;
                     }
                     Err(err @ ArchiveError::SlicedVpkOversized { .. }) => {
-                        return Err(err);
+                        // Continue scanning remaining VPK variants in multi-variant ZIPs (AGT-M4).
+                        saw_oversized = Some(err);
                     }
                     Err(err) => {
                         last_invalid_err = Some(err);
@@ -719,6 +704,9 @@ pub fn extract_hero_slice_from_payload(
             }
 
             if candidates.is_empty() {
+                if let Some(err) = saw_oversized {
+                    return Err(err);
+                }
                 if saw_split_chunk && !saw_any_valid_vpk {
                     return Err(ArchiveError::SplitMultiChunkVpk);
                 }

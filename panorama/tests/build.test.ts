@@ -1,18 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildLayoutResource,
+  buildResource,
   buildScriptResource,
   buildStyleResource,
   decodeKv3,
+  encodeKv3,
   readResourceBlocks,
 } from '../tools/lib/kv3.mjs';
 import { parseVpkBuffer, readVpkFile, vpkWrite } from '../tools/lib/vpk.mjs';
 import {
   HOST_PANEL_NAME,
   buildConfigScriptSource,
+  buildSynclockPanorama,
   patchHostLayoutScripts,
   synclockDrawerLayoutAst,
 } from '../tools/build.mjs';
+import { fallbackPortraitSvg } from '../tools/preview/vtex.mjs';
 
 describe('Source 2 KV3 resource and VPK v2 compiler', () => {
   it('compiles .vxml_c, .vcss_c, .vjs_c and packs VPK v2 with ArchiveMD5SectionSize=0 and PreloadBytes=0', () => {
@@ -91,5 +95,72 @@ describe('Source 2 KV3 resource and VPK v2 compiler', () => {
       'panorama/scripts/synclock_config.vjs',
       'panorama/scripts/synclock.vjs',
     ]);
+
+    // Idempotency: patching an already-patched layout must NOT duplicate SCRIPTS entries.
+    const patchedTwice = patchHostLayoutScripts(patched, HOST_PANEL_NAME, [
+      'synclock_config',
+      'synclock',
+    ]);
+    const laco2 = readResourceBlocks(patchedTwice).blocks.find(
+      (b: { type: string }) => b.type === 'LaCo',
+    );
+    expect(laco2).toBeDefined();
+    if (!laco2) throw new Error('missing LaCo block');
+    const scriptsNode2 = decodeKv3(laco2.data).m_AST.m_pRoot.vecChildren.find(
+      (c: { eType: string }) => c.eType === 'SCRIPTS',
+    );
+    expect(scriptsNode2.vecChildren.map((i: { child: { name: string } }) => i.child.name)).toEqual([
+      'panorama/scripts/synclock_config.vjs',
+      'panorama/scripts/synclock.vjs',
+    ]);
+
+    // Preserves non-default resourceVersion from stock resource header.
+    const origBlocks = readResourceBlocks(fakeStockHost).blocks.map(
+      (b: { type: string; data: Buffer }) => [b.type, b.data],
+    );
+    const version7Host = buildResource(7, origBlocks);
+    const patchedV7 = patchHostLayoutScripts(version7Host, HOST_PANEL_NAME, [
+      'synclock_config',
+      'synclock',
+    ]);
+    expect(readResourceBlocks(patchedV7).resourceVersion).toBe(7);
+  });
+
+  it('round-trips KV3 f64/i64/u64 values, XML-escapes fallback SVG initials, and validates build --port', async () => {
+    // Odd and even l4 counts verify 8-byte alignment before L8 in KV3 v5 buf2.
+    const payloadOdd = {
+      pi: ['f64', Math.PI],
+      neg: ['i64', -9007199254740993n],
+      big: ['u64', 18446744073709551615n],
+      tag: 'odd',
+    };
+    const decodedOdd = decodeKv3(encodeKv3(payloadOdd));
+    expect(decodedOdd).toEqual(payloadOdd);
+
+    const payloadEven = {
+      pi: ['f64', -0.125],
+      neg: ['i64', 42n],
+      big: ['u64', 99n],
+      tag1: 'a',
+      tag2: 'b',
+    };
+    const decodedEven = decodeKv3(encodeKv3(payloadEven));
+    expect(decodedEven).toEqual(payloadEven);
+
+    // Fallback SVG XML-escapes ampersands (e.g., "Mo & Krill" -> "M&amp;").
+    const svg = fallbackPortraitSvg('Mo & Krill', 'krill');
+    expect(svg).toContain('>M&amp;</text>');
+    expect(svg).not.toContain('>M&</text>');
+
+    // buildSynclockPanorama rejects invalid port numbers.
+    await expect(
+      buildSynclockPanorama({ noGame: true, port: Number.NaN }),
+    ).rejects.toThrow(/Invalid --port/);
+    await expect(
+      buildSynclockPanorama({ noGame: true, port: 80 }),
+    ).rejects.toThrow(/Invalid --port/);
+    await expect(
+      buildSynclockPanorama({ noGame: true, port: 70000 }),
+    ).rejects.toThrow(/Invalid --port/);
   });
 });

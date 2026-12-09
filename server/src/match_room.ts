@@ -15,13 +15,35 @@ import {
 import type { Env } from "./index";
 
 const MATCH_ID_STORAGE_KEY = "matchId";
+const PEER_KEY_PREFIX = "peer:";
 const MATCH_PATH_RE = /^\/v1\/match\/([^/]+)\/ws$/;
+const MAX_TOTAL_SOCKETS = 24;
+const MAX_WS_MESSAGE_BYTES = 128 * 1024;
+export const UNAUTH_SOCKET_TIMEOUT_MS = 15_000;
+const WS_RATE_WINDOW_MS = 10_000;
+const WS_RATE_MAX_MESSAGES = 25;
+const WS_RATE_DISCONNECT_THRESHOLD = 50;
 const textDecoder = new TextDecoder();
 
+/**
+ * Minimal attachment serialized per WebSocket (< 200 bytes) to stay strictly
+ * under Cloudflare Durable Object's 2,048-byte `ws.serializeAttachment()` cap.
+ * Full `PeerState` (up to 64 mods) is stored in DO SQLite storage under `peer:<deviceId>`.
+ */
 interface RoomSocketAttachment {
   authenticated: boolean;
   matchId: string;
-  peer?: PeerState;
+  deviceId?: string;
+  connectedAt?: number;
+}
+
+interface SocketRateWindow {
+  windowStartMs: number;
+  count: number;
+}
+
+function peerStorageKey(deviceId: string): string {
+  return `${PEER_KEY_PREFIX}${deviceId}`;
 }
 
 function buildWebSocketUpgradeResponse(client: WebSocket): Response {
@@ -58,24 +80,44 @@ function readAttachment(ws: WebSocket): RoomSocketAttachment | null {
     return {
       authenticated: obj.authenticated,
       matchId: obj.matchId,
-      ...(obj.peer ? { peer: obj.peer } : {}),
+      ...(typeof obj.deviceId === "string" ? { deviceId: obj.deviceId } : {}),
+      ...(typeof obj.connectedAt === "number" ? { connectedAt: obj.connectedAt } : {}),
     };
   } catch {
     return null;
   }
 }
 
-function extractMatchId(request: Request): string | null {
-  const headerId = request.headers.get("X-Synclock-Match-Id")?.trim();
-  if (headerId && isValidMatchId(headerId)) {
-    return headerId;
+function writeAttachmentSafely(ws: WebSocket, attachment: RoomSocketAttachment): boolean {
+  try {
+    ws.serializeAttachment(attachment);
+    return true;
+  } catch {
+    return false;
   }
-  const url = new URL(request.url);
+}
+
+/**
+ * Parses `matchId` strictly from the request URL path. Never trusts client-supplied
+ * headers such as `X-Synclock-Match-Id`.
+ */
+function extractMatchId(request: Request): string | null {
+  let url: URL;
+  try {
+    url = new URL(request.url);
+  } catch {
+    return null;
+  }
   const match = MATCH_PATH_RE.exec(url.pathname);
   if (!match?.[1]) {
     return null;
   }
-  const decoded = decodeURIComponent(match[1]);
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(match[1]);
+  } catch {
+    return null;
+  }
   return isValidMatchId(decoded) ? decoded : null;
 }
 
@@ -102,10 +144,27 @@ export class MatchRoom implements DurableObject {
   private readonly ctx: DurableObjectState;
   private readonly env: Env;
   private matchId: string | null = null;
+  private readonly peersCache = new Map<string, PeerState>();
+  private readonly socketRateState = new WeakMap<WebSocket, SocketRateWindow>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     this.ctx = ctx;
     this.env = env;
+
+    // Handle exact JSON ping/pong inside workerd without waking a hibernated Durable Object.
+    const pairCtor = (
+      globalThis as unknown as {
+        WebSocketRequestResponsePair?: typeof WebSocketRequestResponsePair;
+      }
+    ).WebSocketRequestResponsePair;
+    if (
+      typeof this.ctx.setWebSocketAutoResponse === "function" &&
+      typeof pairCtor === "function"
+    ) {
+      this.ctx.setWebSocketAutoResponse(
+        new pairCtor(JSON.stringify({ type: "ping" }), JSON.stringify({ type: "pong" })),
+      );
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -132,29 +191,55 @@ export class MatchRoom implements DurableObject {
       });
     }
 
-    this.matchId = matchId;
-    await this.ctx.storage.put(MATCH_ID_STORAGE_KEY, matchId);
+    if (this.ctx.getWebSockets().length >= MAX_TOTAL_SOCKETS) {
+      return new Response(JSON.stringify({ error: "Too many connections to match room" }), {
+        status: 429,
+        headers: {
+          "Content-Type": "application/json",
+          "Retry-After": "5",
+        },
+      });
+    }
+
+    const existingMatchId = await this.resolveMatchId(null);
+    if (existingMatchId !== null && existingMatchId !== matchId) {
+      return new Response(JSON.stringify({ error: "Match room ID mismatch" }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (existingMatchId === null) {
+      this.matchId = matchId;
+      await this.ctx.storage.put(MATCH_ID_STORAGE_KEY, matchId);
+    }
 
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
 
+    const now = Date.now();
     this.ctx.acceptWebSocket(server);
     const initialAttachment: RoomSocketAttachment = {
       authenticated: false,
       matchId,
+      connectedAt: now,
     };
     server.serializeAttachment(initialAttachment);
+
+    await this.scheduleAlarmIfEarlier(now + UNAUTH_SOCKET_TIMEOUT_MS);
 
     return buildWebSocketUpgradeResponse(client);
   }
 
   async webSocketMessage(ws: WebSocket, rawMessage: string | ArrayBuffer): Promise<void> {
-    const MAX_WS_MESSAGE_BYTES = 128 * 1024;
     const rawLen = typeof rawMessage === "string" ? rawMessage.length : rawMessage.byteLength;
     if (rawLen > MAX_WS_MESSAGE_BYTES) {
       sendJson(ws, { type: "error", message: "Message exceeds 128 KiB limit" });
-      ws.close(1009, "Message too large");
+      try {
+        ws.close(1009, "Message too large");
+      } catch {
+        // Ignore already-closed socket.
+      }
       return;
     }
     const text =
@@ -182,10 +267,16 @@ export class MatchRoom implements DurableObject {
         return;
       }
       case "join": {
+        if (!this.checkSocketRateLimit(ws)) {
+          return;
+        }
         await this.handleJoin(ws, msg);
         return;
       }
       case "hero_confirmed": {
+        if (!this.checkSocketRateLimit(ws)) {
+          return;
+        }
         await this.handleHeroConfirmed(ws, msg);
         return;
       }
@@ -209,7 +300,116 @@ export class MatchRoom implements DurableObject {
   }
 
   async webSocketError(ws: WebSocket, _error: unknown): Promise<void> {
+    try {
+      ws.close(1011, "WebSocket error");
+    } catch {
+      // Ignore already-closed socket.
+    }
     await this.cleanupDisconnectedSocket(ws);
+  }
+
+  async alarm(): Promise<void> {
+    const now = Date.now();
+    const sockets = this.ctx.getWebSockets();
+    const kicked = new Set<WebSocket>();
+    let earliestNextExpiry: number | null = null;
+
+    for (const ws of sockets) {
+      const attachment = readAttachment(ws);
+      if (attachment?.authenticated) {
+        continue;
+      }
+      const connectedAt = attachment?.connectedAt ?? 0;
+      const expiresAt = connectedAt + UNAUTH_SOCKET_TIMEOUT_MS;
+      if (now >= expiresAt) {
+        sendJson(ws, { type: "error", message: "Authentication timeout" });
+        try {
+          ws.close(4008, "Authentication timeout");
+        } catch {
+          // Ignore already-closed socket.
+        }
+        kicked.add(ws);
+      } else if (earliestNextExpiry === null || expiresAt < earliestNextExpiry) {
+        earliestNextExpiry = expiresAt;
+      }
+    }
+
+    const remaining = this.ctx.getWebSockets().filter((s) => !kicked.has(s));
+    if (remaining.length === 0) {
+      await this.wipeEmptyRoomStorage();
+      return;
+    }
+
+    if (earliestNextExpiry !== null) {
+      await this.scheduleAlarmIfEarlier(earliestNextExpiry);
+    }
+  }
+
+  private checkSocketRateLimit(ws: WebSocket): boolean {
+    const now = Date.now();
+    const existing = this.socketRateState.get(ws);
+    if (!existing || now - existing.windowStartMs >= WS_RATE_WINDOW_MS) {
+      this.socketRateState.set(ws, { windowStartMs: now, count: 1 });
+      return true;
+    }
+    existing.count++;
+    if (existing.count > WS_RATE_DISCONNECT_THRESHOLD) {
+      sendJson(ws, { type: "error", message: "Rate limit exceeded" });
+      try {
+        ws.close(4008, "Rate limit exceeded");
+      } catch {
+        // Ignore close errors.
+      }
+      return false;
+    }
+    if (existing.count > WS_RATE_MAX_MESSAGES) {
+      sendJson(ws, { type: "error", message: "Rate limit exceeded" });
+      return false;
+    }
+    return true;
+  }
+
+  private async scheduleAlarmIfEarlier(targetTimeMs: number): Promise<void> {
+    if (typeof this.ctx.storage.setAlarm !== "function") {
+      return;
+    }
+    try {
+      const existing =
+        typeof this.ctx.storage.getAlarm === "function"
+          ? await this.ctx.storage.getAlarm()
+          : null;
+      if (existing === null || targetTimeMs < existing) {
+        await this.ctx.storage.setAlarm(targetTimeMs);
+      }
+    } catch {
+      // Ignore alarm scheduling failures in minimal test stubs.
+    }
+  }
+
+  private async wipeEmptyRoomStorage(): Promise<void> {
+    this.matchId = null;
+    this.peersCache.clear();
+    try {
+      if (typeof this.ctx.storage.deleteAlarm === "function") {
+        await this.ctx.storage.deleteAlarm();
+      }
+    } catch {
+      // Ignore alarm cleanup errors.
+    }
+    try {
+      if (typeof this.ctx.storage.deleteAll === "function") {
+        await this.ctx.storage.deleteAll();
+      }
+    } catch {
+      // Ignore storage cleanup errors.
+    }
+  }
+
+  private async cleanupStorageIfRoomEmpty(excludeWs?: WebSocket): Promise<void> {
+    const remaining = this.ctx.getWebSockets().filter((s) => s !== excludeWs);
+    if (remaining.length === 0) {
+      await this.wipeEmptyRoomStorage();
+    }
   }
 
   private async resolveMatchId(attachment: RoomSocketAttachment | null): Promise<string | null> {
@@ -228,12 +428,74 @@ export class MatchRoom implements DurableObject {
     return null;
   }
 
+  private async getPeerState(deviceId: string): Promise<PeerState | null> {
+    const cached = this.peersCache.get(deviceId);
+    if (cached) {
+      return cached;
+    }
+    const stored = await this.ctx.storage.get<PeerState>(peerStorageKey(deviceId));
+    if (stored) {
+      this.peersCache.set(deviceId, stored);
+      return stored;
+    }
+    return null;
+  }
+
+  private async setPeerState(peer: PeerState): Promise<void> {
+    this.peersCache.set(peer.deviceId, peer);
+    await this.ctx.storage.put(peerStorageKey(peer.deviceId), peer);
+  }
+
+  private async deletePeerStateIfUnreferenced(
+    deviceId: string,
+    excludeWs?: WebSocket,
+  ): Promise<void> {
+    for (const socket of this.ctx.getWebSockets()) {
+      if (socket === excludeWs) {
+        continue;
+      }
+      const otherAttachment = readAttachment(socket);
+      if (otherAttachment?.authenticated && otherAttachment.deviceId === deviceId) {
+        return;
+      }
+    }
+    this.peersCache.delete(deviceId);
+    if (typeof this.ctx.storage.delete === "function") {
+      await this.ctx.storage.delete(peerStorageKey(deviceId));
+    }
+  }
+
+  private isSocketActive(ws: WebSocket): boolean {
+    return this.ctx.getWebSockets().includes(ws);
+  }
+
+  private countOtherAuthenticatedPeers(ws: WebSocket, selfDeviceId: string): number {
+    let count = 0;
+    for (const otherWs of this.ctx.getWebSockets()) {
+      if (otherWs === ws) {
+        continue;
+      }
+      const otherAttachment = readAttachment(otherWs);
+      if (!otherAttachment?.authenticated || !otherAttachment.deviceId) {
+        continue;
+      }
+      if (otherAttachment.deviceId !== selfDeviceId) {
+        count++;
+      }
+    }
+    return count;
+  }
+
   private async handleJoin(ws: WebSocket, msg: Record<string, unknown>): Promise<void> {
     const existingAttachment = readAttachment(ws);
     const matchId = await this.resolveMatchId(existingAttachment);
     if (!matchId) {
       sendJson(ws, { type: "error", message: "Match room not initialized" });
-      ws.close(4000, "Match room not initialized");
+      try {
+        ws.close(4000, "Match room not initialized");
+      } catch {
+        // Ignore close errors.
+      }
       return;
     }
 
@@ -244,7 +506,11 @@ export class MatchRoom implements DurableObject {
       typeof msg.sig !== "string"
     ) {
       sendJson(ws, { type: "error", message: "Missing required join authentication fields" });
-      ws.close(4001, "Missing authentication fields");
+      try {
+        ws.close(4001, "Missing authentication fields");
+      } catch {
+        // Ignore close errors.
+      }
       return;
     }
 
@@ -294,39 +560,22 @@ export class MatchRoom implements DurableObject {
 
     if (!auth.ok) {
       sendJson(ws, { type: "error", message: auth.error });
-      ws.close(4001, auth.error);
+      try {
+        ws.close(4001, auth.error);
+      } catch {
+        // Ignore close errors.
+      }
       return;
     }
 
-    // Replace stale socket for the same deviceId or enforce MAX_ROOM_PEERS.
-    const sockets = this.ctx.getWebSockets();
-    let otherAuthenticatedPeers = 0;
-    for (const otherWs of sockets) {
-      if (otherWs === ws) {
-        continue;
-      }
-      const otherAttachment = readAttachment(otherWs);
-      if (!otherAttachment?.authenticated || !otherAttachment.peer) {
-        continue;
-      }
-      if (otherAttachment.peer.deviceId === auth.deviceId) {
-        otherWs.serializeAttachment({
-          authenticated: false,
-          matchId,
-        } satisfies RoomSocketAttachment);
-        try {
-          otherWs.close(4002, "Replaced by newer connection");
-        } catch {
-          // Ignore close errors on stale socket.
-        }
-      } else {
-        otherAuthenticatedPeers++;
-      }
-    }
-
-    if (otherAuthenticatedPeers >= MAX_ROOM_PEERS) {
+    // Fast-fail if room is already full before hitting KV for descriptor enrichment.
+    if (this.countOtherAuthenticatedPeers(ws, auth.deviceId) >= MAX_ROOM_PEERS) {
       sendJson(ws, { type: "error", message: "Match room is full" });
-      ws.close(4003, "Match room is full");
+      try {
+        ws.close(4003, "Match room is full");
+      } catch {
+        // Ignore close errors.
+      }
       return;
     }
 
@@ -340,31 +589,82 @@ export class MatchRoom implements DurableObject {
       }
     }
 
-    const priorPeer =
-      existingAttachment?.authenticated && existingAttachment.peer?.deviceId === auth.deviceId
-        ? existingAttachment.peer
-        : undefined;
+    // Load prior peer state (if any) from cache/DO SQLite storage AFTER async KV enrichment
+    // so concurrent `hero_confirmed` updates are preserved rather than clobbered.
+    const storedPriorPeer = await this.getPeerState(auth.deviceId);
 
+    // Re-check socket liveness, peer capacity, and duplicate device eviction synchronously
+    // after all async awaits to eliminate TOCTOU races.
+    if (!this.isSocketActive(ws)) {
+      return;
+    }
+
+    const sockets = this.ctx.getWebSockets();
+    let otherAuthenticatedPeers = 0;
+    const duplicateSockets: WebSocket[] = [];
+    for (const otherWs of sockets) {
+      if (otherWs === ws) {
+        continue;
+      }
+      const otherAttachment = readAttachment(otherWs);
+      if (!otherAttachment?.authenticated || !otherAttachment.deviceId) {
+        continue;
+      }
+      if (otherAttachment.deviceId === auth.deviceId) {
+        duplicateSockets.push(otherWs);
+      } else {
+        otherAuthenticatedPeers++;
+      }
+    }
+
+    if (otherAuthenticatedPeers >= MAX_ROOM_PEERS) {
+      sendJson(ws, { type: "error", message: "Match room is full" });
+      try {
+        ws.close(4003, "Match room is full");
+      } catch {
+        // Ignore close errors.
+      }
+      return;
+    }
+
+    // Evict stale sockets for the same deviceId cleanly before updating peer storage.
+    for (const otherWs of duplicateSockets) {
+      writeAttachmentSafely(otherWs, {
+        authenticated: false,
+        matchId,
+      });
+      try {
+        otherWs.close(4002, "Replaced by newer connection");
+      } catch {
+        // Ignore close errors on stale socket.
+      }
+    }
+
+    const latestPrior = this.peersCache.get(auth.deviceId) ?? storedPriorPeer;
     const peer: PeerState = {
       deviceId: auth.deviceId,
       rosterHeroes,
-      ...(priorPeer?.confirmedHero ? { confirmedHero: priorPeer.confirmedHero } : {}),
+      ...(latestPrior?.confirmedHero ? { confirmedHero: latestPrior.confirmedHero } : {}),
       mods: enrichedMods,
-      joinedAt: priorPeer?.joinedAt ?? new Date().toISOString(),
+      joinedAt: latestPrior?.joinedAt ?? new Date().toISOString(),
     };
 
-    ws.serializeAttachment({
+    const attached = writeAttachmentSafely(ws, {
       authenticated: true,
       matchId,
-      peer,
-    } satisfies RoomSocketAttachment);
+      deviceId: auth.deviceId,
+    });
+    if (!attached) {
+      return;
+    }
 
-    this.broadcastRoomState(matchId);
+    await this.setPeerState(peer);
+    await this.broadcastRoomState(matchId);
   }
 
   private async handleHeroConfirmed(ws: WebSocket, msg: Record<string, unknown>): Promise<void> {
     const attachment = readAttachment(ws);
-    if (!attachment?.authenticated || !attachment.peer) {
+    if (!attachment?.authenticated || !attachment.deviceId) {
       sendJson(ws, { type: "error", message: "Must join room before confirming hero" });
       return;
     }
@@ -380,30 +680,32 @@ export class MatchRoom implements DurableObject {
       return;
     }
 
+    const existingPeer = await this.getPeerState(attachment.deviceId);
+    if (!existingPeer) {
+      sendJson(ws, { type: "error", message: "Must join room before confirming hero" });
+      return;
+    }
+
     const updatedPeer: PeerState = {
-      ...attachment.peer,
+      ...existingPeer,
       confirmedHero: msg.heroSlug.toLowerCase(),
     };
 
-    ws.serializeAttachment({
-      authenticated: true,
-      matchId,
-      peer: updatedPeer,
-    } satisfies RoomSocketAttachment);
-
-    this.broadcastRoomState(matchId);
+    await this.setPeerState(updatedPeer);
+    await this.broadcastRoomState(matchId);
   }
 
   private async handleLeave(ws: WebSocket): Promise<void> {
     const attachment = readAttachment(ws);
     const wasAuthenticated = Boolean(attachment?.authenticated);
+    const deviceId = attachment?.deviceId;
     const matchId = await this.resolveMatchId(attachment);
 
     if (matchId) {
-      ws.serializeAttachment({
+      writeAttachmentSafely(ws, {
         authenticated: false,
         matchId,
-      } satisfies RoomSocketAttachment);
+      });
     }
 
     try {
@@ -412,41 +714,68 @@ export class MatchRoom implements DurableObject {
       // Ignore already-closed socket.
     }
 
-    if (wasAuthenticated && matchId) {
-      this.broadcastRoomState(matchId, ws);
+    if (deviceId) {
+      await this.deletePeerStateIfUnreferenced(deviceId, ws);
     }
+
+    if (wasAuthenticated && matchId) {
+      await this.broadcastRoomState(matchId, ws);
+    }
+
+    await this.cleanupStorageIfRoomEmpty(ws);
   }
 
   private async cleanupDisconnectedSocket(ws: WebSocket): Promise<void> {
     const attachment = readAttachment(ws);
-    if (!attachment?.authenticated) {
-      return;
-    }
+    const wasAuthenticated = Boolean(attachment?.authenticated);
+    const deviceId = attachment?.deviceId;
     const matchId = await this.resolveMatchId(attachment);
-    ws.serializeAttachment({
-      authenticated: false,
-      matchId: matchId ?? attachment.matchId,
-    } satisfies RoomSocketAttachment);
 
-    if (matchId) {
-      this.broadcastRoomState(matchId, ws);
+    if (wasAuthenticated) {
+      writeAttachmentSafely(ws, {
+        authenticated: false,
+        matchId: matchId ?? attachment?.matchId ?? "",
+      });
     }
+
+    if (deviceId) {
+      await this.deletePeerStateIfUnreferenced(deviceId, ws);
+    }
+
+    if (wasAuthenticated && matchId) {
+      await this.broadcastRoomState(matchId, ws);
+    }
+
+    await this.cleanupStorageIfRoomEmpty(ws);
   }
 
-  private broadcastRoomState(matchId: string, excludeWs?: WebSocket): void {
-    const activeSockets: WebSocket[] = [];
-    const peers: PeerState[] = [];
+  private async broadcastRoomState(matchId: string, excludeWs?: WebSocket): Promise<void> {
+    const activeEntries: Array<{ socket: WebSocket; deviceId: string }> = [];
 
     for (const socket of this.ctx.getWebSockets()) {
       if (socket === excludeWs) {
         continue;
       }
       const attachment = readAttachment(socket);
-      if (!attachment?.authenticated || !attachment.peer) {
+      if (!attachment?.authenticated || !attachment.deviceId) {
         continue;
       }
-      activeSockets.push(socket);
-      peers.push(attachment.peer);
+      activeEntries.push({ socket, deviceId: attachment.deviceId });
+    }
+
+    const loadedPeers = await Promise.all(
+      activeEntries.map((entry) => this.getPeerState(entry.deviceId)),
+    );
+
+    const activeSockets: WebSocket[] = [];
+    const peers: PeerState[] = [];
+    for (let i = 0; i < activeEntries.length; i++) {
+      const peer = loadedPeers[i];
+      if (!peer) {
+        continue;
+      }
+      activeSockets.push(activeEntries[i]!.socket);
+      peers.push(peer);
     }
 
     peers.sort((a, b) => {

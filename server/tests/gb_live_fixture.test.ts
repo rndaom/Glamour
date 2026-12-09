@@ -4,6 +4,8 @@ import {
   buildGbIndexUrl,
   buildGbProfileUrl,
   extractGbContentRatingCodes,
+  fetchJsonWithTimeout,
+  isGbFileAvPending,
   isGbRecordNsfw,
   isGbRecordUnavailable,
   isUnsafeGbFile,
@@ -16,12 +18,16 @@ import {
   GB_SYNC_STATE_KEY,
   enrichHeroModDescriptor,
   getGbModRecord,
+  getModIndexRecord,
   putGbModRecord,
+  putModIndexRecord,
+  emptyFlagReporters,
 } from "../src/index_store";
 import { sha256Hex } from "../src/auth";
 
 class MemoryKVNamespace {
   readonly store = new Map<string, string>();
+  putCount = 0;
 
   async get(key: string, type?: "text" | "json" | "arrayBuffer" | "stream"): Promise<unknown> {
     const val = this.store.get(key);
@@ -35,6 +41,7 @@ class MemoryKVNamespace {
   }
 
   async put(key: string, value: string): Promise<void> {
+    this.putCount++;
     this.store.set(key, value);
   }
 
@@ -635,8 +642,10 @@ describe("GameBanana API v11 Live-Shape Fixtures", () => {
     expect(warnPending.nsfw).toBe(true);
     expect(warnPending.hasContentRatings).toBe(true);
     expect(warnPending.contentRatings).toEqual(["st", "tu", "sa", "lp"]);
+    expect(warnPending.hasPendingAvFiles).toBe(true);
     expect(warnPending.files).toHaveLength(1);
     expect(warnPending.files[0]?.md5Checksum).toBeUndefined();
+    expect(warnPending.files[0]?.avPending).toBe(true);
     expect(warnPending.files[0]?.downloadUrl).toBe("https://gamebanana.com/dl/1925572");
 
     // 3. Multi-file "hide" mod accepting both /dl/<id> and files.gamebanana.com URLs
@@ -836,15 +845,16 @@ describe("GameBanana API v11 Live-Shape Fixtures", () => {
     });
     expect(enrichedWithheld?.verifiedSfw).toBe(false);
 
-    // Run 2: cache hit where an index summary omits NSFW flag must NOT wipe cached nsfw: true
+    // Run 2: cache hit on AV-complete NSFW mod (752659) where an index summary omits NSFW flag
+    // must NOT wipe cached nsfw: true and must skip redundant KV writes.
     const cachedOnlyIndex = {
       _aMetadata: { _nRecordCount: 1, _bIsComplete: true, _nPerpage: 50 },
       _aRecords: [
         {
-          _idRow: 753221,
+          _idRow: 752659,
           _sModelName: "Mod",
-          _sName: "Stylized Suit Celeste",
-          _tsDateModified: 1796764572,
+          _sName: "Haze Multi-Variant Pack",
+          _tsDateModified: 1796757957,
           _bHasFiles: true,
           _aGame: DEADLOCK_GAME_STUB,
           _bIsObsolete: false,
@@ -854,6 +864,7 @@ describe("GameBanana API v11 Live-Shape Fixtures", () => {
       ],
     };
 
+    const putsBeforeRun2 = kv.putCount;
     const run2 = await syncGameBananaDeadlockMods(env, {
       fetchFn: async () =>
         new Response(JSON.stringify(cachedOnlyIndex), {
@@ -865,10 +876,13 @@ describe("GameBanana API v11 Live-Shape Fixtures", () => {
     });
 
     expect(run2.profilesFetched).toBe(0);
+    expect(run2.kvWrites).toBe(0);
+    // Only the single GB_SYNC_STATE_KEY summary write occurs; unchanged gb:mod records are skipped.
+    expect(kv.putCount - putsBeforeRun2).toBe(1);
     expect(run2.nsfwCount).toBe(1);
-    const celesteAfterCacheHit = await getGbModRecord(env.MOD_INDEX, 753221);
-    expect(celesteAfterCacheHit?.nsfw).toBe(true);
-    expect(celesteAfterCacheHit?.hasContentRatings).toBe(true);
+    const hazeAfterCacheHit = await getGbModRecord(env.MOD_INDEX, 752659);
+    expect(hazeAfterCacheHit?.nsfw).toBe(true);
+    expect(hazeAfterCacheHit?.hasContentRatings).toBe(true);
     expect(kv.store.has(GB_SYNC_STATE_KEY)).toBe(true);
   });
 
@@ -1006,7 +1020,7 @@ describe("GameBanana API v11 Live-Shape Fixtures", () => {
     expect(run2.profilesFetched).toBe(1);
     expect((await getGbModRecord(env.MOD_INDEX, 752659))?.files).toHaveLength(3);
 
-    // Run 3: both are now cached -> 0 profile fetches
+    // Run 3: both are now cached -> 0 profile fetches and 0 mod KV writes
     const run3 = await syncGameBananaDeadlockMods(env, {
       fetchFn: mockFetch,
       maxPages: 1,
@@ -1014,5 +1028,361 @@ describe("GameBanana API v11 Live-Shape Fixtures", () => {
       nowIso: "2026-12-08T19:00:00.000Z",
     });
     expect(run3.profilesFetched).toBe(0);
+    expect(run3.kvWrites).toBe(0);
+  });
+
+  it("enforces strict archive extension allowlist, checks Mod/Index _sErrorCode, and re-fetches pending AV files until clean (SRV-H5 / SRV-L3)", async () => {
+    // Strict allowlist accepts only .vpk, .zip, .7z, .rar and rejects scripts/executables/archives outside allowlist.
+    for (const safe of ["skin.vpk", "pack.zip", "mod.7z", "variant.RAR"]) {
+      expect(isUnsafeGbFile({ _sAvState: "done", _sAvResult: "clean" }, safe)).toBe(false);
+    }
+    for (const unsafe of [
+      "dropper.exe",
+      "script.sh",
+      "payload.py",
+      "exploit.js",
+      "loader.jar",
+      "binary.elf",
+      "helper.dll",
+      "archive.tar.gz",
+      "README.txt",
+    ]) {
+      expect(isUnsafeGbFile({ _sAvState: "done", _sAvResult: "clean" }, unsafe)).toBe(true);
+    }
+
+    expect(isGbFileAvPending({ _sAvState: "pending", _sAnalysisState: "done" })).toBe(true);
+    expect(isGbFileAvPending({ _sAvState: "done", _sAnalysisState: "pending" })).toBe(true);
+    expect(isGbFileAvPending({ _sAvState: "done", _sAnalysisState: "done" })).toBe(false);
+
+    // SRV-L3: Mod/Index JSON error payload throws cleanly.
+    expect(() =>
+      parseGbIndexResponse({
+        _sErrorCode: "INVALID_PERPAGE",
+        _sErrorMessage: "Perpage exceeds 50",
+      }),
+    ).toThrow(/INVALID_PERPAGE/);
+
+    // Pending-AV SFW mod: excluded from verifiedSfw, does NOT advance dateModified, and re-fetches next sync.
+    const { env } = createFixtureEnv();
+    const pendingFileHash = await sha256Hex("pending-av-skin-vpk");
+    let avDone = false;
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/Mod/Index")) {
+        return new Response(
+          JSON.stringify({
+            _aMetadata: { _nRecordCount: 1, _bIsComplete: true, _nPerpage: 50 },
+            _aRecords: [
+              {
+                _idRow: 810001,
+                _sModelName: "Mod",
+                _sName: "Fresh SFW Skin",
+                _tsDateModified: 1796800000,
+                _bHasFiles: true,
+                _aGame: DEADLOCK_GAME_STUB,
+                _bIsObsolete: false,
+                _sInitialVisibility: "show",
+                _bHasContentRatings: false,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/Mod/810001/ProfilePage")) {
+        return new Response(
+          JSON.stringify({
+            _idRow: 810001,
+            _sName: "Fresh SFW Skin",
+            _sInitialVisibility: "show",
+            _aGame: DEADLOCK_GAME_STUB,
+            _aFiles: [
+              {
+                _idRow: 1990001,
+                _sFile: "fresh_skin.zip",
+                _nFilesize: 4096,
+                _sDownloadUrl: "https://gamebanana.com/dl/1990001",
+                _sSha256Checksum: pendingFileHash,
+                _sAnalysisState: avDone ? "done" : "pending",
+                _sAnalysisResult: avDone ? "ok" : "unknown",
+                _sAvState: avDone ? "done" : "pending",
+                _sAvResult: avDone ? "clean" : "unknown",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const runPending = await syncGameBananaDeadlockMods(env, {
+      fetchFn: mockFetch,
+      maxPages: 1,
+      nowIso: "2026-12-09T01:00:00.000Z",
+    });
+    expect(runPending.profilesFetched).toBe(1);
+
+    const modPending = await getGbModRecord(env.MOD_INDEX, 810001);
+    expect(modPending?.dateModified).toBeUndefined();
+    expect(modPending?.files[0]?.avPending).toBe(true);
+
+    const hashPending = await getModIndexRecord(env.MOD_INDEX, pendingFileHash);
+    expect(hashPending?.verifiedSfw).toBe(false);
+    expect(hashPending?.avPending).toBe(true);
+
+    // Descriptor enrichment must NOT grant verifiedSfw while AV is pending.
+    const enrichedPending = await enrichHeroModDescriptor(env.MOD_INDEX, {
+      heroSlug: "atlas",
+      sliceSha256: await sha256Hex("client-slice-pending"),
+      source: "gamebanana",
+      gbModId: 810001,
+      gbFileId: 1990001,
+      downloadUrl: "https://gamebanana.com/dl/1990001",
+      displayName: "Fresh SFW Skin",
+      byteSize: 4096,
+      hasVisuals: true,
+      hasAudio: false,
+      nsfw: false,
+      verifiedSfw: true,
+    });
+    expect(enrichedPending?.verifiedSfw).toBe(false);
+    expect(enrichedPending?.source).toBe("r2");
+    expect(enrichedPending?.downloadUrl).toBeUndefined();
+
+    // Once AV scan completes cleanly, next sync automatically re-fetches, advances dateModified, and verifies SFW.
+    avDone = true;
+    const runClean = await syncGameBananaDeadlockMods(env, {
+      fetchFn: mockFetch,
+      maxPages: 1,
+      nowIso: "2026-12-09T02:00:00.000Z",
+    });
+    expect(runClean.profilesFetched).toBe(1);
+
+    const modClean = await getGbModRecord(env.MOD_INDEX, 810001);
+    expect(modClean?.dateModified).toBe(1796800000);
+    expect(modClean?.files[0]?.avPending).toBeUndefined();
+
+    const hashClean = await getModIndexRecord(env.MOD_INDEX, pendingFileHash);
+    expect(hashClean?.verifiedSfw).toBe(true);
+
+    // Subsequent sync is now a pure cache hit: 0 profile fetches, 0 KV mod writes.
+    const runCached = await syncGameBananaDeadlockMods(env, {
+      fetchFn: mockFetch,
+      maxPages: 1,
+      nowIso: "2026-12-09T03:00:00.000Z",
+    });
+    expect(runCached.profilesFetched).toBe(0);
+    expect(runCached.kvWrites).toBe(0);
+  });
+
+  it("revokes sha256:<hash> KV records when a previously cached GB mod becomes withheld/trashed", async () => {
+    const { env } = createFixtureEnv();
+    const revokedHash = await sha256Hex("formerly-sfw-gb-file");
+
+    await putGbModRecord(env.MOD_INDEX, {
+      gbModId: 759001,
+      displayName: "Formerly SFW Mod",
+      nsfw: false,
+      hasContentRatings: false,
+      files: [
+        {
+          gbFileId: 1995001,
+          fileName: "formerly_sfw.zip",
+          downloadUrl: "https://gamebanana.com/dl/1995001",
+          byteSize: 2048,
+          sha256: revokedHash,
+        },
+      ],
+      updatedAt: "2026-12-08T00:00:00.000Z",
+    });
+    await putModIndexRecord(env.MOD_INDEX, {
+      sha256: revokedHash,
+      source: "gamebanana",
+      gbModId: 759001,
+      gbFileId: 1995001,
+      downloadUrl: "https://gamebanana.com/dl/1995001",
+      displayName: "Formerly SFW Mod",
+      sourceNsfw: false,
+      nsfw: false,
+      verifiedSfw: true,
+      blocked: false,
+      flagCounts: { nsfw: 0, broken: 0, cheat: 0 },
+      flagReporters: emptyFlagReporters(),
+      updatedAt: "2026-12-08T00:00:00.000Z",
+    });
+
+    await syncGameBananaDeadlockMods(env, {
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            _aMetadata: { _nRecordCount: 1, _bIsComplete: true, _nPerpage: 50 },
+            _aRecords: [FIXTURE_INDEX_PAGE_1._aRecords[3]], // withheld mod 759001
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      maxPages: 1,
+      nowIso: "2026-12-09T04:00:00.000Z",
+    });
+
+    expect(await getGbModRecord(env.MOD_INDEX, 759001)).toBeNull();
+    const revokedRecord = await getModIndexRecord(env.MOD_INDEX, revokedHash);
+    expect(revokedRecord?.verifiedSfw).toBe(false);
+    expect(revokedRecord?.blocked).toBe(true);
+  });
+
+  it("advances rolling catalog cursor (nextStartPage) across cron runs while always checking page 1", async () => {
+    const { env } = createFixtureEnv();
+    const totalPages = 6;
+    const visitedByRun: number[][] = [];
+
+    const makeMockFetch = (bucket: number[]): typeof fetch => async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const parsed = new URL(url);
+      const page = Number(parsed.searchParams.get("_nPage"));
+      bucket.push(page);
+      return new Response(
+        JSON.stringify({
+          _aMetadata: {
+            _nRecordCount: totalPages,
+            _bIsComplete: page >= totalPages,
+            _nPerpage: 1,
+          },
+          _aRecords: [
+            {
+              _idRow: 900000 + page,
+              _sModelName: "Mod",
+              _sName: `Catalog Mod Page ${page}`,
+              _tsDateModified: 1796800000 + page,
+              _bHasFiles: false,
+              _aGame: DEADLOCK_GAME_STUB,
+              _sInitialVisibility: "show",
+              _bHasContentRatings: false,
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    // Run 1: visits [1, 2, 3], saves nextStartPage = 4
+    const r1Pages: number[] = [];
+    const r1 = await syncGameBananaDeadlockMods(env, {
+      fetchFn: makeMockFetch(r1Pages),
+      maxPages: 3,
+      perPage: 1,
+      fetchProfiles: false,
+    });
+    visitedByRun.push(r1Pages);
+    expect(r1Pages).toEqual([1, 2, 3]);
+    expect(r1.nextStartPage).toBe(4);
+
+    // Run 2: visits [1, 4, 5], saves nextStartPage = 6
+    const r2Pages: number[] = [];
+    const r2 = await syncGameBananaDeadlockMods(env, {
+      fetchFn: makeMockFetch(r2Pages),
+      maxPages: 3,
+      perPage: 1,
+      fetchProfiles: false,
+    });
+    visitedByRun.push(r2Pages);
+    expect(r2Pages).toEqual([1, 4, 5]);
+    expect(r2.nextStartPage).toBe(6);
+
+    // Run 3: visits [1, 6] (reaches end of catalog), wraps nextStartPage = 1
+    const r3Pages: number[] = [];
+    const r3 = await syncGameBananaDeadlockMods(env, {
+      fetchFn: makeMockFetch(r3Pages),
+      maxPages: 3,
+      perPage: 1,
+      fetchProfiles: false,
+    });
+    visitedByRun.push(r3Pages);
+    expect(r3Pages).toEqual([1, 6]);
+    expect(r3.nextStartPage).toBe(1);
+
+    // Run 4: starts fresh traversal [1, 2, 3] with 0 mod KV writes since all mods are unchanged!
+    const r4Pages: number[] = [];
+    const r4 = await syncGameBananaDeadlockMods(env, {
+      fetchFn: makeMockFetch(r4Pages),
+      maxPages: 3,
+      perPage: 1,
+      fetchProfiles: false,
+    });
+    expect(r4Pages).toEqual([1, 2, 3]);
+    expect(r4.kvWrites).toBe(0);
+    expect(visitedByRun).toHaveLength(3);
+  });
+
+  it("blocks off-host redirects and caps oversized JSON responses in fetchJsonWithTimeout", async () => {
+    // 1. Off-host redirect blocked
+    await expect(
+      fetchJsonWithTimeout("https://gamebanana.com/apiv11/Mod/Index", 5000, async () =>
+        new Response(null, {
+          status: 302,
+          headers: { Location: "https://evil.example/fake.json" },
+        }),
+      ),
+    ).rejects.toThrow(/Blocked off-host redirect/);
+
+    // 2. Same-host https redirect allowed
+    let redirectCalls = 0;
+    const redirected = await fetchJsonWithTimeout(
+      "https://gamebanana.com/apiv11/Mod/Index",
+      5000,
+      async (input) => {
+        redirectCalls++;
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/Mod/Index")) {
+          return new Response(null, {
+            status: 302,
+            headers: { Location: "https://www.gamebanana.com/apiv11/Mod/Index?ok=1" },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    );
+    expect(redirectCalls).toBe(2);
+    expect(redirected).toEqual({ ok: true });
+
+    // 3. Oversized JSON response rejected before full buffering
+    await expect(
+      fetchJsonWithTimeout(
+        "https://gamebanana.com/apiv11/Mod/Index",
+        5000,
+        async () =>
+          new Response(JSON.stringify({ pad: "x".repeat(2048) }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        512,
+      ),
+    ).rejects.toThrow(/byte limit/);
+  });
+
+  it("enforces maxKvWrites per run without advancing cursor past unfinished pages", async () => {
+    const { env, kv } = createFixtureEnv();
+    const fetchFn: typeof fetch = async () =>
+      new Response(JSON.stringify(FIXTURE_INDEX_PAGE_1), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+
+    const res = await syncGameBananaDeadlockMods(env, {
+      fetchFn,
+      maxPages: 2,
+      perPage: 5,
+      fetchProfiles: false,
+      maxKvWrites: 2,
+    });
+    expect(res.kvWrites).toBe(2);
+    expect(res.modsIndexed).toBe(2);
+    // 2 mod records + 1 sync state record = 3 total KV puts
+    expect(kv.putCount).toBe(3);
+    expect(res.nextStartPage).toBe(1);
   });
 });
