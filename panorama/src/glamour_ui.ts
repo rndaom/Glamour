@@ -362,10 +362,10 @@ export class GlamourEscapeUi {
     badge.style.verticalAlign = 'center';
     badge.style.marginLeft = '8px';
     badge.style.padding = '2px 6px 1px 6px';
-    badge.style.borderRadius = '2px';
-    badge.style.border = '1px solid #FFB13D88';
-    badge.style.backgroundColor = '#2A1E0EE6';
-    badge.style.color = '#FFB13D';
+    badge.style.borderRadius = '8px';
+    badge.style.border = '1px solid #DFC07A88';
+    badge.style.backgroundColor = '#221D12E6';
+    badge.style.color = '#E9CD8A';
     badge.style.fontSize = '10px';
     badge.style.letterSpacing = '1.4px';
     this.menuOfflineBadge = badge;
@@ -500,11 +500,6 @@ export class GlamourEscapeUi {
     banner.style.width = '100%';
     banner.style.flowChildren = 'right';
     banner.style.marginBottom = '8px';
-    banner.style.padding = '7px 10px';
-    banner.style.borderRadius = '2px';
-    banner.style.border = '1px solid #FFB13D66';
-    banner.style.borderLeft = '3px solid #FFB13D';
-    banner.style.backgroundColor = '#241E11EB';
     banner.style.visibility = 'collapse';
 
     const txt = this.make(
@@ -516,8 +511,6 @@ export class GlamourEscapeUi {
     txt.text = DIRECT_MOUNT_BANNER_TEXT;
     txt.hittest = false;
     txt.style.width = 'fill-parent-flow( 1.0 )';
-    txt.style.fontSize = '11px';
-    txt.style.color = '#FFEFD7D9';
     return banner;
   }
 

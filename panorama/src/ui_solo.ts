@@ -389,12 +389,6 @@ export class SoloTabView {
     input.SetMaxChars?.(64);
     input.style.width = '100%';
     input.style.height = '28px';
-    input.style.padding = '4px 8px';
-    input.style.borderRadius = '2px';
-    input.style.border = '1px solid #D4B47555';
-    input.style.backgroundColor = '#0E100CE6';
-    input.style.color = '#FFEFD7';
-    input.style.fontSize = '12px';
 
     const placeholder = this.ctx.make(
       'Label',
@@ -406,18 +400,12 @@ export class SoloTabView {
     placeholder.hittest = false;
     placeholder.style.ignoreParentFlow = 'true';
     placeholder.style.verticalAlign = 'center';
-    placeholder.style.marginLeft = '9px';
-    placeholder.style.fontSize = '12px';
-    placeholder.style.color = '#FFEFD766';
     placeholder.style.visibility = this.allSearchQuery ? 'collapse' : 'visible';
 
     const clearBtn = this.ctx.make('Button', bar, 'GlamourAllSearchClear', 'GlamourSearchClearBtn');
     clearBtn.style.width = '28px';
     clearBtn.style.height = '28px';
     clearBtn.style.marginLeft = '6px';
-    clearBtn.style.borderRadius = '2px';
-    clearBtn.style.border = '1px solid #D4B47555';
-    clearBtn.style.backgroundColor = '#12140F';
     clearBtn.style.visibility = this.allSearchQuery ? 'visible' : 'collapse';
 
     const clearLbl = this.ctx.make('Label', clearBtn, 'GlamourAllSearchClearLbl', 'GlamourSearchClearLabel');
@@ -425,8 +413,6 @@ export class SoloTabView {
     clearLbl.hittest = false;
     clearLbl.style.horizontalAlign = 'center';
     clearLbl.style.verticalAlign = 'center';
-    clearLbl.style.fontSize = '14px';
-    clearLbl.style.color = '#FFEFD7CC';
 
     const syncFromInput = (): void => {
       if (!isPanelValid(input)) return;
@@ -1298,7 +1284,7 @@ export class SoloTabView {
         subLbl.style.width = '100%';
         subLbl.style.marginTop = '3px';
         subLbl.style.fontSize = '11px';
-        subLbl.style.color = '#FFB13DCC';
+        subLbl.style.color = '#E9CD8ACC';
         this.ctx.bindTooltip(btn, explanation);
       } else if (isCorrupt && mod.safetyReason) {
         this.ctx.bindTooltip(btn, `Blocked: ${mod.safetyReason}`);

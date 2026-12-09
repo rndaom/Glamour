@@ -1119,11 +1119,11 @@ img { display: block; }
   width: 6px;
 }
 #GlamourBodies::-webkit-scrollbar-track {
-  background: rgba(14, 16, 12, 0.45);
+  background: rgba(11, 15, 18, 0.45);
 }
 #GlamourBodies::-webkit-scrollbar-thumb {
-  background: rgba(212, 180, 117, 0.35);
-  border-radius: 2px;
+  background: rgba(30, 242, 155, 0.34);
+  border-radius: 99px;
 }
 
 /* Live translated glamour_drawer.css */
