@@ -1,0 +1,306 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { GhostlyAtmosphere, type GhostlyAtmosphereVariant } from './components/GhostlyAtmosphere';
+import { Sidebar, SCREENS, type ScreenId, type StatusTone } from './components/Sidebar';
+import { SanctumView, type PlayPhase } from './components/SanctumView';
+import { WardrobeView } from './components/WardrobeView';
+import { HealthView } from './components/HealthView';
+import { SettingsView } from './components/SettingsView';
+import { attentionCount, heroNameFromSlug, isLive, plural } from './components/copy';
+import {
+  checkForUpdates,
+  getAppInfo,
+  getLiveStatus,
+  getWardrobeOverview,
+  isTauriRuntime,
+  launchDeadlock,
+  runHealthCheck,
+  type AppInfo,
+  type GlamourSettings,
+  type HealthCheckReport,
+  type LiveRuntimeStatus,
+  type UpdateCheckResult,
+  type WardrobeOverview,
+} from './lib/ipc';
+
+const PREVIEW_LAUNCH_MS = 900;
+const LAUNCH_SLOW_MS = 90_000;
+
+function initialScreen(): ScreenId {
+  const raw = new URLSearchParams(window.location.search).get('screen');
+  return SCREENS.some((s) => s.id === raw) ? (raw as ScreenId) : 'play';
+}
+
+function isTypingTarget(el: EventTarget | null): boolean {
+  if (!(el instanceof HTMLElement)) return false;
+  return el.isContentEditable || el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT';
+}
+
+/** In browser preview, Deadlock "opens" into the hideout so the whole flow can be tried. */
+function buildPreviewSession(base: LiveRuntimeStatus): LiveRuntimeStatus {
+  return {
+    ...base,
+    state: 'in_hideout',
+    agentRunning: true,
+    localHeroSlug: null,
+    activePeers: [],
+    syncProgress: null,
+    updatedAtEpochS: Math.floor(Date.now() / 1000),
+  };
+}
+
+export default function App() {
+  const tauri = isTauriRuntime();
+  const [booted, setBooted] = useState(false);
+  const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const [status, setStatus] = useState<LiveRuntimeStatus | null>(null);
+  const [previewSession, setPreviewSession] = useState<LiveRuntimeStatus | null>(null);
+  const [wardrobe, setWardrobe] = useState<WardrobeOverview | null>(null);
+  const [health, setHealth] = useState<HealthCheckReport | null>(null);
+  const [update, setUpdate] = useState<UpdateCheckResult | null>(null);
+  const [screen, setScreen] = useState<ScreenId>(initialScreen);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [launching, setLaunching] = useState(false);
+  const [launchSlow, setLaunchSlow] = useState(false);
+  const [launchError, setLaunchError] = useState<string | null>(null);
+  const [settingsAnchor, setSettingsAnchor] = useState<string | null>(null);
+  const [windowHidden, setWindowHidden] = useState(() => document.hidden);
+
+  const refreshStatus = useCallback(async () => {
+    try {
+      const next = await getLiveStatus();
+      setStatus(next);
+      return next;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const refreshWardrobe = useCallback(async (forceRescan = false) => {
+    const next = await getWardrobeOverview(forceRescan);
+    setWardrobe(next);
+    return next;
+  }, []);
+
+  // Boot: the shell waits for the runtime state so `live` can render directly, without beats.
+  useEffect(() => {
+    let alive = true;
+    void Promise.all([getAppInfo(), getLiveStatus()])
+      .then(([info, live]) => {
+        if (!alive) return;
+        setAppInfo(info);
+        setStatus(live);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (alive) setBooted(true);
+      });
+    void getWardrobeOverview(false)
+      .then((w) => alive && setWardrobe(w))
+      .catch(() => undefined);
+    void runHealthCheck(false)
+      .then((r) => alive && setHealth(r))
+      .catch(() => undefined);
+    void checkForUpdates()
+      .then((u) => alive && setUpdate(u))
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const onVisibility = () => setWindowHidden(document.hidden);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+
+  // Live status polling (desktop only; the preview store is static).
+  useEffect(() => {
+    if (!tauri || windowHidden) return;
+    const id = window.setInterval(() => void refreshStatus(), launching ? 1500 : 4000);
+    return () => window.clearInterval(id);
+  }, [tauri, windowHidden, launching, refreshStatus]);
+
+  const effective = previewSession ?? status;
+  const live = isLive(effective);
+
+  useEffect(() => {
+    if (launching && live) {
+      setLaunching(false);
+      setLaunchSlow(false);
+    }
+  }, [launching, live]);
+
+  useEffect(() => {
+    if (!launching) return;
+    const id = window.setTimeout(() => setLaunchSlow(true), LAUNCH_SLOW_MS);
+    return () => window.clearTimeout(id);
+  }, [launching]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === '[' && !isTypingTarget(e.target)) {
+        e.preventDefault();
+        setSidebarOpen((o) => !o);
+      } else if (e.key === 'Escape') {
+        setSidebarOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const phase: PlayPhase = !effective
+    ? 'idle'
+    : effective.state === 'setup_needed'
+      ? 'setup'
+      : live
+        ? 'live'
+        : launching
+          ? 'launching'
+          : 'idle';
+
+  const handlePlay = useCallback(async () => {
+    if (launching || !status) return;
+    setLaunchError(null);
+    setLaunchSlow(false);
+    setLaunching(true);
+    try {
+      await launchDeadlock();
+    } catch {
+      setLaunching(false);
+      setLaunchError('Deadlock did not start. Try opening it from Steam.');
+      return;
+    }
+    if (!tauri) {
+      window.setTimeout(() => setPreviewSession(buildPreviewSession(status)), PREVIEW_LAUNCH_MS);
+    }
+  }, [launching, status, tauri]);
+
+  const stopWaiting = useCallback(() => {
+    setLaunching(false);
+    setLaunchSlow(false);
+  }, []);
+
+  // Preview only: end the simulated session (or the preview's in-match scenario) to try the reverse morph.
+  const endPreview = useCallback(() => {
+    if (previewSession) {
+      setPreviewSession(null);
+      return;
+    }
+    setStatus((s) =>
+      s ? { ...s, state: 'ready', localHeroSlug: null, activePeers: [], activeMatchId: null, syncProgress: null } : s,
+    );
+  }, [previewSession]);
+
+  const navigate = useCallback((next: ScreenId) => {
+    setScreen(next);
+    if (next !== 'settings') setSettingsAnchor(null);
+  }, []);
+
+  const openUpdates = useCallback(() => {
+    setSettingsAnchor('updates');
+    setScreen('settings');
+  }, []);
+
+  const applySettings = useCallback((next: GlamourSettings) => {
+    setWardrobe((w) => (w ? { ...w, settings: next } : w));
+  }, []);
+
+  const heroNames = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const h of wardrobe?.heroes ?? []) map.set(h.slug, h.displayName);
+    return (slug: string) => map.get(slug) ?? heroNameFromSlug(slug);
+  }, [wardrobe]);
+
+  const attention = attentionCount(health?.checks);
+  let tone: StatusTone = 'ready';
+  let statusText = 'Ready to play';
+  if (live) {
+    tone = 'live';
+    statusText = 'Deadlock is live';
+  } else if (phase === 'setup') {
+    tone = 'attention';
+    statusText = 'Needs a quick setup';
+  } else if (attention > 0) {
+    tone = 'attention';
+    statusText = `${plural(attention, 'thing')} to look at`;
+  }
+
+  const variant: GhostlyAtmosphereVariant =
+    screen !== 'play' ? 'subtle' : phase === 'live' ? 'live' : phase === 'launching' ? 'launching' : 'idle';
+
+  return (
+    <div className="app" data-screen={screen} data-runtime-state={effective?.state ?? 'loading'} data-phase={phase}>
+      <GhostlyAtmosphere variant={variant} paused={windowHidden} />
+
+      {booted ? (
+        <>
+          <main className="stage">
+            {screen === 'play' ? (
+              <SanctumView
+                phase={phase}
+                status={effective}
+                wardrobe={wardrobe}
+                heroName={heroNames}
+                isPreview={!tauri}
+                attention={attention}
+                updateAvailable={Boolean(update?.updateAvailable)}
+                launchSlow={launchSlow}
+                launchError={launchError}
+                onPlay={handlePlay}
+                onStopWaiting={stopWaiting}
+                onEndPreview={endPreview}
+                onOpenHealth={() => navigate('health')}
+                onOpenUpdates={openUpdates}
+                onOpenSettings={() => navigate('settings')}
+                onStatusRefresh={refreshStatus}
+                onSettingsChange={applySettings}
+              />
+            ) : null}
+            {screen === 'mods' ? (
+              <WardrobeView
+                key="mods"
+                wardrobe={wardrobe}
+                onWardrobe={setWardrobe}
+                onRescan={() => refreshWardrobe(true)}
+                active={screen === 'mods'}
+              />
+            ) : null}
+            {screen === 'health' ? (
+              <HealthView
+                key="health"
+                report={health}
+                onReport={setHealth}
+                onStatusRefresh={refreshStatus}
+              />
+            ) : null}
+            {screen === 'settings' ? (
+              <SettingsView
+                key="settings"
+                appInfo={appInfo}
+                wardrobe={wardrobe}
+                update={update}
+                anchor={settingsAnchor}
+                onUpdate={setUpdate}
+                onSettingsChange={applySettings}
+                onWardrobe={setWardrobe}
+                onStatusRefresh={refreshStatus}
+              />
+            ) : null}
+          </main>
+
+          <Sidebar
+            screen={screen}
+            open={sidebarOpen}
+            tone={tone}
+            statusText={statusText}
+            onNavigate={navigate}
+            onOpenChange={setSidebarOpen}
+          />
+        </>
+      ) : null}
+    </div>
+  );
+}

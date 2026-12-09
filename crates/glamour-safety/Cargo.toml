@@ -1,0 +1,11 @@
+[package]
+name = "glamour-safety"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sha2 = "0.10"
+symphonia = { version = "0.5", default-features = false, features = ["mp3"] }
+glamour-vrf = { path = "../glamour-vrf" }
+thiserror = "2.0"

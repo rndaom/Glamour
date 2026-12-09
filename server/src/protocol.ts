@@ -1,5 +1,5 @@
 /**
- * Synclock wire protocol schema shared between synclock-server and synclock-agent.
+ * Glamour wire protocol schema shared between glamour-server and glamour-agent.
  *
  * Authentication scheme (Ed25519):
  *   deviceId        = lowercase hex SHA-256 of raw 32-byte Ed25519 public key
@@ -7,9 +7,9 @@
  *   replay window   = +/- 300 seconds from server UTC epoch seconds
  *
  * HTTP auth headers:
- *   X-Synclock-PubKey : 64-char hex raw 32-byte Ed25519 public key
- *   X-Synclock-Ts     : integer Unix timestamp in seconds
- *   X-Synclock-Sig    : 128-char hex 64-byte Ed25519 signature
+ *   X-Glamour-PubKey : 64-char hex raw 32-byte Ed25519 public key
+ *   X-Glamour-Ts     : integer Unix timestamp in seconds
+ *   X-Glamour-Sig    : 128-char hex 64-byte Ed25519 signature
  *
  * Action + payload_sha256 pairs:
  *   PUT  /v1/slices/:sha256                                -> action = "put_slice",          payloadSha256 = :sha256 (SHA-256 of raw slice bytes)
@@ -21,18 +21,30 @@
  *   WS join                                                -> action = "join",               payloadSha256 = SHA-256 of UTF-8 matchId
  */
 
-export const SERVICE_NAME = "synclock-server" as const;
+export const SERVICE_NAME = "glamour-server" as const;
 
-export const AUTH_HEADER_PUBKEY = "X-Synclock-PubKey";
-export const AUTH_HEADER_TS = "X-Synclock-Ts";
-export const AUTH_HEADER_SIG = "X-Synclock-Sig";
-export const AUTH_HEADER_SERVER_TIME = "X-Synclock-Server-Time";
+export const AUTH_HEADER_PUBKEY = "X-Glamour-PubKey";
+export const AUTH_HEADER_TS = "X-Glamour-Ts";
+export const AUTH_HEADER_SIG = "X-Glamour-Sig";
+export const AUTH_HEADER_SERVER_TIME = "X-Glamour-Server-Time";
 
-export const SLICE_HEADER_HERO = "X-Synclock-Hero";
-export const SLICE_HEADER_NAME = "X-Synclock-Name";
-export const SLICE_HEADER_HAS_VISUALS = "X-Synclock-Has-Visuals";
-export const SLICE_HEADER_HAS_AUDIO = "X-Synclock-Has-Audio";
-export const SLICE_HEADER_NSFW = "X-Synclock-Nsfw";
+export const SLICE_HEADER_HERO = "X-Glamour-Hero";
+export const SLICE_HEADER_NAME = "X-Glamour-Name";
+export const SLICE_HEADER_HAS_VISUALS = "X-Glamour-Has-Visuals";
+export const SLICE_HEADER_HAS_AUDIO = "X-Glamour-Has-Audio";
+export const SLICE_HEADER_NSFW = "X-Glamour-Nsfw";
+
+/** Reads a canonical `X-Glamour-*` header, falling back to legacy `X-Synclock-*` for smooth upgrades. */
+export function getHeaderWithLegacy(headers: Headers, primary: string): string | null {
+  const value = headers.get(primary);
+  if (value !== null) {
+    return value;
+  }
+  if (primary.startsWith("X-Glamour-")) {
+    return headers.get(`X-Synclock-${primary.slice("X-Glamour-".length)}`);
+  }
+  return null;
+}
 
 export const AUTH_REPLAY_WINDOW_SECONDS = 300;
 /** Maximum total slice size accepted across single-PUT or multipart upload (160 MiB). */
@@ -55,8 +67,8 @@ export const DEFAULT_CHEAT_FLAG_THRESHOLD = 5;
 
 /** Source / Source 2 VPK signature stored little-endian as bytes [0x34, 0x12, 0xAA, 0x55]. */
 export const VPK_MAGIC_U32_LE = 0x55aa1234;
-/** Synclock slice bundle magic header ASCII "SYNC" ([0x53, 0x59, 0x4E, 0x43]). */
-export const SYNCLOCK_BUNDLE_MAGIC = "SYNC";
+/** Glamour slice bundle magic header ASCII "SYNC" ([0x53, 0x59, 0x4E, 0x43]). */
+export const GLAMOUR_BUNDLE_MAGIC = "SYNC";
 
 export const GAMEBANANA_DEADLOCK_GAME_ID = 20948;
 

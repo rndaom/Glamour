@@ -12,41 +12,41 @@ import { parseVpkBuffer, readVpkFile, vpkWrite } from '../tools/lib/vpk.mjs';
 import {
   HOST_PANEL_NAME,
   buildConfigScriptSource,
-  buildSynclockPanorama,
+  buildGlamourPanorama,
   patchHostLayoutScripts,
-  synclockDrawerLayoutAst,
+  glamourDrawerLayoutAst,
 } from '../tools/build.mjs';
 import { fallbackPortraitSvg } from '../tools/preview/vtex.mjs';
 
 describe('Source 2 KV3 resource and VPK v2 compiler', () => {
   it('compiles .vxml_c, .vcss_c, .vjs_c and packs VPK v2 with ArchiveMD5SectionSize=0 and PreloadBytes=0', () => {
-    const layoutBuf = buildLayoutResource('synclock_drawer', synclockDrawerLayoutAst());
+    const layoutBuf = buildLayoutResource('glamour_drawer', glamourDrawerLayoutAst());
     const layoutRes = readResourceBlocks(layoutBuf);
     expect(layoutRes.blocks.map((b: { type: string }) => b.type)).toEqual(['RED2', 'DATA', 'LaCo']);
     const decoded = decodeKv3(layoutRes.blocks[2].data);
     expect(decoded.m_AST.m_pRoot.eType).toBe('ROOT');
 
-    const styleBuf = buildStyleResource('synclock_drawer', Buffer.from('#SynclockDrawer { width: 500px; }'));
+    const styleBuf = buildStyleResource('glamour_drawer', Buffer.from('#GlamourDrawer { width: 500px; }'));
     const styleRes = readResourceBlocks(styleBuf);
     expect(styleRes.blocks.map((b: { type: string }) => b.type)).toEqual(['RED2', 'DATA']);
 
     const scriptSrc = buildConfigScriptSource({
-      bridgeUrl: 'https://synclock.example/bridge.html',
+      bridgeUrl: 'https://glamour.example/bridge.html',
       port: 47821,
       token: 'abc',
     });
-    const scriptBuf = buildScriptResource('synclock_config', Buffer.from(scriptSrc));
+    const scriptBuf = buildScriptResource('glamour_config', Buffer.from(scriptSrc));
     const scriptRes = readResourceBlocks(scriptBuf);
     expect(scriptRes.blocks.map((b: { type: string }) => b.type)).toEqual(['RED2', 'DATA']);
     expect(scriptRes.blocks[1].data.toString('utf8')).toBe(scriptSrc);
 
     const vpkBuf = vpkWrite({
-      'panorama/layout/synclock_drawer.vxml_c': layoutBuf,
-      'panorama/styles/synclock_drawer.vcss_c': styleBuf,
-      'panorama/scripts/synclock_config.vjs_c': scriptBuf,
+      'panorama/layout/glamour_drawer.vxml_c': layoutBuf,
+      'panorama/styles/glamour_drawer.vcss_c': styleBuf,
+      'panorama/scripts/glamour_config.vjs_c': scriptBuf,
     });
 
-    // Verify VPK v2 header invariants required by Source 2 / Synclock
+    // Verify VPK v2 header invariants required by Source 2 / Glamour
     expect(vpkBuf.readUInt32LE(0)).toBe(0x55aa1234);
     expect(vpkBuf.readUInt32LE(4)).toBe(2);
     expect(vpkBuf.readUInt32LE(16)).toBe(0); // ArchiveMD5SectionSize = 0
@@ -57,7 +57,7 @@ describe('Source 2 KV3 resource and VPK v2 compiler', () => {
       expect(entry.preload.length).toBe(0);
       expect(entry.archiveIndex).toBe(0x7fff);
     }
-    expect(readVpkFile(parsed, 'panorama/scripts/synclock_config.vjs_c')).toEqual(scriptBuf);
+    expect(readVpkFile(parsed, 'panorama/scripts/glamour_config.vjs_c')).toEqual(scriptBuf);
   });
 
   it('patches a host layout with SCRIPTS includes while preserving its top panel and styles', () => {
@@ -82,8 +82,8 @@ describe('Source 2 KV3 resource and VPK v2 compiler', () => {
     });
 
     const patched = patchHostLayoutScripts(fakeStockHost, HOST_PANEL_NAME, [
-      'synclock_config',
-      'synclock',
+      'glamour_config',
+      'glamour',
     ]);
     const blocks = readResourceBlocks(patched).blocks;
     const laco = blocks.find((b: { type: string }) => b.type === 'LaCo');
@@ -92,14 +92,14 @@ describe('Source 2 KV3 resource and VPK v2 compiler', () => {
     const ast = decodeKv3(laco.data).m_AST.m_pRoot;
     const scriptsNode = ast.vecChildren.find((c: { eType: string }) => c.eType === 'SCRIPTS');
     expect(scriptsNode.vecChildren.map((i: { child: { name: string } }) => i.child.name)).toEqual([
-      'panorama/scripts/synclock_config.vjs',
-      'panorama/scripts/synclock.vjs',
+      'panorama/scripts/glamour_config.vjs',
+      'panorama/scripts/glamour.vjs',
     ]);
 
     // Idempotency: patching an already-patched layout must NOT duplicate SCRIPTS entries.
     const patchedTwice = patchHostLayoutScripts(patched, HOST_PANEL_NAME, [
-      'synclock_config',
-      'synclock',
+      'glamour_config',
+      'glamour',
     ]);
     const laco2 = readResourceBlocks(patchedTwice).blocks.find(
       (b: { type: string }) => b.type === 'LaCo',
@@ -110,8 +110,8 @@ describe('Source 2 KV3 resource and VPK v2 compiler', () => {
       (c: { eType: string }) => c.eType === 'SCRIPTS',
     );
     expect(scriptsNode2.vecChildren.map((i: { child: { name: string } }) => i.child.name)).toEqual([
-      'panorama/scripts/synclock_config.vjs',
-      'panorama/scripts/synclock.vjs',
+      'panorama/scripts/glamour_config.vjs',
+      'panorama/scripts/glamour.vjs',
     ]);
 
     // Preserves non-default resourceVersion from stock resource header.
@@ -120,8 +120,8 @@ describe('Source 2 KV3 resource and VPK v2 compiler', () => {
     );
     const version7Host = buildResource(7, origBlocks);
     const patchedV7 = patchHostLayoutScripts(version7Host, HOST_PANEL_NAME, [
-      'synclock_config',
-      'synclock',
+      'glamour_config',
+      'glamour',
     ]);
     expect(readResourceBlocks(patchedV7).resourceVersion).toBe(7);
   });
@@ -152,15 +152,15 @@ describe('Source 2 KV3 resource and VPK v2 compiler', () => {
     expect(svg).toContain('>M&amp;</text>');
     expect(svg).not.toContain('>M&</text>');
 
-    // buildSynclockPanorama rejects invalid port numbers.
+    // buildGlamourPanorama rejects invalid port numbers.
     await expect(
-      buildSynclockPanorama({ noGame: true, port: Number.NaN }),
+      buildGlamourPanorama({ noGame: true, port: Number.NaN }),
     ).rejects.toThrow(/Invalid --port/);
     await expect(
-      buildSynclockPanorama({ noGame: true, port: 80 }),
+      buildGlamourPanorama({ noGame: true, port: 80 }),
     ).rejects.toThrow(/Invalid --port/);
     await expect(
-      buildSynclockPanorama({ noGame: true, port: 70000 }),
+      buildGlamourPanorama({ noGame: true, port: 70000 }),
     ).rejects.toThrow(/Invalid --port/);
   });
 });

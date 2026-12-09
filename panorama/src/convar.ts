@@ -26,7 +26,7 @@ export class SoundGenDispatcher {
   }
 
   /**
-   * Synchronizes Deadlock's ConVar to match synclock-agent's active sound generation.
+   * Synchronizes Deadlock's ConVar to match glamour-agent's active sound generation.
    * Returns true if a CitadelConCommand was dispatched.
    */
   sync(generation: number, options?: { force?: boolean }): boolean {

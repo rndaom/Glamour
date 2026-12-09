@@ -1,0 +1,829 @@
+//! 1-click runtime provisioning, Steam Launch Options enablement, and clean uninstall.
+
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+use glamour_agent::config::{default_cache_dir, default_config_dir};
+use glamour_agent::identity::unix_now_secs;
+
+use crate::branding::{
+    APP_VERSION, DEADLOCK_APP_ID, agent_binary_filename, canonical_runtime_prefix,
+    expected_launcher_path, runtime_state_dir,
+};
+use crate::steam_vdf::{
+    PatchLocalConfigResult, SteamAccount, compose_launch_options, discover_steam_accounts,
+    discover_steam_root, is_steam_running, launch_steam, patch_localconfig_file,
+    request_steam_shutdown, resolve_existing_citadel_dir, strip_launch_options,
+};
+use crate::{Error, Result};
+
+static SYNC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeBundlePaths {
+    pub agent_bin: PathBuf,
+    pub panorama_files_dir: PathBuf,
+    pub panorama_manifest: Option<PathBuf>,
+    pub launcher_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPrefixResult {
+    pub prefix: PathBuf,
+    pub agent_bin: PathBuf,
+    pub launcher_path: PathBuf,
+    pub panorama_dir: PathBuf,
+    pub config_dir: PathBuf,
+    pub library_dir: PathBuf,
+    pub files_copied: usize,
+    pub installed_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InstalledBundleMeta {
+    pub version: String,
+    pub synced_at_epoch_s: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupRequest {
+    pub resource_dir: Option<PathBuf>,
+    pub steam_root: Option<PathBuf>,
+    pub prefix: Option<PathBuf>,
+    pub citadel_dir: Option<PathBuf>,
+    pub config_dir: Option<PathBuf>,
+    pub server_url: Option<String>,
+    pub bridge_url: Option<String>,
+    #[serde(default)]
+    pub account_ids: Vec<String>,
+    #[serde(default)]
+    pub auto_restart_steam: bool,
+    #[serde(default = "default_true")]
+    pub relaunch_steam_after_patch: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupStatus {
+    Configured,
+    SteamRunning,
+    NoSteamAccounts,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupResult {
+    pub status: SetupStatus,
+    pub sync: SyncPrefixResult,
+    pub steam_restarted: bool,
+    pub patched_accounts: Vec<PatchLocalConfigResult>,
+    pub accounts: Vec<SteamAccount>,
+    pub manual_launch_options: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallRequest {
+    pub steam_root: Option<PathBuf>,
+    pub prefix: Option<PathBuf>,
+    pub citadel_dir: Option<PathBuf>,
+    pub config_dir: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub account_ids: Vec<String>,
+    #[serde(default)]
+    pub auto_restart_steam: bool,
+    #[serde(default = "default_true")]
+    pub relaunch_steam_after_patch: bool,
+    #[serde(default = "default_true")]
+    pub remove_runtime_prefix: bool,
+    #[serde(default)]
+    pub purge_user_data: bool,
+}
+
+impl Default for UninstallRequest {
+    fn default() -> Self {
+        Self {
+            steam_root: None,
+            prefix: None,
+            citadel_dir: None,
+            config_dir: None,
+            cache_dir: None,
+            account_ids: Vec::new(),
+            auto_restart_steam: false,
+            relaunch_steam_after_patch: true,
+            remove_runtime_prefix: true,
+            purge_user_data: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UninstallStatus {
+    Uninstalled,
+    SteamRunning,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallResult {
+    pub status: UninstallStatus,
+    pub steam_restarted: bool,
+    pub patched_accounts: Vec<PatchLocalConfigResult>,
+    pub gameinfo_cleaned: bool,
+    pub prefix_removed: bool,
+    pub user_data_purged: bool,
+    pub accounts: Vec<SteamAccount>,
+    pub message: String,
+}
+
+/// Locates bundled `glamour-agent(.exe)`, `panorama/dist/files`, `panorama/dist/manifest.json`,
+/// and `launcher/` either inside the Tauri resource dir, adjacent to the current binary, or
+/// inside a dev workspace.
+pub fn discover_bundled_resources(resource_dir: Option<&Path>) -> Result<RuntimeBundlePaths> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push_root = |p: PathBuf| {
+        if !roots.contains(&p) {
+            roots.push(p);
+        }
+    };
+
+    if let Some(res) = resource_dir {
+        push_root(res.to_path_buf());
+        push_root(res.join("runtime"));
+        push_root(res.join("resources"));
+        push_root(res.join("bundle"));
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        push_root(exe_dir.to_path_buf());
+        push_root(exe_dir.join("resources"));
+        push_root(exe_dir.join("runtime"));
+        for anc in exe_dir.ancestors().skip(1).take(6) {
+            push_root(anc.to_path_buf());
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        for anc in cwd.ancestors().take(6) {
+            push_root(anc.to_path_buf());
+        }
+    }
+
+    let agent_bin = find_agent_bin(&roots).ok_or_else(|| {
+        Error::BundleNotFound(format!(
+            "Could not locate bundled {}. Build glamour-agent or reinstall Glamour.",
+            agent_binary_filename()
+        ))
+    })?;
+
+    let panorama_files_dir = find_panorama_files_dir(&roots).ok_or_else(|| {
+        Error::BundleNotFound(
+            "Could not locate bundled panorama/dist/files directory.".into(),
+        )
+    })?;
+
+    let panorama_manifest = panorama_files_dir
+        .parent()
+        .map(|p| p.join("manifest.json"))
+        .filter(|m| m.is_file());
+
+    let launcher_dir = find_launcher_dir(&roots).ok_or_else(|| {
+        Error::BundleNotFound(
+            "Could not locate bundled launcher scripts (glamour-launch.sh / glamour-launch.cmd)."
+                .into(),
+        )
+    })?;
+
+    Ok(RuntimeBundlePaths {
+        agent_bin,
+        panorama_files_dir,
+        panorama_manifest,
+        launcher_dir,
+    })
+}
+
+fn find_agent_bin(roots: &[PathBuf]) -> Option<PathBuf> {
+    let bin_name = agent_binary_filename();
+    let sidecar_names: &[&str] = if cfg!(target_os = "windows") {
+        &[
+            "glamour-agent.exe",
+            "glamour-agent-x86_64-pc-windows-msvc.exe",
+            "glamour-agent-x86_64-pc-windows-gnu.exe",
+        ]
+    } else {
+        &[
+            "glamour-agent",
+            "glamour-agent-x86_64-unknown-linux-gnu",
+            "glamour-agent-x86_64-unknown-linux-musl",
+        ]
+    };
+
+    for root in roots {
+        for rel_dir in ["", "bin", "binaries", "target/release", "target/debug"] {
+            let base = if rel_dir.is_empty() {
+                root.clone()
+            } else {
+                root.join(rel_dir)
+            };
+            let direct = base.join(bin_name);
+            if direct.is_file() {
+                return Some(direct);
+            }
+            for sidecar in sidecar_names {
+                let p = base.join(sidecar);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_panorama_files_dir(roots: &[PathBuf]) -> Option<PathBuf> {
+    for root in roots {
+        for rel in ["panorama/dist/files", "panorama/files", "dist/files"] {
+            let cand = root.join(rel);
+            if cand.is_dir() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn find_launcher_dir(roots: &[PathBuf]) -> Option<PathBuf> {
+    for root in roots {
+        for cand in [root.join("launcher"), root.clone()] {
+            #[cfg(target_os = "windows")]
+            let ok = cand.join("glamour-launch.cmd").is_file()
+                && cand.join("glamour-launch.ps1").is_file();
+            #[cfg(not(target_os = "windows"))]
+            let ok = cand.join("glamour-launch.sh").is_file();
+            if ok {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Copies `glamour-agent(.exe)`, compiled Panorama UI assets, and stamped Steam launcher scripts
+/// into `prefix`, creating `<config_dir>/library/`.
+pub fn sync_runtime_prefix(
+    bundle: &RuntimeBundlePaths,
+    prefix: &Path,
+    citadel_dir: Option<&Path>,
+    config_dir: &Path,
+    server_url: Option<&str>,
+    bridge_url: Option<&str>,
+) -> Result<SyncPrefixResult> {
+    std::fs::create_dir_all(prefix)?;
+    let prefix_abs = std::fs::canonicalize(prefix).unwrap_or_else(|_| prefix.to_path_buf());
+    let default_cfg = default_config_dir();
+    let default_cfg_abs = std::fs::canonicalize(&default_cfg).unwrap_or(default_cfg);
+    let config_abs_pre = std::fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+    let custom_config_dir = (config_abs_pre != default_cfg_abs).then_some(config_abs_pre.as_path());
+    if custom_config_dir.is_none() {
+        let _ = glamour_agent::config::migrate_legacy_synclock_config_if_needed(config_dir);
+    }
+    let library_dir = config_dir.join("library");
+    std::fs::create_dir_all(&library_dir)?;
+    let config_abs = std::fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+    let custom_config_dir = (config_abs != default_cfg_abs).then_some(config_abs.as_path());
+
+    let mut files_copied = 0usize;
+
+    // 1. Install glamour-agent binary atomically (avoids ETXTBSY on Linux if currently running).
+    let installed_agent = prefix_abs.join(agent_binary_filename());
+    copy_file_atomic(&bundle.agent_bin, &installed_agent, true)?;
+    files_copied += 1;
+
+    // 2. Sync panorama/dist/files/ cleanly.
+    let panorama_dest = prefix_abs.join("panorama").join("dist").join("files");
+    if panorama_dest.exists() {
+        std::fs::remove_dir_all(&panorama_dest)?;
+    }
+    std::fs::create_dir_all(&panorama_dest)?;
+    files_copied += copy_dir_recursive(&bundle.panorama_files_dir, &panorama_dest)?;
+
+    let manifest_dest = prefix_abs
+        .join("panorama")
+        .join("dist")
+        .join("manifest.json");
+    if let Some(manifest_src) = &bundle.panorama_manifest
+        && manifest_src.is_file()
+    {
+        copy_file_atomic(manifest_src, &manifest_dest, false)?;
+        files_copied += 1;
+    } else if manifest_dest.exists() {
+        let _ = std::fs::remove_file(&manifest_dest);
+    }
+
+    // 3. Stamp launcher scripts for current OS.
+    let launcher_path = expected_launcher_path(&prefix_abs);
+    #[cfg(not(target_os = "windows"))]
+    {
+        let sh_src = bundle.launcher_dir.join("glamour-launch.sh");
+        let raw_sh = std::fs::read_to_string(&sh_src)?;
+        let stamped = stamp_linux_launcher_script(
+            &raw_sh,
+            &installed_agent,
+            &panorama_dest,
+            citadel_dir,
+            custom_config_dir,
+            server_url,
+            bridge_url,
+        );
+        write_bytes_atomic(&launcher_path, stamped.as_bytes(), true)?;
+        files_copied += 1;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let cmd_src = bundle.launcher_dir.join("glamour-launch.cmd");
+        let ps1_src = bundle.launcher_dir.join("glamour-launch.ps1");
+        copy_file_atomic(&cmd_src, &launcher_path, false)?;
+        files_copied += 1;
+
+        let raw_ps1 = std::fs::read_to_string(&ps1_src)?;
+        let stamped_ps1 = stamp_windows_launcher_ps1(
+            &raw_ps1,
+            &installed_agent,
+            &panorama_dest,
+            citadel_dir,
+            custom_config_dir,
+            server_url,
+            bridge_url,
+        );
+        let ps1_dest = prefix_abs.join("glamour-launch.ps1");
+        write_bytes_atomic(&ps1_dest, stamped_ps1.as_bytes(), false)?;
+        files_copied += 1;
+    }
+
+    // 4. Write bundle version metadata for health checks.
+    let meta = InstalledBundleMeta {
+        version: APP_VERSION.to_string(),
+        synced_at_epoch_s: unix_now_secs(),
+    };
+    if let Ok(json) = serde_json::to_vec_pretty(&meta) {
+        let _ = write_bytes_atomic(&prefix_abs.join("glamour-bundle.json"), &json, false);
+    }
+
+    Ok(SyncPrefixResult {
+        prefix: prefix_abs,
+        agent_bin: installed_agent,
+        launcher_path,
+        panorama_dir: panorama_dest,
+        config_dir: config_abs.clone(),
+        library_dir: config_abs.join("library"),
+        files_copied,
+        installed_version: APP_VERSION.to_string(),
+    })
+}
+
+fn sh_single_quote(val: &str) -> String {
+    let escaped = val.replace('\'', "'\"'\"'");
+    format!("'{escaped}'")
+}
+
+/// Stamps `INSTALLED_*` config lines into `launcher/glamour-launch.sh` matching `scripts/install.sh`.
+pub fn stamp_linux_launcher_script(
+    template: &str,
+    agent_bin: &Path,
+    panorama_dir: &Path,
+    citadel_dir: Option<&Path>,
+    config_dir: Option<&Path>,
+    server_url: Option<&str>,
+    bridge_url: Option<&str>,
+) -> String {
+    let citadel = citadel_dir.map(|p| p.to_string_lossy().into_owned());
+    let config = config_dir.map(|p| p.to_string_lossy().into_owned());
+    let server = server_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let bridge = bridge_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut out = String::with_capacity(template.len() + 256);
+    for line in template.lines() {
+        let replaced = match line {
+            "INSTALLED_AGENT_BIN=\"\"" => format!(
+                "INSTALLED_AGENT_BIN={}",
+                sh_single_quote(&agent_bin.to_string_lossy())
+            ),
+            "INSTALLED_PANORAMA_DIR=\"\"" => format!(
+                "INSTALLED_PANORAMA_DIR={}",
+                sh_single_quote(&panorama_dir.to_string_lossy())
+            ),
+            "INSTALLED_CITADEL_DIR=\"\"" if citadel.is_some() => format!(
+                "INSTALLED_CITADEL_DIR={}",
+                sh_single_quote(citadel.as_deref().unwrap())
+            ),
+            "INSTALLED_CONFIG_DIR=\"\"" if config.is_some() => format!(
+                "INSTALLED_CONFIG_DIR={}",
+                sh_single_quote(config.as_deref().unwrap())
+            ),
+            "INSTALLED_SERVER_URL=\"\"" if server.is_some() => format!(
+                "INSTALLED_SERVER_URL={}",
+                sh_single_quote(server.as_deref().unwrap())
+            ),
+            "INSTALLED_BRIDGE_URL=\"\"" if bridge.is_some() => format!(
+                "INSTALLED_BRIDGE_URL={}",
+                sh_single_quote(bridge.as_deref().unwrap())
+            ),
+            other => other.to_string(),
+        };
+        out.push_str(&replaced);
+        out.push('\n');
+    }
+    out
+}
+
+fn ps_single_quote(val: &str) -> String {
+    let escaped = val.replace('\'', "''");
+    format!("'{escaped}'")
+}
+
+/// Stamps `$Installed*` config assignments into `launcher/glamour-launch.ps1` matching `scripts/install.ps1`.
+pub fn stamp_windows_launcher_ps1(
+    template: &str,
+    agent_bin: &Path,
+    panorama_dir: &Path,
+    citadel_dir: Option<&Path>,
+    config_dir: Option<&Path>,
+    server_url: Option<&str>,
+    bridge_url: Option<&str>,
+) -> String {
+    let mut content = template.to_string();
+    content = content.replace(
+        "$InstalledAgentBin = \"\"",
+        &format!(
+            "$InstalledAgentBin = {}",
+            ps_single_quote(&agent_bin.to_string_lossy())
+        ),
+    );
+    content = content.replace(
+        "$InstalledPanoramaDir = \"\"",
+        &format!(
+            "$InstalledPanoramaDir = {}",
+            ps_single_quote(&panorama_dir.to_string_lossy())
+        ),
+    );
+    if let Some(citadel) = citadel_dir {
+        content = content.replace(
+            "$InstalledCitadelDir = \"\"",
+            &format!(
+                "$InstalledCitadelDir = {}",
+                ps_single_quote(&citadel.to_string_lossy())
+            ),
+        );
+    }
+    if let Some(cfg) = config_dir {
+        content = content.replace(
+            "$InstalledConfigDir = \"\"",
+            &format!(
+                "$InstalledConfigDir = {}",
+                ps_single_quote(&cfg.to_string_lossy())
+            ),
+        );
+    }
+    if let Some(srv) = server_url.map(str::trim).filter(|s| !s.is_empty()) {
+        content = content.replace(
+            "$InstalledServerUrl = \"\"",
+            &format!("$InstalledServerUrl = {}", ps_single_quote(srv)),
+        );
+    }
+    if let Some(br) = bridge_url.map(str::trim).filter(|s| !s.is_empty()) {
+        content = content.replace(
+            "$InstalledBridgeUrl = \"\"",
+            &format!("$InstalledBridgeUrl = {}", ps_single_quote(br)),
+        );
+    }
+    content
+}
+
+/// One-click runtime sync + Steam Launch Options setup with safe Steam-running guard.
+pub fn setup_steam_one_click(req: SetupRequest) -> Result<SetupResult> {
+    let bundle = discover_bundled_resources(req.resource_dir.as_deref())?;
+    let prefix = req.prefix.unwrap_or_else(canonical_runtime_prefix);
+    let config_dir = req.config_dir.unwrap_or_else(default_config_dir);
+    let steam_root = req.steam_root.or_else(discover_steam_root);
+    let citadel_dir = resolve_existing_citadel_dir(req.citadel_dir.as_deref(), steam_root.as_deref());
+
+    let sync = sync_runtime_prefix(
+        &bundle,
+        &prefix,
+        citadel_dir.as_deref(),
+        &config_dir,
+        req.server_url.as_deref(),
+        req.bridge_url.as_deref(),
+    )?;
+
+    let manual_launch_options =
+        compose_launch_options("", &sync.launcher_path, cfg!(target_os = "windows"));
+
+    let accounts = steam_root
+        .as_deref()
+        .map(discover_steam_accounts)
+        .unwrap_or_default();
+
+    let target_accounts = filter_accounts(&accounts, &req.account_ids);
+    if target_accounts.is_empty() {
+        return Ok(SetupResult {
+            status: SetupStatus::NoSteamAccounts,
+            sync,
+            steam_restarted: false,
+            patched_accounts: Vec::new(),
+            accounts,
+            manual_launch_options,
+            message: "Runtime synced, but no Steam accounts were found. Paste the Launch Options manually in Steam.".into(),
+        });
+    }
+
+    let steam_was_running = is_steam_running();
+    if steam_was_running && !req.auto_restart_steam {
+        return Ok(SetupResult {
+            status: SetupStatus::SteamRunning,
+            sync,
+            steam_restarted: false,
+            patched_accounts: Vec::new(),
+            accounts,
+            manual_launch_options,
+            message: "Steam is currently running. Quit Steam to apply Launch Options automatically, or copy them manually.".into(),
+        });
+    }
+
+    if steam_was_running {
+        request_steam_shutdown()?;
+    }
+
+    let mut patched_accounts = Vec::with_capacity(target_accounts.len());
+    for acct in &target_accounts {
+        let next_opts = compose_launch_options(
+            &acct.current_launch_options,
+            &sync.launcher_path,
+            cfg!(target_os = "windows"),
+        );
+        let res = patch_localconfig_file(
+            &acct.account_id,
+            &acct.localconfig_path,
+            DEADLOCK_APP_ID,
+            &next_opts,
+        )?;
+        patched_accounts.push(res);
+    }
+
+    let mut steam_restarted = false;
+    if steam_was_running && req.relaunch_steam_after_patch && launch_steam().is_ok() {
+        steam_restarted = true;
+    }
+
+    let updated_accounts = steam_root
+        .as_deref()
+        .map(discover_steam_accounts)
+        .unwrap_or(accounts);
+
+    let changed_count = patched_accounts.iter().filter(|p| p.changed).count();
+    let message = if changed_count == 0 {
+        "Glamour runtime synced and Steam Launch Options were already up to date.".into()
+    } else {
+        format!(
+            "Glamour configured for {} Steam account(s){}.",
+            changed_count,
+            if steam_restarted {
+                " and Steam was restarted"
+            } else {
+                ""
+            }
+        )
+    };
+
+    Ok(SetupResult {
+        status: SetupStatus::Configured,
+        sync,
+        steam_restarted,
+        patched_accounts,
+        accounts: updated_accounts,
+        manual_launch_options,
+        message,
+    })
+}
+
+/// One-click safe Steam uninstall: strips Glamour (and legacy SyncLock) from Steam Launch Options, cleans
+/// `gameinfo.gi`, optionally removes runtime prefix, and preserves `<config_dir>/library/`
+/// and `settings.json` unless `purge_user_data == true`.
+pub fn uninstall_one_click(req: UninstallRequest) -> Result<UninstallResult> {
+    let prefix = req.prefix.unwrap_or_else(canonical_runtime_prefix);
+    let config_dir = req.config_dir.unwrap_or_else(default_config_dir);
+    let cache_dir = req.cache_dir.unwrap_or_else(default_cache_dir);
+    let steam_root = req.steam_root.or_else(discover_steam_root);
+    let citadel_dir = resolve_existing_citadel_dir(req.citadel_dir.as_deref(), steam_root.as_deref());
+
+    let accounts = steam_root
+        .as_deref()
+        .map(discover_steam_accounts)
+        .unwrap_or_default();
+    let target_accounts = filter_accounts(&accounts, &req.account_ids);
+    let accounts_needing_patch: Vec<&SteamAccount> = target_accounts
+        .iter()
+        .filter(|a| strip_launch_options(&a.current_launch_options) != a.current_launch_options.trim())
+        .collect();
+
+    let steam_was_running = !accounts_needing_patch.is_empty() && is_steam_running();
+    if steam_was_running && !req.auto_restart_steam {
+        return Ok(UninstallResult {
+            status: UninstallStatus::SteamRunning,
+            steam_restarted: false,
+            patched_accounts: Vec::new(),
+            gameinfo_cleaned: false,
+            prefix_removed: false,
+            user_data_purged: false,
+            accounts,
+            message: "Steam is currently running. Quit Steam to remove Launch Options cleanly before uninstalling.".into(),
+        });
+    }
+
+    if steam_was_running {
+        request_steam_shutdown()?;
+    }
+
+    let mut patched_accounts = Vec::with_capacity(accounts_needing_patch.len());
+    for acct in &accounts_needing_patch {
+        let stripped = strip_launch_options(&acct.current_launch_options);
+        let res = patch_localconfig_file(
+            &acct.account_id,
+            &acct.localconfig_path,
+            DEADLOCK_APP_ID,
+            &stripped,
+        )?;
+        patched_accounts.push(res);
+    }
+
+    let mut steam_restarted = false;
+    if steam_was_running && req.relaunch_steam_after_patch && launch_steam().is_ok() {
+        steam_restarted = true;
+    }
+
+    let mut gameinfo_cleaned = false;
+    if let Some(citadel) = citadel_dir.as_deref()
+        && citadel.join("gameinfo.gi").is_file()
+        && let Ok(removed) = glamour_vfs::gameinfo::remove_glamour_search_path(citadel)
+    {
+        gameinfo_cleaned = removed;
+    }
+
+    let mut prefix_removed = false;
+    if req.remove_runtime_prefix && prefix.is_dir() && is_safe_removable_dir(&prefix) {
+        std::fs::remove_dir_all(&prefix)?;
+        prefix_removed = true;
+    }
+
+    let mut user_data_purged = false;
+    if req.purge_user_data {
+        for dir in [&config_dir, &cache_dir, &runtime_state_dir()] {
+            if dir.is_dir() && is_safe_removable_dir(dir) {
+                let _ = std::fs::remove_dir_all(dir);
+                user_data_purged = true;
+            }
+        }
+    }
+
+    let updated_accounts = steam_root
+        .as_deref()
+        .map(discover_steam_accounts)
+        .unwrap_or(accounts);
+
+    let message = if req.purge_user_data {
+        "Glamour uninstalled from Steam and local user data purged.".into()
+    } else {
+        "Glamour removed from Steam and gameinfo.gi cleaned. Your solo mod library and settings were preserved.".into()
+    };
+
+    Ok(UninstallResult {
+        status: UninstallStatus::Uninstalled,
+        steam_restarted,
+        patched_accounts,
+        gameinfo_cleaned,
+        prefix_removed,
+        user_data_purged,
+        accounts: updated_accounts,
+        message,
+    })
+}
+
+fn filter_accounts(accounts: &[SteamAccount], account_ids: &[String]) -> Vec<SteamAccount> {
+    if account_ids.is_empty() {
+        return accounts.to_vec();
+    }
+    let set: HashSet<&str> = account_ids.iter().map(String::as_str).collect();
+    accounts
+        .iter()
+        .filter(|a| set.contains(a.account_id.as_str()))
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn is_safe_removable_dir(dir: &Path) -> bool {
+    if dir.as_os_str().is_empty() || dir.parent().is_none() {
+        return false;
+    }
+    let norm = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if norm.parent().is_none() {
+        return false;
+    }
+    for env_key in ["HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let p = PathBuf::from(val);
+            let p_norm = std::fs::canonicalize(&p).unwrap_or(p);
+            if norm == p_norm {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn copy_file_atomic(src: &Path, dst: &Path, executable: bool) -> Result<()> {
+    let bytes = std::fs::read(src)?;
+    write_bytes_atomic(dst, &bytes, executable)
+}
+
+fn write_bytes_atomic(dst: &Path, bytes: &[u8], executable: bool) -> Result<()> {
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let fname = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let seq = SYNC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{fname}.glamour-tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        #[cfg(unix)]
+        if executable {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize> {
+    let mut count = 0usize;
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if ft.is_dir() {
+            count += copy_dir_recursive(&from, &to)?;
+        } else if ft.is_file() {
+            std::fs::copy(&from, &to)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}

@@ -2,7 +2,7 @@
 /**
  * Detects Deadlock stock Panorama layout drift against panorama/stock_baseline.json.
  *
- * Synclock patches panorama/layout/hud_personal_best.vxml_c (unconflicted HudCore host
+ * Glamour patches panorama/layout/hud_personal_best.vxml_c (unconflicted HudCore host
  * panel CitadelHudPersonalBest) at build time and hooks panorama/layout/hud_escape_menu.vxml_c
  * (#EscapeMenu -> #SubOptions) and panorama/layout/hud.vxml_c at runtime.
  *
@@ -34,9 +34,9 @@ export const DEFAULT_BASELINE_PATH = path.join(ROOT, 'stock_baseline.json');
 // with zero overlap against CompLock HUD++ or Street Brawl Companion.
 export const HOST_LAYOUT_PATH = 'panorama/layout/hud_personal_best.vxml_c';
 export const HOST_PANEL_NAME = 'CitadelHudPersonalBest';
-export const HOST_SCRIPT_NAMES = ['synclock_config', 'synclock'];
+export const HOST_SCRIPT_NAMES = ['glamour_config', 'glamour'];
 
-// Stock Escape menu, root HUD, and TopBar layouts queried at runtime by SynclockEscapeUi and SynclockRosterWatcher.
+// Stock Escape menu, root HUD, and TopBar layouts queried at runtime by GlamourEscapeUi and GlamourRosterWatcher.
 export const ESCAPE_MENU_LAYOUT_PATH = 'panorama/layout/hud_escape_menu.vxml_c';
 export const HUD_LAYOUT_PATH = 'panorama/layout/hud.vxml_c';
 export const TOP_BAR_LAYOUT_PATH = 'panorama/layout/citadel_hud_top_bar.vxml_c';
@@ -679,7 +679,7 @@ export function checkDrift({
       ...(missingAnchors.length > 0 ? [`missing anchors: [${missingAnchors.join(', ')}]`] : []),
       ...errors,
     ].join('; ');
-    message = `DRIFT_BREAKING: installed Deadlock layouts are incompatible with Synclock's Panorama hooks (client ${clientVersion}): ${details}`;
+    message = `DRIFT_BREAKING: installed Deadlock layouts are incompatible with Glamour's Panorama hooks (client ${clientVersion}): ${details}`;
   }
 
   return {
@@ -818,7 +818,7 @@ export function checkGameDirDrift({ gameDir, baselinePath = DEFAULT_BASELINE_PAT
 /** Format a concise multi-line report for CLI logging. */
 export function formatDriftReport(result) {
   const lines = [
-    `[Synclock drift] ${result.message}`,
+    `[Glamour drift] ${result.message}`,
     `  host: ${result.stockEntryPath} (${result.hostStatus}) sha256=${result.stockSha256 ?? 'missing'}`,
   ];
   for (const [layoutPath, info] of Object.entries(result.watchedLayouts ?? {})) {
@@ -858,7 +858,7 @@ if (path.resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
         console.log(JSON.stringify(payload, null, 2));
       } else {
         const log = allowMissingGame ? console.warn : console.error;
-        log(`[Synclock drift] ${payload.message}`);
+        log(`[Glamour drift] ${payload.message}`);
       }
       process.exit(payload.exitCode);
     }
@@ -876,7 +876,7 @@ if (path.resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
     process.exit(result.exitCode);
   } catch (err) {
     console.error(
-      `[Synclock drift] Failed: ${err instanceof Error ? err.message : String(err)}`,
+      `[Glamour drift] Failed: ${err instanceof Error ? err.message : String(err)}`,
     );
     process.exit(1);
   }

@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 /**
- * Builds Synclock's in-game Deadlock Panorama UI assets:
- *   1. Bundles TypeScript (src/index.ts) -> dist/synclock.js via esbuild.
- *   2. Compiles standalone Synclock Panorama layout (.vxml_c), stylesheet (.vcss_c),
+ * Builds Glamour's in-game Deadlock Panorama UI assets:
+ *   1. Bundles TypeScript (src/index.ts) -> dist/glamour.js via esbuild.
+ *   2. Compiles standalone Glamour Panorama layout (.vxml_c), stylesheet (.vcss_c),
  *      runtime config (.vjs_c), and bundled script (.vjs_c).
  *   3. Patches stock unconflicted HudCore host layout (panorama/layout/hud_personal_best.vxml_c)
- *      to include Synclock scripts without touching hud_escape_menu.vxml_c or any CompLock HUD++
+ *      to include Glamour scripts without touching hud_escape_menu.vxml_c or any CompLock HUD++
  *      or Street Brawl Companion layout, and checks game/citadel/addons/ for zero collisions.
- *   4. Writes compiled Source 2 files into dist/files/ (ready for synclock-agent to embed
- *      inline into pak01_dir.vpk) AND packs standalone dist/synclock_ui_dir.vpk.
+ *   4. Writes compiled Source 2 files into dist/files/ (ready for glamour-agent to embed
+ *      inline into pak01_dir.vpk) AND packs standalone dist/glamour_ui_dir.vpk.
  *
  * Usage:
  *   node tools/build.mjs [--game <DeadlockDir>] [--no-game] [--bridge-url <https://...>]
@@ -49,7 +49,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PKG = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 const MOD_VERSION = String(PKG.version || '0.1.0');
 
-const DEFAULT_BRIDGE_URL = 'https://synclock.rndaom.com/bridge.html';
+const DEFAULT_BRIDGE_URL = 'https://glamour.rndaom.com/bridge.html';
 const DEFAULT_PORT = 38471;
 
 const attrNode = (k, v) => ({
@@ -81,8 +81,8 @@ const includeRef = (compiledPath) => ({
   child: { eType: 'REFERENCE_COMPILED', name: compiledPath },
 });
 
-/** Standalone Escape-menu drawer layout AST (loaded via BLoadLayout into #SynclockHost). */
-export function synclockDrawerLayoutAst() {
+/** Standalone Escape-menu drawer layout AST (loaded via BLoadLayout into #GlamourHost). */
+export function glamourDrawerLayoutAst() {
   return {
     eType: 'ROOT',
     vecChildren: [
@@ -90,76 +90,76 @@ export function synclockDrawerLayoutAst() {
         eType: 'STYLES',
         vecChildren: [
           includeRef('panorama/styles/citadel_base_styles.vcss'),
-          includeRef('panorama/styles/synclock_drawer.vcss'),
+          includeRef('panorama/styles/glamour_drawer.vcss'),
         ],
       },
       P(
         'Panel',
         null,
-        'SynclockOverlayRoot',
+        'GlamourOverlayRoot',
         [
-          P('Panel', 'SynclockBackdrop', null, [], { hittest: 'true' }),
+          P('Panel', 'GlamourBackdrop', null, [], { hittest: 'true' }),
           P(
             'Panel',
-            'SynclockDrawer',
+            'GlamourDrawer',
             null,
             [
               P(
                 'Panel',
-                'SynclockInner',
+                'GlamourInner',
                 null,
                 [
                   P(
                     'Panel',
-                    'SynclockHead',
+                    'GlamourHead',
                     null,
                     [
-                      L('SynclockTitle', null, 'SYNCLOCK'),
-                      P('Button', 'SynclockClose', null, [], { hittest: 'true' }),
+                      L('GlamourTitle', null, 'GLAMOUR'),
+                      P('Button', 'GlamourClose', null, [], { hittest: 'true' }),
                     ],
                     { hittest: 'true' },
                   ),
                   P(
                     'Panel',
-                    'SynclockOfflineBanner',
+                    'GlamourOfflineBanner',
                     null,
                     [
-                      P('Panel', 'SynclockOfflineGem'),
+                      P('Panel', 'GlamourOfflineGem'),
                       L(
-                        'SynclockOfflineText',
+                        'GlamourOfflineText',
                         null,
-                        "Synclock isn't running — launch Deadlock through Steam with Synclock's launch option.",
+                        "Glamour isn't running — launch Deadlock through Steam with Glamour's launch option.",
                       ),
                       P(
                         'Button',
-                        'SynclockRetryBtn',
+                        'GlamourRetryBtn',
                         null,
-                        [L('SynclockRetryLabel', null, 'Retry')],
+                        [L('GlamourRetryLabel', null, 'Retry')],
                         { hittest: 'true' },
                       ),
                     ],
                     { hittest: 'true' },
                   ),
-                  P('Panel', 'SynclockTabs', null, [], { hittest: 'true' }),
-                  P('Panel', 'SynclockBodies', null, [], { hittest: 'true' }),
+                  P('Panel', 'GlamourTabs', null, [], { hittest: 'true' }),
+                  P('Panel', 'GlamourBodies', null, [], { hittest: 'true' }),
                   P(
                     'Panel',
-                    'SynclockFoot',
+                    'GlamourFoot',
                     null,
                     [
-                      P('Panel', 'SynclockStatusGem'),
-                      L('SynclockStatusText', null, 'Not Running'),
-                      L('SynclockGenLabel', null, ''),
+                      P('Panel', 'GlamourStatusGem'),
+                      L('GlamourStatusText', null, 'Not Running'),
+                      L('GlamourGenLabel', null, ''),
                     ],
                     { hittest: 'true' },
                   ),
                 ],
                 { hittest: 'true' },
               ),
-              P('Panel', null, 'SynclockCorner SynclockCornerTL'),
-              P('Panel', null, 'SynclockCorner SynclockCornerTR'),
-              P('Panel', null, 'SynclockCorner SynclockCornerBL'),
-              P('Panel', null, 'SynclockCorner SynclockCornerBR'),
+              P('Panel', null, 'GlamourCorner GlamourCornerTL'),
+              P('Panel', null, 'GlamourCorner GlamourCornerTR'),
+              P('Panel', null, 'GlamourCorner GlamourCornerBL'),
+              P('Panel', null, 'GlamourCorner GlamourCornerBR'),
             ],
             { hittest: 'true' },
           ),
@@ -170,7 +170,7 @@ export function synclockDrawerLayoutAst() {
   };
 }
 
-/** Generate default synclock_config.js (overridable inline by synclock-agent at launch). */
+/** Generate default glamour_config.js (overridable inline by glamour-agent at launch). */
 export function buildConfigScriptSource({
   bridgeUrl = DEFAULT_BRIDGE_URL,
   port = DEFAULT_PORT,
@@ -178,13 +178,13 @@ export function buildConfigScriptSource({
 } = {}) {
   const portExpr =
     port === DEFAULT_PORT && !token
-      ? `Number("__SYNCLOCK_PORT__") || ${DEFAULT_PORT}`
+      ? `Number("__GLAMOUR_PORT__") || ${DEFAULT_PORT}`
       : String(port);
   const tokenExpr =
     port === DEFAULT_PORT && !token
-      ? `("__SYNCLOCK_TOKEN__" === "__SYNCLOCK_" + "TOKEN__" ? "" : "__SYNCLOCK_TOKEN__")`
+      ? `("__GLAMOUR_TOKEN__" === "__GLAMOUR_" + "TOKEN__" ? "" : "__GLAMOUR_TOKEN__")`
       : JSON.stringify(token);
-  return `var SynclockConfig = { bridgeUrl: ${JSON.stringify(bridgeUrl)}, port: ${portExpr}, token: ${tokenExpr} };\n`;
+  return `var GlamourConfig = { bridgeUrl: ${JSON.stringify(bridgeUrl)}, port: ${portExpr}, token: ${tokenExpr} };\n`;
 }
 
 /** Verify our compiled Panorama files never collide with installed addons (CompLock HUD++, SBC, etc.). */
@@ -220,8 +220,8 @@ function writeTreeToDisk(baseDir, fileMap) {
 }
 
 /**
- * Build Synclock's Panorama UI assets, run stock layout drift checks when Deadlock is present,
- * and emit dist/files/, dist/synclock_ui_dir.vpk, and dist/manifest.json.
+ * Build Glamour's Panorama UI assets, run stock layout drift checks when Deadlock is present,
+ * and emit dist/files/, dist/glamour_ui_dir.vpk, and dist/manifest.json.
  *
  * @param {object} [options]
  * @param {string} [options.game]
@@ -233,7 +233,7 @@ function writeTreeToDisk(baseDir, fileMap) {
  * @param {boolean} [options.updateBaseline]
  * @param {string} [options.distDir]
  */
-export async function buildSynclockPanorama(options = {}) {
+export async function buildGlamourPanorama(options = {}) {
   const distDir = options.distDir ?? path.join(ROOT, 'dist');
   const filesDir = path.join(distDir, 'files');
   const baselinePath = options.baselinePath ?? DEFAULT_BASELINE_PATH;
@@ -324,13 +324,13 @@ export async function buildSynclockPanorama(options = {}) {
     hostLayoutPatched = true;
   } else if (!options.noGame) {
     console.warn(
-      'Deadlock installation not found; built standalone Synclock assets without patched host layout.',
+      'Deadlock installation not found; built standalone Glamour assets without patched host layout.',
     );
   }
 
   fs.mkdirSync(distDir, { recursive: true });
 
-  const bundleOut = path.join(distDir, 'synclock.js');
+  const bundleOut = path.join(distDir, 'glamour.js');
   await build({
     entryPoints: [path.join(ROOT, 'src', 'index.ts')],
     outfile: bundleOut,
@@ -348,22 +348,22 @@ export async function buildSynclockPanorama(options = {}) {
     port: validatedPort,
     token: options.token ?? '',
   });
-  const configOut = path.join(distDir, 'synclock_config.js');
+  const configOut = path.join(distDir, 'glamour_config.js');
   fs.writeFileSync(configOut, configSource, 'utf8');
 
-  const cssBuf = fs.readFileSync(path.join(ROOT, 'styles', 'synclock_drawer.css'));
+  const cssBuf = fs.readFileSync(path.join(ROOT, 'styles', 'glamour_drawer.css'));
 
   const compiledFiles = {
-    'panorama/layout/synclock_drawer.vxml_c': buildLayoutResource(
-      'synclock_drawer',
-      synclockDrawerLayoutAst(),
+    'panorama/layout/glamour_drawer.vxml_c': buildLayoutResource(
+      'glamour_drawer',
+      glamourDrawerLayoutAst(),
     ),
-    'panorama/styles/synclock_drawer.vcss_c': buildStyleResource('synclock_drawer', cssBuf),
-    'panorama/scripts/synclock_config.vjs_c': buildScriptResource(
-      'synclock_config',
+    'panorama/styles/glamour_drawer.vcss_c': buildStyleResource('glamour_drawer', cssBuf),
+    'panorama/scripts/glamour_config.vjs_c': buildScriptResource(
+      'glamour_config',
       Buffer.from(configSource, 'utf8'),
     ),
-    'panorama/scripts/synclock.vjs_c': buildScriptResource('synclock', bundleBuf),
+    'panorama/scripts/glamour.vjs_c': buildScriptResource('glamour', bundleBuf),
   };
 
   if (patchedHostBuf) {
@@ -377,7 +377,7 @@ export async function buildSynclockPanorama(options = {}) {
     }
   }
 
-  // Write compiled Panorama files tree for direct inline embedding by synclock-agent.
+  // Write compiled Panorama files tree for direct inline embedding by glamour-agent.
   writeTreeToDisk(filesDir, compiledFiles);
 
   // Copy static HTTPS bridge page into dist/ for deployment/testing.
@@ -389,17 +389,17 @@ export async function buildSynclockPanorama(options = {}) {
   const vpkEntries = {
     ...compiledFiles,
     'addoninfo.txt': Buffer.from(
-      `"AddonInfo"\n{\n    addontitle "Synclock UI"\n    addonversion "${MOD_VERSION}"\n    builtforclient "${clientVersion}"\n}\n`,
+      `"AddonInfo"\n{\n    addontitle "Glamour UI"\n    addonversion "${MOD_VERSION}"\n    builtforclient "${clientVersion}"\n}\n`,
       'utf8',
     ),
   };
   const vpkBuf = vpkWrite(vpkEntries);
   // Read-back verification of VPK directory tree.
-  const verified = parseVpkBuffer(vpkBuf, 'synclock_ui_dir.vpk');
+  const verified = parseVpkBuffer(vpkBuf, 'glamour_ui_dir.vpk');
   if (verified.entries.size !== Object.keys(vpkEntries).length) {
     throw new Error('VPK verification entry count mismatch');
   }
-  const vpkOut = path.join(distDir, 'synclock_ui_dir.vpk');
+  const vpkOut = path.join(distDir, 'glamour_ui_dir.vpk');
   fs.writeFileSync(vpkOut, vpkBuf);
   const bundleVpkSha256 = sha256Hex(vpkBuf);
 
@@ -421,7 +421,7 @@ export async function buildSynclockPanorama(options = {}) {
     host_layout_patched: hostLayoutPatched,
     stock_host_layout_sha256: driftResult?.stockSha256 ?? null,
     stock_escape_menu_sha256: driftResult?.watchedLayouts?.[ESCAPE_MENU_LAYOUT_PATH]?.sha256 ?? null,
-    bundle_vpk_path: 'synclock_ui_dir.vpk',
+    bundle_vpk_path: 'glamour_ui_dir.vpk',
     bundle_vpk_sha256: bundleVpkSha256,
     drift_status: driftResult ? driftResult.status : 'SKIPPED_NO_GAME',
     anchors_verified: driftResult ? driftResult.anchorsVerified : false,
@@ -438,7 +438,7 @@ export async function buildSynclockPanorama(options = {}) {
   fs.writeFileSync(manifestOut, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
 
   console.log(
-    `Built Synclock Panorama UI: ${Object.keys(compiledFiles).length} compiled files in dist/files/ + dist/synclock_ui_dir.vpk (${Math.round(vpkBuf.length / 1024)} KB, client ${clientVersion}, hostPatched=${hostLayoutPatched}, drift=${manifest.drift_status}).`,
+    `Built Glamour Panorama UI: ${Object.keys(compiledFiles).length} compiled files in dist/files/ + dist/glamour_ui_dir.vpk (${Math.round(vpkBuf.length / 1024)} KB, client ${clientVersion}, hostPatched=${hostLayoutPatched}, drift=${manifest.drift_status}).`,
   );
 
   return {
@@ -482,7 +482,7 @@ if (path.resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
         }
       }
       const baselineArg = argVal('--baseline');
-      return buildSynclockPanorama({
+      return buildGlamourPanorama({
         game: argVal('--game'),
         noGame: args.includes('--no-game'),
         bridgeUrl: argVal('--bridge-url'),
@@ -493,7 +493,7 @@ if (path.resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
       });
     })
     .catch((err) => {
-      console.error(`Synclock Panorama build failed: ${err.message}`);
+      console.error(`Glamour Panorama build failed: ${err.message}`);
       process.exit(typeof err?.exitCode === 'number' ? err.exitCode : 1);
     });
 }

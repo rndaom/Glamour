@@ -47,6 +47,7 @@ import {
   SLICE_HEADER_NAME,
   SLICE_HEADER_NSFW,
   type UploadSliceResponse,
+  getHeaderWithLegacy,
   isValidFlagReason,
   isValidHeroSlug,
   isValidMatchId,
@@ -208,7 +209,7 @@ async function deriveReporterIpBucket(request: Request): Promise<string | null> 
     return null;
   }
   const prefix = normalizeIpToPrefix(ip);
-  const hash = await sha256Hex(`synclock:ip-bucket:v1:${prefix}`);
+  const hash = await sha256Hex(`glamour:ip-bucket:v1:${prefix}`);
   return hash.slice(0, 32);
 }
 
@@ -474,14 +475,23 @@ function extractSliceMetadataHeaders(request: Request): {
   hasAudio: boolean;
   uploaderNsfw: boolean;
 } {
-  const rawHero = request.headers.get(SLICE_HEADER_HERO)?.trim();
+  const rawHero = getHeaderWithLegacy(request.headers, SLICE_HEADER_HERO)?.trim();
   const heroSlug = rawHero && isValidHeroSlug(rawHero) ? rawHero.toLowerCase() : undefined;
-  const rawName = request.headers.get(SLICE_HEADER_NAME);
+  const rawName = getHeaderWithLegacy(request.headers, SLICE_HEADER_NAME);
   const displayName =
     rawName && rawName.trim().length > 0 ? sanitizeDisplayName(rawName, 64) : undefined;
-  const hasVisuals = parseBoolHeader(request.headers.get(SLICE_HEADER_HAS_VISUALS), true);
-  const hasAudio = parseBoolHeader(request.headers.get(SLICE_HEADER_HAS_AUDIO), false);
-  const uploaderNsfw = parseBoolHeader(request.headers.get(SLICE_HEADER_NSFW), false);
+  const hasVisuals = parseBoolHeader(
+    getHeaderWithLegacy(request.headers, SLICE_HEADER_HAS_VISUALS),
+    true,
+  );
+  const hasAudio = parseBoolHeader(
+    getHeaderWithLegacy(request.headers, SLICE_HEADER_HAS_AUDIO),
+    false,
+  );
+  const uploaderNsfw = parseBoolHeader(
+    getHeaderWithLegacy(request.headers, SLICE_HEADER_NSFW),
+    false,
+  );
   return {
     ...(heroSlug ? { heroSlug } : {}),
     ...(displayName ? { displayName } : {}),
@@ -1498,8 +1508,9 @@ async function handleMatchWs(request: Request, env: Env, rawMatchId: string): Pr
     return errorResponse("Expected WebSocket upgrade", 426);
   }
 
-  // Strip untrusted client-supplied X-Synclock-Match-Id before forwarding to the Durable Object.
+  // Strip untrusted client-supplied X-Glamour-Match-Id (and legacy X-Synclock-Match-Id) before forwarding to the Durable Object.
   const cleanHeaders = new Headers(request.headers);
+  cleanHeaders.delete("X-Glamour-Match-Id");
   cleanHeaders.delete("X-Synclock-Match-Id");
   const url = new URL(request.url);
   const canonicalUrl = `${url.origin}/v1/match/${encodeURIComponent(matchId)}/ws`;

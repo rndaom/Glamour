@@ -218,7 +218,7 @@ export interface MockPanoramaEnv {
   flushDeferredDeletes: () => void;
 }
 
-export function populateSynclockDrawerLayout(
+export function populateGlamourDrawerLayout(
   host: MockPanel,
   onDeleteAsync?: (panel: MockPanel) => void,
 ): boolean {
@@ -226,24 +226,24 @@ export function populateSynclockDrawerLayout(
     parent.appendChild(new MockPanel(type, id, undefined, onDeleteAsync));
 
   const overlay = mk('Panel', '', host);
-  mk('Panel', 'SynclockBackdrop', overlay);
-  const drawer = mk('Panel', 'SynclockDrawer', overlay);
-  const inner = mk('Panel', 'SynclockInner', drawer);
-  const head = mk('Panel', 'SynclockHead', inner);
-  mk('Label', 'SynclockTitle', head).text = 'SYNCLOCK';
-  mk('Button', 'SynclockClose', head);
-  const off = mk('Panel', 'SynclockOfflineBanner', inner);
-  mk('Panel', 'SynclockOfflineGem', off);
-  mk('Label', 'SynclockOfflineText', off).text =
+  mk('Panel', 'GlamourBackdrop', overlay);
+  const drawer = mk('Panel', 'GlamourDrawer', overlay);
+  const inner = mk('Panel', 'GlamourInner', drawer);
+  const head = mk('Panel', 'GlamourHead', inner);
+  mk('Label', 'GlamourTitle', head).text = 'GLAMOUR';
+  mk('Button', 'GlamourClose', head);
+  const off = mk('Panel', 'GlamourOfflineBanner', inner);
+  mk('Panel', 'GlamourOfflineGem', off);
+  mk('Label', 'GlamourOfflineText', off).text =
     'Agent offline — launch via Steam Launch Options';
-  const retry = mk('Button', 'SynclockRetryBtn', off);
-  mk('Label', 'SynclockRetryLabel', retry).text = 'Retry';
-  mk('Panel', 'SynclockTabs', inner);
-  mk('Panel', 'SynclockBodies', inner);
-  const foot = mk('Panel', 'SynclockFoot', inner);
-  mk('Panel', 'SynclockStatusGem', foot);
-  mk('Label', 'SynclockStatusText', foot).text = 'Agent offline';
-  mk('Label', 'SynclockGenLabel', foot);
+  const retry = mk('Button', 'GlamourRetryBtn', off);
+  mk('Label', 'GlamourRetryLabel', retry).text = 'Retry';
+  mk('Panel', 'GlamourTabs', inner);
+  mk('Panel', 'GlamourBodies', inner);
+  const foot = mk('Panel', 'GlamourFoot', inner);
+  mk('Panel', 'GlamourStatusGem', foot);
+  mk('Label', 'GlamourStatusText', foot).text = 'Agent offline';
+  mk('Label', 'GlamourGenLabel', foot);
   return true;
 }
 
@@ -258,8 +258,8 @@ export function createMockPanoramaEnv(options: MockPanoramaEnvOptions = {}): Moc
     : undefined;
 
   const onLoadLayout = (host: MockPanel, layoutPath: string): boolean => {
-    if (layoutPath.includes('synclock_drawer.xml')) {
-      return populateSynclockDrawerLayout(host, onDeleteAsync);
+    if (layoutPath.includes('glamour_drawer.xml')) {
+      return populateGlamourDrawerLayout(host, onDeleteAsync);
     }
     return true;
   };

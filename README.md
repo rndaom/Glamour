@@ -1,8 +1,23 @@
-# Synclock
+# Glamour
 
-In-game hero mod switcher and multiplayer cosmetic/audio sync mod for Valve's *Deadlock*. Synclock runs in the background through Steam Launch Options without DLL injection, memory access, or a separate window, and puts all controls inside Deadlock's Escape menu.
+Desktop mod manager, in-game hero mod switcher, and multiplayer cosmetic/audio sync companion for Valve's *Deadlock*. Glamour provides a 1-click desktop installer and runs cleanly through Steam Launch Options with zero DLL injection, zero process memory access, and all in-game controls inside Deadlock's Escape menu.
 
-## Quick Start
+## Glamour Desktop App (Recommended — 1-Click Setup)
+
+Download the latest 1-click installer from [GitHub Releases](https://github.com/rndaom/glamour/releases):
+
+- **Windows (x64):**
+  - **Recommended:** `Glamour_<version>_x64-setup.exe` (1-click NSIS installer)
+  - **MSI / Enterprise:** `Glamour_<version>_x64_en-US.msi` (WiX Windows Installer)
+  - Installs Glamour, bundled `glamour-agent.exe`, and standalone Panorama UI assets, then guides you through Deadlock detection, Steam Launch Options, mod library management, and safety settings.
+- **Linux / SteamOS (x64):**
+  - **Universal (SteamOS / Arch / Omarchy / CachyOS / Fedora / Ubuntu):** `Glamour_<version>_amd64.AppImage` (`chmod +x Glamour_*.AppImage && ./Glamour_*.AppImage`)
+  - **Debian / Ubuntu / Pop!_OS:** `Glamour_<version>_amd64.deb` (`sudo apt install ./Glamour_*.deb`)
+  - **Fedora / Nobara / openSUSE:** `Glamour_<version>_x86_64.rpm` (`sudo dnf install ./Glamour_*.rpm`)
+  - Make sure `fuse3` is installed (`sudo pacman -S fuse3`, `sudo apt install fuse3`, `sudo dnf install fuse3`, or `sudo zypper install fuse3`) for live FUSE3 mounting.
+- **Verify Downloads:** Every release includes a unified `SHA256SUMS.txt` checksum file (`sha256sum -c SHA256SUMS.txt --ignore-missing` on Linux, or `Get-FileHash <file> -Algorithm SHA256` in PowerShell).
+
+## Quick Start (CLI / Manual Install)
 
 ### Linux / Proton
 
@@ -11,74 +26,74 @@ In-game hero mod switcher and multiplayer cosmetic/audio sync mod for Valve's *D
    - Debian / Ubuntu / Pop!_OS: `sudo apt install fuse3`
    - Fedora / Nobara / Bazzite: `sudo dnf install fuse3`
    - openSUSE: `sudo zypper install fuse3`
-2. Extract `synclock-linux-x86_64.tar.gz` (or build from source) and run:
+2. Extract `glamour-linux-x86_64.tar.gz` (or build from source) and run:
    ```bash
    ./scripts/install.sh
    ```
-   The installer auto-detects Deadlock across Steam libraries (`libraryfolders.vdf`), installs to `~/.local/share/synclock/`, creates `~/.config/synclock/library/`, and prints your Steam Launch Option. Pass `--citadel-dir <PATH>` if Deadlock is in a non-standard location, or `--config-dir <DIR>` to use a custom settings/library directory (custom `--config-dir`, `--server-url`, and `--bridge-url` values are embedded directly into the installed `synclock-launch.sh` and passed to `synclock-agent`; override at runtime with `SYNCLOCK_CONFIG_DIR`, `SYNCLOCK_SERVER_URL`, or `SYNCLOCK_BRIDGE_URL`).
+   The installer auto-detects Deadlock across Steam libraries (`libraryfolders.vdf`), installs to `~/.local/share/glamour/`, creates `~/.config/glamour/library/`, and prints your Steam Launch Option. Pass `--citadel-dir <PATH>` if Deadlock is in a non-standard location, or `--config-dir <DIR>` to use a custom settings/library directory (custom `--config-dir`, `--server-url`, and `--bridge-url` values are embedded directly into the installed `glamour-launch.sh` and passed to `glamour-agent`; override at runtime with `GLAMOUR_CONFIG_DIR`, `GLAMOUR_SERVER_URL`, or `GLAMOUR_BRIDGE_URL`).
 3. In Steam, open **Deadlock -> Properties -> General -> Launch Options** and paste the printed line:
    ```bash
-   /home/<you>/.local/share/synclock/synclock-launch.sh %command%
+   /home/<you>/.local/share/glamour/glamour-launch.sh %command%
    ```
 
 ### Windows
 
-1. Extract `synclock-windows-x86_64.zip` (or build from source) and run in PowerShell:
+1. Extract `glamour-windows-x86_64.zip` (or build from source) and run in PowerShell:
    ```powershell
    .\scripts\install.ps1
    ```
-   The installer auto-detects Deadlock from Steam's registry and `libraryfolders.vdf`, installs to `%LOCALAPPDATA%\Synclock\`, creates `%APPDATA%\Synclock\library\`, and checks Developer Mode / `WebClient` status. Pass `-CitadelDir <PATH>` or `-ConfigDir <DIR>` if needed (custom `-ConfigDir`, `-ServerUrl`, and `-BridgeUrl` values are embedded directly into the installed `synclock-launch.ps1` and passed to `synclock-agent.exe`; override at runtime with `SYNCLOCK_CONFIG_DIR`, `SYNCLOCK_SERVER_URL`, or `SYNCLOCK_BRIDGE_URL`).
-2. **Windows mount behavior (`WebClient` vs `DirectMaterialized`):** Windows's built-in `WebClient` redirector (`mrxdav.sys`) enforces a default `50 MB` file-size cap (`FileSizeLimitInBytes`) and buffers full files on open, which can reject large virtual hero chunks. At launch, if **Windows Developer Mode** and `WebClient` are enabled, Synclock probes a real chunk read over loopback WebDAV; whenever Developer Mode is off, `WebClient` is unavailable, or `WebClient` rejects virtual chunks, Synclock automatically falls back to live-refreshed **`DirectMaterialized`** VPK mode (solo swaps and downloaded peer skins refresh cleanly on disk and apply on the next map reload or Deadlock restart).
+   The installer auto-detects Deadlock from Steam's registry and `libraryfolders.vdf`, installs to `%LOCALAPPDATA%\Glamour\`, creates `%APPDATA%\Glamour\library\`, and checks Developer Mode / `WebClient` status. Pass `-CitadelDir <PATH>` or `-ConfigDir <DIR>` if needed (custom `-ConfigDir`, `-ServerUrl`, and `-BridgeUrl` values are embedded directly into the installed `glamour-launch.ps1` and passed to `glamour-agent.exe`; override at runtime with `GLAMOUR_CONFIG_DIR`, `GLAMOUR_SERVER_URL`, or `GLAMOUR_BRIDGE_URL`).
+2. **Windows mount behavior (`WebClient` vs `DirectMaterialized`):** Windows's built-in `WebClient` redirector (`mrxdav.sys`) enforces a default `50 MB` file-size cap (`FileSizeLimitInBytes`) and buffers full files on open, which can reject large virtual hero chunks. At launch, if **Windows Developer Mode** and `WebClient` are enabled, Glamour probes a real chunk read over loopback WebDAV; whenever Developer Mode is off, `WebClient` is unavailable, or `WebClient` rejects virtual chunks, Glamour automatically falls back to live-refreshed **`DirectMaterialized`** VPK mode (solo swaps and downloaded peer skins refresh cleanly on disk and apply on the next map reload or Deadlock restart).
    - Optional Developer Mode setting: **Windows Settings -> System -> For developers -> Developer Mode -> On** (or `Win+R` -> `ms-settings:developers`).
 3. In Steam, open **Deadlock -> Properties -> General -> Launch Options** and paste the expanded path printed by the installer (Steam on Windows does not always expand `%LOCALAPPDATA%`):
    ```bat
    :: Standalone
-   "C:\Users\<you>\AppData\Local\Synclock\synclock-launch.cmd" %command%
+   "C:\Users\<you>\AppData\Local\Glamour\glamour-launch.cmd" %command%
 
    :: Chaining with Street Brawl Companion or another wrapper (keep ONE %command% total)
-   "C:\...\sbc-launch.cmd" "C:\Users\<you>\AppData\Local\Synclock\synclock-launch.cmd" %command%
+   "C:\...\sbc-launch.cmd" "C:\Users\<you>\AppData\Local\Glamour\glamour-launch.cmd" %command%
    ```
    When using **Deadlock Mod Manager (DMM)**, keep a single `%command%` in Steam Launch Options and put any extra game flags after `%command%` (DMM's `.vpk` mods in `game/citadel/addons/` are scanned automatically without an extra wrapper).
 
 ### Adding Extra Solo Skins & Sound Packs
 
-Synclock automatically scans every `.vpk` mod already installed in `game/citadel/addons/` (whether added by Deadlock Mod Manager, GameBanana, or manually) and persists classification and safety results in a disk scan cache (`scan_cache.json`) for `~5 ms` warm startups without re-reading unchanged `.vpk` payloads.
+Glamour automatically scans every `.vpk` mod already installed in `game/citadel/addons/` (whether added by Deadlock Mod Manager, GameBanana, or manually) and persists classification and safety results in a disk scan cache (`scan_cache.json`) for `~5 ms` warm startups without re-reading unchanged `.vpk` payloads.
 
 If you want multiple skins or sound packs available per hero in the switcher without leaving all of them active in `addons/`, drop extra `.vpk` files into:
-- **Linux:** `~/.config/synclock/library/`
-- **Windows:** `%APPDATA%\Synclock\library\`
+- **Linux:** `~/.config/glamour/library/`
+- **Windows:** `%APPDATA%\Glamour\library\`
 
-### Diagnostics (`synclock-agent doctor`)
+### Diagnostics (`glamour-agent doctor`)
 
 Run the read-only environment check at any time without launching Deadlock:
 
 ```bash
 # Linux (offline check; add --check-network to probe bridge.html and the sync server)
-~/.local/share/synclock/synclock-agent doctor
-~/.local/share/synclock/synclock-agent doctor --check-network
+~/.local/share/glamour/glamour-agent doctor
+~/.local/share/glamour/glamour-agent doctor --check-network
 ```
 
 ```powershell
 # Windows (add --json for machine-readable output)
-& "$env:LOCALAPPDATA\Synclock\synclock-agent.exe" doctor
-& "$env:LOCALAPPDATA\Synclock\synclock-agent.exe" doctor --check-network
+& "$env:LOCALAPPDATA\Glamour\glamour-agent.exe" doctor
+& "$env:LOCALAPPDATA\Glamour\glamour-agent.exe" doctor --check-network
 ```
 
-`doctor` verifies the Deadlock install and `pak01_dir.vpk` (including stock-layout patch-drift checks via `panorama/dist/manifest.json`), mount backend (`FUSE3` on Linux; `WebClient` + Developer Mode / `DirectMaterialized` on Windows), `gameinfo.gi`, Panorama assets, local mods, and cache storage. Pass `--config-dir <DIR>` (or set `SYNCLOCK_CONFIG_DIR`) when inspecting a custom config/library directory.
+`doctor` verifies the Deadlock install and `pak01_dir.vpk` (including stock-layout patch-drift checks via `panorama/dist/manifest.json`), mount backend (`FUSE3` on Linux; `WebClient` + Developer Mode / `DirectMaterialized` on Windows), `gameinfo.gi`, Panorama assets, local mods, and cache storage. Pass `--config-dir <DIR>` (or set `GLAMOUR_CONFIG_DIR`) when inspecting a custom config/library directory.
 
 Background logs are stored in user-private directories:
-- **Linux:** `~/.local/state/synclock/synclock-agent.log` (or `$XDG_STATE_HOME/synclock/synclock-agent.log`)
-- **Windows:** `%LOCALAPPDATA%\Synclock\synclock-agent.log` and `%LOCALAPPDATA%\Synclock\synclock-launcher.log`
+- **Linux:** `~/.local/state/glamour/glamour-agent.log` (or `$XDG_STATE_HOME/glamour/glamour-agent.log`)
+- **Windows:** `%LOCALAPPDATA%\Glamour\glamour-agent.log` and `%LOCALAPPDATA%\Glamour\glamour-launcher.log`
 
 ### Uninstall
 
-- **Linux:** `./scripts/install.sh --uninstall` (leaves `~/.config/synclock/library/` intact; add `--purge` to delete settings, cache, and library mods).
-- **Windows:** `.\scripts\install.ps1 -Uninstall` (leaves `%APPDATA%\Synclock\library\` intact; add `-Purge` to delete settings, cache, and library mods).
-- Remove Synclock from Deadlock's Steam Launch Options. On clean game exit, Synclock also automatically removes its `Game citadel/synclock` entry from `gameinfo.gi`.
+- **Linux:** `./scripts/install.sh --uninstall` (leaves `~/.config/glamour/library/` intact; add `--purge` to delete settings, cache, and library mods).
+- **Windows:** `.\scripts\install.ps1 -Uninstall` (leaves `%APPDATA%\Glamour\library\` intact; add `-Purge` to delete settings, cache, and library mods).
+- Remove Glamour from Deadlock's Steam Launch Options. On clean game exit, Glamour also automatically removes its `Game citadel/glamour` entry from `gameinfo.gi`.
 
-## Using Synclock In-Game
+## Using Glamour In-Game
 
-Press **Escape** in Hideout, Hero Sandbox, or a match and click **SYNCLOCK**.
+Press **Escape** in Hideout, Hero Sandbox, or a match and click **GLAMOUR**.
 
 ### My Mods
 
@@ -88,13 +103,13 @@ Press **Escape** in Hideout, Hero Sandbox, or a match and click **SYNCLOCK**.
   - **Skin (3D Model):** Replaces the hero's 3D model, materials, textures, and hero particles. Applies on the next match or map reload (in Hero Sandbox, return to Hideout and re-enter).
   - **Audio & Voice (SFX):** Replaces hero ability SFX, weapon SFX, and voice lines. Switches live immediately in Hero Sandbox or mid-match without reloading or restarting.
 - Mix any Skin with any Audio pack, or revert either slot independently to **Default Skin** / **Default Sounds**.
-- Use **Show mine to others** and **See others' mods** on a hero's page to control whether other Synclock players receive your mod for that hero and whether other players' mods override yours on that hero.
+- Use **Show mine to others** and **See others' mods** on a hero's page to control whether other Glamour players receive your mod for that hero and whether other players' mods override yours on that hero.
 - Mods that cannot sync online show a **`LOCAL ONLY`** reason badge (such as exact slice size above the `160 MiB` online sync cap or a safety validation reason) with a hover explanation while remaining usable locally.
 - The drawer footer displays live upload progress (`Syncing X/Y · ...`) while personal hero slices sync to the server.
 
 ### This Match
 
-- Shows other Synclock users in your current match with their hero, active mod name, and status (`Active`, `Downloading...`, `Needs Approval`, `Hidden (NSFW)`, `Blocked (Unsafe)`, `Auto-Disabled`).
+- Shows other Glamour users in your current match with their hero, active mod name, and status (`Active`, `Downloading...`, `Needs Approval`, `Hidden (NSFW)`, `Blocked (Unsafe)`, `Auto-Disabled`).
 - Per-player controls:
   - **Allow / Allowed:** Approve a friend's custom (non-GameBanana) upload so it downloads and stays trusted across matches.
   - **Hide Skin / Show Skin:** Hide a specific player's skin locally.
@@ -104,13 +119,13 @@ Press **Escape** in Hideout, Hero Sandbox, or a match and click **SYNCLOCK**.
 
 ### Settings
 
-- **Enable Synclock:** Master on/off toggle.
+- **Enable Glamour:** Master on/off toggle.
 - **Safety & Privacy:** **Hide NSFW Mods**, **Streamer Mode (Verified Safe Only)**, and **Auto-Load Custom Uploads**.
 - **Match Behavior:** Behavior when another player has no mod (**Show My Mod** or **Show Default**), **Pre-Match Download Wait** limit, and **Download Cache Limit**.
 
 ## Safety & Default Public Safe Privacy Model
 
-Synclock ships in **Public Safe** mode by default:
+Glamour ships in **Public Safe** mode by default:
 - **Hide NSFW Mods** is **ON** by default; flagged NSFW mods fall back to the default hero.
 - **Auto-Load Custom Uploads** is **OFF** by default: mods indexed from GameBanana sync automatically, while custom/personal uploads from strangers stay blocked (`Needs Approval`) until you click **Allow** on that player or opt in under Settings.
 - **Streamer Mode (Verified Safe Only)** restricts auto-sync strictly to GameBanana mods verified SFW.
@@ -120,31 +135,32 @@ Synclock ships in **Public Safe** mode by default:
 
 ## Compatibility
 
-- **Deadlock Mod Manager (DMM) & `addons/`:** Synclock mounts a virtual read-only directory at `game/citadel/synclock/` above `game/citadel/addons/` in `gameinfo.gi`, preserving `PGIVersion` and restoring `gameinfo.gi` when Deadlock exits. Your `.vpk` files in `addons/` are never edited or deleted.
-- **Windows Mount Modes:** When Windows Developer Mode and the built-in `WebClient` service are available, Synclock probes a real virtual chunk read over loopback WebDAV (`mrxdav.sys`). Because Windows `WebClient` enforces a default `50 MB` file-size cap (`FileSizeLimitInBytes`) and can reject large virtual chunks, Synclock automatically falls back cleanly to live-refreshed `DirectMaterialized` VPK mode whenever Developer Mode is off, `WebClient` is unavailable, or the chunk probe is rejected (swaps and peer downloads refresh on disk automatically and apply on the next map reload or restart).
-- **CompLock HUD++ & Street Brawl Companion:** Synclock injects its Escape-menu button without replacing `hud_escape_menu.vxml_c` or colliding with CompLock / SBC layouts. Chain launch wrappers in Steam Launch Options with **one** `%command%` total (extra Deadlock / DMM flags go after `%command%`):
+- **Deadlock Mod Manager (DMM) & `addons/`:** Glamour mounts a virtual read-only directory at `game/citadel/glamour/` above `game/citadel/addons/` in `gameinfo.gi`, preserving `PGIVersion` and restoring `gameinfo.gi` when Deadlock exits. Your `.vpk` files in `addons/` are never edited or deleted.
+- **Windows Mount Modes:** When Windows Developer Mode and the built-in `WebClient` service are available, Glamour probes a real virtual chunk read over loopback WebDAV (`mrxdav.sys`). Because Windows `WebClient` enforces a default `50 MB` file-size cap (`FileSizeLimitInBytes`) and can reject large virtual chunks, Glamour automatically falls back cleanly to live-refreshed `DirectMaterialized` VPK mode whenever Developer Mode is off, `WebClient` is unavailable, or the chunk probe is rejected (swaps and peer downloads refresh on disk automatically and apply on the next map reload or restart).
+- **CompLock HUD++ & Street Brawl Companion:** Glamour injects its Escape-menu button without replacing `hud_escape_menu.vxml_c` or colliding with CompLock / SBC layouts. Chain launch wrappers in Steam Launch Options with **one** `%command%` total (extra Deadlock / DMM flags go after `%command%`):
   ```bash
   # Linux
-  /home/<you>/.local/share/synclock/synclock-launch.sh /path/to/sbc-launch.sh %command%
-  /home/<you>/.local/share/synclock/synclock-launch.sh /path/to/deadlock-launch %command%
+  /home/<you>/.local/share/glamour/glamour-launch.sh /path/to/sbc-launch.sh %command%
+  /home/<you>/.local/share/glamour/glamour-launch.sh /path/to/deadlock-launch %command%
   ```
   ```bat
   :: Windows
-  "C:\...\sbc-launch.cmd" "C:\Users\<you>\AppData\Local\Synclock\synclock-launch.cmd" %command%
+  "C:\...\sbc-launch.cmd" "C:\Users\<you>\AppData\Local\Glamour\glamour-launch.cmd" %command%
   ```
 
 ## Developer & Self-Hosting
 
 ### Repository Layout
 
-- `crates/synclock-vrf/` — VPK v2 reader/writer, Source 2 Resource v12 (`VRF`) and KV3 v5 parser/serializer, `RERL` re-hasher, `SYNC` v1 Zstd slice codec, `heroes.vdata_c` catalog, transitive hero remapper, and ConVar-driven 8-track audio switcher.
-- `crates/synclock-safety/` — Automatic `addons/` per-hero splitter and binary anti-cheat/loudness validator (`<= 160 MiB` hero slices).
-- `crates/synclock-vfs/` — Pre-slotted virtual VPK bank, Linux FUSE3 `FOPEN_DIRECT_IO` mount, Windows loopback WebDAV server with automatic `DirectMaterialized` fallback, bounded map-load sync gate, and `gameinfo.gi` patcher.
-- `crates/synclock-agent/` — Background agent: Ed25519 identity, persistent `scan_cache.json` `addons/` + `library/` scanner, `console.log` match detector, Cloudflare Workers + chunked R2 multipart sync client, LRU cache, Escape-menu loopback bridge, and `synclock-agent doctor`.
+- `apps/glamour/` — Glamour Tauri v2 + React desktop application (1-click setup, library manager, diagnostics, and Windows/Linux installers).
+- `crates/glamour-vrf/` — VPK v2 reader/writer, Source 2 Resource v12 (`VRF`) and KV3 v5 parser/serializer, `RERL` re-hasher, `SYNC` v1 Zstd slice codec, `heroes.vdata_c` catalog, transitive hero remapper, and ConVar-driven 8-track audio switcher.
+- `crates/glamour-safety/` — Automatic `addons/` per-hero splitter and binary anti-cheat/loudness validator (`<= 160 MiB` hero slices).
+- `crates/glamour-vfs/` — Pre-slotted virtual VPK bank, Linux FUSE3 `FOPEN_DIRECT_IO` mount, Windows loopback WebDAV server with automatic `DirectMaterialized` fallback, bounded map-load sync gate, and `gameinfo.gi` patcher.
+- `crates/glamour-agent/` — Background agent: Ed25519 identity, persistent `scan_cache.json` `addons/` + `library/` scanner, `console.log` match detector, Cloudflare Workers + chunked R2 multipart sync client, LRU cache, Escape-menu loopback bridge, and `glamour-agent doctor`.
 - `panorama/` — CompLock-safe Deadlock Panorama Escape-menu UI, TopBar roster reader, `CitadelHTMLPanel` HTTPS bridge, and Source 2 Panorama/VPK compiler.
 - `server/` — Cloudflare Workers + Durable Objects (`MatchRoom`) + R2 + KV (`MOD_INDEX`) + GameBanana API v11 NSFW indexer.
-- `launcher/` — Steam Launch Option wrappers for Linux (`synclock-launch.sh`) and Windows (`synclock-launch.cmd`, `synclock-launch.ps1`).
-- `scripts/` — One-command installers (`install.sh`, `install.ps1`) and local Linux packager (`package-release.sh`).
+- `launcher/` — Steam Launch Option wrappers for Linux (`glamour-launch.sh`) and Windows (`glamour-launch.cmd`, `glamour-launch.ps1`).
+- `scripts/` — One-command installers (`install.sh`, `install.ps1`), local Linux CLI packager (`package-release.sh`), and local Linux desktop bundler (`build-desktop-linux.sh`).
 
 ### Build & Test From Source
 
@@ -152,7 +168,7 @@ Synclock ships in **Public Safe** mode by default:
 # Rust workspace (requires libfuse3-dev on Linux)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --release -p synclock-agent --bin synclock-agent
+cargo build --release -p glamour-agent --bin glamour-agent
 
 # Panorama UI & Source 2 VPK compiler (Node 22+)
 # Use `npm run build -- --no-game` when Deadlock is not installed locally.
@@ -162,15 +178,21 @@ cd panorama && npm ci && npm run typecheck && npm test && npm run build
 cd server && npm ci && npm run typecheck && npm test && npx wrangler deploy --dry-run
 ```
 
-> **Note on Panorama host layout:** Public CI release archives compile `panorama/dist/files/` with `--no-game` so proprietary Valve files are never redistributed. When `hud_personal_best.vxml_c` is absent on disk, `synclock-agent` automatically patches your local `pak01_dir.vpk` host layout in memory at launch so the Escape-menu button works with zero manual rebuild.
+> **Note on Panorama host layout:** Public CI release archives compile `panorama/dist/files/` with `--no-game` so proprietary Valve files are never redistributed. When `hud_personal_best.vxml_c` is absent on disk, `glamour-agent` automatically patches your local `pak01_dir.vpk` host layout in memory at launch so the Escape-menu button works with zero manual rebuild.
 
 ### Local Linux Release Packaging
 
 ```bash
+# CLI archive (dist-release/glamour-linux-x86_64.tar.gz)
 ./scripts/package-release.sh
+
+# Glamour desktop AppImage (falls back to portable .tar.gz + .desktop if linuxdeploy is offline)
+./scripts/build-desktop-linux.sh
 ```
 
-Produces `dist-release/synclock-linux-x86_64.tar.gz` and `dist-release/synclock-linux-x86_64.tar.gz.sha256` containing `synclock-agent`, `panorama/dist/files/`, `panorama/dist/manifest.json`, `launcher/synclock-launch.sh`, `scripts/install.sh`, `LICENSE`, and `README.md`. Pass `--no-game` to omit the pre-patched host layout file (patched in memory at runtime) or `--skip-build` to reuse existing build artifacts.
+`package-release.sh` produces `dist-release/glamour-linux-x86_64.tar.gz` and `dist-release/glamour-linux-x86_64.tar.gz.sha256` containing `glamour-agent`, `panorama/dist/files/`, `panorama/dist/manifest.json`, `launcher/glamour-launch.sh`, `scripts/install.sh`, `LICENSE`, and `README.md`. Pass `--no-game` to omit the pre-patched host layout file (patched in memory at runtime) or `--skip-build` to reuse existing build artifacts.
+
+`build-desktop-linux.sh` stages the Linux runtime resources into `apps/glamour/src-tauri/resources/runtime/`, builds the Glamour desktop app, and outputs `Glamour_*.AppImage` (or `--bundles appimage,deb,rpm`, with a portable `.tar.gz` fallback) plus `.sha256` checksums in `dist-release/`.
 
 ### Self-Hosting the Sync Server & HTTPS Bridge
 
@@ -189,3 +211,11 @@ See [server/DEPLOY.md](server/DEPLOY.md) for Cloudflare Workers, Durable Objects
   -ServerUrl "https://<your-worker>.workers.dev" `
   -BridgeUrl "https://<your-worker>.workers.dev/bridge.html"
 ```
+
+## Code Signing & Trust
+
+> Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- **Signing Status:** Preparing / pending SignPath Foundation onboarding. Official tagged release workflows (`.github/workflows/release.yml`) build exclusively on GitHub-hosted runners and automatically switch to Authenticode signing upon approval.
+- **Code Signing Policy:** [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) — covers artifact scope, roles, HSM key protection, zero-telemetry privacy guarantees, verification commands, and incident response.
+- **Security Policy:** [SECURITY.md](SECURITY.md) — covers private vulnerability reporting via GitHub Security Advisories, VAC-safety architecture guarantees, and Source 2 binary safety validation.

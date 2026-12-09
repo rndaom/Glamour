@@ -1,0 +1,1371 @@
+/* Glamour Escape-menu drawer styled in Deadlock's native occult-noir UI language.
+   Loaded dynamically via BLoadLayout into #GlamourHost inside #EscapeMenu (zero CompLock conflict). */
+
+#GlamourHost {
+  width: 100%;
+  height: 100%;
+  ignore-parent-flow: true;
+  visibility: collapse;
+  z-index: 122;
+}
+#GlamourHost.GlamourOpen {
+  visibility: visible;
+}
+
+#GlamourBackdrop {
+  width: 100%;
+  height: 100%;
+  ignore-parent-flow: true;
+  background-color: gradient( linear, 0% 0%, 100% 0%, from( #0E100CFF ), color-stop( 0.36, #0E100CFF ), color-stop( 0.48, #0E100CD9 ), to( #0E100C40 ) );
+  opacity: 0;
+  transition-property: opacity;
+  transition-duration: 0.18s;
+  transition-timing-function: ease-out;
+}
+.GlamourOpen #GlamourBackdrop {
+  opacity: 1;
+}
+
+#GlamourDrawer {
+  width: 540px;
+  height: fit-children;
+  max-height: 700px;
+  horizontal-align: left;
+  vertical-align: top;
+  margin: 56px 0px 0px 32px;
+  padding: 4px;
+  flow-children: down;
+  overflow: noclip;
+  background-color: gradient( linear, 0% 0%, 0% 100%, from( #1D1F19FA ), to( #0E100CFA ) );
+  border: 1px solid #C49B5599;
+  border-radius: 2px;
+  box-shadow: #000000D0 0px 20px 52px 0px;
+  opacity: 0;
+  transform: translateX( -20px );
+  transition-property: opacity, transform;
+  transition-duration: 0.2s;
+  transition-timing-function: ease-out;
+}
+#GlamourDrawer.GlamourOpen {
+  opacity: 1;
+  transform: translateX( 0px );
+}
+
+#GlamourInner {
+  width: 100%;
+  height: fit-children;
+  flow-children: down;
+  border: 1px solid #D4B47526;
+  border-radius: 1px;
+}
+
+.GlamourCorner {
+  width: 14px;
+  height: 14px;
+  ignore-parent-flow: true;
+}
+.GlamourCornerTL { horizontal-align: left; vertical-align: top; margin: -5px 0px 0px -5px; border-top: 2px solid #D4B475; border-left: 2px solid #D4B475; }
+.GlamourCornerTR { horizontal-align: right; vertical-align: top; margin: -5px -5px 0px 0px; border-top: 2px solid #D4B475; border-right: 2px solid #D4B475; }
+.GlamourCornerBL { horizontal-align: left; vertical-align: bottom; margin: 0px 0px -5px -5px; border-bottom: 2px solid #D4B475; border-left: 2px solid #D4B475; }
+.GlamourCornerBR { horizontal-align: right; vertical-align: bottom; margin: 0px -5px -5px 0px; border-bottom: 2px solid #D4B475; border-right: 2px solid #D4B475; }
+
+/* ---- Header ---- */
+#GlamourHead {
+  width: 100%;
+  flow-children: right;
+  padding: 16px 16px 10px 22px;
+}
+#GlamourTitle {
+  width: fill-parent-flow( 1.0 );
+  font-family: oracle;
+  font-weight: bold;
+  font-size: 34px;
+  letter-spacing: 1px;
+  line-height: 100%;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #FFEFD7;
+  text-shadow: 0px 2px 6px 2.0 #0E100C;
+}
+#GlamourClose {
+  width: 30px;
+  height: 30px;
+  vertical-align: center;
+  border-radius: 2px;
+  border: 1px solid #D4B47547;
+  background-color: #0E100C99;
+  background-image: url("s2r://panorama/images/icons/icon_x.vsvg");
+  background-size: 12px 12px;
+  background-position: center;
+  background-repeat: no-repeat;
+  wash-color: #D4B475;
+  transition-property: wash-color, background-color, border-color, pre-transform-scale2d;
+  transition-duration: 0.1s;
+}
+#GlamourClose:hover {
+  wash-color: #FFEFD7;
+  border-color: #D4B475;
+  background-color: #D4B4751F;
+  sound: soundMainMenuHover;
+}
+#GlamourClose:active {
+  pre-transform-scale2d: 0.9;
+  sound: soundMainMenuActivate;
+}
+
+/* ---- Offline status strip ---- */
+#GlamourOfflineBanner {
+  width: 100%;
+  flow-children: right;
+  margin: 0px 18px 8px 18px;
+  padding: 8px 12px;
+  border: 1px solid #FFB13D66;
+  border-left: 3px solid #FFB13D;
+  border-radius: 2px;
+  background-color: gradient( linear, 0% 0%, 100% 0%, from( #FFB13D22 ), to( #FFB13D0A ) );
+  visibility: collapse;
+}
+#GlamourDrawer.GlamourOffline #GlamourOfflineBanner {
+  visibility: visible;
+}
+#GlamourOfflineGem {
+  width: 6px;
+  height: 6px;
+  margin-right: 9px;
+  vertical-align: center;
+  background-color: #FFB13D;
+  transform: rotateZ( 45deg );
+}
+#GlamourOfflineText {
+  width: fill-parent-flow( 1.0 );
+  vertical-align: center;
+  font-family: sans;
+  font-size: 12px;
+  color: #FFEFD7E0;
+}
+#GlamourRetryBtn {
+  width: fit-children;
+  height: fit-children;
+  margin-left: 10px;
+  padding: 4px 10px 3px 10px;
+  vertical-align: center;
+  border-radius: 2px;
+  border: 1px solid #FFB13D99;
+  background-color: #0E100C88;
+}
+#GlamourRetryBtn:hover {
+  border-color: #FFB13D;
+  background-color: #FFB13D26;
+  sound: soundMainMenuHover;
+}
+#GlamourRetryBtn:active {
+  sound: soundMainMenuActivate;
+}
+#GlamourRetryLabel {
+  font-family: block;
+  font-size: 11px;
+  letter-spacing: 1.4px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #FFB13D;
+}
+
+/* ---- Tabs ---- */
+#GlamourTabs {
+  width: 100%;
+  flow-children: right;
+  padding: 2px 18px 0px 18px;
+  border-bottom: 1px solid #D4B47526;
+}
+.GlamourTabBtn {
+  width: fill-parent-flow( 1.0 );
+  height: 36px;
+  border-bottom: 2px solid #D4B47500;
+  background-color: #D4B47500;
+  transition-property: background-color, border-color;
+  transition-duration: 0.12s;
+}
+.GlamourTabBtn:hover {
+  background-color: gradient( linear, 0% 0%, 0% 100%, from( #D4B47500 ), to( #D4B47514 ) );
+  sound: soundMainMenuHover;
+}
+.GlamourTabBtn:active {
+  sound: soundMainMenuActivate;
+}
+.GlamourTabLabel {
+  horizontal-align: center;
+  vertical-align: center;
+  margin-top: 2px;
+  font-family: block;
+  font-size: 14px;
+  letter-spacing: 2px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #FFEFD773;
+}
+.GlamourTabBtn:hover .GlamourTabLabel {
+  color: #FFEFD7C4;
+}
+.GlamourTabBtn.GlamourSelected {
+  border-bottom: 2px solid #D4B475;
+  background-color: gradient( linear, 0% 0%, 0% 100%, from( #D4B47500 ), to( #D4B4751C ) );
+}
+.GlamourTabBtn.GlamourSelected .GlamourTabLabel {
+  color: #FFEFD7;
+}
+
+/* ---- Scrollable body ---- */
+#GlamourBodies {
+  width: 100%;
+  height: 516px;
+  overflow: squish scroll;
+  padding: 8px 18px 10px 18px;
+  flow-children: down;
+}
+#GlamourDrawer.GlamourOffline #GlamourBodies {
+  height: 454px;
+}
+.GlamourTabBody {
+  width: 100%;
+  flow-children: down;
+  visibility: collapse;
+}
+.GlamourTabBody.GlamourTabActive {
+  visibility: visible;
+}
+
+.GlamourEmpty {
+  width: 100%;
+  padding: 18px 8px;
+  font-family: sans;
+  font-size: 13px;
+  color: #FFEFD780;
+}
+.GlamourEmptyCard {
+  width: 100%;
+  flow-children: down;
+  margin-top: 8px;
+  padding: 14px 16px;
+  border: 1px solid #D4B47533;
+  border-left: 3px solid #D4B47588;
+  border-radius: 2px;
+  background-color: #12140FCC;
+}
+.GlamourEmptyTitle {
+  font-family: block;
+  font-size: 14px;
+  letter-spacing: 1.4px;
+  text-transform: uppercase;
+  color: #FFEFD7;
+}
+.GlamourEmptyDesc {
+  width: 100%;
+  margin-top: 5px;
+  font-family: sans;
+  font-size: 12px;
+  line-height: 140%;
+  color: #FFEFD799;
+}
+
+.GlamourSectionTitle {
+  width: 100%;
+  margin-top: 10px;
+  margin-bottom: 4px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid #D4B47526;
+  font-family: block;
+  font-size: 12px;
+  letter-spacing: 1.8px;
+  text-transform: uppercase;
+  color: #D4B475;
+}
+.GlamourSectionHint {
+  width: 100%;
+  margin-bottom: 6px;
+  font-family: sans;
+  font-size: 11px;
+  color: #FFEFD773;
+}
+
+/* ---- Solo Live Switcher Portrait Grid & Detail Picker ---- */
+.GlamourFilterBar {
+  width: 100%;
+  flow-children: right;
+  margin-top: 2px;
+  margin-bottom: 10px;
+}
+.GlamourFilterPills {
+  width: fill-parent-flow( 1.0 );
+  flow-children: right;
+}
+.GlamourFilterBtn {
+  width: fit-children;
+  height: 26px;
+  margin-right: 6px;
+  padding: 0px 11px;
+  border-radius: 2px;
+  border: 1px solid #D4B4753D;
+  background-color: #12140F;
+  transition-property: background-color, border-color;
+  transition-duration: 0.1s;
+}
+.GlamourFilterBtn:hover {
+  border-color: #D4B475;
+  background-color: #23251D;
+  sound: soundMainMenuHover;
+}
+.GlamourFilterBtn:active {
+  sound: soundMainMenuActivate;
+}
+.GlamourFilterBtn.GlamourSelected {
+  border-color: #D4B475;
+  background-color: gradient( linear, 0% 0%, 0% 100%, from( #E2C68C ), to( #C49B55 ) );
+}
+.GlamourFilterLabel {
+  vertical-align: center;
+  font-family: block;
+  font-size: 11px;
+  letter-spacing: 1.3px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #FFEFD799;
+}
+.GlamourFilterBtn.GlamourSelected .GlamourFilterLabel {
+  color: #0E100C;
+}
+.GlamourRescanBtn {
+  width: fit-children;
+  height: 26px;
+  padding: 0px 10px;
+  vertical-align: center;
+  border-radius: 2px;
+  border: 1px solid #D4B47555;
+  background-color: #12140F;
+  transition-property: background-color, border-color;
+  transition-duration: 0.1s;
+}
+.GlamourRescanBtn:hover {
+  border-color: #D4B475;
+  background-color: #23251D;
+  sound: soundMainMenuHover;
+}
+.GlamourRescanBtn:active {
+  sound: soundMainMenuActivate;
+}
+.GlamourRescanLabel {
+  vertical-align: center;
+  font-family: block;
+  font-size: 11px;
+  letter-spacing: 1.3px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #FFEFD7D9;
+}
+.GlamourRescanBtn:hover .GlamourRescanLabel {
+  color: #FFEFD7;
+}
+.GlamourGridHint {
+  width: 100%;
+  margin-bottom: 8px;
+  font-family: sans;
+  font-size: 12px;
+  color: #FFEFD780;
+}
+
+/* ---- Solo Quick Skin Reload Banner (Hideout / Hero Sandbox only) ---- */
+.GlamourSkinReloadBanner {
+  width: 100%;
+  flow-children: right;
+  margin-bottom: 8px;
+  padding: 7px 10px;
+  border-radius: 3px;
+  border: 1px solid #D4B475AA;
+  border-left: 3px solid #E2C68C;
+  background-color: #241F13F2;
+}
+.GlamourSkinReloadText {
+  width: fill-parent-flow( 1.0 );
+  vertical-align: center;
+  margin-right: 10px;
+  font-family: sans;
+  font-size: 12px;
+  color: #FFEFD7;
+}
+.GlamourSkinReloadBtn {
+  width: fit-children;
+  height: 26px;
+  padding: 0px 11px;
+  vertical-align: center;
+  border-radius: 2px;
+  border: 1px solid #EDD5A3;
+  background-color: gradient( linear, 0% 0%, 0% 100%, from( #E2C68C ), to( #C49B55 ) );
+  transition-property: background-color, border-color;
+  transition-duration: 0.1s;
+}
+.GlamourSkinReloadBtn:hover {
+  border-color: #FFEFD7;
+  background-color: gradient( linear, 0% 0%, 0% 100%, from( #F2DFB4 ), to( #D4B475 ) );
+  sound: soundMainMenuHover;
+}
+.GlamourSkinReloadBtn:active {
+  sound: soundMainMenuActivate;
+}
+.GlamourSkinReloadBtnLabel {
+  vertical-align: center;
+  font-family: block;
+  font-size: 11px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #0E100C;
+}
+
+/* ---- Global / Universal Packs Strip & Cards ---- */
+.GlamourGlobalBanner {
+  width: 100%;
+  flow-children: right;
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border-radius: 2px;
+  border: 1px solid #D4B47555;
+  border-left: 3px solid #D4B475;
+  background-color: #1A1C14E6;
+  transition-property: background-color, border-color;
+  transition-duration: 0.1s;
+}
+.GlamourGlobalBanner:hover {
+  border-color: #D4B475;
+  background-color: #25281DF2;
+  sound: soundMainMenuHover;
+}
+.GlamourGlobalBanner:active {
+  sound: soundMainMenuActivate;
+}
+.GlamourGlobalBannerText {
+  width: fill-parent-flow( 1.0 );
+  vertical-align: center;
+  font-family: sans;
+  font-size: 12px;
+  color: #FFEFD7D9;
+}
+.GlamourGlobalBannerAction {
+  vertical-align: center;
+  margin-left: 8px;
+  font-family: block;
+  font-size: 11px;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #D4B475;
+}
+
+.GlamourGlobalList {
+  width: 100%;
+  flow-children: down;
+}
+.GlamourGlobalCard {
+  width: 100%;
+  flow-children: down;
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  border-radius: 3px;
+  border: 1px solid #D4B47533;
+  border-left: 3px solid #D4B47555;
+  background-color: #131510EB;
+}
+.GlamourGlobalCard.GlamourGlobalAllOn {
+  border-color: #4DC28055;
+  border-left: 3px solid #4DC280;
+  background-color: #121D15EB;
+}
+.GlamourGlobalCard.GlamourGlobalPartial {
+  border-color: #FFB13D55;
+  border-left: 3px solid #FFB13D;
+  background-color: #1D1810EB;
+}
+.GlamourGlobalTopRow {
+  width: 100%;
+  flow-children: right;
+}
+.GlamourGlobalInfo {
+  width: fill-parent-flow( 1.0 );
+  flow-children: down;
+  vertical-align: center;
+  margin-right: 10px;
+}
+.GlamourGlobalTitle {
+  width: 100%;
+  font-family: sans;
+  font-size: 14px;
+  font-weight: semi-bold;
+  color: #FFEFD7;
+  text-overflow: ellipsis;
+}
+.GlamourGlobalMetaRow {
+  width: 100%;
+  flow-children: right-wrap;
+  margin-top: 5px;
+}
+.GlamourGlobalMetaRow .GlamourTag {
+  margin-left: 0px;
+  margin-right: 5px;
+  margin-bottom: 2px;
+}
+.GlamourGlobalActions {
+  width: fit-children;
+  flow-children: right;
+  vertical-align: center;
+}
+.GlamourGlobalBtn {
+  width: fit-children;
+  height: 28px;
+  margin-left: 6px;
+  padding: 0px 10px;
+  vertical-align: center;
+  border-radius: 2px;
+  border: 1px solid #D4B47555;
+  background-color: #191B14;
+  transition-property: background-color, border-color;
+  transition-duration: 0.1s;
+}
+.GlamourGlobalBtn:hover {
+  border-color: #FFEFD7;
+  background-color: #2A2C22;
+  sound: soundMainMenuHover;
+}
+.GlamourGlobalBtn:active {
+  sound: soundMainMenuActivate;
+}
+.GlamourGlobalBtnOn {
+  border-color: #D4B475;
+  background-color: gradient( linear, 0% 0%, 0% 100%, from( #E2C68C ), to( #C49B55 ) );
+}
+.GlamourGlobalBtnOn:hover {
+  border-color: #FFEFD7;
+  background-color: gradient( linear, 0% 0%, 0% 100%, from( #EDD5A3 ), to( #D4B475 ) );
+}
+.GlamourGlobalBtnOff {
+  border-color: #FF6B5766;
+  background-color: #261412EB;
+}
+.GlamourGlobalBtnOff:hover {
+  border-color: #FF6B57;
+  background-color: #3A1B18F2;
+}
+.GlamourGlobalBtnLabel {
+  vertical-align: center;
+  font-family: block;
+  font-size: 11px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #FFEFD7;
+}
+.GlamourGlobalBtnOn .GlamourGlobalBtnLabel {
+  color: #0E100C;
+}
+.GlamourGlobalBtnOff .GlamourGlobalBtnLabel {
+  color: #FFB4A8;
+}
+.GlamourGlobalSlotRow {
+  width: 100%;
+  flow-children: right;
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid #D4B47522;
+}
+.GlamourGlobalSlotRow .GlamourMiniToggle {
+  margin-left: 0px;
+  margin-right: 8px;
+}
+
+.GlamourHeroGrid {
+  width: 100%;
+  flow-children: right-wrap;
+}
+.GlamourHeroTile {
+  width: 90px;
+  height: 118px;
+  margin: 0px 6px 8px 0px;
+  border-radius: 3px;
+  border: 1px solid #D4B47533;
+  background-color: #12140F;
+  overflow: clip;
+  transition-property: border-color, brightness, pre-transform-scale2d;
+  transition-duration: 0.1s;
+}
+.GlamourHeroTile:hover {
+  border-color: #FFEFD7;
+  brightness: 1.15;
+  pre-transform-scale2d: 1.03;
+  sound: soundMainMenuHover;
+}
+.GlamourHeroTile:active {
+  pre-transform-scale2d: 0.97;
+  sound: soundMainMenuActivate;
+}
+.GlamourHeroTile.GlamourTileActive {
+  border: 2px solid #4DC280;
+}
+.GlamourHeroTile.GlamourCurrentHero {
+  border: 2px solid #D4B475;
+}
+.GlamourHeroTile.GlamourTileEmpty {
+  opacity: 0.68;
+}
+.GlamourHeroTile.GlamourTileEmpty:hover {
+  opacity: 0.98;
+}
+.GlamourHeroPortraitImg {
+  width: 100%;
+  height: 100%;
+}
+.GlamourHeroTileScrim {
+  width: 100%;
+  height: 44px;
+  vertical-align: bottom;
+  ignore-parent-flow: true;
+  background-color: gradient( linear, 0% 0%, 0% 100%, from( #0E100C00 ), color-stop( 0.45, #0E100CB8 ), to( #0E100CF5 ) );
+}
+.GlamourTileName {
+  width: 100%;
+  vertical-align: bottom;
+  horizontal-align: center;
+  ignore-parent-flow: true;
+  padding: 0px 4px 4px 4px;
+  text-align: center;
+  font-family: block;
+  font-size: 11px;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  text-overflow: shrink;
+  color: #FFEFD7E8;
+  text-shadow: 0px 1px 4px 2.0 #000000;
+}
+.GlamourTileBadge {
+  horizontal-align: right;
+  vertical-align: top;
+  ignore-parent-flow: true;
+  margin: 3px 3px 0px 0px;
+  padding: 1px 3px;
+  border-radius: 2px;
+  border: 1px solid #D4B47566;
+  background-color: #0E100CE6;
+  font-family: block;
+  font-size: 8px;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #FFEFD7CC;
+}
+.GlamourTileBadge.GlamourTileBadgeActive {
+  border-color: #4DC280;
+  background-color: #10241AE6;
+  color: #62E59B;
+}
+.GlamourTileBadge.GlamourTileBadgeAudio {
+  border-color: #62E59B;
+}
+.GlamourTileNow {
+  horizontal-align: left;
+  vertical-align: top;
+  ignore-parent-flow: true;
+  margin: 3px 0px 0px 3px;
+  padding: 1px 3px;
+  border-radius: 2px;
+  background-color: #D4B475F0;
+  font-family: block;
+  font-size: 8px;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  color: #0E100C;
+}
+
+/* ---- Selected Hero Detail View ---- */
+.GlamourDetailTop {
+  width: 100%;
+  flow-children: right;
+  margin-bottom: 8px;
+}
+.GlamourFlexSpacer {
+  width: fill-parent-flow( 1.0 );
+}
+.GlamourResetBtn {
+  width: fit-children;
+  height: 26px;
+  padding: 0px 10px;
+  border-radius: 2px;
+  border: 1px solid #E05A5A66;
+  background-color: #1B1010CC;
+  transition-property: background-color, border-color;
+  transition-duration: 0.1s;
+}
+.GlamourResetBtn:hover {
+  border-color: #E05A5A;
+  background-color: #2B1212;
+  sound: soundMainMenuHover;
+}
+.GlamourResetBtn:active {
+  sound: soundMainMenuActivate;
+}
+.GlamourResetLabel {
+  vertical-align: center;
+  font-family: block;
+  font-size: 11px;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #FFBEBE;
+}
+.GlamourActivePill {
+  vertical-align: center;
+  margin-left: 8px;
+  padding: 2px 6px;
+  border-radius: 2px;
+  border: 1px solid #4DC280;
+  background-color: #10241A;
+  font-family: block;
+  font-size: 10px;
+  letter-spacing: 1.1px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #62E59B;
+}
+.GlamourBackBtn {
+  width: fit-children;
+  height: 26px;
+  padding: 0px 10px;
+  border-radius: 2px;
+  border: 1px solid #D4B47555;
+  background-color: #12140F;
+  transition-property: background-color, border-color;
+  transition-duration: 0.1s;
+}
+.GlamourBackBtn:hover {
+  border-color: #D4B475;
+  background-color: #23251D;
+  sound: soundMainMenuHover;
+}
+.GlamourBackBtn:active {
+  sound: soundMainMenuActivate;
+}
+.GlamourBackLabel {
+  vertical-align: center;
+  font-family: block;
+  font-size: 11px;
+  letter-spacing: 1.4px;
+  text-transform: uppercase;
+  color: #FFEFD7D9;
+}
+.GlamourDetailHeader {
+  width: 100%;
+  flow-children: right;
+  padding: 8px 10px;
+  margin-bottom: 2px;
+  border: 1px solid #D4B47533;
+  border-radius: 2px;
+  background-color: #141611E6;
+}
+.GlamourDetailHeader.GlamourCurrentHero {
+  border-color: #D4B47599;
+  border-left: 3px solid #D4B475;
+}
+.GlamourDetailPortraitWrap {
+  width: 50px;
+  height: 64px;
+  margin-right: 12px;
+  border-radius: 2px;
+  border: 1px solid #D4B47555;
+  overflow: clip;
+  background-color: #0E100C;
+}
+.GlamourDetailPortrait {
+  width: 100%;
+  height: 100%;
+}
+.GlamourDetailMeta {
+  width: fill-parent-flow( 1.0 );
+  flow-children: down;
+  vertical-align: center;
+}
+.GlamourDetailNameRow {
+  width: 100%;
+  flow-children: right;
+}
+.GlamourDetailHeroName {
+  font-family: block;
+  font-size: 20px;
+  letter-spacing: 1.4px;
+  text-transform: uppercase;
+  color: #FFEFD7;
+}
+.GlamourDetailSummary {
+  width: 100%;
+  margin-top: 4px;
+  font-family: sans;
+  font-size: 12px;
+  color: #FFEFD799;
+}
+.GlamourSlotEmpty {
+  width: 100%;
+  margin-top: 6px;
+  padding: 4px 4px;
+  font-family: sans;
+  font-size: 12px;
+  color: #FFEFD766;
+}
+
+.GlamourModList {
+  width: 100%;
+  flow-children: down;
+}
+.GlamourModBtn {
+  width: 100%;
+  flow-children: right;
+  margin-top: 4px;
+  padding: 6px 10px;
+  border-radius: 2px;
+  border: 1px solid #D4B4752E;
+  background-color: #0E100C99;
+  transition-property: background-color, border-color;
+  transition-duration: 0.1s;
+}
+.GlamourModBtn:hover {
+  border-color: #D4B47599;
+  background-color: #23251D;
+  sound: soundMainMenuHover;
+}
+.GlamourModBtn:active {
+  sound: soundMainMenuActivate;
+}
+.GlamourModBtn.GlamourSelected {
+  border-color: #4DC280;
+  background-color: #10241ACC;
+}
+.GlamourModBtn.GlamourUnsafe {
+  opacity: 0.45;
+  border-color: #E05A5A66;
+}
+.GlamourModName {
+  width: fill-parent-flow( 1.0 );
+  vertical-align: center;
+  font-family: sans;
+  font-size: 13px;
+  color: #FFEFD7D9;
+}
+.GlamourModBtn.GlamourSelected .GlamourModName {
+  color: #FFEFD7;
+  font-weight: bold;
+}
+
+.GlamourTag {
+  vertical-align: center;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 2px;
+  font-family: block;
+  font-size: 10px;
+  letter-spacing: 1.1px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  border: 1px solid #D4B47555;
+  color: #D4B475;
+  background-color: #0E100C88;
+}
+.GlamourTagGood {
+  border-color: #4DC28088;
+  background-color: #123320D9;
+  color: #62E59B;
+}
+.GlamourTagWarn {
+  border-color: #FFB13D88;
+  color: #FFB13D;
+}
+.GlamourTagDanger {
+  border-color: #E05A5A88;
+  color: #E05A5A;
+}
+
+/* ---- Current Match Tab ---- */
+.GlamourMatchMeta {
+  width: 100%;
+  flow-children: right;
+  padding: 6px 2px 10px 2px;
+  border-bottom: 1px solid #D4B47526;
+  margin-bottom: 8px;
+}
+.GlamourMatchLabel {
+  width: fill-parent-flow( 1.0 );
+  font-family: block;
+  font-size: 13px;
+  letter-spacing: 1.4px;
+  text-transform: uppercase;
+  color: #FFEFD7C4;
+}
+.GlamourMatchCount {
+  font-family: block;
+  font-size: 12px;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  color: #D4B475;
+}
+
+.GlamourReconnectBox {
+  width: 100%;
+  flow-children: down;
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border: 1px solid #FFB13D66;
+  border-left: 3px solid #FFB13D;
+  border-radius: 2px;
+  background-color: #2A1E0ECC;
+}
+.GlamourReconnectText {
+  width: 100%;
+  font-family: sans;
+  font-size: 12px;
+  color: #FFEFD7D9;
+  margin-bottom: 8px;
+}
+.GlamourReconnectBtn {
+  width: fit-children;
+  padding: 6px 12px 5px 12px;
+  border-radius: 2px;
+  border: 1px solid #FFB13D;
+  background-color: gradient( linear, 0% 0%, 0% 100%, from( #E2C68C ), to( #C49B55 ) );
+}
+.GlamourReconnectBtn.GlamourArmed {
+  border-color: #E05A5A;
+  background-color: #8A2626;
+}
+.GlamourReconnectBtn:hover {
+  border-color: #FFEFD7;
+  sound: soundMainMenuHover;
+}
+.GlamourReconnectBtn:active {
+  sound: soundMainMenuActivate;
+}
+.GlamourReconnectBtnLabel {
+  font-family: block;
+  font-size: 12px;
+  letter-spacing: 1.4px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #0E100C;
+}
+.GlamourReconnectBtn.GlamourArmed .GlamourReconnectBtnLabel {
+  color: #FFEFD7;
+}
+
+.GlamourPeerCard {
+  width: 100%;
+  flow-children: down;
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  border: 1px solid #D4B4752B;
+  border-radius: 2px;
+  background-color: #12140FCC;
+}
+.GlamourPeerHead {
+  width: 100%;
+  flow-children: right;
+}
+.GlamourPeerPortraitWrap {
+  width: 34px;
+  height: 44px;
+  margin-right: 10px;
+  border-radius: 2px;
+  border: 1px solid #D4B47544;
+  overflow: clip;
+  background-color: #0E100C;
+  vertical-align: center;
+}
+.GlamourPeerPortrait {
+  width: 100%;
+  height: 100%;
+}
+.GlamourPeerHeadText {
+  width: fill-parent-flow( 1.0 );
+  flow-children: down;
+  vertical-align: center;
+}
+.GlamourPeerNameRow {
+  width: 100%;
+  flow-children: right;
+}
+.GlamourPeerName {
+  width: fill-parent-flow( 1.0 );
+  font-family: sans;
+  font-weight: bold;
+  font-size: 14px;
+  color: #FFEFD7;
+}
+.GlamourPeerHero {
+  vertical-align: center;
+  font-family: block;
+  font-size: 12px;
+  letter-spacing: 1.3px;
+  text-transform: uppercase;
+  color: #D4B475;
+}
+.GlamourPeerInfo {
+  width: 100%;
+  flow-children: right;
+  margin-top: 4px;
+}
+.GlamourPeerMod {
+  width: fill-parent-flow( 1.0 );
+  font-family: sans;
+  font-size: 12px;
+  color: #FFEFD799;
+}
+.GlamourPeerHint {
+  width: 100%;
+  margin-top: 6px;
+  font-family: sans;
+  font-size: 11px;
+  color: #FFB13DD9;
+}
+.GlamourStatusBadge {
+  vertical-align: center;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 2px;
+  font-family: block;
+  font-size: 10px;
+  letter-spacing: 1.1px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  border: 1px solid #D4B47555;
+  color: #FFEFD7A6;
+}
+.GlamourStatusLoaded {
+  border-color: #4DC28099;
+  background-color: #10241A;
+  color: #62E59B;
+}
+.GlamourStatusBlocked {
+  border-color: #E05A5A99;
+  background-color: #2B1212;
+  color: #E05A5A;
+}
+.GlamourStatusWarn {
+  border-color: #FFB13D99;
+  background-color: #2A1E0E;
+  color: #FFB13D;
+}
+
+.GlamourPeerActions {
+  width: 100%;
+  flow-children: right;
+  margin-top: 8px;
+}
+.GlamourActionBtn {
+  width: fill-parent-flow( 1.0 );
+  height: 26px;
+  margin-right: 6px;
+  border-radius: 2px;
+  border: 1px solid #D4B4754D;
+  background-color: #0E100C99;
+  transition-property: background-color, border-color;
+  transition-duration: 0.1s;
+}
+.GlamourActionBtnLast {
+  margin-right: 0px;
+}
+.GlamourActionBtn:hover {
+  border-color: #D4B475;
+  background-color: #23251D;
+  sound: soundMainMenuHover;
+}
+.GlamourActionBtn:active {
+  sound: soundMainMenuActivate;
+}
+.GlamourActionBtn.GlamourActionActive {
+  border-color: #FFB13D;
+  background-color: #2A1E0E;
+}
+.GlamourActionBtn.GlamourActionTrusted {
+  border-color: #4DC280;
+  background-color: #10241A;
+}
+.GlamourActionBtn.GlamourActionTrustPrompt {
+  border-color: #D4B475;
+  background-color: #2A2414;
+}
+.GlamourActionBtn.GlamourActionDanger {
+  border-color: #E05A5A77;
+}
+.GlamourActionBtn.GlamourActionDanger:hover {
+  border-color: #E05A5A;
+  background-color: #2B1212;
+}
+.GlamourActionBtn.GlamourDisabled {
+  opacity: 0.35;
+}
+.GlamourActionLabel {
+  horizontal-align: center;
+  vertical-align: center;
+  font-family: block;
+  font-size: 11px;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #FFEFD7CC;
+}
+.GlamourActionBtn.GlamourActionActive .GlamourActionLabel {
+  color: #FFB13D;
+}
+.GlamourActionBtn.GlamourActionTrusted .GlamourActionLabel {
+  color: #62E59B;
+}
+.GlamourActionBtn.GlamourActionTrustPrompt .GlamourActionLabel {
+  color: #FFEFD7;
+}
+.GlamourActionBtn.GlamourActionDanger .GlamourActionLabel {
+  color: #E05A5A;
+}
+
+/* ---- Settings Tab ---- */
+.GlamourSetRow {
+  width: 100%;
+  flow-children: down;
+  padding: 8px 0px 9px 0px;
+  border-bottom: 1px solid #D4B47517;
+  transition-property: opacity;
+  transition-duration: 0.14s;
+}
+.GlamourSetRow.GlamourMasterRow {
+  margin: 4px 0px 4px 0px;
+  padding: 11px 12px 11px 14px;
+  border: 1px solid #D4B47533;
+  border-left: 2px solid #D4B475;
+  border-radius: 2px;
+  background-color: gradient( linear, 0% 0%, 100% 0%, from( #D4B4751A ), to( #D4B47505 ) );
+}
+.GlamourMasterOff .GlamourChildRow {
+  opacity: 0.38;
+}
+.GlamourSetRowHead {
+  width: 100%;
+  flow-children: right;
+}
+.GlamourSetRowText {
+  width: fill-parent-flow( 1.0 );
+  flow-children: down;
+  margin-right: 12px;
+  vertical-align: center;
+}
+.GlamourSetRowTitle {
+  font-family: sans;
+  font-weight: bold;
+  font-size: 14px;
+  color: #FFEFD7;
+}
+.GlamourSetRowDesc {
+  font-family: sans;
+  font-size: 12px;
+  line-height: 130%;
+  color: #FFEFD785;
+  margin-top: 2px;
+}
+
+.GlamourToggle {
+  width: 64px;
+  height: 26px;
+  vertical-align: center;
+  border-radius: 2px;
+  background-color: #0E100C;
+  border: 1px solid #8C6F3E;
+  transition-property: background-color, border-color;
+  transition-duration: 0.14s;
+}
+.GlamourToggle:hover {
+  border-color: #D4B475;
+  sound: soundMainMenuHover;
+}
+.GlamourToggle:active {
+  sound: soundMainMenuActivate;
+}
+.GlamourToggleThumb {
+  width: 22px;
+  height: 18px;
+  margin: 3px;
+  horizontal-align: left;
+  vertical-align: center;
+  border-radius: 1px;
+  background-color: gradient( linear, 0% 0%, 0% 100%, from( #A88A52 ), to( #6E5630 ) );
+  border-top: 1px solid #D4B475;
+  transform: translateX( 0px );
+  transition-property: transform, background-color;
+  transition-duration: 0.14s;
+  transition-timing-function: ease-out;
+}
+.GlamourToggleState {
+  vertical-align: center;
+  margin-top: 1px;
+  font-family: block;
+  font-size: 11px;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  transition-property: opacity;
+  transition-duration: 0.14s;
+}
+.GlamourToggleOffText {
+  horizontal-align: right;
+  margin-right: 7px;
+  color: #FFEFD773;
+  opacity: 1;
+}
+.GlamourToggleOnText {
+  horizontal-align: left;
+  margin-left: 9px;
+  color: #62E59B;
+  opacity: 0;
+}
+.GlamourToggle.GlamourOn {
+  background-color: #10241A;
+  border-color: #4DC280;
+}
+.GlamourToggle.GlamourOn:hover {
+  border-color: #62E59B;
+}
+.GlamourToggle.GlamourOn .GlamourToggleThumb {
+  transform: translateX( 34px );
+  background-color: gradient( linear, 0% 0%, 0% 100%, from( #7EF0B2 ), to( #3FA86C ) );
+  border-top: 1px solid #C8FFE0;
+}
+.GlamourToggle.GlamourOn .GlamourToggleOffText { opacity: 0; }
+.GlamourToggle.GlamourOn .GlamourToggleOnText { opacity: 1; }
+
+.GlamourSegment {
+  width: 100%;
+  flow-children: right;
+  margin-top: 8px;
+  padding: 1px 1px 1px 0px;
+  border-radius: 2px;
+  background-color: #D4B47538;
+}
+.GlamourSegBtn {
+  width: fill-parent-flow( 1.0 );
+  height: 27px;
+  margin-left: 1px;
+  background-color: #12140F;
+  transition-property: background-color;
+  transition-duration: 0.1s;
+}
+.GlamourSegBtn:hover {
+  background-color: #23251D;
+  sound: soundMainMenuHover;
+}
+.GlamourSegBtn:active {
+  sound: soundMainMenuActivate;
+}
+.GlamourSegLabel {
+  horizontal-align: center;
+  vertical-align: center;
+  margin-top: 1px;
+  font-family: block;
+  font-size: 12px;
+  letter-spacing: 1.3px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #FFEFD78C;
+}
+.GlamourSegBtn:hover .GlamourSegLabel {
+  color: #FFEFD7;
+}
+.GlamourSegBtn.GlamourSelected {
+  background-color: gradient( linear, 0% 0%, 0% 100%, from( #E2C68C ), to( #C49B55 ) );
+}
+.GlamourSegBtn.GlamourSelected .GlamourSegLabel {
+  color: #0E100C;
+}
+
+/* ---- Compact slot toggles (used by Global Packs) ---- */
+.GlamourMiniToggle {
+  width: 124px;
+  height: 24px;
+  margin-left: 6px;
+  padding: 0px 8px;
+  vertical-align: center;
+  border-radius: 2px;
+  border: 1px solid #8C6F3E;
+  background-color: #0E100C;
+}
+.GlamourMiniToggle:hover {
+  border-color: #D4B475;
+  sound: soundMainMenuHover;
+}
+.GlamourMiniToggle:active {
+  sound: soundMainMenuActivate;
+}
+.GlamourMiniToggle.GlamourOn {
+  border-color: #4DC280;
+  background-color: #10241A;
+}
+.GlamourMiniToggleLabel {
+  horizontal-align: center;
+  vertical-align: center;
+  font-family: block;
+  font-size: 10px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #FFEFD780;
+}
+.GlamourMiniToggle.GlamourOn .GlamourMiniToggleLabel {
+  color: #62E59B;
+}
+
+/* ---- Footer ---- */
+#GlamourFoot {
+  width: 100%;
+  flow-children: right;
+  padding: 11px 16px 12px 22px;
+  border-top: 1px solid #D4B47526;
+  background-color: #0E100C80;
+}
+#GlamourStatusGem {
+  width: 6px;
+  height: 6px;
+  margin-right: 10px;
+  vertical-align: center;
+  background-color: #4DC280;
+  transform: rotateZ( 45deg );
+}
+#GlamourFoot.GlamourFootSyncing #GlamourStatusGem {
+  background-color: #D4B475;
+}
+#GlamourFoot.GlamourFootOffline #GlamourStatusGem {
+  background-color: #FFB13D;
+}
+#GlamourStatusText {
+  width: fill-parent-flow( 1.0 );
+  vertical-align: center;
+  font-family: block;
+  font-size: 11px;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  text-overflow: shrink;
+  color: #FFEFD780;
+}
+#GlamourFoot.GlamourFootSyncing #GlamourStatusText {
+  color: #E2C68C;
+}
+#GlamourFoot.GlamourFootOffline #GlamourStatusText {
+  color: #FFB13D;
+}
+#GlamourGenLabel {
+  vertical-align: center;
+  margin-left: 10px;
+  font-family: block;
+  font-size: 11px;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #FFEFD766;
+}

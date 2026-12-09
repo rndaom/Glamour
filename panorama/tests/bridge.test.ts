@@ -1,21 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import { SynclockBridge, buildBridgeUrl, isValidHttpsUrl } from '../src/synclock_bridge';
+import { GlamourBridge, buildBridgeUrl, isValidHttpsUrl } from '../src/glamour_bridge';
 import { MockPanel, createMockPanoramaEnv } from './mock_panorama';
 
-describe('SynclockBridge hidden 2x2 CitadelHTMLPanel transport', () => {
+describe('GlamourBridge hidden 2x2 CitadelHTMLPanel transport', () => {
   it('mounts a 2x2 non-interactive CitadelHTMLPanel using an https:// URL with port & token', () => {
     const env = createMockPanoramaEnv();
-    const bridge = new SynclockBridge({
+    const bridge = new GlamourBridge({
       api: env.api,
       config: {
-        bridgeUrl: 'https://synclock.example/bridge.html',
+        bridgeUrl: 'https://glamour.example/bridge.html',
         port: 47821,
         token: 'tok-abc',
       },
     });
 
     expect(bridge.start(env.contextPanel)).toBe(true);
-    const htmlPanel = env.contextPanel.FindChildTraverse('SynclockBridgeHtml') as MockPanel;
+    const htmlPanel = env.contextPanel.FindChildTraverse('GlamourBridgeHtml') as MockPanel;
     expect(htmlPanel).not.toBeNull();
     expect(htmlPanel.paneltype).toBe('CitadelHTMLPanel');
     expect(htmlPanel.hittest).toBe(false);
@@ -25,13 +25,13 @@ describe('SynclockBridge hidden 2x2 CitadelHTMLPanel transport', () => {
     expect(htmlPanel.style.opacity).toBe('0.01');
     expect(htmlPanel.style.ignoreParentFlow).toBe('true');
     expect(htmlPanel.urls[0]).toBe(
-      'https://synclock.example/bridge.html#port=47821&token=tok-abc',
+      'https://glamour.example/bridge.html#port=47821&token=tok-abc',
     );
   });
 
   it('rejects non-HTTPS bridge URLs cleanly and stays offline', () => {
     const env = createMockPanoramaEnv();
-    const bridge = new SynclockBridge({
+    const bridge = new GlamourBridge({
       api: env.api,
       config: { bridgeUrl: 'http://127.0.0.1:47821/bridge.html', port: 47821, token: '' },
     });
@@ -42,12 +42,12 @@ describe('SynclockBridge hidden 2x2 CitadelHTMLPanel transport', () => {
     expect(bridge.getStatus().error).toContain('https://');
   });
 
-  it('queues commands before ready, flushes on SYNCLOCK_READY, and reassembles chunked HTMLTitle snapshots', () => {
+  it('queues commands before ready, flushes on GLAMOUR_READY, and reassembles chunked HTMLTitle snapshots', () => {
     const env = createMockPanoramaEnv();
-    const bridge = new SynclockBridge({
+    const bridge = new GlamourBridge({
       api: env.api,
       config: {
-        bridgeUrl: 'https://synclock.example/bridge.html',
+        bridgeUrl: 'https://glamour.example/bridge.html',
         port: 47821,
         token: 's3cr3t',
       },
@@ -56,20 +56,20 @@ describe('SynclockBridge hidden 2x2 CitadelHTMLPanel transport', () => {
     bridge.onSoundGen((gen) => receivedGens.push(gen));
 
     bridge.start(env.contextPanel);
-    const htmlPanel = env.contextPanel.FindChildTraverse('SynclockBridgeHtml') as MockPanel;
+    const htmlPanel = env.contextPanel.FindChildTraverse('GlamourBridgeHtml') as MockPanel;
 
     // Queued while booting
     expect(bridge.sendCommand({ cmd: 'request_state' })).toBe(false);
     expect(htmlPanel.urls).toHaveLength(1);
 
     // Bridge page signals READY -> flushes queued command
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_READY:1');
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_READY:1');
     expect(htmlPanel.urls).toHaveLength(2);
     expect(htmlPanel.urls[1]).toContain('cmd=%7B%22cmd%22%3A%22request_state%22%7D');
 
     env.emitHtmlTitle(
       htmlPanel,
-      'SYNCLOCK_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}',
+      'GLAMOUR_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}',
     );
     expect(bridge.getStatus().transport).toBe('ws');
 
@@ -101,8 +101,8 @@ describe('SynclockBridge hidden 2x2 CitadelHTMLPanel transport', () => {
       matchState: { inMatch: false, matchId: null, localHeroSlug: null, peers: [] },
     });
     const mid = Math.floor(snapshotJson.length / 2);
-    env.emitHtmlTitle(htmlPanel, `SYNCLOCK:C:10:1/2:${snapshotJson.slice(mid)}`);
-    env.emitHtmlTitle(htmlPanel, `SYNCLOCK:C:10:0/2:${snapshotJson.slice(0, mid)}`);
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:C:10:1/2:${snapshotJson.slice(mid)}`);
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:C:10:0/2:${snapshotJson.slice(0, mid)}`);
 
     expect(bridge.getState().connected).toBe(true);
     expect(bridge.getState().soundGen).toBe(3);
@@ -112,15 +112,15 @@ describe('SynclockBridge hidden 2x2 CitadelHTMLPanel transport', () => {
 
   it('falls back cleanly to offline state on boot timeout or transport drop', () => {
     const env = createMockPanoramaEnv();
-    const bridge = new SynclockBridge({
+    const bridge = new GlamourBridge({
       api: env.api,
-      config: { bridgeUrl: 'https://synclock.example/bridge.html', port: 47821, token: '' },
+      config: { bridgeUrl: 'https://glamour.example/bridge.html', port: 47821, token: '' },
       bootTimeoutSeconds: 4,
     });
     bridge.start(env.contextPanel);
-    const htmlPanel = env.contextPanel.FindChildTraverse('SynclockBridgeHtml') as MockPanel;
+    const htmlPanel = env.contextPanel.FindChildTraverse('GlamourBridgeHtml') as MockPanel;
 
-    // Timeout before SYNCLOCK_READY
+    // Timeout before GLAMOUR_READY
     env.flushScheduled();
     expect(bridge.getStatus().connected).toBe(false);
     expect(bridge.getStatus().transport).toBe('offline');
@@ -129,13 +129,13 @@ describe('SynclockBridge hidden 2x2 CitadelHTMLPanel transport', () => {
     // Later reconnect & drop cleanly marks snapshot disconnected
     env.emitHtmlTitle(
       htmlPanel,
-      'SYNCLOCK:1:5:{"type":"state_snapshot","connected":true,"soundGen":1,"settings":{},"localHeroes":[],"matchState":{"inMatch":false,"matchId":null,"localHeroSlug":null,"peers":[]}}',
+      'GLAMOUR:1:5:{"type":"state_snapshot","connected":true,"soundGen":1,"settings":{},"localHeroes":[],"matchState":{"inMatch":false,"matchId":null,"localHeroSlug":null,"peers":[]}}',
     );
     expect(bridge.getState().connected).toBe(true);
 
     env.emitHtmlTitle(
       htmlPanel,
-      'SYNCLOCK_STATUS:6:{"wsConnected":false,"transport":"offline","error":"Agent unreachable"}',
+      'GLAMOUR_STATUS:6:{"wsConnected":false,"transport":"offline","error":"Agent unreachable"}',
     );
     expect(bridge.getState().connected).toBe(false);
     expect(bridge.getStatus().transport).toBe('offline');
@@ -145,32 +145,32 @@ describe('SynclockBridge hidden 2x2 CitadelHTMLPanel transport', () => {
     ).toBe('https://x.test/bridge.html#port=47821&token=a%20b');
   });
 
-  it('marks bridgeReady on SYNCLOCK:1:/C: payloads, paces steady-state SetURL/reconnect calls, and validates https URLs strictly', () => {
-    expect(isValidHttpsUrl('https://synclock.rndaom.com/bridge.html')).toBe(true);
-    expect(isValidHttpsUrl('https://synclock.example:8443/bridge.html')).toBe(true);
+  it('marks bridgeReady on GLAMOUR:1:/C: payloads, paces steady-state SetURL/reconnect calls, and validates https URLs strictly', () => {
+    expect(isValidHttpsUrl('https://glamour.rndaom.com/bridge.html')).toBe(true);
+    expect(isValidHttpsUrl('https://glamour.example:8443/bridge.html')).toBe(true);
     expect(isValidHttpsUrl('https:///')).toBe(false);
     expect(isValidHttpsUrl('https://')).toBe(false);
     expect(isValidHttpsUrl('https:///bridge.html')).toBe(false);
     expect(isValidHttpsUrl('https://:443/bridge.html')).toBe(false);
     expect(isValidHttpsUrl('https://user:pass@evil.example/bridge.html')).toBe(false);
-    expect(isValidHttpsUrl('https://synclock.example:99999/bridge.html')).toBe(false);
+    expect(isValidHttpsUrl('https://glamour.example:99999/bridge.html')).toBe(false);
 
     const env = createMockPanoramaEnv();
-    const bridge = new SynclockBridge({
+    const bridge = new GlamourBridge({
       api: env.api,
-      config: { bridgeUrl: 'https://synclock.example/bridge.html', port: 38471, token: 't' },
+      config: { bridgeUrl: 'https://glamour.example/bridge.html', port: 38471, token: 't' },
       bootTimeoutSeconds: 4,
     });
     bridge.start(env.contextPanel);
-    const htmlPanel = env.contextPanel.FindChildTraverse('SynclockBridgeHtml') as MockPanel;
+    const htmlPanel = env.contextPanel.FindChildTraverse('GlamourBridgeHtml') as MockPanel;
 
-    // Queue command before ready; SYNCLOCK_READY is dropped, only SYNCLOCK:1: snapshot arrives!
+    // Queue command before ready; GLAMOUR_READY is dropped, only GLAMOUR:1: snapshot arrives!
     expect(bridge.sendCommand({ cmd: 'rescan_library' })).toBe(false);
     expect(htmlPanel.urls).toHaveLength(1);
 
     env.emitHtmlTitle(
       htmlPanel,
-      'SYNCLOCK:1:5:{"type":"state_snapshot","connected":true,"soundGen":0,"settings":{},"localHeroes":[],"matchState":{"inMatch":false,"matchId":null,"localHeroSlug":null,"peers":[]}}',
+      'GLAMOUR:1:5:{"type":"state_snapshot","connected":true,"soundGen":0,"settings":{},"localHeroes":[],"matchState":{"inMatch":false,"matchId":null,"localHeroSlug":null,"peers":[]}}',
     );
     expect(bridge.getStatus().bridgeReady).toBe(true);
     // Queued command flushed immediately on bridgeReady, arming the 50ms cooldown timer

@@ -1,15 +1,15 @@
-# Synclock Server & HTTPS Bridge Deployment
+# Glamour Server & HTTPS Bridge Deployment
 
-Deploying `server/` on Cloudflare Workers gives you both the multiplayer sync API (Durable Objects + R2 + KV) and the permanent HTTPS `bridge.html` endpoint (`https://synclock.rndaom.com/bridge.html`) for Deadlock's Escape-menu UI.
+Deploying `server/` on Cloudflare Workers gives you both the multiplayer sync API (Durable Objects + R2 + KV) and the permanent HTTPS `bridge.html` endpoint (`https://glamour.rndaom.com/bridge.html`) for Deadlock's Escape-menu UI.
 
-`server/wrangler.toml` locks `workers_dev = false` and `preview_urls = false`, binding the Worker to a custom domain (`routes = [{ pattern = "synclock.rndaom.com", custom_domain = true }]`). If you deploy a personal fork, replace `synclock.rndaom.com` with your own Cloudflare-managed custom domain (or temporarily set `workers_dev = true` for testing).
+`server/wrangler.toml` locks `workers_dev = false` and `preview_urls = false`, binding the Worker to a custom domain (`routes = [{ pattern = "glamour.rndaom.com", custom_domain = true }]`). If you deploy a personal fork, replace `glamour.rndaom.com` with your own Cloudflare-managed custom domain (or temporarily set `workers_dev = true` for testing).
 
 ## 1. Cloudflare Resources (One-Time Setup)
 
 ```bash
 cd server
 npx wrangler login
-npx wrangler r2 bucket create synclock-slices
+npx wrangler r2 bucket create glamour-slices
 npx wrangler kv namespace create MOD_INDEX
 ```
 
@@ -20,11 +20,11 @@ Copy the returned KV namespace `id` into `server/wrangler.toml` under `[[kv_name
 Prevent orphaned multipart parts and interrupted `staging/` assemblies from accumulating in R2 by adding 24-hour (`1` day) lifecycle rules:
 
 ```bash
-npx wrangler r2 bucket lifecycle add synclock-slices abort-stale-multipart "" \
+npx wrangler r2 bucket lifecycle add glamour-slices abort-stale-multipart "" \
   --abort-multipart-days 1 \
   --force
 
-npx wrangler r2 bucket lifecycle add synclock-slices expire-staging-objects "staging/" \
+npx wrangler r2 bucket lifecycle add glamour-slices expire-staging-objects "staging/" \
   --expire-days 1 \
   --force
 ```
@@ -32,7 +32,7 @@ npx wrangler r2 bucket lifecycle add synclock-slices expire-staging-objects "sta
 Verify active lifecycle rules with:
 
 ```bash
-npx wrangler r2 bucket lifecycle list synclock-slices
+npx wrangler r2 bucket lifecycle list glamour-slices
 ```
 
 ## 2. Deploy the Worker
@@ -48,20 +48,20 @@ npx wrangler deploy
 Verify both endpoints after deployment:
 
 ```bash
-curl -fsS https://synclock.rndaom.com/health
-curl -fsSI https://synclock.rndaom.com/bridge.html
+curl -fsS https://glamour.rndaom.com/health
+curl -fsSI https://glamour.rndaom.com/bridge.html
 ```
 
-## 3. Point `synclock-agent` at Your Worker
+## 3. Point `glamour-agent` at Your Worker
 
-`synclock-agent` and `panorama/src/protocol.ts` default to `https://synclock.rndaom.com` and `DEFAULT_BRIDGE_URL = "https://synclock.rndaom.com/bridge.html"`. To override for a custom deployment, set in your Steam Launch Options (or `~/.config/synclock/settings.json`):
+`glamour-agent` and `panorama/src/protocol.ts` default to `https://glamour.rndaom.com` and `DEFAULT_BRIDGE_URL = "https://glamour.rndaom.com/bridge.html"`. To override for a custom deployment, set in your Steam Launch Options (or `~/.config/glamour/settings.json`):
 
 ```bash
-SYNCLOCK_SERVER_URL="https://synclock.example.com" \
-SYNCLOCK_BRIDGE_URL="https://synclock.example.com/bridge.html" \
-/path/to/synclock/launcher/synclock-launch.sh %command%
+GLAMOUR_SERVER_URL="https://glamour.example.com" \
+GLAMOUR_BRIDGE_URL="https://glamour.example.com/bridge.html" \
+/path/to/glamour/launcher/glamour-launch.sh %command%
 ```
 
 ## 4. Optional: GitHub Pages Mirror for `bridge.html`
 
-`docs/bridge.html` is kept in sync with `panorama/bridge-page/bridge.html` via `npm run sync-bridge`. Enabling GitHub Pages on `/docs` provides an optional fallback mirror at `https://<user>.github.io/synclock/bridge.html` if you do not want to serve `bridge.html` from the Worker custom domain.
+`docs/bridge.html` is kept in sync with `panorama/bridge-page/bridge.html` via `npm run sync-bridge`. Enabling GitHub Pages on `/docs` provides an optional fallback mirror at `https://<user>.github.io/glamour/bridge.html` if you do not want to serve `bridge.html` from the Worker custom domain.

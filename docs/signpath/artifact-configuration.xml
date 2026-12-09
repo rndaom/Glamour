@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1"
+                        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                        xsi:schemaLocation="http://signpath.io/artifact-configuration/v1 https://app.signpath.io/Web/artifact-configuration/v1.xsd">
+  <!--
+    Glamour Windows Release Artifact Configuration
+
+    Matches the GitHub Actions uploaded artifact zip (`windows-release-unsigned`)
+    produced by `.github/workflows/release.yml` on `windows-latest`:
+      - Glamour_*_x64-setup.exe          : Windows NSIS 1-click installer
+      - Glamour_*_x64_en-US.msi          : Windows WiX MSI installer (deep-signed)
+      - glamour.exe / glamour-desktop.exe : Optional standalone desktop PE binary
+      - glamour-agent.exe              : Optional standalone agent PE binary
+      - glamour-windows-x86_64.zip     : Legacy CLI archive (deep-signs inner agent)
+  -->
+  <zip-file>
+    <!-- Windows 1-click NSIS installer -->
+    <pe-file path="Glamour_*_x64-setup.exe" min-matches="1" max-matches="1">
+      <authenticode-sign/>
+    </pe-file>
+
+    <!-- Windows WiX MSI installer: deep-sign bundled executables first, then sign MSI -->
+    <msi-file path="Glamour_*_x64_en-US.msi" min-matches="1" max-matches="1">
+      <pe-file-set>
+        <include path="**/glamour*.exe" min-matches="0" max-matches="unbounded"/>
+        <include path="**/glamour-agent.exe" min-matches="0" max-matches="unbounded"/>
+        <for-each>
+          <authenticode-sign/>
+        </for-each>
+      </pe-file-set>
+      <authenticode-sign/>
+    </msi-file>
+
+    <!-- Optional top-level executables (for standalone/unpacked signing runs) -->
+    <pe-file-set>
+      <include path="glamour.exe" min-matches="0" max-matches="1"/>
+      <include path="glamour-desktop.exe" min-matches="0" max-matches="1"/>
+      <include path="glamour-agent.exe" min-matches="0" max-matches="1"/>
+      <for-each>
+        <authenticode-sign/>
+      </for-each>
+    </pe-file-set>
+
+    <!-- Legacy Windows CLI archive: deep-sign inner glamour-agent.exe -->
+    <zip-file path="glamour-windows-x86_64.zip" min-matches="0" max-matches="1">
+      <pe-file path="glamour-windows-x86_64/glamour-agent.exe" min-matches="1" max-matches="1">
+        <authenticode-sign/>
+      </pe-file>
+    </zip-file>
+  </zip-file>
+</artifact-configuration>

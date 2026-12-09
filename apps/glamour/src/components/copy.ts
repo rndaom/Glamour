@@ -1,0 +1,126 @@
+import type {
+  HealthCheckItem,
+  LivePeerEntry,
+  LiveRuntimeStatus,
+  ModSlotCard,
+  RuntimeState,
+} from '../lib/ipc';
+
+/** Plain-English translations of runtime facts. Nothing here may leak paths, ids or enums. */
+
+export const LIVE_STATES: ReadonlySet<RuntimeState> = new Set([
+  'in_match',
+  'in_hideout',
+  'running',
+]);
+
+export function isLive(status: LiveRuntimeStatus | null): boolean {
+  return Boolean(status && LIVE_STATES.has(status.state));
+}
+
+export function heroNameFromSlug(slug: string): string {
+  return slug.charAt(0).toUpperCase() + slug.slice(1);
+}
+
+export function plural(n: number, one: string, many = `${one}s`): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(bytes >= 10 * 1024 ** 3 ? 0 : 1)} GB`;
+  if (bytes >= 1024 ** 2) return `${Math.round(bytes / 1024 ** 2)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+
+export function formatMegabytes(mb: number): string {
+  return mb >= 1024 ? `${mb / 1024} GB` : `${mb} MB`;
+}
+
+export function peerStatusText(peer: LivePeerEntry, hiddenByYou: boolean): string {
+  if (hiddenByYou) return 'Hidden by you';
+  switch (peer.status) {
+    case 'Loaded':
+      return 'Synced';
+    case 'Downloading':
+      return 'On the way';
+    case 'Vanilla fallback':
+      return 'No mod';
+    case 'Blocked: NSFW':
+      return 'Hidden, marked adult';
+    case 'Blocked: Safety':
+      return 'Hidden, failed a safety check';
+    case 'Blocked: Unverified Upload':
+      return 'Hidden, uploaded by a stranger';
+    case 'Hidden':
+      return 'Hidden by you';
+    default:
+      return peer.status;
+  }
+}
+
+/** Why a mod stays on this computer, said the way a player would understand it. */
+export function localOnlyReason(mod: ModSlotCard): string | null {
+  if (mod.corrupt) return 'This file looks damaged. Download it again to share it.';
+  if (!mod.localOnly && mod.safetyOk) return null;
+  const raw = (mod.safetyReason ?? '').toLowerCase();
+  if (raw.includes('bound') || raw.includes('silhouette') || raw.includes('size')) {
+    return 'Only you see this. It makes the hero bigger than the original, which could hide them in a fight.';
+  }
+  if (raw.includes('nsfw') || raw.includes('adult')) {
+    return 'Only you see this. It is marked as adult.';
+  }
+  if (raw.includes('particle') || raw.includes('effect') || raw.includes('opacity')) {
+    return 'Only you see this. It changes effects other players rely on to read the fight.';
+  }
+  return 'Only you see this. It did not pass the checks for sharing with other players.';
+}
+
+interface CheckCopy {
+  name: string;
+  ok: string;
+}
+
+const CHECK_COPY: Readonly<Record<string, CheckCopy>> = {
+  deadlock_install: { name: 'Deadlock', ok: 'Installed and found.' },
+  gameinfo_gi: { name: 'Game mod list', ok: 'Clean, and other HUD mods are untouched.' },
+  vfs_mount: { name: 'Mod loading', ok: 'Ready to load mods while you play.' },
+  panorama_ui: { name: 'In-game menu', ok: 'Installed.' },
+  local_mods: { name: 'Your mods', ok: 'Checked and safe to share.' },
+  steam_install: { name: 'Steam', ok: 'Found.' },
+  steam_launch_options: { name: 'Steam launch option', ok: 'Glamour starts with Deadlock.' },
+  runtime_bundle: { name: 'Glamour game files', ok: 'Up to date.' },
+  sync_relay: { name: 'Sync server', ok: 'Reachable.' },
+};
+
+const FIX_COPY: Readonly<Record<string, string>> = {
+  setup_steam: 'Glamour is not added to Deadlock in Steam yet.',
+  repair_gameinfo: 'A crash left Glamour in Deadlock\u2019s mod list. Fix puts the original back.',
+  clear_quarantine: 'A player\u2019s mod was blocked earlier. Fix gives it another chance.',
+  sync_bundle: 'Glamour\u2019s game files are older than the app. Update brings them in line.',
+};
+
+export const FIX_LABEL: Readonly<Record<string, string>> = {
+  setup_steam: 'Add to Steam',
+  repair_gameinfo: 'Fix',
+  clear_quarantine: 'Fix',
+  sync_bundle: 'Update',
+};
+
+export function checkName(check: HealthCheckItem): string {
+  return CHECK_COPY[check.id]?.name ?? check.name;
+}
+
+export function checkSentence(check: HealthCheckItem): string {
+  if (check.status === 'pass') {
+    return CHECK_COPY[check.id]?.ok ?? check.summary;
+  }
+  if (check.fixAction && FIX_COPY[check.fixAction]) {
+    return FIX_COPY[check.fixAction];
+  }
+  return check.hint ?? check.summary;
+}
+
+export function attentionCount(checks: HealthCheckItem[] | undefined): number {
+  return checks ? checks.filter((c) => c.status !== 'pass').length : 0;
+}

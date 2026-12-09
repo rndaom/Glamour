@@ -510,6 +510,75 @@ dependencies = [
 ]
 
 [[package]]
+name = "glamour-agent"
+version = "0.1.3"
+dependencies = [
+ "axum",
+ "ed25519-dalek",
+ "futures-util",
+ "glamour-safety",
+ "glamour-vfs",
+ "glamour-vrf",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "zip",
+]
+
+[[package]]
+name = "glamour-desktop-core"
+version = "0.1.3"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "glamour-agent",
+ "glamour-safety",
+ "glamour-vfs",
+ "glamour-vrf",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "glamour-safety"
+version = "0.1.3"
+dependencies = [
+ "glamour-vrf",
+ "sha2",
+ "symphonia",
+ "thiserror",
+]
+
+[[package]]
+name = "glamour-vfs"
+version = "0.1.3"
+dependencies = [
+ "fuser",
+ "glamour-vrf",
+ "libc",
+ "thiserror",
+]
+
+[[package]]
+name = "glamour-vrf"
+version = "0.1.3"
+dependencies = [
+ "crc32fast",
+ "lz4_flex",
+ "thiserror",
+ "zstd",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1469,57 +1538,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 dependencies = [
  "futures-core",
-]
-
-[[package]]
-name = "synclock-agent"
-version = "0.1.3"
-dependencies = [
- "axum",
- "ed25519-dalek",
- "futures-util",
- "rand 0.8.8",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "synclock-safety",
- "synclock-vfs",
- "synclock-vrf",
- "thiserror",
- "tokio",
- "tokio-tungstenite 0.26.2",
- "zip",
-]
-
-[[package]]
-name = "synclock-safety"
-version = "0.1.3"
-dependencies = [
- "sha2",
- "symphonia",
- "synclock-vrf",
- "thiserror",
-]
-
-[[package]]
-name = "synclock-vfs"
-version = "0.1.3"
-dependencies = [
- "fuser",
- "libc",
- "synclock-vrf",
- "thiserror",
-]
-
-[[package]]
-name = "synclock-vrf"
-version = "0.1.3"
-dependencies = [
- "crc32fast",
- "lz4_flex",
- "thiserror",
- "zstd",
 ]
 
 [[package]]

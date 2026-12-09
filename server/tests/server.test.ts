@@ -611,7 +611,7 @@ function makeVpkBytes(payloadText = "hero-vpk-slice"): Uint8Array {
   return out;
 }
 
-function makeSyncBundleBytes(payloadText = "synclock-bundle-slice"): Uint8Array {
+function makeSyncBundleBytes(payloadText = "glamour-bundle-slice"): Uint8Array {
   const payload = new TextEncoder().encode(payloadText);
   const out = new Uint8Array(4 + payload.byteLength);
   out.set([0x53, 0x59, 0x4e, 0x43], 0); // "SYNC"
@@ -628,7 +628,7 @@ async function callWorker(request: Request, env: Env, ctx: ExecutionContext): Pr
 }
 
 async function connectToMatchRoom(env: Env, ctx: ExecutionContext, matchId: string): Promise<MockWebSocket> {
-  const req = new Request(`https://synclock.test/v1/match/${matchId}/ws`, {
+  const req = new Request(`https://glamour.test/v1/match/${matchId}/ws`, {
     method: "GET",
     headers: { Upgrade: "websocket" },
   });
@@ -688,18 +688,18 @@ afterEach(() => {
 describe("Health & Ed25519 Device Auth", () => {
   it("GET /health returns service status", async () => {
     const { env, ctx } = createTestEnv();
-    const res = await worker.fetch!(new Request("https://synclock.test/health"), env, ctx);
+    const res = await worker.fetch!(new Request("https://glamour.test/health"), env, ctx);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true, service: "synclock-server" });
+    expect(await res.json()).toEqual({ ok: true, service: "glamour-server" });
   });
 
   it("GET /bridge.html serves canonical Panorama bridge HTML matching panorama/bridge-page and docs/", async () => {
     const { env, ctx } = createTestEnv();
-    const res = await callWorker(new Request("https://synclock.test/bridge.html"), env, ctx);
+    const res = await callWorker(new Request("https://glamour.test/bridge.html"), env, ctx);
     expect(res.status).toBe(200);
     expect(res.headers.get("Content-Type")).toContain("text/html");
     const html = await res.text();
-    expect(html).toContain("SYNCLOCK_READY");
+    expect(html).toContain("GLAMOUR_READY");
 
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
     const canonical = fs.readFileSync(
@@ -906,7 +906,7 @@ describe("MatchRoom Durable Object", () => {
     const { env, ctx } = createTestEnv();
 
     const noUpgradeRes = await callWorker(
-      new Request("https://synclock.test/v1/match/room-no-ws/ws"),
+      new Request("https://glamour.test/v1/match/room-no-ws/ws"),
       env,
       ctx,
     );
@@ -1096,7 +1096,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
     );
 
     const putRes1 = await worker.fetch!(
-      new Request(`https://synclock.test/v1/slices/${vpkHash}`, {
+      new Request(`https://glamour.test/v1/slices/${vpkHash}`, {
         method: "PUT",
         headers: {
           ...putHeaders,
@@ -1129,7 +1129,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
 
     // 2. Duplicate upload of exact same bytes -> 200 OK, deduplicated: true, no second R2.put
     const putRes2 = await worker.fetch!(
-      new Request(`https://synclock.test/v1/slices/${vpkHash}`, {
+      new Request(`https://glamour.test/v1/slices/${vpkHash}`, {
         method: "PUT",
         headers: putHeaders,
         body: vpkBytes,
@@ -1144,7 +1144,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
 
     // 3. POST /v1/resolve-hash finds indexed entry without leaking flagReporters
     const resolveRes = await worker.fetch!(
-      new Request("https://synclock.test/v1/resolve-hash", {
+      new Request("https://glamour.test/v1/resolve-hash", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ sha256: vpkHash }),
@@ -1162,7 +1162,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
 
     // 4. GET /v1/slices/:sha256 streams exact bytes with immutable cache headers & ETag
     const getRes = await worker.fetch!(
-      new Request(`https://synclock.test/v1/slices/${vpkHash}`),
+      new Request(`https://glamour.test/v1/slices/${vpkHash}`),
       env,
       ctx,
     );
@@ -1174,7 +1174,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
 
     // Conditional 304 Not Modified on matching ETag
     const get304 = await worker.fetch!(
-      new Request(`https://synclock.test/v1/slices/${vpkHash}`, {
+      new Request(`https://glamour.test/v1/slices/${vpkHash}`, {
         headers: { "If-None-Match": `"${vpkHash}"` },
       }),
       env,
@@ -1182,7 +1182,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
     );
     expect(get304.status).toBe(304);
 
-    // 5. Valid Synclock SYNC bundle header also accepted
+    // 5. Valid Glamour SYNC bundle header also accepted
     const syncBytes = makeSyncBundleBytes("nano-custom-bundle");
     const syncHash = await sha256Hex(syncBytes);
     const syncHeaders = await buildSignedAuthHeaders(
@@ -1193,7 +1193,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
       syncHash,
     );
     const syncPut = await worker.fetch!(
-      new Request(`https://synclock.test/v1/slices/${syncHash}`, {
+      new Request(`https://glamour.test/v1/slices/${syncHash}`, {
         method: "PUT",
         headers: syncHeaders,
         body: syncBytes,
@@ -1210,11 +1210,11 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
     const now = Math.floor(Date.now() / 1000);
     expect(MAX_SINGLE_PUT_BYTES).toBe(32 * 1024 * 1024);
 
-    // 1. Unauthenticated upload -> 401 with X-Synclock-Server-Time
+    // 1. Unauthenticated upload -> 401 with X-Glamour-Server-Time
     const vpkBytes = makeVpkBytes("unauth-slice");
     const vpkHash = await sha256Hex(vpkBytes);
     const unauthRes = await worker.fetch!(
-      new Request(`https://synclock.test/v1/slices/${vpkHash}`, {
+      new Request(`https://glamour.test/v1/slices/${vpkHash}`, {
         method: "PUT",
         body: vpkBytes,
       }),
@@ -1234,7 +1234,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
       wrongHash,
     );
     const mismatchRes = await worker.fetch!(
-      new Request(`https://synclock.test/v1/slices/${wrongHash}`, {
+      new Request(`https://glamour.test/v1/slices/${wrongHash}`, {
         method: "PUT",
         headers: mismatchHeaders,
         body: vpkBytes,
@@ -1255,7 +1255,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
       badMagicHash,
     );
     const badMagicRes = await worker.fetch!(
-      new Request(`https://synclock.test/v1/slices/${badMagicHash}`, {
+      new Request(`https://glamour.test/v1/slices/${badMagicHash}`, {
         method: "PUT",
         headers: badMagicHeaders,
         body: badMagic,
@@ -1274,7 +1274,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
       vpkHash,
     );
     const declaredHugeRes = await worker.fetch!(
-      new Request(`https://synclock.test/v1/slices/${vpkHash}`, {
+      new Request(`https://glamour.test/v1/slices/${vpkHash}`, {
         method: "PUT",
         headers: {
           ...hugeHeaders,
@@ -1298,7 +1298,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
       },
     });
     const streamedHugeRes = await worker.fetch!(
-      new Request(`https://synclock.test/v1/slices/${vpkHash}`, {
+      new Request(`https://glamour.test/v1/slices/${vpkHash}`, {
         method: "PUT",
         headers: hugeHeaders,
         body: streamedHuge,
@@ -1337,7 +1337,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
       initPayload,
     );
     const initRes = await callWorker(
-      new Request(`https://synclock.test/v1/slices/${fullHash}/multipart/init`, {
+      new Request(`https://glamour.test/v1/slices/${fullHash}/multipart/init`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1378,7 +1378,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
       );
       const partRes = await callWorker(
         new Request(
-          `https://synclock.test/v1/slices/${fullHash}/multipart/${encodeURIComponent(uploadId)}/part/${partNumber}`,
+          `https://glamour.test/v1/slices/${fullHash}/multipart/${encodeURIComponent(uploadId)}/part/${partNumber}`,
           {
             method: "PUT",
             headers: partHeaders,
@@ -1411,7 +1411,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
     );
     const completeRes = await callWorker(
       new Request(
-        `https://synclock.test/v1/slices/${fullHash}/multipart/${encodeURIComponent(uploadId)}/complete`,
+        `https://glamour.test/v1/slices/${fullHash}/multipart/${encodeURIComponent(uploadId)}/complete`,
         {
           method: "POST",
           headers: {
@@ -1436,7 +1436,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
 
     // 4. GET /v1/slices/:sha256 streams back exact assembled bytes
     const getRes = await callWorker(
-      new Request(`https://synclock.test/v1/slices/${fullHash}`),
+      new Request(`https://glamour.test/v1/slices/${fullHash}`),
       env,
       ctx,
     );
@@ -1456,7 +1456,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
       emptyInitPayload,
     );
     const dedupeRes = await callWorker(
-      new Request(`https://synclock.test/v1/slices/${fullHash}/multipart/init`, {
+      new Request(`https://glamour.test/v1/slices/${fullHash}/multipart/init`, {
         method: "POST",
         headers: emptyInitHeaders,
       }),
@@ -1485,7 +1485,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
 
     // 1. Unauthenticated init -> 401
     const unauthInit = await callWorker(
-      new Request(`https://synclock.test/v1/slices/${realHash}/multipart/init`, {
+      new Request(`https://glamour.test/v1/slices/${realHash}/multipart/init`, {
         method: "POST",
       }),
       env,
@@ -1503,7 +1503,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
       await sha256Hex(`${realHash}:${await sha256Hex(hugeBody)}`),
     );
     const hugeTotalRes = await callWorker(
-      new Request(`https://synclock.test/v1/slices/${realHash}/multipart/init`, {
+      new Request(`https://glamour.test/v1/slices/${realHash}/multipart/init`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...hugeInitHeaders },
         body: hugeBody,
@@ -1522,7 +1522,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
       await sha256Hex(`${realHash}:${await sha256Hex("")}`),
     );
     const initRes = await callWorker(
-      new Request(`https://synclock.test/v1/slices/${realHash}/multipart/init`, {
+      new Request(`https://glamour.test/v1/slices/${realHash}/multipart/init`, {
         method: "POST",
         headers: emptyInitHeaders,
       }),
@@ -1544,7 +1544,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
     );
     const bigPartRes = await callWorker(
       new Request(
-        `https://synclock.test/v1/slices/${realHash}/multipart/${encodeURIComponent(uploadId)}/part/1`,
+        `https://glamour.test/v1/slices/${realHash}/multipart/${encodeURIComponent(uploadId)}/part/1`,
         {
           method: "PUT",
           headers: {
@@ -1579,7 +1579,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
       await sha256Hex(`${realHash}:${uploadId}:1:${await sha256Hex(validPart1)}`),
     );
     const wrongOwnerReq = new Request(
-      `https://synclock.test/v1/slices/${realHash}/multipart/${encodeURIComponent(uploadId)}/part/1`,
+      `https://glamour.test/v1/slices/${realHash}/multipart/${encodeURIComponent(uploadId)}/part/1`,
       {
         method: "PUT",
         headers: attackerPartHeaders,
@@ -1604,7 +1604,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
     );
     const badMagicRes = await callWorker(
       new Request(
-        `https://synclock.test/v1/slices/${realHash}/multipart/${encodeURIComponent(uploadId)}/part/1`,
+        `https://glamour.test/v1/slices/${realHash}/multipart/${encodeURIComponent(uploadId)}/part/1`,
         {
           method: "PUT",
           headers: badMagicHeaders,
@@ -1619,7 +1619,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
     // 7. Complete with hash mismatch (only upload part 1, omit part 2) -> 400 and cleans up staging object!
     const okPart1Res = await callWorker(
       new Request(
-        `https://synclock.test/v1/slices/${realHash}/multipart/${encodeURIComponent(uploadId)}/part/1`,
+        `https://glamour.test/v1/slices/${realHash}/multipart/${encodeURIComponent(uploadId)}/part/1`,
         {
           method: "PUT",
           headers: partAuth,
@@ -1644,7 +1644,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
     );
     const mismatchCompleteRes = await callWorker(
       new Request(
-        `https://synclock.test/v1/slices/${realHash}/multipart/${encodeURIComponent(uploadId)}/complete`,
+        `https://glamour.test/v1/slices/${realHash}/multipart/${encodeURIComponent(uploadId)}/complete`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json", ...badCompleteHeaders },
@@ -1659,7 +1659,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
 
     // 8. Abort flow cleans up active multipart session
     const initRes2 = await callWorker(
-      new Request(`https://synclock.test/v1/slices/${realHash}/multipart/init`, {
+      new Request(`https://glamour.test/v1/slices/${realHash}/multipart/init`, {
         method: "POST",
         headers: emptyInitHeaders,
       }),
@@ -1678,7 +1678,7 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
     );
     const abortRes = await callWorker(
       new Request(
-        `https://synclock.test/v1/slices/${realHash}/multipart/${encodeURIComponent(initBody2.uploadId)}`,
+        `https://glamour.test/v1/slices/${realHash}/multipart/${encodeURIComponent(initBody2.uploadId)}`,
         {
           method: "DELETE",
           headers: abortHeaders,
@@ -1756,7 +1756,7 @@ describe("Community Flagging (POST /v1/flag)", () => {
       bodyHash,
     );
     return worker.fetch!(
-      new Request("https://synclock.test/v1/flag", {
+      new Request("https://glamour.test/v1/flag", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1823,7 +1823,7 @@ describe("Community Flagging (POST /v1/flag)", () => {
     // Verify resolve-hash reflects live nsfw = true
     const resolved = (await (
       await worker.fetch!(
-        new Request("https://synclock.test/v1/resolve-hash", {
+        new Request("https://glamour.test/v1/resolve-hash", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ sha256: targetHash }),
@@ -1853,7 +1853,7 @@ describe("Community Flagging (POST /v1/flag)", () => {
     );
 
     const uploadRes = await worker.fetch!(
-      new Request(`https://synclock.test/v1/slices/${sliceHash}`, {
+      new Request(`https://glamour.test/v1/slices/${sliceHash}`, {
         method: "PUT",
         headers: putHeaders,
         body: sliceBytes,
@@ -1874,7 +1874,7 @@ describe("Community Flagging (POST /v1/flag)", () => {
 
     // Download is now blocked (403)
     const getBlocked = await worker.fetch!(
-      new Request(`https://synclock.test/v1/slices/${sliceHash}`),
+      new Request(`https://glamour.test/v1/slices/${sliceHash}`),
       env,
       ctx,
     );
@@ -1896,7 +1896,7 @@ describe("Community Flagging (POST /v1/flag)", () => {
     );
 
     const res = await worker.fetch!(
-      new Request("https://synclock.test/v1/flag", {
+      new Request("https://glamour.test/v1/flag", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -2053,7 +2053,7 @@ describe("GameBanana API v11 Deadlock Indexer", () => {
     // Verify resolve-hash returns verifiedSfw: true for the clean indexed GB file hash
     const resolveClean = (await (
       await worker.fetch!(
-        new Request("https://synclock.test/v1/resolve-hash", {
+        new Request("https://glamour.test/v1/resolve-hash", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ sha256: sfwFileHash }),
@@ -2334,7 +2334,7 @@ describe("Server Security & Hardening Regression Suite", () => {
 
     // Tampered init body (different totalBytes than signed) MUST fail with 401 (SRV-M1)!
     const tamperedInitRes = await callWorker(
-      new Request(`https://synclock.test/v1/slices/${goodHash}/multipart/init`, {
+      new Request(`https://glamour.test/v1/slices/${goodHash}/multipart/init`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...atkInitHeaders },
         body: JSON.stringify({ totalBytes: 12345 }),
@@ -2346,7 +2346,7 @@ describe("Server Security & Hardening Regression Suite", () => {
     expect(tamperedInitRes.headers.get(AUTH_HEADER_SERVER_TIME)).toMatch(/^\d+$/);
 
     const atkInitRes = await callWorker(
-      new Request(`https://synclock.test/v1/slices/${goodHash}/multipart/init`, {
+      new Request(`https://glamour.test/v1/slices/${goodHash}/multipart/init`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...atkInitHeaders },
         body: atkInitBody,
@@ -2369,7 +2369,7 @@ describe("Server Security & Hardening Regression Suite", () => {
     );
     const p1Res = await callWorker(
       new Request(
-        `https://synclock.test/v1/slices/${goodHash}/multipart/${atkInit.uploadId}/part/1`,
+        `https://glamour.test/v1/slices/${goodHash}/multipart/${atkInit.uploadId}/part/1`,
         { method: "PUT", headers: p1Headers, body: poisoned },
       ),
       env,
@@ -2387,7 +2387,7 @@ describe("Server Security & Hardening Regression Suite", () => {
       goodHash,
     );
     const legitRes = await callWorker(
-      new Request(`https://synclock.test/v1/slices/${goodHash}`, {
+      new Request(`https://glamour.test/v1/slices/${goodHash}`, {
         method: "PUT",
         headers: legitPutHeaders,
         body: goodBytes,
@@ -2408,7 +2408,7 @@ describe("Server Security & Hardening Regression Suite", () => {
     );
     const badSigComp = await callWorker(
       new Request(
-        `https://synclock.test/v1/slices/${goodHash}/multipart/${atkInit.uploadId}/complete`,
+        `https://glamour.test/v1/slices/${goodHash}/multipart/${atkInit.uploadId}/complete`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json", ...oldStyleCompHeaders },
@@ -2430,7 +2430,7 @@ describe("Server Security & Hardening Regression Suite", () => {
     );
     const compRes = await callWorker(
       new Request(
-        `https://synclock.test/v1/slices/${goodHash}/multipart/${atkInit.uploadId}/complete`,
+        `https://glamour.test/v1/slices/${goodHash}/multipart/${atkInit.uploadId}/complete`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json", ...validCompHeaders },
@@ -2455,7 +2455,7 @@ describe("Server Security & Hardening Regression Suite", () => {
       await sha256Hex(`${cumHash}:${await sha256Hex("")}`),
     );
     const cumInitRes = await callWorker(
-      new Request(`https://synclock.test/v1/slices/${cumHash}/multipart/init`, {
+      new Request(`https://glamour.test/v1/slices/${cumHash}/multipart/init`, {
         method: "POST",
         headers: cumInitHeaders,
       }),
@@ -2476,7 +2476,7 @@ describe("Server Security & Hardening Regression Suite", () => {
     );
     const part21Res = await callWorker(
       new Request(
-        `https://synclock.test/v1/slices/${cumHash}/multipart/${cumInit.uploadId}/part/21`,
+        `https://glamour.test/v1/slices/${cumHash}/multipart/${cumInit.uploadId}/part/21`,
         { method: "PUT", headers: p21Headers, body: smallPart },
       ),
       env,
@@ -2495,7 +2495,7 @@ describe("Server Security & Hardening Regression Suite", () => {
     );
     const r2ErrRes = await callWorker(
       new Request(
-        `https://synclock.test/v1/slices/${cumHash}/multipart/${cumInit.uploadId}/part/2`,
+        `https://glamour.test/v1/slices/${cumHash}/multipart/${cumInit.uploadId}/part/2`,
         { method: "PUT", headers: p2Headers, body: smallPart },
       ),
       env,
@@ -2523,7 +2523,7 @@ describe("Server Security & Hardening Regression Suite", () => {
       hash,
     );
     const put1 = await callWorker(
-      new Request(`https://synclock.test/v1/slices/${hash}`, {
+      new Request(`https://glamour.test/v1/slices/${hash}`, {
         method: "PUT",
         headers: {
           ...putHeaders,
@@ -2546,7 +2546,7 @@ describe("Server Security & Hardening Regression Suite", () => {
     expect(storedAfterPut?.displayName).not.toContain("\\");
     expect(storedAfterPut?.displayName?.length).toBeLessThanOrEqual(64);
 
-    // 2. Griefer sends X-Synclock-Nsfw: true on duplicate PUT AND multipart/init -> MUST NOT flip nsfw!
+    // 2. Griefer sends X-Glamour-Nsfw: true on duplicate PUT AND multipart/init -> MUST NOT flip nsfw!
     const grieferPutHeaders = await buildSignedAuthHeaders(
       griefer.privateKey,
       griefer.pubKeyHex,
@@ -2555,7 +2555,7 @@ describe("Server Security & Hardening Regression Suite", () => {
       hash,
     );
     const griefPut = await callWorker(
-      new Request(`https://synclock.test/v1/slices/${hash}`, {
+      new Request(`https://glamour.test/v1/slices/${hash}`, {
         method: "PUT",
         headers: { ...grieferPutHeaders, [SLICE_HEADER_NSFW]: "true" },
         body: bytes,
@@ -2574,7 +2574,7 @@ describe("Server Security & Hardening Regression Suite", () => {
       await sha256Hex(`${hash}:${await sha256Hex("")}`),
     );
     const griefMp = await callWorker(
-      new Request(`https://synclock.test/v1/slices/${hash}/multipart/init`, {
+      new Request(`https://glamour.test/v1/slices/${hash}/multipart/init`, {
         method: "POST",
         headers: { ...grieferMpHeaders, [SLICE_HEADER_NSFW]: "true" },
       }),
@@ -2595,7 +2595,7 @@ describe("Server Security & Hardening Regression Suite", () => {
       await sha256Hex(unknownFlagBody),
     );
     const unknownFlagRes = await callWorker(
-      new Request("https://synclock.test/v1/flag", {
+      new Request("https://glamour.test/v1/flag", {
         method: "POST",
         headers: { "Content-Type": "application/json", ...unknownFlagHeaders },
         body: unknownFlagBody,
@@ -2622,7 +2622,7 @@ describe("Server Security & Hardening Regression Suite", () => {
     });
     const phantomResolve = (await (
       await callWorker(
-        new Request("https://synclock.test/v1/resolve-hash", {
+        new Request("https://glamour.test/v1/resolve-hash", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ sha256: phantomHash }),
@@ -2647,7 +2647,7 @@ describe("Server Security & Hardening Regression Suite", () => {
         await sha256Hex(body),
       );
       const res = await callWorker(
-        new Request("https://synclock.test/v1/flag", {
+        new Request("https://glamour.test/v1/flag", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -2686,13 +2686,13 @@ describe("Server Security & Hardening Regression Suite", () => {
     expect(subnet3.nsfw).toBe(true);
   });
 
-  it("SRV-H1 & SRV-H3: blocks X-Synclock-Match-Id hijack, caps sockets, kicks unauth via alarm, prevents async join TOCTOU, and handles cleanup errors", async () => {
+  it("SRV-H1 & SRV-H3: blocks X-Glamour-Match-Id hijack, caps sockets, kicks unauth via alarm, prevents async join TOCTOU, and handles cleanup errors", async () => {
     const { env, kv, rooms, ctx } = createTestEnv();
     const matchId = "room-legit-A";
 
     // 1. Malformed percent encoding in matchId returns 400 (never 500)
     const badPct = await callWorker(
-      new Request("https://synclock.test/v1/match/%E0%A4%A/ws", {
+      new Request("https://glamour.test/v1/match/%E0%A4%A/ws", {
         headers: { Upgrade: "websocket" },
       }),
       env,
@@ -2700,12 +2700,12 @@ describe("Server Security & Hardening Regression Suite", () => {
     );
     expect(badPct.status).toBe(400);
 
-    // 2. Spoofed X-Synclock-Match-Id header is stripped and ignored; room stays bound to URL matchId
-    const hijackReq = new Request(`https://synclock.test/v1/match/${matchId}/ws`, {
+    // 2. Spoofed X-Glamour-Match-Id header is stripped and ignored; room stays bound to URL matchId
+    const hijackReq = new Request(`https://glamour.test/v1/match/${matchId}/ws`, {
       method: "GET",
       headers: {
         Upgrade: "websocket",
-        "X-Synclock-Match-Id": "room-hijack-B",
+        "X-Glamour-Match-Id": "room-hijack-B",
       },
     });
     const hijackRes = await callWorker(hijackReq, env, ctx);
@@ -2719,7 +2719,7 @@ describe("Server Security & Hardening Regression Suite", () => {
     // Direct DO fetch with mismatched path matchId is rejected with 400 and does NOT overwrite matchId
     const stub = env.MATCH_ROOMS.get(env.MATCH_ROOMS.idFromName(matchId));
     const mismatchDoRes = await stub.fetch(
-      new Request("https://synclock.test/v1/match/room-other-C/ws", {
+      new Request("https://glamour.test/v1/match/room-other-C/ws", {
         method: "GET",
         headers: { Upgrade: "websocket" },
       }),
@@ -2804,7 +2804,7 @@ describe("Server Security & Hardening Regression Suite", () => {
       await connectToMatchRoom(env, ctx, capRoom);
     }
     const overCapRes = await callWorker(
-      new Request(`https://synclock.test/v1/match/${capRoom}/ws`, {
+      new Request(`https://glamour.test/v1/match/${capRoom}/ws`, {
         method: "GET",
         headers: { Upgrade: "websocket" },
       }),
@@ -2820,7 +2820,7 @@ describe("Server Security & Hardening Regression Suite", () => {
 
     // 1. HEAD /health
     const headHealth = await callWorker(
-      new Request("https://synclock.test/health", { method: "HEAD" }),
+      new Request("https://glamour.test/health", { method: "HEAD" }),
       env,
       ctx,
     );
@@ -2830,7 +2830,7 @@ describe("Server Security & Hardening Regression Suite", () => {
     // 2. GET & HEAD /bridge.html security headers (CSP with script sha256, nosniff, X-Frame-Options DENY, no ACAO: *)
     for (const method of ["GET", "HEAD"] as const) {
       const bridgeRes = await callWorker(
-        new Request("https://synclock.test/bridge.html", { method }),
+        new Request("https://glamour.test/bridge.html", { method }),
         env,
         ctx,
       );
@@ -2857,7 +2857,7 @@ describe("Server Security & Hardening Regression Suite", () => {
       vpkHash,
     );
     const putRes = await callWorker(
-      new Request(`https://synclock.test/v1/slices/${vpkHash}`, {
+      new Request(`https://glamour.test/v1/slices/${vpkHash}`, {
         method: "PUT",
         headers: putHeaders,
         body: vpkBytes,
@@ -2868,7 +2868,7 @@ describe("Server Security & Hardening Regression Suite", () => {
     expect(putRes.status).toBe(201);
 
     const headSlice = await callWorker(
-      new Request(`https://synclock.test/v1/slices/${vpkHash}`, { method: "HEAD" }),
+      new Request(`https://glamour.test/v1/slices/${vpkHash}`, { method: "HEAD" }),
       env,
       ctx,
     );
@@ -2886,7 +2886,7 @@ describe("Server Security & Hardening Regression Suite", () => {
     let hit429 = false;
     for (let i = 0; i < 35; i++) {
       const res = await callWorker(
-        new Request("https://synclock.test/v1/flag", {
+        new Request("https://glamour.test/v1/flag", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -2908,7 +2908,7 @@ describe("Server Security & Hardening Regression Suite", () => {
     // 5. Top-level try/catch returns sanitized JSON 500 on unexpected internal errors
     kv.throwOnNextGet = true;
     const errRes = await callWorker(
-      new Request("https://synclock.test/v1/resolve-hash", {
+      new Request("https://glamour.test/v1/resolve-hash", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ sha256: vpkHash }),
@@ -2960,7 +2960,7 @@ describe("Server Security & Hardening Regression Suite", () => {
       AUTH_ACTIONS.PUT_SLICE,
       blockedHash,
     );
-    const blockedReq = new Request(`https://synclock.test/v1/slices/${blockedHash}`, {
+    const blockedReq = new Request(`https://glamour.test/v1/slices/${blockedHash}`, {
       method: "PUT",
       headers: blockedHeaders,
       body: blockedStream,
@@ -3019,7 +3019,7 @@ describe("Server Security & Hardening Regression Suite", () => {
     expect(
       (
         await callWorker(
-          new Request(`https://synclock.test/v1/slices/${capHash}`, {
+          new Request(`https://glamour.test/v1/slices/${capHash}`, {
             method: "PUT",
             headers: capPutHeaders,
             body: capSlice,
@@ -3042,7 +3042,7 @@ describe("Server Security & Hardening Regression Suite", () => {
         await sha256Hex(body),
       );
       const res = await callWorker(
-        new Request("https://synclock.test/v1/flag", {
+        new Request("https://glamour.test/v1/flag", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -3112,7 +3112,7 @@ describe("Server Security & Hardening Regression Suite", () => {
         await sha256Hex(`${targetHash}:${await sha256Hex("")}`),
       );
       const initRes = await callWorker(
-        new Request(`https://synclock.test/v1/slices/${targetHash}/multipart/init`, {
+        new Request(`https://glamour.test/v1/slices/${targetHash}/multipart/init`, {
           method: "POST",
           headers: initHeaders,
         }),
@@ -3133,7 +3133,7 @@ describe("Server Security & Hardening Regression Suite", () => {
       );
       const p1Res = await callWorker(
         new Request(
-          `https://synclock.test/v1/slices/${targetHash}/multipart/${initBody.uploadId}/part/1`,
+          `https://glamour.test/v1/slices/${targetHash}/multipart/${initBody.uploadId}/part/1`,
           { method: "PUT", headers: p1Headers, body: dummyBytes },
         ),
         env,
@@ -3169,7 +3169,7 @@ describe("Server Security & Hardening Regression Suite", () => {
       );
       const compRes = await callWorker(
         new Request(
-          `https://synclock.test/v1/slices/${targetHash}/multipart/${initBody.uploadId}/complete`,
+          `https://glamour.test/v1/slices/${targetHash}/multipart/${initBody.uploadId}/complete`,
           {
             method: "POST",
             headers: { "Content-Type": "application/json", ...compHeaders },
@@ -3192,5 +3192,46 @@ describe("Server Security & Hardening Regression Suite", () => {
       }
       process.off("unhandledRejection", onUnhandled);
     }
+  });
+
+  it("accepts legacy X-Synclock-* auth and slice headers as backwards-compatible fallback", async () => {
+    const { env, ctx } = createTestEnv();
+    const uploader = await generateDeviceKeypair();
+    const now = Math.floor(Date.now() / 1000);
+    const body = makeVpkBytes("legacy-client-slice");
+    const hash = await sha256Hex(body);
+    const canonicalHeaders = await buildSignedAuthHeaders(
+      uploader.privateKey,
+      uploader.pubKeyHex,
+      now,
+      AUTH_ACTIONS.PUT_SLICE,
+      hash,
+    );
+    const legacyHeaders: Record<string, string> = {
+      "X-Synclock-PubKey": canonicalHeaders["X-Glamour-PubKey"] ?? "",
+      "X-Synclock-Ts": canonicalHeaders["X-Glamour-Ts"] ?? "",
+      "X-Synclock-Sig": canonicalHeaders["X-Glamour-Sig"] ?? "",
+      "X-Synclock-Hero": "atlas",
+      "X-Synclock-Name": "Legacy Client Skin",
+      "X-Synclock-Has-Visuals": "true",
+      "X-Synclock-Has-Audio": "false",
+      "X-Synclock-Nsfw": "false",
+    };
+
+    const res = await callWorker(
+      new Request(`https://glamour.test/v1/slices/${hash}`, {
+        method: "PUT",
+        headers: legacyHeaders,
+        body,
+      }),
+      env,
+      ctx,
+    );
+    expect(res.status).toBe(201);
+    const json = (await res.json()) as UploadSliceResponse;
+    expect(json.deduplicated).toBe(false);
+    expect(json.descriptor.sliceSha256).toBe(hash);
+    expect(json.descriptor.heroSlug).toBe("atlas");
+    expect(json.descriptor.displayName).toBe("Legacy Client Skin");
   });
 });

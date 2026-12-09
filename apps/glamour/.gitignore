@@ -1,0 +1,7 @@
+node_modules/
+dist/
+tmp-qa/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/resources/runtime/*
+!src-tauri/resources/runtime/.gitkeep

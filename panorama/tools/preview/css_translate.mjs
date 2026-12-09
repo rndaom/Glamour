@@ -1,5 +1,5 @@
 /**
- * Translates Valve Source 2 Panorama CSS (`synclock_drawer.css`) into faithful Chromium CSS
+ * Translates Valve Source 2 Panorama CSS (`glamour_drawer.css`) into faithful Chromium CSS
  * plus a deterministic DOM layout script that reproduces Panorama's flow, alignment,
  * `fill-parent-flow`, `fit-children`, `ignore-parent-flow`, `visibility: collapse`,
  * `wash-color`, `gradient(...)`, and `text-overflow: shrink` semantics.
@@ -331,11 +331,11 @@ export function buildDeadlockFontFaces(fontsDir) {
  * Browser-side layout runtime injected into the preview HTML.
  * Resolves Panorama custom properties (`--vis`, `--flow`, `--ha`, `--va`, `--ipf`,
  * `--fill-w`, `--fit-w`, `--pct-w`, `--text-shrink`) after stylesheets apply, then
- * records structured QA metrics on `window.__SYNCLOCK_QA__` and `#__qa_metrics` (hidden).
+ * records structured QA metrics on `window.__GLAMOUR_QA__` and `#__qa_metrics` (hidden).
  */
 export const PANORAMA_LAYOUT_SCRIPT = `
 (function initPanoramaPreview() {
-  const root = document.getElementById('SynclockHost');
+  const root = document.getElementById('GlamourHost');
   if (!root) return;
 
   function applyLayoutPasses() {
@@ -454,7 +454,7 @@ export const PANORAMA_LAYOUT_SCRIPT = `
     }
 
     // Optional deterministic scroll offset for inspecting below-the-fold sections (e.g. Per-Hero Sharing).
-    const bodies = document.getElementById('SynclockBodies');
+    const bodies = document.getElementById('GlamourBodies');
     const wantScroll = Number(document.body.dataset.scrollBodiesTop || '0');
     if (bodies && wantScroll > 0) {
       bodies.scrollTop = wantScroll;
@@ -463,7 +463,7 @@ export const PANORAMA_LAYOUT_SCRIPT = `
     // Pass 4: collect objective layout QA metrics for automated audit.
     const vw = document.body.offsetWidth || window.innerWidth;
     const vh = document.body.offsetHeight || window.innerHeight;
-    const drawer = document.getElementById('SynclockDrawer');
+    const drawer = document.getElementById('GlamourDrawer');
     const drawerRect = drawer ? drawer.getBoundingClientRect() : null;
     const bodiesRect = bodies ? bodies.getBoundingClientRect() : null;
 
@@ -501,9 +501,9 @@ export const PANORAMA_LAYOUT_SCRIPT = `
         });
       } else if (
         parent.dataset.paneltype === 'Button' &&
-        !parent.classList.contains('SynclockHeroTile') &&
-        !parent.classList.contains('SynclockModBtn') &&
-        !parent.classList.contains('SynclockToggle') &&
+        !parent.classList.contains('GlamourHeroTile') &&
+        !parent.classList.contains('GlamourModBtn') &&
+        !parent.classList.contains('GlamourToggle') &&
         textW > pr.width - pPadH - 6 &&
         parent.children.length === 1
       ) {
@@ -519,8 +519,8 @@ export const PANORAMA_LAYOUT_SCRIPT = `
         }
       }
       // Flag tight sibling badges in hero tiles (e.g. NOW vs BOTH) or peer info rows (e.g. LATE vs HIDDEN BY YOU).
-      if (el.classList.contains('SynclockTileNow')) {
-        const siblingBadge = parent.querySelector('.SynclockTileBadge');
+      if (el.classList.contains('GlamourTileNow')) {
+        const siblingBadge = parent.querySelector('.GlamourTileBadge');
         if (siblingBadge && siblingBadge.offsetParent !== null) {
           const gap = siblingBadge.getBoundingClientRect().left - el.getBoundingClientRect().right;
           if (gap < 6) {
@@ -533,13 +533,13 @@ export const PANORAMA_LAYOUT_SCRIPT = `
           }
         }
       }
-      if (el.classList.contains('SynclockTag') && parent.classList.contains('SynclockPeerInfo')) {
-        const statusBadge = parent.querySelector('.SynclockStatusBadge');
+      if (el.classList.contains('GlamourTag') && parent.classList.contains('GlamourPeerInfo')) {
+        const statusBadge = parent.querySelector('.GlamourStatusBadge');
         if (statusBadge && statusBadge.offsetParent !== null) {
           const gap = statusBadge.getBoundingClientRect().left - el.getBoundingClientRect().right;
           if (gap < 4) {
             tightSiblingGaps.push({
-              container: parent.closest('.SynclockPeerCard')?.id || 'PeerInfo',
+              container: parent.closest('.GlamourPeerCard')?.id || 'PeerInfo',
               left: (el.textContent || '').trim(),
               right: (statusBadge.textContent || '').trim(),
               gapPx: Math.round(gap),
@@ -574,7 +574,7 @@ export const PANORAMA_LAYOUT_SCRIPT = `
       tightSiblingGaps,
     };
 
-    window.__SYNCLOCK_QA__ = metrics;
+    window.__GLAMOUR_QA__ = metrics;
     const tag = document.getElementById('__qa_metrics');
     if (tag) tag.textContent = JSON.stringify(metrics);
   }

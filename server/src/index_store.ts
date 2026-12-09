@@ -7,7 +7,7 @@ import {
   type ModFlagCounts,
   type ModIndexEntry,
   type ModSource,
-  SYNCLOCK_BUNDLE_MAGIC,
+  GLAMOUR_BUNDLE_MAGIC,
   VPK_MAGIC_U32_LE,
   isAllowedGameBananaUrl,
   isValidHeroSlug,
@@ -54,7 +54,7 @@ export interface GbModMetaRecord {
   updatedAt: string;
 }
 
-export type SliceFormat = "vpk" | "synclock_bundle";
+export type SliceFormat = "vpk" | "glamour_bundle";
 
 export const GB_SYNC_STATE_KEY = "gb:sync:state";
 export const MULTIPART_SESSION_TTL_SECONDS = 3600;
@@ -180,12 +180,12 @@ export function validateSliceMagic(bytes: Uint8Array): SliceFormat | null {
     return "vpk";
   }
   if (
-    bytes[0] === SYNCLOCK_BUNDLE_MAGIC.charCodeAt(0) &&
-    bytes[1] === SYNCLOCK_BUNDLE_MAGIC.charCodeAt(1) &&
-    bytes[2] === SYNCLOCK_BUNDLE_MAGIC.charCodeAt(2) &&
-    bytes[3] === SYNCLOCK_BUNDLE_MAGIC.charCodeAt(3)
+    bytes[0] === GLAMOUR_BUNDLE_MAGIC.charCodeAt(0) &&
+    bytes[1] === GLAMOUR_BUNDLE_MAGIC.charCodeAt(1) &&
+    bytes[2] === GLAMOUR_BUNDLE_MAGIC.charCodeAt(2) &&
+    bytes[3] === GLAMOUR_BUNDLE_MAGIC.charCodeAt(3)
   ) {
-    return "synclock_bundle";
+    return "glamour_bundle";
   }
   return null;
 }

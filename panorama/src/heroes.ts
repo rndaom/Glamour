@@ -1,5 +1,5 @@
-// Deadlock Hero ID <-> Synclock slug & display name fallback registry.
-// Live mappings from synclock-agent's HeroCatalog always take precedence when present.
+// Deadlock Hero ID <-> Glamour slug & display name fallback registry.
+// Live mappings from glamour-agent's HeroCatalog always take precedence when present.
 
 import { LocalHeroState, normalizeHeroSlug } from './protocol';
 

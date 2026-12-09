@@ -1,10 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/synclock-vrf",
-    "crates/synclock-safety",
-    "crates/synclock-vfs",
-    "crates/synclock-agent",
+    "crates/glamour-vrf",
+    "crates/glamour-safety",
+    "crates/glamour-vfs",
+    "crates/glamour-agent",
+    "crates/glamour-desktop-core",
 ]
 
 [workspace.package]

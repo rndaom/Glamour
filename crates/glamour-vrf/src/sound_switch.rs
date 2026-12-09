@@ -1,0 +1,591 @@
+//! Dynamic ConVar-driven Source 2 Sound Operator Stack & multi-generation hero soundevent builder.
+//!
+//! Patches `soundstacks/soundstack_citadel_8track_parameters.vsndstck_c` to read an unused,
+//! non-cheat numeric ConVar (`citadel_fake_number_of_games_played`) via `convar_get` and switch
+//! `track1_parameters.vsnd_files_field_name` between `vsnd_files_r0`..`vsnd_files_r3` whenever
+//! an event sets `vsnd_convar_enable = true`.
+//!
+//! Because `soundsystem.dll` loads `.vsnd_c` files strictly lazily on play (`CSosOperatorStartVoice`),
+//! bumping the ConVar (`0 -> 1 -> 2 -> 3`) switches a hero's SFX live mid-game with zero restart
+//! and zero `CAudioCache` staleness.
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::kv3_ast::{Kv3Document, Kv3Node, Kv3Value};
+use crate::remap::{
+    NUM_SFX_ROTATING_GENS, SLOT_SFX_LG_COUNT, SLOT_SFX_LG_SIZE, SLOT_SFX_SM_COUNT,
+    SLOT_SFX_SM_SIZE,
+};
+use crate::vpk::{VpkArchive, normalize_path};
+use crate::vrf::VrfResource;
+use crate::{Error, Result};
+
+pub const EIGHT_TRACK_SOUNDSTACK_PATH: &str =
+    "soundstacks/soundstack_citadel_8track_parameters.vsndstck_c";
+pub const SOUND_GEN_CONVAR: &str = "citadel_fake_number_of_games_played";
+
+/// Patches stock `soundstacks/soundstack_citadel_8track_parameters.vsndstck_c` to support
+/// ConVar-selected `vsnd_files_r0..r3` (gated by `vsnd_convar_enable = false` by default
+/// so all unmodded stock soundevents remain 100% unchanged).
+pub fn build_convar_8track_soundstack(stock: &VpkArchive) -> Result<Vec<u8>> {
+    let raw = stock.read_entry(EIGHT_TRACK_SOUNDSTACK_PATH)?;
+    let mut vrf = VrfResource::parse(&raw)?;
+    let data_blk = vrf
+        .blocks
+        .iter_mut()
+        .find(|b| &b.tag == b"DATA")
+        .ok_or_else(|| Error::InvalidVrf("soundstack missing DATA block".into()))?;
+
+    let mut doc = Kv3Document::parse(&data_blk.data)?;
+
+    // Root structure: { "citadel_8track_parameters": { "operators": [ ... ] } }
+    let stack_obj = doc
+        .root
+        .get_mut("citadel_8track_parameters")
+        .ok_or_else(|| Error::InvalidKv3("missing citadel_8track_parameters root".into()))?;
+    let operators = stack_obj
+        .get_mut("operators")
+        .and_then(Kv3Node::as_array_mut)
+        .ok_or_else(|| Error::InvalidKv3("missing operators array".into()))?;
+
+    // 1. Extend `public.operator_variables` with `vsnd_convar_enable` and `vsnd_files_r0..r3`.
+    let public_op = operators
+        .iter_mut()
+        .find(|op| op.get("name").and_then(Kv3Node::as_str) == Some("public"))
+        .ok_or_else(|| Error::InvalidKv3("missing public operator".into()))?;
+    let pub_vars = public_op
+        .get_mut("operator_variables")
+        .ok_or_else(|| Error::InvalidKv3("missing public.operator_variables".into()))?;
+
+    pub_vars.set_field(
+        "vsnd_convar_enable",
+        Kv3Node::object(vec![
+            ("data_type".into(), Kv3Node::string("bool")),
+            ("value".into(), Kv3Node::string("false")),
+        ]),
+    )?;
+    for gen_idx in 0..4u8 {
+        pub_vars.set_field(
+            format!("vsnd_files_r{gen_idx}"),
+            Kv3Node::object(vec![
+                ("data_type".into(), Kv3Node::string("vsnd")),
+                ("soundevent_data".into(), Kv3Node::string("true")),
+                (
+                    "value".into(),
+                    Kv3Node::array(vec![Kv3Node::string("sounds/common/null.vsnd")]),
+                ),
+            ]),
+        )?;
+    }
+
+    // 2. Locate `track1_parameters` and redirect its `vsnd_files_field_name` to `@final_track1_field_name.output`.
+    let track1_idx = operators
+        .iter()
+        .position(|op| op.get("name").and_then(Kv3Node::as_str) == Some("track1_parameters"))
+        .ok_or_else(|| Error::InvalidKv3("missing track1_parameters operator".into()))?;
+
+    let track1_op = &mut operators[track1_idx];
+    let mut updated_field = false;
+    if let Some(entries) = track1_op.as_object_mut() {
+        for (k, v) in entries.iter_mut() {
+            if k == "vsnd_files_field_name" {
+                *v = Kv3Node::string("@final_track1_field_name.output");
+                updated_field = true;
+            }
+            // Also check nested `operator_variables` in case track1 wraps it there.
+            if k == "operator_variables"
+                && let Some(ov) = v.get_mut("vsnd_files_field_name")
+            {
+                if let Some(val_field) = ov.get_mut("value") {
+                    *val_field = Kv3Node::string("@final_track1_field_name.output");
+                } else {
+                    *ov = Kv3Node::string("@final_track1_field_name.output");
+                }
+                updated_field = true;
+            }
+        }
+    }
+    if !updated_field {
+        return Err(Error::InvalidKv3(
+            "could not locate vsnd_files_field_name inside track1_parameters".into(),
+        ));
+    }
+
+    // 3. Insert ConVar selector operators immediately before `track1_parameters`.
+    let injected_ops = vec![
+        kv3_op(&[
+            ("name", "get_gen_convar"),
+            ("operator", "convar_get"),
+            ("execute_once", "true"),
+            ("convar", SOUND_GEN_CONVAR),
+        ]),
+        kv3_op(&[
+            ("name", "clamp_gen"),
+            ("operator", "math_remap_float"),
+            ("execute_once", "true"),
+            ("input", "@get_gen_convar.output"),
+            ("input_min", "0.0"),
+            ("input_max", "3.0"),
+            ("input_map_min", "0.0"),
+            ("input_map_max", "3.0"),
+            ("clamp_range", "true"),
+        ]),
+        kv3_op(&[
+            ("name", "pick_012"),
+            ("operator", "ctrl_switch3_string"),
+            ("execute_once", "true"),
+            ("input_index", "@clamp_gen.output"),
+            ("input1", "vsnd_files_r0"),
+            ("input2", "vsnd_files_r1"),
+            ("input3", "vsnd_files_r2"),
+        ]),
+        kv3_op(&[
+            ("name", "gt_2"),
+            ("operator", "math_float"),
+            ("execute_once", "true"),
+            ("apply", "greater_than"),
+            ("input1", "@clamp_gen.output"),
+            ("input2", "2.5"),
+        ]),
+        kv3_op(&[
+            ("name", "pick_rN"),
+            ("operator", "ctrl_switch_string"),
+            ("execute_once", "true"),
+            ("input_switch", "@gt_2.output"),
+            ("input1", "@pick_012.output"),
+            ("input2", "vsnd_files_r3"),
+        ]),
+        kv3_op(&[
+            ("name", "final_track1_field_name"),
+            ("operator", "ctrl_switch_string"),
+            ("execute_once", "true"),
+            ("input_switch", "@public.vsnd_convar_enable"),
+            ("input1", "@public.vsnd_files_field_name_track_1"),
+            ("input2", "@pick_rN.output"),
+        ]),
+    ];
+
+    for (offset, op) in injected_ops.into_iter().enumerate() {
+        operators.insert(track1_idx + offset, op);
+    }
+
+    data_blk.data = doc.serialize(true)?;
+    vrf.serialize()
+}
+
+/// Detailed output of materializing modded sound overrides for one rotating generation.
+#[derive(Debug, Clone, Default)]
+pub struct MaterializedSoundOverrides {
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub modded_count: usize,
+    /// `(stock_vsnd_c, actual_bytes, max_slot_bytes)` for modded cues that exceeded their slot size.
+    pub skipped_oversized: Vec<(String, usize, usize)>,
+}
+
+/// Maps every unique stock `.vsnd` referenced by a hero's soundevent file to a stable
+/// slot suffix (`sfx_sm_XXX.vsnd_c` or `sfx_lg_XX.vsnd_c`) replicated across generations `r0..rN`.
+#[derive(Debug, Clone)]
+pub struct HeroSoundSlotPlan {
+    pub slug: String,
+    pub soundevents_path_c: String,
+    /// Multi-generation `.vsndevts_c` loaded once at startup (`vsnd_convar_enable = true`, `vsnd_files_r0..rN`).
+    pub compiled_soundevents: Vec<u8>,
+    /// `stock_vsnd_logical` (e.g. `sounds/abilities/abrams/foo.vsnd`) -> slot stem (`sfx_sm_000.vsnd`).
+    pub stock_to_slot_stem: BTreeMap<String, String>,
+    /// Reverse lookup: `slot_stem` -> `stock_vsnd_c` path for lazy vanilla fallback reads.
+    pub stem_to_stock_c: HashMap<String, String>,
+    /// Optional eager vanilla bytes cache (populated lazily or on demand).
+    pub vanilla_by_stem: HashMap<String, Vec<u8>>,
+}
+
+impl HeroSoundSlotPlan {
+    /// Builds a multi-generation `.vsndevts_c` for one hero without eagerly loading all stock
+    /// `.vsnd_c` payloads into RAM (uses `VpkEntry` sizes for tiering; reads vanilla bytes lazily).
+    pub fn build_lazy(
+        stock: &VpkArchive,
+        slug: &str,
+        se_path_c: &str,
+        num_gens: u8,
+    ) -> Result<Self> {
+        Self::build_internal(stock, slug, se_path_c, num_gens, false)
+    }
+
+    /// Builds a multi-generation `.vsndevts_c` for one hero and eagerly extracts vanilla fallback
+    /// bytes for every `.vsnd_c` slot.
+    pub fn build(
+        stock: &VpkArchive,
+        slug: &str,
+        se_path_c: &str,
+        num_gens: u8,
+    ) -> Result<Self> {
+        Self::build_internal(stock, slug, se_path_c, num_gens, true)
+    }
+
+    fn build_internal(
+        stock: &VpkArchive,
+        slug: &str,
+        se_path_c: &str,
+        num_gens: u8,
+        eager_vanilla: bool,
+    ) -> Result<Self> {
+        if num_gens == 0 || num_gens > NUM_SFX_ROTATING_GENS {
+            return Err(Error::InvalidKv3(format!(
+                "invalid sound generation count {num_gens} (expected 1..={NUM_SFX_ROTATING_GENS})"
+            )));
+        }
+        let se_norm_c = normalize_path(se_path_c);
+        let raw = stock.read_entry(&se_norm_c)?;
+        let mut vrf = VrfResource::parse(&raw)?;
+        let data_blk = vrf
+            .blocks
+            .iter_mut()
+            .find(|b| &b.tag == b"DATA")
+            .ok_or_else(|| Error::InvalidVrf(format!("{se_norm_c} missing DATA block")))?;
+
+        let mut doc = Kv3Document::parse(&data_blk.data)?;
+
+        let mut stock_to_slot_stem: BTreeMap<String, String> = BTreeMap::new();
+        let mut stem_to_stock_c: HashMap<String, String> = HashMap::new();
+        let mut vanilla_by_stem: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut next_sm = 0usize;
+        let mut next_lg = 0usize;
+
+        // First pass: collect unique existing stock `.vsnd` paths referenced in `vsnd_files`
+        // (or `vsnd_files_track_01` fallback).
+        let mut unique_cues: Vec<(String, String, usize)> = Vec::new();
+        let mut seen_cues: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut collect_cue = |logical_vsnd: &str| {
+            let norm = normalize_path(logical_vsnd);
+            if !norm.ends_with(".vsnd") || !seen_cues.insert(norm.clone()) {
+                return;
+            }
+            let compiled = format!("{norm}_c");
+            if let Some(entry) = stock.get(&compiled) {
+                let stock_len = entry.preload.len() + entry.entry_length as usize;
+                unique_cues.push((norm, compiled, stock_len));
+            }
+        };
+
+        if let Some(events) = doc.root.as_object_mut() {
+            for (_ev_name, ev_node) in events.iter() {
+                let Some(vsnd_field) = ev_node
+                    .get("vsnd_files")
+                    .or_else(|| ev_node.get("vsnd_files_track_01"))
+                else {
+                    continue;
+                };
+                match &vsnd_field.value {
+                    Kv3Value::String(s) => collect_cue(s),
+                    Kv3Value::Array(items) => {
+                        for item in items {
+                            if let Some(s) = item.as_str() {
+                                collect_cue(s);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Assign large slots deterministically in priority order:
+            // 1. Cues whose stock bytes genuinely exceed `SLOT_SFX_SM_SIZE` (largest first).
+            // 2. Looping `_lp` cues (largest stock cue first so ult/ability music loops never get
+            //    starved by small ambient loops).
+            // 3. Largest regular cues absorb any remaining unused `sfx_lg` slots (giving heavy
+            //    ability impacts/casts 8 MiB headroom for post-CDR PCM16) and the rest fill `sfx_sm`.
+            let mut register_slot = |norm: String, compiled: String, stem: String| -> Result<()> {
+                stock_to_slot_stem.insert(norm, stem.clone());
+                stem_to_stock_c.insert(stem.clone(), compiled.clone());
+                if eager_vanilla {
+                    vanilla_by_stem.insert(stem, stock.read_entry(&compiled)?);
+                }
+                Ok(())
+            };
+
+            let mut must_large = Vec::new();
+            let mut loop_cues = Vec::new();
+            let mut regular_cues = Vec::new();
+            for cue in unique_cues {
+                if cue.2 > SLOT_SFX_SM_SIZE as usize {
+                    must_large.push(cue);
+                } else if cue.0.contains("_lp") {
+                    loop_cues.push(cue);
+                } else {
+                    regular_cues.push(cue);
+                }
+            }
+            let by_desc_size =
+                |a: &(String, String, usize), b: &(String, String, usize)| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0));
+            must_large.sort_by(by_desc_size);
+            loop_cues.sort_by(by_desc_size);
+            regular_cues.sort_by(by_desc_size);
+
+            for (norm, compiled, stock_len) in must_large {
+                if stock_len <= SLOT_SFX_LG_SIZE as usize && next_lg < SLOT_SFX_LG_COUNT {
+                    let s = format!("sfx_lg_{next_lg:02}.vsnd");
+                    next_lg += 1;
+                    register_slot(norm, compiled, s)?;
+                }
+            }
+            for (norm, compiled, _stock_len) in loop_cues {
+                let stem = if next_lg < SLOT_SFX_LG_COUNT {
+                    let s = format!("sfx_lg_{next_lg:02}.vsnd");
+                    next_lg += 1;
+                    s
+                } else if next_sm < SLOT_SFX_SM_COUNT {
+                    let s = format!("sfx_sm_{next_sm:03}.vsnd");
+                    next_sm += 1;
+                    s
+                } else {
+                    continue;
+                };
+                register_slot(norm, compiled, stem)?;
+            }
+            for (norm, compiled, stock_len) in regular_cues {
+                let stem = if stock_len <= SLOT_SFX_LG_SIZE as usize && next_lg < SLOT_SFX_LG_COUNT
+                {
+                    let s = format!("sfx_lg_{next_lg:02}.vsnd");
+                    next_lg += 1;
+                    s
+                } else if next_sm < SLOT_SFX_SM_COUNT {
+                    let s = format!("sfx_sm_{next_sm:03}.vsnd");
+                    next_sm += 1;
+                    s
+                } else {
+                    continue;
+                };
+                register_slot(norm, compiled, stem)?;
+            }
+
+            // Second pass: add `vsnd_convar_enable = true` and `vsnd_files_r0..r3`
+            // (covering all 4 ConVar values cleanly without silent `null.vsnd` fallback,
+            // and preserving original KV3 node & element flags).
+            for (_ev_name, ev_node) in events.iter_mut() {
+                let Some(vsnd_field) = ev_node
+                    .get("vsnd_files")
+                    .or_else(|| ev_node.get("vsnd_files_track_01"))
+                    .cloned()
+                else {
+                    continue;
+                };
+                let mut any_mapped = false;
+                let mut gen_nodes: Vec<(String, Kv3Node)> = Vec::new();
+
+                for g in 0..NUM_SFX_ROTATING_GENS {
+                    let slot_g = g % num_gens;
+                    let mapped_node = match &vsnd_field.value {
+                        Kv3Value::String(s) => {
+                            let norm = normalize_path(s);
+                            let val = if let Some(stem) = stock_to_slot_stem.get(&norm) {
+                                any_mapped = true;
+                                format!("sounds/glamour/{slug}/r{slot_g}/{stem}")
+                            } else {
+                                s.clone()
+                            };
+                            Kv3Node {
+                                flag: vsnd_field.flag,
+                                value: Kv3Value::String(val),
+                            }
+                        }
+                        Kv3Value::Array(items) => {
+                            let mut out_items = Vec::with_capacity(items.len());
+                            for item in items {
+                                if let Some(s) = item.as_str() {
+                                    let norm = normalize_path(s);
+                                    if let Some(stem) = stock_to_slot_stem.get(&norm) {
+                                        any_mapped = true;
+                                        out_items.push(Kv3Node {
+                                            flag: item.flag,
+                                            value: Kv3Value::String(format!(
+                                                "sounds/glamour/{slug}/r{slot_g}/{stem}"
+                                            )),
+                                        });
+                                        continue;
+                                    }
+                                }
+                                out_items.push(item.clone());
+                            }
+                            Kv3Node {
+                                flag: vsnd_field.flag,
+                                value: Kv3Value::Array(out_items),
+                            }
+                        }
+                        _ => continue,
+                    };
+                    gen_nodes.push((format!("vsnd_files_r{g}"), mapped_node));
+                }
+
+                if any_mapped {
+                    ev_node.set_field("vsnd_convar_enable", Kv3Node::bool(true))?;
+                    for (k, v) in gen_nodes {
+                        ev_node.set_field(k, v)?;
+                    }
+                }
+            }
+        }
+
+        data_blk.data = doc.serialize(true)?;
+        let compiled_soundevents = vrf.serialize()?;
+        Ok(Self {
+            slug: slug.to_string(),
+            soundevents_path_c: se_norm_c,
+            compiled_soundevents,
+            stock_to_slot_stem,
+            stem_to_stock_c,
+            vanilla_by_stem,
+        })
+    }
+
+    /// Produces a map of `sounds/glamour/<slug>/r<gen>/<stem>_c` -> `stock_vsnd_c` path
+    /// for lazy vanilla fallback across all generations `0..num_gens`.
+    pub fn lazy_vanilla_fallback_map(&self, num_gens: u8) -> HashMap<String, String> {
+        let mut map = HashMap::with_capacity(self.stem_to_stock_c.len() * num_gens as usize);
+        for g in 0..num_gens {
+            for (stem, stock_c) in &self.stem_to_stock_c {
+                map.insert(
+                    format!("sounds/glamour/{}/r{g}/{stem}_c", self.slug),
+                    stock_c.clone(),
+                );
+            }
+        }
+        map
+    }
+
+    /// Materializes ONLY the overridden `.vsnd_c` entries for generation `gen_idx`, also
+    /// reporting any modded cues skipped because their byte length exceeded their slot tier.
+    pub fn materialize_mod_overrides_detailed(
+        &self,
+        gen_idx: u8,
+        mod_vpk: &VpkArchive,
+    ) -> Result<MaterializedSoundOverrides> {
+        let eff_gen = gen_idx % NUM_SFX_ROTATING_GENS;
+        let mut out = MaterializedSoundOverrides::default();
+
+        for (stock_logical, stem) in &self.stock_to_slot_stem {
+            let stock_c = format!("{stock_logical}_c");
+            if !mod_vpk.contains(&stock_c) {
+                continue;
+            }
+            let mod_bytes = mod_vpk.read_entry(&stock_c)?;
+            let max_allowed = if stem.starts_with("sfx_sm_") {
+                SLOT_SFX_SM_SIZE as usize
+            } else {
+                SLOT_SFX_LG_SIZE as usize
+            };
+            if mod_bytes.len() <= max_allowed {
+                let slot_path_c = format!("sounds/glamour/{}/r{eff_gen}/{stem}_c", self.slug);
+                out.files.insert(slot_path_c, mod_bytes);
+                out.modded_count += 1;
+            } else {
+                out.skipped_oversized
+                    .push((stock_c, mod_bytes.len(), max_allowed));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Materializes ONLY the overridden `.vsnd_c` entries for generation `gen_idx` (leaving
+    /// unoverridden cues to be served lazily from stock via `lazy_vanilla_fallback_map`).
+    pub fn materialize_mod_overrides(
+        &self,
+        gen_idx: u8,
+        mod_vpk: &VpkArchive,
+    ) -> Result<(BTreeMap<String, Vec<u8>>, usize)> {
+        let res = self.materialize_mod_overrides_detailed(gen_idx, mod_vpk)?;
+        Ok((res.files, res.modded_count))
+    }
+
+    /// Produces the full map of `sounds/glamour/<slug>/r<gen>/<stem>_c` -> bytes
+    /// for generation `gen_idx`, using `mod_vpk` overrides where present and vanilla bytes elsewhere.
+    ///
+    /// Returns an error if the plan was created via [`Self::build_lazy`] (no eager vanilla cache);
+    /// use [`Self::materialize_generation_with_stock`] or [`Self::materialize_mod_overrides`] for
+    /// lazy plans.
+    pub fn materialize_generation(
+        &self,
+        gen_idx: u8,
+        mod_vpk: Option<&VpkArchive>,
+    ) -> Result<(BTreeMap<String, Vec<u8>>, usize)> {
+        if !self.stem_to_stock_c.is_empty() && self.vanilla_by_stem.is_empty() {
+            return Err(Error::InvalidVpk(format!(
+                "HeroSoundSlotPlan for '{}' was built lazily without cached vanilla bytes; use build(), materialize_mod_overrides(), or materialize_generation_with_stock()",
+                self.slug
+            )));
+        }
+        let eff_gen = gen_idx % NUM_SFX_ROTATING_GENS;
+        let mut out = BTreeMap::new();
+        let mut modded_count = 0usize;
+
+        for (stock_logical, stem) in &self.stock_to_slot_stem {
+            let slot_path_c = format!("sounds/glamour/{}/r{eff_gen}/{stem}_c", self.slug);
+            let stock_c = format!("{stock_logical}_c");
+            if let Some(vpk) = mod_vpk
+                && vpk.contains(&stock_c)
+            {
+                let mod_bytes = vpk.read_entry(&stock_c)?;
+                let max_allowed = if stem.starts_with("sfx_sm_") {
+                    SLOT_SFX_SM_SIZE as usize
+                } else {
+                    SLOT_SFX_LG_SIZE as usize
+                };
+                if mod_bytes.len() <= max_allowed {
+                    out.insert(slot_path_c, mod_bytes);
+                    modded_count += 1;
+                    continue;
+                }
+            }
+            if let Some(vanilla) = self.vanilla_by_stem.get(stem) {
+                out.insert(slot_path_c, vanilla.clone());
+            }
+        }
+        Ok((out, modded_count))
+    }
+
+    /// Like [`Self::materialize_generation`], but reads unoverridden vanilla bytes on demand from
+    /// `stock` when the plan was constructed with [`Self::build_lazy`].
+    pub fn materialize_generation_with_stock(
+        &self,
+        gen_idx: u8,
+        stock: &VpkArchive,
+        mod_vpk: Option<&VpkArchive>,
+    ) -> Result<(BTreeMap<String, Vec<u8>>, usize)> {
+        let eff_gen = gen_idx % NUM_SFX_ROTATING_GENS;
+        let mut out = BTreeMap::new();
+        let mut modded_count = 0usize;
+
+        for (stock_logical, stem) in &self.stock_to_slot_stem {
+            let slot_path_c = format!("sounds/glamour/{}/r{eff_gen}/{stem}_c", self.slug);
+            let stock_c = format!("{stock_logical}_c");
+            if let Some(vpk) = mod_vpk
+                && vpk.contains(&stock_c)
+            {
+                let mod_bytes = vpk.read_entry(&stock_c)?;
+                let max_allowed = if stem.starts_with("sfx_sm_") {
+                    SLOT_SFX_SM_SIZE as usize
+                } else {
+                    SLOT_SFX_LG_SIZE as usize
+                };
+                if mod_bytes.len() <= max_allowed {
+                    out.insert(slot_path_c, mod_bytes);
+                    modded_count += 1;
+                    continue;
+                }
+            }
+            if let Some(vanilla) = self.vanilla_by_stem.get(stem) {
+                out.insert(slot_path_c, vanilla.clone());
+            } else if let Some(vanilla_path) = self.stem_to_stock_c.get(stem) {
+                out.insert(slot_path_c, stock.read_entry(vanilla_path)?);
+            }
+        }
+        Ok((out, modded_count))
+    }
+}
+
+fn kv3_op(fields: &[(&str, &str)]) -> Kv3Node {
+    Kv3Node::object(
+        fields
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), Kv3Node::string(*v)))
+            .collect(),
+    )
+}

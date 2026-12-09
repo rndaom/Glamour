@@ -662,7 +662,7 @@ export async function fetchJsonWithTimeout(
         method: "GET",
         headers: {
           Accept: "application/json",
-          "User-Agent": "synclock-server/0.1",
+          "User-Agent": "glamour-server/0.1",
         },
         redirect: "manual",
         signal: controller.signal,

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="t">
+  <title id="t">Glamour</title>
+  <path fill="#34F09E" d="M31 61C19 61 10 53 10 42C10 32 11 24 14 17C15 24 18 28 22 30C23 21 30 12 40 7C47 3 55 4 56 12C54 8 49 8 46 11C42 15 43 21 47 26C51 31 54 36 54 42C54 53 44 61 31 61Z"/>
+  <path fill="#146B49" d="M10 42C10 32 11 24 14 17C15 24 18 28 22 30C17 34 15 40 16 47C17 53 21 58 26 60C17 59 10 52 10 42Z"/>
+  <path fill="#F1EFE9" d="M18 44.5C24 38.5 38 36.5 47 40C41 48 26 50.5 18 44.5Z"/>
+  <ellipse fill="#146B49" cx="32.5" cy="43" rx="2.4" ry="5" transform="rotate(-10 32.5 43)"/>
+</svg>

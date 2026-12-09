@@ -1,5 +1,5 @@
 // Shared constants, types, Panorama panel helpers, and formatting utilities
-// for the 3-tab Synclock Escape-menu drawer.
+// for the 3-tab Glamour Escape-menu drawer.
 
 import type { SoundGenDispatcher } from './convar';
 import type { PanoramaDollar, PanoramaPanel, PanoramaScheduleHandle } from './panorama';
@@ -7,16 +7,16 @@ import type {
   InstalledModInfo,
   LocalHeroState,
   SyncProgressState,
-  SynclockSettings,
+  GlamourSettings,
 } from './protocol';
-import type { SynclockBridge } from './synclock_bridge';
+import type { GlamourBridge } from './glamour_bridge';
 
 export const ONLINE_SYNC_CAP_BYTES = 160 * 1024 * 1024;
 
-export type SynclockTabId = 'solo' | 'match' | 'settings';
+export type GlamourTabId = 'solo' | 'match' | 'settings';
 export type SoloHeroFilter = 'global' | 'modded' | 'all';
 
-export const TABS: ReadonlyArray<{ id: SynclockTabId; label: string }> = [
+export const TABS: ReadonlyArray<{ id: GlamourTabId; label: string }> = [
   { id: 'solo', label: 'My Mods' },
   { id: 'match', label: 'This Match' },
   { id: 'settings', label: 'Settings' },
@@ -30,15 +30,15 @@ export const DIRECT_MOUNT_BANNER_TEXT =
 
 export interface UiHostContext {
   readonly api: PanoramaDollar;
-  readonly bridge: SynclockBridge;
+  readonly bridge: GlamourBridge;
   readonly convar: SoundGenDispatcher;
   getDrawer(): PanoramaPanel | null;
   isOpen(): boolean;
   isOffline(): boolean;
   make(panelType: string, parent: PanoramaPanel, id: string, cls: string): PanoramaPanel;
   bindTooltip(panel: PanoramaPanel, text: string): void;
-  sendOrWarn(cmd: Parameters<SynclockBridge['sendCommand']>[0], pendingText: string): boolean;
-  patchSettings(patch: Partial<SynclockSettings>): void;
+  sendOrWarn(cmd: Parameters<GlamourBridge['sendCommand']>[0], pendingText: string): boolean;
+  patchSettings(patch: Partial<GlamourSettings>): void;
   flashNotice(text: string): void;
   close(): void;
   scrollBodiesToTop(): void;
@@ -135,7 +135,7 @@ export function retirePanelForDelete(panel: PanoramaPanel | null | undefined): v
     panel.visible = false;
     panel.hittest = false;
     panel.style.visibility = 'collapse';
-    setFlag(panel, 'SynclockOpen', false);
+    setFlag(panel, 'GlamourOpen', false);
   } catch {
     // ignore
   }

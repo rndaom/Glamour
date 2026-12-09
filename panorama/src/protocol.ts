@@ -1,7 +1,7 @@
-// Synclock Agent <-> Panorama UI wire protocol types, defaults, and validators.
-// Wire-compatible with crates/synclock-agent/src/config.rs & bridge_http.rs.
+// Glamour Agent <-> Panorama UI wire protocol types, defaults, and validators.
+// Wire-compatible with crates/glamour-agent/src/config.rs & bridge_http.rs.
 
-export const DEFAULT_BRIDGE_URL = 'https://synclock.rndaom.com/bridge.html';
+export const DEFAULT_BRIDGE_URL = 'https://glamour.rndaom.com/bridge.html';
 export const DEFAULT_AGENT_PORT = 38471;
 export const SOUND_GEN_CONVAR = 'citadel_fake_number_of_games_played';
 export const SOUND_GEN_MIN = 0;
@@ -70,7 +70,7 @@ const VALID_FLAG_REASONS: ReadonlySet<string> = new Set<FlagReason>([
   'cheat',
 ]);
 
-export interface SynclockSettings {
+export interface GlamourSettings {
   enabled: boolean;
   hideNsfw: boolean;
   streamerSfwOnly: boolean;
@@ -169,7 +169,7 @@ export interface StateSnapshot {
   soundGen: number;
   mountMode?: string | null;
   syncProgress?: SyncProgressState | null;
-  settings: SynclockSettings;
+  settings: GlamourSettings;
   localHeroes: LocalHeroState[];
   globalPacks: GlobalPackState[];
   matchState: MatchState;
@@ -195,7 +195,7 @@ export type AgentCommand =
     }
   | { cmd: 'set_peer_override'; peerId: string; hidden?: boolean; muted?: boolean; trusted?: boolean }
   | { cmd: 'flag_mod'; sliceSha256: string; reason: FlagReason }
-  | { cmd: 'update_settings'; patch: Partial<SynclockSettings> }
+  | { cmd: 'update_settings'; patch: Partial<GlamourSettings> }
   | { cmd: 'report_roster'; localHeroSlug: string | null; players: RosterPlayerReport[] }
   | { cmd: 'rescan_library' }
   | { cmd: 'request_state' };
@@ -206,7 +206,7 @@ export type AgentToUiMessage =
   | { type: 'cmd_ack'; seq?: number; ok: boolean; error?: string; soundGen?: number }
   | { type: 'error'; message: string };
 
-export const DEFAULT_SETTINGS: Readonly<SynclockSettings> = Object.freeze({
+export const DEFAULT_SETTINGS: Readonly<GlamourSettings> = Object.freeze({
   enabled: true,
   hideNsfw: true,
   streamerSfwOnly: false,
@@ -246,7 +246,7 @@ function normalizeBoolMap(raw: unknown): Record<string, boolean> {
   return out;
 }
 
-export function normalizeSettings(raw: unknown): SynclockSettings {
+export function normalizeSettings(raw: unknown): GlamourSettings {
   const src = isRecord(raw) ? raw : {};
 
   const streamerRaw =
@@ -398,7 +398,7 @@ function normalizeGlobalPack(raw: unknown): GlobalPackState | null {
   return pack;
 }
 
-function normalizeLocalHero(raw: unknown, settings: SynclockSettings): LocalHeroState | null {
+function normalizeLocalHero(raw: unknown, settings: GlamourSettings): LocalHeroState | null {
   if (!isRecord(raw)) return null;
   const slug = normalizeHeroSlug(raw.slug);
   if (!slug) return null;
@@ -509,7 +509,7 @@ function normalizeSyncProgress(raw: unknown): SyncProgressState | null {
   return { active, completed, total, label };
 }
 
-export function createOfflineSnapshot(settings?: Partial<SynclockSettings>): StateSnapshot {
+export function createOfflineSnapshot(settings?: Partial<GlamourSettings>): StateSnapshot {
   return {
     type: 'state_snapshot',
     connected: false,
@@ -531,7 +531,7 @@ export function createOfflineSnapshot(settings?: Partial<SynclockSettings>): Sta
 
 export function normalizeStateSnapshot(raw: unknown): StateSnapshot {
   if (!isRecord(raw)) return createOfflineSnapshot();
-  // Unwrap `{ type: "state_snapshot", data: { ... } }` emitted by synclock-agent WS.
+  // Unwrap `{ type: "state_snapshot", data: { ... } }` emitted by glamour-agent WS.
   const src = isRecord(raw.data) ? raw.data : raw;
   const settings = normalizeSettings(src.settings);
   const localHeroes: LocalHeroState[] = [];
@@ -648,8 +648,8 @@ export function parseAgentMessage(raw: string | unknown): AgentToUiMessage | nul
   return null;
 }
 
-export function sanitizeSettingsPatch(patch: Partial<SynclockSettings>): Partial<SynclockSettings> {
-  const out: Partial<SynclockSettings> = {};
+export function sanitizeSettingsPatch(patch: Partial<GlamourSettings>): Partial<GlamourSettings> {
+  const out: Partial<GlamourSettings> = {};
   if (typeof patch.enabled === 'boolean') out.enabled = patch.enabled;
   if (typeof patch.hideNsfw === 'boolean') out.hideNsfw = patch.hideNsfw;
   if (typeof patch.streamerSfwOnly === 'boolean') {

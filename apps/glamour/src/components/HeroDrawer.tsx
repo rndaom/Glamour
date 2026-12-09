@@ -1,0 +1,215 @@
+import { useEffect, useRef, useState } from 'react';
+import { Check, X } from 'lucide-react';
+import {
+  selectHeroSlot,
+  setHeroSharing,
+  type HeroWardrobeEntry,
+  type ModSlot,
+  type ModSlotCard,
+  type WardrobeOverview,
+} from '../lib/ipc';
+import { localOnlyReason, plural } from './copy';
+import { HeroPortrait, SwitchRow } from './ui';
+
+interface HeroDrawerProps {
+  hero: HeroWardrobeEntry | null;
+  onClose: () => void;
+  onWardrobe: (overview: WardrobeOverview) => void;
+}
+
+function modCaption(mod: ModSlotCard): string | null {
+  const reason = localOnlyReason(mod);
+  if (reason) return reason;
+  if (mod.nsfw) return 'Marked as adult.';
+  if (mod.packHeroCount > 1) return `Part of a pack for ${mod.packHeroCount} heroes.`;
+  return null;
+}
+
+export function HeroDrawer({ hero, onClose, onWardrobe }: HeroDrawerProps) {
+  const open = hero !== null;
+  // Keep the last hero rendered while the sheet slides away.
+  const [shown, setShown] = useState<HeroWardrobeEntry | null>(hero);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (hero) setShown(hero);
+  }, [hero]);
+
+  useEffect(() => {
+    if (open) {
+      returnFocus.current = document.activeElement as HTMLElement | null;
+      const id = window.setTimeout(() => closeRef.current?.focus({ preventScroll: true }), 60);
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          onClose();
+        }
+      };
+      window.addEventListener('keydown', onKey);
+      return () => {
+        window.clearTimeout(id);
+        window.removeEventListener('keydown', onKey);
+      };
+    }
+    returnFocus.current?.focus({ preventScroll: true });
+    returnFocus.current = null;
+    return undefined;
+  }, [open, onClose]);
+
+  const pick = async (slot: ModSlot, modId: string | null) => {
+    if (!shown) return;
+    try {
+      onWardrobe(await selectHeroSlot(shown.slug, slot, modId));
+    } catch {
+      // Selection stays as it was.
+    }
+  };
+
+  const share = async (shareMine?: boolean, seeOthers?: boolean) => {
+    if (!shown) return;
+    try {
+      onWardrobe(await setHeroSharing(shown.slug, shareMine, seeOthers));
+    } catch {
+      // Toggle stays as it was.
+    }
+  };
+
+  const h = shown;
+  const modCount = h ? new Set([...h.skins, ...h.audios].map((m) => m.id)).size : 0;
+
+  return (
+    <>
+      <div className="drawer-scrim" data-open={open ? '' : undefined} onClick={onClose} />
+      <aside
+        className="drawer"
+        data-open={open ? '' : undefined}
+        aria-hidden={!open}
+        inert={!open}
+        aria-label={h ? `${h.displayName} mods` : 'Hero mods'}
+        data-hero-drawer=""
+      >
+        {h ? (
+          <>
+            <button ref={closeRef} type="button" className="drawer-close" aria-label="Close" onClick={onClose}>
+              <X strokeWidth={1.75} />
+            </button>
+            <div className="drawer-head">
+              <HeroPortrait slug={h.slug} name={h.displayName} />
+              <div>
+                <h2 className="screen-title">{h.displayName}</h2>
+                <div className="small faint" style={{ marginTop: 6 }}>
+                  {modCount > 0 ? plural(modCount, 'mod') : 'No mods yet'}
+                </div>
+              </div>
+            </div>
+
+            <OptionGroup
+              title="Skin"
+              empty={`No skins for ${h.displayName} yet. Add a .vpk from the Mods page.`}
+              mods={h.skins}
+              activeId={h.activeSkinId}
+              onPick={(id) => void pick('skin', id)}
+            />
+            <OptionGroup
+              title="Audio"
+              empty={`No audio mods for ${h.displayName} yet.`}
+              mods={h.audios}
+              activeId={h.activeAudioId}
+              onPick={(id) => void pick('audio', id)}
+            />
+
+            <section className="drawer-section">
+              <h3 className="section-title">Sharing</h3>
+              <SwitchRow
+                label="Show mine to others"
+                caption={`Other Glamour players see your ${h.displayName} the way you do.`}
+                checked={h.shareMine}
+                onChange={(v) => void share(v, undefined)}
+              />
+              <SwitchRow
+                label={'See others\u2019 mods'}
+                caption={`See the ${h.displayName} mods other players picked.`}
+                checked={h.seeOthers}
+                onChange={(v) => void share(undefined, v)}
+              />
+            </section>
+          </>
+        ) : null}
+      </aside>
+    </>
+  );
+}
+
+function OptionGroup({
+  title,
+  empty,
+  mods,
+  activeId,
+  onPick,
+}: {
+  title: string;
+  empty: string;
+  mods: ModSlotCard[];
+  activeId: string | null;
+  onPick: (id: string | null) => void;
+}) {
+  return (
+    <section className="drawer-section">
+      <h3 className="section-title">{title}</h3>
+      {mods.length === 0 ? (
+        <p className="small faint" style={{ margin: 0 }}>
+          {empty}
+        </p>
+      ) : (
+        <ul className="option-list" role="radiogroup" aria-label={title}>
+          <li>
+            <Option name="Default" caption={null} selected={activeId === null} onSelect={() => onPick(null)} />
+          </li>
+          {mods.map((m) => (
+            <li key={m.id}>
+              <Option
+                name={m.name}
+                caption={modCaption(m)}
+                selected={activeId === m.id}
+                disabled={m.corrupt}
+                onSelect={() => onPick(m.id)}
+              />
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function Option({
+  name,
+  caption,
+  selected,
+  disabled,
+  onSelect,
+}: {
+  name: string;
+  caption: string | null;
+  selected: boolean;
+  disabled?: boolean;
+  onSelect: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={selected}
+      className="option"
+      disabled={disabled}
+      onClick={onSelect}
+    >
+      <span>
+        <span className="option-name">{name}</span>
+        {caption ? <span className="option-caption" style={{ display: 'block' }}>{caption}</span> : null}
+      </span>
+      {selected ? <Check className="option-tick" strokeWidth={2.25} /> : <span />}
+    </button>
+  );
+}

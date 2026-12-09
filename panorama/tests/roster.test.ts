@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { portraitImageForHero } from '../src/heroes';
 import {
-  SynclockRosterWatcher,
+  GlamourRosterWatcher,
   readTopBarRoster,
   rosterSignature,
-} from '../src/synclock_roster';
+} from '../src/glamour_roster';
 import { MockPanel, createMockPanoramaEnv } from './mock_panorama';
 
 function addTopBarPlayer(
@@ -50,7 +50,7 @@ describe('roster reader and diffing', () => {
     ]);
   });
 
-  it('prefers live heroIdMap overrides from synclock-agent over static fallback', () => {
+  it('prefers live heroIdMap overrides from glamour-agent over static fallback', () => {
     const env = createMockPanoramaEnv();
     const team = env.topBar.appendChild(new MockPanel('CitadelHudTopBarTeam'));
     addTopBarPlayer(team, { heroId: 999, playerName: 'NewHeroTester', isLocal: true });
@@ -65,7 +65,7 @@ describe('roster reader and diffing', () => {
   it('reports only when the roster changes and re-reports on forced resync', () => {
     const env = createMockPanoramaEnv();
     const reports: Array<unknown> = [];
-    const watcher = new SynclockRosterWatcher({
+    const watcher = new GlamourRosterWatcher({
       api: env.api,
       rootPanel: env.contextPanel,
       onReport: (cmd) => reports.push(cmd),
@@ -103,7 +103,7 @@ describe('roster reader and diffing', () => {
   it('skips hidden/collapsed TopBar slots, suppresses empty forced roster before TopBar populates, and falls back to generic portrait for unknown hero slugs', () => {
     const env = createMockPanoramaEnv();
     const reports: Array<unknown> = [];
-    const watcher = new SynclockRosterWatcher({
+    const watcher = new GlamourRosterWatcher({
       api: env.api,
       rootPanel: env.contextPanel,
       onReport: (cmd) => reports.push(cmd),

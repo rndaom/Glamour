@@ -5,6 +5,7 @@ import {
   AUTH_REPLAY_WINDOW_SECONDS,
   type AuthAction,
   buildAuthMessage,
+  getHeaderWithLegacy,
   isHexOfLength,
   isValidSha256,
 } from "./protocol";
@@ -260,16 +261,16 @@ export async function precheckHttpAuthHeaders(
   nowSeconds = Math.floor(Date.now() / 1000),
   replayWindowSeconds = AUTH_REPLAY_WINDOW_SECONDS,
 ): Promise<PrecheckAuthResult> {
-  const pubKeyHex = request.headers.get(AUTH_HEADER_PUBKEY)?.trim() ?? "";
-  const tsRaw = request.headers.get(AUTH_HEADER_TS)?.trim() ?? "";
-  const sigHex = request.headers.get(AUTH_HEADER_SIG)?.trim() ?? "";
+  const pubKeyHex = getHeaderWithLegacy(request.headers, AUTH_HEADER_PUBKEY)?.trim() ?? "";
+  const tsRaw = getHeaderWithLegacy(request.headers, AUTH_HEADER_TS)?.trim() ?? "";
+  const sigHex = getHeaderWithLegacy(request.headers, AUTH_HEADER_SIG)?.trim() ?? "";
 
   if (!pubKeyHex || !tsRaw || !sigHex) {
-    return { ok: false, status: 401, error: "Missing Synclock authentication headers" };
+    return { ok: false, status: 401, error: "Missing Glamour authentication headers" };
   }
 
   if (!/^\d+$/.test(tsRaw)) {
-    return { ok: false, status: 401, error: "Invalid X-Synclock-Ts header" };
+    return { ok: false, status: 401, error: "Invalid X-Glamour-Ts header" };
   }
 
   const ts = Number.parseInt(tsRaw, 10);
@@ -308,16 +309,16 @@ export async function verifyHttpRequestAuth(
   nowSeconds?: number,
   replayWindowSeconds?: number,
 ): Promise<AuthVerificationResult> {
-  const pubKeyHex = request.headers.get(AUTH_HEADER_PUBKEY)?.trim() ?? "";
-  const tsRaw = request.headers.get(AUTH_HEADER_TS)?.trim() ?? "";
-  const sigHex = request.headers.get(AUTH_HEADER_SIG)?.trim() ?? "";
+  const pubKeyHex = getHeaderWithLegacy(request.headers, AUTH_HEADER_PUBKEY)?.trim() ?? "";
+  const tsRaw = getHeaderWithLegacy(request.headers, AUTH_HEADER_TS)?.trim() ?? "";
+  const sigHex = getHeaderWithLegacy(request.headers, AUTH_HEADER_SIG)?.trim() ?? "";
 
   if (!pubKeyHex || !tsRaw || !sigHex) {
-    return { ok: false, status: 401, error: "Missing Synclock authentication headers" };
+    return { ok: false, status: 401, error: "Missing Glamour authentication headers" };
   }
 
   if (!/^\d+$/.test(tsRaw)) {
-    return { ok: false, status: 401, error: "Invalid X-Synclock-Ts header" };
+    return { ok: false, status: 401, error: "Invalid X-Glamour-Ts header" };
   }
 
   const ts = Number.parseInt(tsRaw, 10);

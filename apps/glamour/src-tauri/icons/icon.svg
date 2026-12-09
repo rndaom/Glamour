@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-labelledby="glamour-icon-title">
+  <title id="glamour-icon-title">Glamour</title>
+  <defs>
+    <radialGradient id="glamour-aura" cx="547" cy="526" r="420" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#36F1A0" stop-opacity="0.2"/>
+      <stop offset="0.55" stop-color="#36F1A0" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#36F1A0" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="208" fill="#0A100E"/>
+  <rect x="64" y="64" width="896" height="896" rx="208" fill="url(#glamour-aura)"/>
+  <path fill="#36F1A0" d="M559 540C654.42 529.5 763.94 540.65 739.2 612.51A235 235 0 1 1 533.39 301.57C613.2 307.15 650 299.5 693 282C724.49 269.18 763 216 717 211C736 216 736 260 701 298C676.61 324.48 610.88 368.46 531.32 376.82A150 150 0 1 0 671.36 609.88C694.84 575.06 630.82 545.03 559 540Z"/>
+  <path fill="#E8FFF4" d="M598.3 666.95A136.56 136.56 0 0 1 404.34 479.65A150 150 0 0 0 598.3 666.95Z"/>
+</svg>

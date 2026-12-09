@@ -6,7 +6,7 @@ import {
   CACHE_CAP_OPTIONS_MB,
   MAP_LOAD_WAIT_OPTIONS_MS,
   StateSnapshot,
-  SynclockSettings,
+  GlamourSettings,
 } from './protocol';
 import {
   UiHostContext,
@@ -26,10 +26,10 @@ export class SettingsTabView {
   }
 
   render(state: StateSnapshot): void {
-    const body = this.ctx.getDrawer()?.FindChildTraverse('SynclockTabBody_settings');
+    const body = this.ctx.getDrawer()?.FindChildTraverse('GlamourTabBody_settings');
     if (!isPanelValid(body)) return;
 
-    const s: SynclockSettings = state.settings;
+    const s: GlamourSettings = state.settings;
     if (this.settingsBuilt) {
       this.patchSettingsTabInPlace(body, state);
       return;
@@ -39,21 +39,21 @@ export class SettingsTabView {
     body.RemoveAndDeleteChildren?.();
 
     this.buildToggleRow(body, {
-      id: 'SynclockSet_enabled',
-      title: 'Enable Synclock',
-      desc: 'Sync hero skins and sounds with other Synclock players in your matches.',
+      id: 'GlamourSet_enabled',
+      title: 'Enable Glamour',
+      desc: 'Sync hero skins and sounds with other Glamour players in your matches.',
       value: s.enabled,
       isMaster: true,
       getValue: () => this.ctx.bridge.getState().settings.enabled,
       onToggle: (next) => this.ctx.patchSettings({ enabled: next }),
     });
 
-    const safetyHdr = this.ctx.make('Label', body, 'SynclockSafetyHeader', 'SynclockSectionTitle');
+    const safetyHdr = this.ctx.make('Label', body, 'GlamourSafetyHeader', 'GlamourSectionTitle');
     safetyHdr.text = 'Safety & Privacy';
     safetyHdr.hittest = false;
 
     this.buildToggleRow(body, {
-      id: 'SynclockSet_hideNsfw',
+      id: 'GlamourSet_hideNsfw',
       title: 'Hide NSFW Mods',
       desc: 'Block adult/NSFW mods automatically and show the default hero instead.',
       value: s.hideNsfw,
@@ -62,7 +62,7 @@ export class SettingsTabView {
     });
 
     this.buildToggleRow(body, {
-      id: 'SynclockSet_streamerSfwOnly',
+      id: 'GlamourSet_streamerSfwOnly',
       title: 'Streamer Mode (Verified Safe Only)',
       desc: 'Only load GameBanana mods verified safe for streams.',
       value: s.streamerSfwOnly,
@@ -71,7 +71,7 @@ export class SettingsTabView {
     });
 
     this.buildToggleRow(body, {
-      id: 'SynclockSet_allowStrangerUploads',
+      id: 'GlamourSet_allowStrangerUploads',
       title: 'Auto-Load Custom Uploads',
       desc: 'Off (Recommended): only GameBanana mods and friends you allow load automatically.',
       value: s.allowStrangerUploads,
@@ -79,12 +79,12 @@ export class SettingsTabView {
       onToggle: (next) => this.ctx.patchSettings({ allowStrangerUploads: next }),
     });
 
-    const matchHdr = this.ctx.make('Label', body, 'SynclockMatchPrefHeader', 'SynclockSectionTitle');
+    const matchHdr = this.ctx.make('Label', body, 'GlamourMatchPrefHeader', 'GlamourSectionTitle');
     matchHdr.text = 'Match Behavior';
     matchHdr.hittest = false;
 
     this.buildSegmentRow(body, {
-      id: 'SynclockSet_unmoddedPeerFallback',
+      id: 'GlamourSet_unmoddedPeerFallback',
       title: 'When a Player Has No Mod',
       desc: "Choose how other players look when they aren't using a mod for their hero.",
       value: s.vanillaWhenPeerUnmodded ? 'vanilla' : 'keep_local',
@@ -96,7 +96,7 @@ export class SettingsTabView {
     });
 
     this.buildSegmentRow(body, {
-      id: 'SynclockSet_maxDownloadWaitMs',
+      id: 'GlamourSet_maxDownloadWaitMs',
       title: 'Pre-Match Download Wait',
       desc: "How long to wait for other players' mods before loading into the match.",
       value: s.maxDownloadWaitMs,
@@ -105,7 +105,7 @@ export class SettingsTabView {
     });
 
     this.buildSegmentRow(body, {
-      id: 'SynclockSet_cacheCapMb',
+      id: 'GlamourSet_cacheCapMb',
       title: 'Download Cache Limit',
       desc: "Disk space reserved for other players' downloaded mods.",
       value: s.cacheCapMb,
@@ -117,37 +117,37 @@ export class SettingsTabView {
 
   private patchSettingsTabInPlace(body: PanoramaPanel, state: StateSnapshot): void {
     const s = state.settings;
-    setFlag(body.FindChildTraverse('SynclockSet_enabled'), 'SynclockOn', s.enabled);
-    setFlag(body.FindChildTraverse('SynclockSet_hideNsfw'), 'SynclockOn', s.hideNsfw);
-    setFlag(body.FindChildTraverse('SynclockSet_streamerSfwOnly'), 'SynclockOn', s.streamerSfwOnly);
+    setFlag(body.FindChildTraverse('GlamourSet_enabled'), 'GlamourOn', s.enabled);
+    setFlag(body.FindChildTraverse('GlamourSet_hideNsfw'), 'GlamourOn', s.hideNsfw);
+    setFlag(body.FindChildTraverse('GlamourSet_streamerSfwOnly'), 'GlamourOn', s.streamerSfwOnly);
     setFlag(
-      body.FindChildTraverse('SynclockSet_allowStrangerUploads'),
-      'SynclockOn',
+      body.FindChildTraverse('GlamourSet_allowStrangerUploads'),
+      'GlamourOn',
       s.allowStrangerUploads,
     );
 
     const fallbackVal = s.vanillaWhenPeerUnmodded ? 'vanilla' : 'keep_local';
     setFlag(
-      body.FindChildTraverse('SynclockSet_unmoddedPeerFallback_keep_local'),
-      'SynclockSelected',
+      body.FindChildTraverse('GlamourSet_unmoddedPeerFallback_keep_local'),
+      'GlamourSelected',
       fallbackVal === 'keep_local',
     );
     setFlag(
-      body.FindChildTraverse('SynclockSet_unmoddedPeerFallback_vanilla'),
-      'SynclockSelected',
+      body.FindChildTraverse('GlamourSet_unmoddedPeerFallback_vanilla'),
+      'GlamourSelected',
       fallbackVal === 'vanilla',
     );
     for (const ms of MAP_LOAD_WAIT_OPTIONS_MS) {
       setFlag(
-        body.FindChildTraverse(`SynclockSet_maxDownloadWaitMs_${ms}`),
-        'SynclockSelected',
+        body.FindChildTraverse(`GlamourSet_maxDownloadWaitMs_${ms}`),
+        'GlamourSelected',
         s.maxDownloadWaitMs === ms,
       );
     }
     for (const mb of CACHE_CAP_OPTIONS_MB) {
       setFlag(
-        body.FindChildTraverse(`SynclockSet_cacheCapMb_${mb}`),
-        'SynclockSelected',
+        body.FindChildTraverse(`GlamourSet_cacheCapMb_${mb}`),
+        'GlamourSelected',
         s.cacheCapMb === mb,
       );
     }
@@ -169,14 +169,14 @@ export class SettingsTabView {
       'Panel',
       parent,
       '',
-      `SynclockSetRow${spec.isMaster ? ' SynclockMasterRow' : ' SynclockChildRow'}`,
+      `GlamourSetRow${spec.isMaster ? ' GlamourMasterRow' : ' GlamourChildRow'}`,
     );
-    const head = this.ctx.make('Panel', row, '', 'SynclockSetRowHead');
-    const textCol = this.ctx.make('Panel', head, '', 'SynclockSetRowText');
-    const title = this.ctx.make('Label', textCol, '', 'SynclockSetRowTitle');
+    const head = this.ctx.make('Panel', row, '', 'GlamourSetRowHead');
+    const textCol = this.ctx.make('Panel', head, '', 'GlamourSetRowText');
+    const title = this.ctx.make('Label', textCol, '', 'GlamourSetRowTitle');
     title.text = spec.title;
     title.hittest = false;
-    const desc = this.ctx.make('Label', textCol, '', 'SynclockSetRowDesc');
+    const desc = this.ctx.make('Label', textCol, '', 'GlamourSetRowDesc');
     desc.text = spec.desc;
     desc.hittest = false;
 
@@ -184,15 +184,15 @@ export class SettingsTabView {
       'Button',
       head,
       spec.id,
-      `SynclockToggle${spec.value ? ' SynclockOn' : ''}`,
+      `GlamourToggle${spec.value ? ' GlamourOn' : ''}`,
     );
-    const onText = this.ctx.make('Label', btn, '', 'SynclockToggleState SynclockToggleOnText');
+    const onText = this.ctx.make('Label', btn, '', 'GlamourToggleState GlamourToggleOnText');
     onText.text = 'On';
     onText.hittest = false;
-    const offText = this.ctx.make('Label', btn, '', 'SynclockToggleState SynclockToggleOffText');
+    const offText = this.ctx.make('Label', btn, '', 'GlamourToggleState GlamourToggleOffText');
     offText.text = 'Off';
     offText.hittest = false;
-    const thumb = this.ctx.make('Panel', btn, '', 'SynclockToggleThumb');
+    const thumb = this.ctx.make('Panel', btn, '', 'GlamourToggleThumb');
     thumb.hittest = false;
 
     btn.SetPanelEvent('onactivate', () => spec.onToggle(!spec.getValue()));
@@ -209,25 +209,25 @@ export class SettingsTabView {
       onSelect: (next: T) => void;
     },
   ): void {
-    const row = this.ctx.make('Panel', parent, '', 'SynclockSetRow SynclockChildRow');
-    const head = this.ctx.make('Panel', row, '', 'SynclockSetRowHead');
-    const textCol = this.ctx.make('Panel', head, '', 'SynclockSetRowText');
-    const title = this.ctx.make('Label', textCol, '', 'SynclockSetRowTitle');
+    const row = this.ctx.make('Panel', parent, '', 'GlamourSetRow GlamourChildRow');
+    const head = this.ctx.make('Panel', row, '', 'GlamourSetRowHead');
+    const textCol = this.ctx.make('Panel', head, '', 'GlamourSetRowText');
+    const title = this.ctx.make('Label', textCol, '', 'GlamourSetRowTitle');
     title.text = spec.title;
     title.hittest = false;
-    const desc = this.ctx.make('Label', textCol, '', 'SynclockSetRowDesc');
+    const desc = this.ctx.make('Label', textCol, '', 'GlamourSetRowDesc');
     desc.text = spec.desc;
     desc.hittest = false;
 
-    const seg = this.ctx.make('Panel', row, spec.id, 'SynclockSegment');
+    const seg = this.ctx.make('Panel', row, spec.id, 'GlamourSegment');
     for (const opt of spec.options) {
       const btn = this.ctx.make(
         'Button',
         seg,
         `${spec.id}_${String(opt.value)}`,
-        `SynclockSegBtn${spec.value === opt.value ? ' SynclockSelected' : ''}`,
+        `GlamourSegBtn${spec.value === opt.value ? ' GlamourSelected' : ''}`,
       );
-      const lbl = this.ctx.make('Label', btn, '', 'SynclockSegLabel');
+      const lbl = this.ctx.make('Label', btn, '', 'GlamourSegLabel');
       lbl.text = opt.label;
       lbl.hittest = false;
       btn.SetPanelEvent('onactivate', () => spec.onSelect(opt.value));

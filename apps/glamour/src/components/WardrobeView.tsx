@@ -1,0 +1,335 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Plus, RotateCw, Search } from 'lucide-react';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
+import {
+  importVpkFile,
+  isTauriRuntime,
+  pickAndImportVpk,
+  selectGlobalPack,
+  type GlobalPackCard,
+  type HeroWardrobeEntry,
+  type ImportVpkResult,
+  type WardrobeOverview,
+} from '../lib/ipc';
+import { plural } from './copy';
+import { HeroDrawer } from './HeroDrawer';
+import { HeroPortrait, Segmented, Switch, useNotice } from './ui';
+
+type Filter = 'modded' | 'all' | 'global';
+
+const FILTERS: ReadonlyArray<{ value: Filter; label: string }> = [
+  { value: 'modded', label: 'Modded' },
+  { value: 'all', label: 'All' },
+  { value: 'global', label: 'Global' },
+];
+
+interface WardrobeViewProps {
+  wardrobe: WardrobeOverview | null;
+  onWardrobe: (overview: WardrobeOverview) => void;
+  onRescan: () => Promise<WardrobeOverview>;
+  active: boolean;
+}
+
+const isVpk = (name: string) => /\.vpk$/i.test(name);
+
+function prettyFileName(fileName: string): string {
+  return fileName
+    .replace(/\.vpk$/i, '')
+    .replace(/^pak\d+_/i, '')
+    .replace(/_dir$/i, '')
+    .replace(/[_-]+/g, ' ')
+    .trim();
+}
+
+export function WardrobeView({ wardrobe, onWardrobe, onRescan, active }: WardrobeViewProps) {
+  const [filter, setFilter] = useState<Filter>('modded');
+  const [query, setQuery] = useState('');
+  const [openSlug, setOpenSlug] = useState<string | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [notice, showNotice] = useNotice(5000);
+
+  const afterImport = useCallback(
+    (results: ImportVpkResult[]) => {
+      const last = results[results.length - 1];
+      if (!last) return;
+      onWardrobe(last.overview);
+      showNotice(
+        results.length === 1
+          ? `Added ${prettyFileName(last.fileName)}.`
+          : `Added ${results.length} mods.`,
+      );
+    },
+    [onWardrobe, showNotice],
+  );
+
+  const importPaths = useCallback(
+    async (paths: string[]) => {
+      const vpks = paths.filter(isVpk);
+      if (vpks.length === 0) {
+        showNotice('Only .vpk files can be added.');
+        return;
+      }
+      const results: ImportVpkResult[] = [];
+      for (const p of vpks) {
+        try {
+          results.push(await importVpkFile(p));
+        } catch {
+          showNotice(`${prettyFileName(p.split(/[/\\]/).pop() ?? p)} could not be added.`);
+        }
+      }
+      afterImport(results);
+    },
+    [afterImport, showNotice],
+  );
+
+  // Drop .vpk files anywhere on the window while Mods is open.
+  useEffect(() => {
+    if (!active) return;
+    if (isTauriRuntime()) {
+      let unlisten: (() => void) | undefined;
+      let cancelled = false;
+      void getCurrentWebview()
+        .onDragDropEvent((event) => {
+          const p = event.payload;
+          if (p.type === 'enter') setDragging(p.paths.some(isVpk));
+          else if (p.type === 'leave') setDragging(false);
+          else if (p.type === 'drop') {
+            setDragging(false);
+            void importPaths(p.paths);
+          }
+        })
+        .then((fn) => {
+          if (cancelled) fn();
+          else unlisten = fn;
+        })
+        .catch(() => undefined);
+      return () => {
+        cancelled = true;
+        unlisten?.();
+      };
+    }
+
+    let depth = 0;
+    const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes('Files');
+    const onEnter = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth += 1;
+      setDragging(true);
+    };
+    const onOver = (e: DragEvent) => {
+      if (hasFiles(e)) e.preventDefault();
+    };
+    const onLeave = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) setDragging(false);
+    };
+    const onDrop = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth = 0;
+      setDragging(false);
+      // The browser preview has no file paths; the preview store only needs the name.
+      void importPaths(Array.from(e.dataTransfer?.files ?? []).map((f) => f.name));
+    };
+    window.addEventListener('dragenter', onEnter);
+    window.addEventListener('dragover', onOver);
+    window.addEventListener('dragleave', onLeave);
+    window.addEventListener('drop', onDrop);
+    return () => {
+      window.removeEventListener('dragenter', onEnter);
+      window.removeEventListener('dragover', onOver);
+      window.removeEventListener('dragleave', onLeave);
+      window.removeEventListener('drop', onDrop);
+    };
+  }, [active, importPaths]);
+
+  const addMod = async () => {
+    try {
+      const res = await pickAndImportVpk();
+      if (res) afterImport([res]);
+    } catch {
+      showNotice('That file could not be added.');
+    }
+  };
+
+  const rescan = async () => {
+    setBusy(true);
+    try {
+      const next = await onRescan();
+      showNotice(`Found ${plural(next.stats.totalMods, 'mod')}.`);
+    } catch {
+      showNotice('Rescan did not finish. Try again.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const q = query.trim().toLowerCase();
+  const heroes = useMemo(() => {
+    const list = wardrobe?.heroes ?? [];
+    return list.filter(
+      (h) => (filter === 'all' || h.hasMods) && (!q || h.displayName.toLowerCase().includes(q)),
+    );
+  }, [wardrobe, filter, q]);
+  const packs = useMemo(
+    () => (wardrobe?.globalPacks ?? []).filter((p) => !q || p.name.toLowerCase().includes(q)),
+    [wardrobe, q],
+  );
+
+  const openHero = wardrobe?.heroes.find((h) => h.slug === openSlug) ?? null;
+
+  return (
+    <div className="screen" data-view="mods">
+      <div className="column">
+        <h1 className="screen-title">Mods</h1>
+
+        <div className="mods-toolbar">
+          <label className="field">
+            <Search strokeWidth={1.75} />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={filter === 'global' ? 'Search packs' : 'Search heroes'}
+              aria-label="Search"
+            />
+          </label>
+        </div>
+
+        <div className="mods-filters">
+          <Segmented value={filter} options={FILTERS} onChange={setFilter} label="Show" />
+          <div className="mods-actions">
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => void addMod()} data-add-mod="">
+              <Plus strokeWidth={1.75} />
+              Add mod
+            </button>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => void rescan()} disabled={busy}>
+              <RotateCw strokeWidth={1.75} />
+              {busy ? 'Rescanning' : 'Rescan'}
+            </button>
+          </div>
+        </div>
+
+        {notice ? (
+          <p className="notice" style={{ marginTop: 16 }} role="status">
+            {notice}
+          </p>
+        ) : null}
+
+        {!wardrobe ? null : filter === 'global' ? (
+          <PackList packs={packs} onWardrobe={onWardrobe} searching={Boolean(q)} />
+        ) : heroes.length === 0 ? (
+          <p className="empty-note">
+            {q
+              ? `No heroes match \u201c${query.trim()}\u201d.`
+              : 'No mods yet. Drop a .vpk file here, or use Add mod.'}
+          </p>
+        ) : (
+          <ul className="hero-grid">
+            {heroes.map((h) => (
+              <li key={h.slug}>
+                <HeroTile hero={h} onOpen={() => setOpenSlug(h.slug)} />
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      <HeroDrawer hero={openHero} onClose={() => setOpenSlug(null)} onWardrobe={onWardrobe} />
+
+      {dragging ? (
+        <div className="dropzone" aria-hidden="true">
+          <div className="dropzone-inner">
+            <img src="/glamour-mark-alt.svg" alt="" />
+            <div className="dropzone-title">Drop to add to your mods</div>
+            <div className="muted" style={{ marginTop: 8 }}>
+              Glamour sorts each .vpk to its hero.
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function HeroTile({ hero, onOpen }: { hero: HeroWardrobeEntry; onOpen: () => void }) {
+  const skinOn = Boolean(hero.activeSkinId);
+  const audioOn = Boolean(hero.activeAudioId);
+  const count = new Set([...hero.skins, ...hero.audios].map((m) => m.id)).size;
+  const caption =
+    skinOn && audioOn ? 'Skin and audio' : skinOn ? 'Skin' : audioOn ? 'Audio' : count > 0 ? plural(count, 'mod') : '';
+  return (
+    <button
+      type="button"
+      className="hero-tile"
+      data-hero={hero.slug}
+      data-unmodded={hero.hasMods ? undefined : ''}
+      onClick={onOpen}
+    >
+      <HeroPortrait slug={hero.slug} name={hero.displayName} />
+      <span className="hero-tile-name">{hero.displayName}</span>
+      <span className="hero-tile-caption">
+        {skinOn || audioOn ? <span className="status-dot" /> : null}
+        {caption}
+      </span>
+    </button>
+  );
+}
+
+function PackList({
+  packs,
+  onWardrobe,
+  searching,
+}: {
+  packs: GlobalPackCard[];
+  onWardrobe: (overview: WardrobeOverview) => void;
+  searching: boolean;
+}) {
+  if (packs.length === 0) {
+    return (
+      <p className="empty-note">
+        {searching
+          ? 'No packs match that search.'
+          : 'No global packs yet. Packs are single files that dress several heroes at once.'}
+      </p>
+    );
+  }
+  const toggle = async (pack: GlobalPackCard, on: boolean) => {
+    try {
+      onWardrobe(await selectGlobalPack(pack.packId, on));
+    } catch {
+      // Switch stays as it was.
+    }
+  };
+  return (
+    <ul className="pack-list">
+      {packs.map((p) => {
+        const parts: string[] = [];
+        if (p.visualHeroCount > 0) parts.push(`skins for ${plural(p.visualHeroCount, 'hero', 'heroes')}`);
+        if (p.audioHeroCount > 0) parts.push(`audio for ${plural(p.audioHeroCount, 'hero', 'heroes')}`);
+        const what = parts.join(', ');
+        const on = p.activeHeroCount > 0;
+        const state = on
+          ? p.activeHeroCount === p.heroCount
+            ? 'On for every hero in it.'
+            : `On for ${p.activeHeroCount} of ${p.heroCount}.`
+          : 'Off.';
+        return (
+          <li key={p.packId} className="setting-row">
+            <div>
+              <div className="setting-label">{p.name}</div>
+              <div className="setting-caption">
+                {what.charAt(0).toUpperCase() + what.slice(1)}. {state}
+                {p.safetyOk ? '' : ` ${plural(p.unsafeHeroCount, 'hero', 'heroes')} stay local only.`}
+              </div>
+            </div>
+            <Switch checked={on} onChange={(v) => void toggle(p, v)} label={p.name} />
+          </li>
+        );
+      })}
+    </ul>
+  );
+}

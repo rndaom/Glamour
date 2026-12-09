@@ -1,14 +1,14 @@
-// Synclock Panorama runtime entry point.
+// Glamour Panorama runtime entry point.
 // Bootstraps inside an unconflicted HudCore panel (hud_personal_best.vxml_c) with a
 // single-instance lifecycle guard so hot reloads never leak timers or duplicate Escape buttons.
 
 import { SoundGenDispatcher } from './convar';
 import type { PanoramaPanel } from './panorama';
-import { SynclockBridge } from './synclock_bridge';
-import { SynclockRosterWatcher } from './synclock_roster';
-import { SynclockEscapeUi } from './synclock_ui';
+import { GlamourBridge } from './glamour_bridge';
+import { GlamourRosterWatcher } from './glamour_roster';
+import { GlamourEscapeUi } from './glamour_ui';
 
-const RUNTIME_STORE_KEY = 'SynclockPanoramaRuntime';
+const RUNTIME_STORE_KEY = 'GlamourPanoramaRuntime';
 
 interface StoredInstance {
   generation: number;
@@ -43,26 +43,26 @@ function getRuntimeStore(rootPanel: PanoramaPanel | null): Record<string, unknow
   try {
     const top = topPanelOf(rootPanel);
     if (top) {
-      if (!top.__SynclockStore || typeof top.__SynclockStore !== 'object') {
-        top.__SynclockStore = {};
+      if (!top.__GlamourStore || typeof top.__GlamourStore !== 'object') {
+        top.__GlamourStore = {};
       }
-      return top.__SynclockStore as Record<string, unknown>;
+      return top.__GlamourStore as Record<string, unknown>;
     }
   } catch {
     // fallback below
   }
   const g = globalThis as Record<string, unknown>;
-  if (!g.__SynclockStore || typeof g.__SynclockStore !== 'object') {
-    g.__SynclockStore = {};
+  if (!g.__GlamourStore || typeof g.__GlamourStore !== 'object') {
+    g.__GlamourStore = {};
   }
-  return g.__SynclockStore as Record<string, unknown>;
+  return g.__GlamourStore as Record<string, unknown>;
 }
 
-export function bootstrapSynclock(): {
-  bridge: SynclockBridge;
+export function bootstrapGlamour(): {
+  bridge: GlamourBridge;
   convar: SoundGenDispatcher;
-  roster: SynclockRosterWatcher;
-  ui: SynclockEscapeUi;
+  roster: GlamourRosterWatcher;
+  ui: GlamourEscapeUi;
   cleanup: () => void;
 } {
   const rootPanel = $.GetContextPanel();
@@ -78,14 +78,14 @@ export function bootstrapSynclock(): {
 
   const generation = (prev?.generation ?? 0) + 1;
   const convar = new SoundGenDispatcher();
-  const bridge = new SynclockBridge();
-  const roster = new SynclockRosterWatcher({
+  const bridge = new GlamourBridge();
+  const roster = new GlamourRosterWatcher({
     rootPanel,
     onReport: (cmd) => {
       bridge.sendCommand(cmd);
     },
   });
-  const ui = new SynclockEscapeUi({
+  const ui = new GlamourEscapeUi({
     rootPanel,
     bridge,
     convar,
@@ -171,7 +171,7 @@ export function bootstrapSynclock(): {
   roster.start();
   ui.start();
   try {
-    $.Msg(`[Synclock] booted gen=${generation} bridge=${bridge.getStatus().bridgeUrl} port=${bridge.getStatus().port}`);
+    $.Msg(`[Glamour] booted gen=${generation} bridge=${bridge.getStatus().bridgeUrl} port=${bridge.getStatus().port}`);
   } catch {
     // ignore in non-Panorama test env
   }
@@ -191,5 +191,5 @@ export function bootstrapSynclock(): {
 }
 
 if (typeof $ !== 'undefined' && typeof $.GetContextPanel === 'function') {
-  bootstrapSynclock();
+  bootstrapGlamour();
 }

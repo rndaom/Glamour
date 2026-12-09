@@ -1,0 +1,469 @@
+//! Core Glamour engine: coordinates the 46-hero virtual VPK, Solo Live Switcher,
+//! Multiplayer Match Sync, LRU blob cache, and live Panorama UI state snapshots.
+
+mod loadout;
+mod peer_sync;
+mod snapshot;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+
+use glamour_safety::validator::SafetyPolicy;
+use glamour_vfs::layout::VirtualVpkBank;
+use glamour_vrf::hero_catalog::HeroCatalog;
+use glamour_vrf::sound_switch::{
+    EIGHT_TRACK_SOUNDSTACK_PATH, HeroSoundSlotPlan, build_convar_8track_soundstack,
+};
+use glamour_vrf::vpk::VpkArchive;
+use tokio::sync::broadcast;
+
+use crate::Result;
+use crate::config::{HeroModDescriptor, PeerStateWire, GlamourSettings, UiSyncProgress};
+use crate::identity::DeviceIdentity;
+use crate::library::LocalModLibrary;
+
+pub const NUM_ROTATING_GENS: u8 = 4;
+
+/// Side-effect requested by `GlamourEngine::handle_ui_command` for the async bridge/sync runtime.
+#[derive(Debug, Clone)]
+pub enum UiCommandEffect {
+    None,
+    FlagMod {
+        slice_sha256: String,
+        reason: String,
+    },
+    FetchTrustedPeers(Vec<(String, HeroModDescriptor)>),
+    SyncHeroLoadout(String),
+    SyncAllLocalLoadouts,
+    Multiple(Vec<UiCommandEffect>),
+}
+
+impl UiCommandEffect {
+    pub fn from_vec(effects: Vec<UiCommandEffect>) -> Self {
+        let mut flat = Vec::new();
+        for eff in effects {
+            eff.push_flat(&mut flat);
+        }
+        match flat.len() {
+            0 => Self::None,
+            1 => flat.pop().unwrap(),
+            _ => Self::Multiple(flat),
+        }
+    }
+
+    pub fn into_vec(self) -> Vec<UiCommandEffect> {
+        let mut flat = Vec::new();
+        self.push_flat(&mut flat);
+        flat
+    }
+
+    fn push_flat(self, out: &mut Vec<UiCommandEffect>) {
+        match self {
+            Self::None => {}
+            Self::Multiple(items) => {
+                for item in items {
+                    item.push_flat(out);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+}
+
+/// Effective local selection for a single hero (independent Skin + Audio slots).
+#[derive(Debug, Clone)]
+pub struct ActiveLocalHeroLoadout {
+    pub skin: Option<crate::library::LocalHeroMod>,
+    pub audio: Option<crate::library::LocalHeroMod>,
+}
+
+impl ActiveLocalHeroLoadout {
+    pub fn slice_key(&self) -> Option<String> {
+        match (&self.skin, &self.audio) {
+            (None, None) => None,
+            (Some(s), None) => Some(if s.has_audio {
+                format!("{}+vanilla-audio", s.slice_sha256)
+            } else {
+                s.slice_sha256.clone()
+            }),
+            (None, Some(a)) => Some(if a.has_visuals {
+                format!("vanilla-skin+{}", a.slice_sha256)
+            } else {
+                a.slice_sha256.clone()
+            }),
+            (Some(s), Some(a)) if s.id == a.id => Some(s.slice_sha256.clone()),
+            (Some(s), Some(a)) => Some(format!("{}+{}", s.slice_sha256, a.slice_sha256)),
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        match (&self.skin, &self.audio) {
+            (None, None) => "Vanilla".into(),
+            (Some(s), None) => s.display_name.clone(),
+            (None, Some(a)) => a.display_name.clone(),
+            (Some(s), Some(a)) if s.id == a.id => s.display_name.clone(),
+            (Some(s), Some(a)) => format!("{} + {}", s.display_name, a.display_name),
+        }
+    }
+
+    pub fn estimated_byte_size(&self) -> u64 {
+        match (&self.skin, &self.audio) {
+            (Some(s), Some(a)) if s.id != a.id => {
+                s.slice_byte_size.saturating_add(a.slice_byte_size)
+            }
+            (Some(m), _) | (_, Some(m)) => m.slice_byte_size,
+            (None, None) => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ActivePeerRecord {
+    peer_id: String,
+    hero_slug: String,
+    player_name: String,
+    descriptor: HeroModDescriptor,
+    status: String,
+    missed_window: bool,
+    cached_vpk_path: Option<PathBuf>,
+    /// True ONLY after the cached peer VPK passed `validate_hero_files` and Audio CDR.
+    verified: bool,
+    /// True while this peer's verified assets are currently mounted inside `VirtualVpkBank`.
+    mounted_in_bank: bool,
+}
+
+struct MutableState {
+    settings: GlamourSettings,
+    library: LocalModLibrary,
+    mount_mode: Option<String>,
+    sync_progress: Option<UiSyncProgress>,
+    /// Current global sound generation index (`0..3`), sent to Panorama for `citadel_fake_number_of_games_played`.
+    sound_gen: u8,
+    /// Per-hero model rotating generation counter (`0..3`) so consecutive swaps never hit stale refs.
+    model_gen: HashMap<String, u8>,
+    /// Monotonic match lifecycle epoch incremented on every match start and match end.
+    match_epoch: u64,
+    /// Current match state.
+    in_match: bool,
+    /// True when the player returned to `dl_hideout` mid-match (e.g. "Disconnect & Reload Skins")
+    /// before `Lobby ... destroyed`, preserving mounted peer skins for Rejoin.
+    in_hideout_during_match: bool,
+    match_id: Option<String>,
+    local_hero_slug: Option<String>,
+    /// Current loaded map name from `console.log` (e.g. `"dl_hideout"`, `"new_player_basics"`, `"start"`).
+    current_map: Option<String>,
+    /// True only when connected to a local solo listen server (`127.0.0.1` / `Spawn Server`), never remote party/match.
+    is_local_server: bool,
+    /// True after a local 3D skin change until the next map load applies it.
+    pending_skin_reload: bool,
+    roster_names_by_hero: HashMap<String, String>,
+    /// Confirmed hero slugs received from peers via `MatchRoom` (`peer_id -> hero_slug`).
+    peer_confirmed_heroes: HashMap<String, String>,
+    /// Latest peer list received from `MatchRoom` (used for unmodded/waiting UI cards, departure
+    /// pruning, and re-evaluation when `ReportRoster` or settings arrive later).
+    last_room_peers: Vec<PeerStateWire>,
+    /// Active peers mapped by `hero_slug` -> `ActivePeerRecord`.
+    peers_by_hero: BTreeMap<String, ActivePeerRecord>,
+    /// Remote descriptors resolved/uploaded for our own local mods (`slice_sha256 -> HeroModDescriptor`).
+    published_local_descriptors: HashMap<String, HeroModDescriptor>,
+}
+
+pub struct GlamourEngine {
+    pub identity: DeviceIdentity,
+    pub stock: Arc<VpkArchive>,
+    pub catalog: Arc<HeroCatalog>,
+    pub sound_plans: Arc<BTreeMap<String, HeroSoundSlotPlan>>,
+    pub bank: Arc<VirtualVpkBank>,
+    pub policy: SafetyPolicy,
+    pub addons_dir: PathBuf,
+    pub library_dir: PathBuf,
+    pub config_path: PathBuf,
+    pub cache_dir: PathBuf,
+    state: RwLock<MutableState>,
+    cache_evict_lock: Mutex<()>,
+    ui_tx: broadcast::Sender<String>,
+    hero_confirmed_tx: broadcast::Sender<String>,
+    loadout_updated_tx: broadcast::Sender<()>,
+    bank_mutated_tx: broadcast::Sender<()>,
+}
+
+impl GlamourEngine {
+    /// Initializes the full 46-hero Glamour engine:
+    /// 1. Loads `HeroCatalog` from stock `scripts/heroes.vdata_c`.
+    /// 2. Patches `soundstack_citadel_8track_parameters.vsndstck_c` and builds lazy multi-gen
+    ///    `soundevents/hero/*.vsndevts_c` for every hero.
+    /// 3. Embeds any compiled Panorama UI files (`static_ui_files`) inline in `pak01_dir.vpk`.
+    /// 4. Builds `VirtualVpkBank` with zero eager `.vmdl_c`/`.vsnd_c` RAM bloat.
+    /// 5. Scans `addons/` + `library/` and activates initial solo loadouts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn initialize(
+        identity: DeviceIdentity,
+        stock: Arc<VpkArchive>,
+        addons_dir: &Path,
+        library_dir: &Path,
+        config_path: PathBuf,
+        cache_dir: PathBuf,
+        mut static_inline_files: BTreeMap<String, Vec<u8>>,
+        verbose_reads: bool,
+    ) -> Result<Arc<Self>> {
+        let catalog = Arc::new(HeroCatalog::from_stock_vpk(&stock)?);
+        let mut settings = GlamourSettings::load_or_default(&config_path);
+        let policy = SafetyPolicy::default();
+
+        // Crash Sentinel recovery: if `active_peers.json` remained from an unclean crash while
+        // peer mods were mounted, automatically quarantine those hashes locally so a crasher
+        // skin/audio slice can never trap the user in a crash loop.
+        std::fs::create_dir_all(&cache_dir)?;
+        let sentinel_path = cache_dir.join("active_peers.json");
+        if sentinel_path.exists() {
+            if let Ok(raw) = std::fs::read_to_string(&sentinel_path)
+                && let Ok(crashed_hashes) = serde_json::from_str::<Vec<String>>(&raw)
+                && !crashed_hashes.is_empty()
+            {
+                let mut newly_quarantined = 0usize;
+                for h in crashed_hashes {
+                    if settings.quarantined_hashes.insert(h) {
+                        newly_quarantined += 1;
+                    }
+                }
+                if newly_quarantined > 0 {
+                    let _ = settings.save(&config_path);
+                    eprintln!(
+                        "[glamour-sentinel] auto-quarantined {newly_quarantined} peer slice(s) after unclean exit"
+                    );
+                }
+            }
+            let _ = std::fs::remove_file(&sentinel_path);
+        }
+
+        // Patch 8track ConVar soundstack once.
+        let patched_8track = build_convar_8track_soundstack(&stock)?;
+        static_inline_files.insert(EIGHT_TRACK_SOUNDSTACK_PATH.to_string(), patched_8track);
+
+        // Build lazy multi-gen soundevent plans for every playable hero.
+        let mut sound_plans = BTreeMap::new();
+        let mut extra_vanilla_fallbacks = HashMap::new();
+        let mut hero_roots = Vec::with_capacity(catalog.heroes.len());
+
+        for (slug, info) in &catalog.heroes {
+            if let Some(se_path) = &info.roots.hero_soundevents_c
+                && let Ok(plan) =
+                    HeroSoundSlotPlan::build_lazy(&stock, slug, se_path, NUM_ROTATING_GENS)
+            {
+                static_inline_files.insert(
+                    plan.soundevents_path_c.clone(),
+                    plan.compiled_soundevents.clone(),
+                );
+                extra_vanilla_fallbacks.insert(
+                    slug.clone(),
+                    plan.lazy_vanilla_fallback_map(NUM_ROTATING_GENS),
+                );
+                sound_plans.insert(slug.clone(), plan);
+            }
+            hero_roots.push(info.roots.clone());
+        }
+
+        let bank = Arc::new(VirtualVpkBank::build_with_options(
+            Arc::clone(&stock),
+            &hero_roots,
+            &static_inline_files,
+            &extra_vanilla_fallbacks,
+            NUM_ROTATING_GENS,
+            verbose_reads,
+        )?);
+
+        std::fs::create_dir_all(&cache_dir)?;
+        let (library, scan_stats) = LocalModLibrary::scan_with_cache(
+            &stock,
+            &catalog,
+            &sound_plans,
+            addons_dir,
+            library_dir,
+            &policy,
+            Some(&cache_dir),
+        )?;
+        eprintln!(
+            "[glamour-scan] scanned {} VPK(s) in {}ms (cache hits={}, misses={})",
+            scan_stats.total_vpks,
+            scan_stats.elapsed_ms,
+            scan_stats.cache_hits,
+            scan_stats.cache_misses
+        );
+        let (ui_tx, _) = broadcast::channel(64);
+        let (hero_confirmed_tx, _) = broadcast::channel(32);
+        let (loadout_updated_tx, _) = broadcast::channel(64);
+        let (bank_mutated_tx, _) = broadcast::channel(64);
+
+        let engine = Arc::new(Self {
+            identity,
+            stock,
+            catalog,
+            sound_plans: Arc::new(sound_plans),
+            bank,
+            policy,
+            addons_dir: addons_dir.to_path_buf(),
+            library_dir: library_dir.to_path_buf(),
+            config_path,
+            cache_dir,
+            state: RwLock::new(MutableState {
+                settings,
+                library,
+                mount_mode: None,
+                sync_progress: None,
+                sound_gen: 0,
+                model_gen: HashMap::new(),
+                match_epoch: 0,
+                in_match: false,
+                in_hideout_during_match: false,
+                match_id: None,
+                local_hero_slug: None,
+                current_map: None,
+                is_local_server: false,
+                pending_skin_reload: false,
+                roster_names_by_hero: HashMap::new(),
+                peer_confirmed_heroes: HashMap::new(),
+                last_room_peers: Vec::new(),
+                peers_by_hero: BTreeMap::new(),
+                published_local_descriptors: HashMap::new(),
+            }),
+            cache_evict_lock: Mutex::new(()),
+            ui_tx,
+            hero_confirmed_tx,
+            loadout_updated_tx,
+            bank_mutated_tx,
+        });
+
+        // Apply initial solo loadouts to VirtualVpkBank.
+        engine.reapply_all_local_loadouts();
+        Ok(engine)
+    }
+
+    pub fn subscribe_ui(&self) -> broadcast::Receiver<String> {
+        self.ui_tx.subscribe()
+    }
+
+    pub fn subscribe_hero_confirmed(&self) -> broadcast::Receiver<String> {
+        self.hero_confirmed_tx.subscribe()
+    }
+
+    pub fn subscribe_loadout_updated(&self) -> broadcast::Receiver<()> {
+        self.loadout_updated_tx.subscribe()
+    }
+
+    pub fn subscribe_bank_mutated(&self) -> broadcast::Receiver<()> {
+        self.bank_mutated_tx.subscribe()
+    }
+
+    pub(super) fn notify_bank_mutated(&self) {
+        let _ = self.bank_mutated_tx.send(());
+    }
+
+    pub fn match_epoch(&self) -> u64 {
+        self.state.read().unwrap().match_epoch
+    }
+
+    pub fn sound_gen(&self) -> u8 {
+        self.state.read().unwrap().sound_gen
+    }
+
+    /// Applies an in-memory runtime `--server-url` / `GLAMOUR_SERVER_URL` override without
+    /// modifying or overwriting `settings.json` on disk.
+    pub fn set_server_url_override(&self, url: impl Into<String>) {
+        let trimmed = url.into().trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut st = self.state.write().unwrap();
+        if st.settings.server_url != trimmed {
+            st.settings.server_url = trimmed;
+            st.published_local_descriptors.clear();
+        }
+    }
+
+    /// Clears all auto-quarantined crash-sentinel hashes and persists `settings.json`.
+    pub fn clear_quarantined_hashes(&self) -> Result<usize> {
+        let mut st = self.state.write().unwrap();
+        let count = st.settings.quarantined_hashes.len();
+        if count > 0 {
+            st.settings.quarantined_hashes.clear();
+            st.settings.save(&self.config_path)?;
+        }
+        Ok(count)
+    }
+
+    /// Looks up the active `peer_id` currently mapped to `(hero_slug, descriptor_sha256)`.
+    pub fn peer_id_for_hero_hash(&self, hero_slug: &str, descriptor_sha256: &str) -> Option<String> {
+        let st = self.state.read().unwrap();
+        st.peers_by_hero
+            .get(hero_slug)
+            .filter(|p| p.descriptor.slice_sha256.eq_ignore_ascii_case(descriptor_sha256))
+            .map(|p| p.peer_id.clone())
+    }
+
+    /// Returns true iff falling back from a failed GameBanana download to an R2 slice is permitted
+    /// under current safety/trust settings (disabled when `streamer_sfw_only` is enabled or when
+    /// `allow_stranger_uploads` is false and the peer is not explicitly trusted).
+    pub fn is_r2_fallback_allowed_for_peer(&self, peer_id: Option<&str>) -> bool {
+        let st = self.state.read().unwrap();
+        if st.settings.streamer_sfw_only {
+            return false;
+        }
+        if st.settings.allow_stranger_uploads {
+            return true;
+        }
+        peer_id.is_some_and(|pid| st.settings.trusted_peers.contains(pid))
+    }
+
+    pub fn set_mount_mode(&self, mode: impl Into<String>) {
+        self.state.write().unwrap().mount_mode = Some(mode.into());
+    }
+
+    pub fn local_hero_slug(&self) -> Option<String> {
+        self.state.read().unwrap().local_hero_slug.clone()
+    }
+
+    pub fn peer_confirmed_hero(&self, peer_id: &str) -> Option<String> {
+        self.state
+            .read()
+            .unwrap()
+            .peer_confirmed_heroes
+            .get(peer_id)
+            .cloned()
+    }
+
+    pub fn settings(&self) -> GlamourSettings {
+        self.state.read().unwrap().settings.clone()
+    }
+
+    pub fn set_sync_progress(&self, progress: Option<UiSyncProgress>) {
+        {
+            let mut st = self.state.write().unwrap();
+            if st.sync_progress == progress {
+                return;
+            }
+            st.sync_progress = progress;
+        }
+        self.broadcast_snapshot();
+    }
+
+    pub fn local_library_snapshot(&self) -> LocalModLibrary {
+        self.state.read().unwrap().library.clone()
+    }
+}
+
+fn advance_sound_gen(st: &mut MutableState) -> u8 {
+    // Windows DirectMaterialized fallback writes a static r0-only VPK on disk; rotating away from
+    // r0 would point Deadlock's ConVar sound switcher at non-existent r1..r3 entries.
+    if st.mount_mode.as_deref() == Some("direct") {
+        st.sound_gen = 0;
+    } else {
+        st.sound_gen = (st.sound_gen + 1) % NUM_ROTATING_GENS;
+    }
+    st.sound_gen
+}
+
+fn normalize_hero_slug(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.strip_prefix("hero_").unwrap_or(&lower).to_string()
+}

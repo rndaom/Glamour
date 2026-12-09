@@ -82,6 +82,53 @@ jobs:
       - run: npm test
       - run: npx wrangler deploy --dry-run
 
+  glamour-desktop:
+    name: Glamour Desktop (Tauri & UI)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Tauri v2 & FUSE3 Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            fuse3 \
+            libfuse3-dev \
+            pkg-config
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/glamour/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Typecheck and build Glamour frontend
+        working-directory: apps/glamour
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
+      - name: Ensure runtime resource placeholder for clippy
+        run: |
+          mkdir -p apps/glamour/src-tauri/resources/runtime
+          if [ -z "$(ls -A apps/glamour/src-tauri/resources/runtime 2>/dev/null)" ]; then
+            touch apps/glamour/src-tauri/resources/runtime/.ci-placeholder
+          fi
+
+      - name: Lint Glamour Tauri backend with clippy
+        run: cargo clippy --manifest-path apps/glamour/src-tauri/Cargo.toml --all-targets -- -D warnings
+
   shell:
     name: Shell Syntax
     runs-on: ubuntu-latest
@@ -89,7 +136,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Check bash syntax
-        run: bash -n launcher/synclock-launch.sh scripts/install.sh scripts/package-release.sh
+        run: bash -n launcher/glamour-launch.sh scripts/install.sh scripts/package-release.sh scripts/build-desktop-linux.sh
 
   windows-launcher:
     name: Windows (clippy, test & PowerShell 5.1 launcher)
@@ -109,15 +156,15 @@ jobs:
       - name: Run workspace tests (Windows)
         run: cargo test --workspace
 
-      - name: Build synclock-agent.exe (Windows)
-        run: cargo build --release -p synclock-agent --bin synclock-agent
+      - name: Build glamour-agent.exe (Windows)
+        run: cargo build --release -p glamour-agent --bin glamour-agent
 
       - name: Validate PowerShell 5.1 syntax, install.ps1, and .cmd chaining
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
 
-          foreach ($script in @("scripts\install.ps1", "launcher\synclock-launch.ps1")) {
+          foreach ($script in @("scripts\install.ps1", "launcher\glamour-launch.ps1")) {
             $errs = $null; $toks = $null
             $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script).Path, [ref]$toks, [ref]$errs)
             if ($errs -and $errs.Count -gt 0) {
@@ -125,17 +172,17 @@ jobs:
             }
           }
 
-          $work = Join-Path $env:RUNNER_TEMP "synclock-win-smoke"
+          $work = Join-Path $env:RUNNER_TEMP "glamour-win-smoke"
           if (Test-Path $work) { Remove-Item -Recurse -Force $work }
           $citadel = Join-Path $work "Fake Steam (x86)\Deadlock\game\citadel"
-          $prefix  = Join-Path $work "Synclock Install"
-          $cfgDir  = Join-Path $work "Synclock Config"
+          $prefix  = Join-Path $work "Glamour Install"
+          $cfgDir  = Join-Path $work "Glamour Config"
           $localApp = Join-Path $work "Local AppData"
           $panoDir = Join-Path (Get-Location).Path "panorama\dist\files\panorama\scripts"
           New-Item -ItemType Directory -Force -Path $citadel, $panoDir, $localApp | Out-Null
           [System.IO.File]::WriteAllText((Join-Path $citadel "pak01_dir.vpk"), "dummy")
           [System.IO.File]::WriteAllText((Join-Path $citadel "gameinfo.gi"), "`"GameInfo`"`n{`n`tFileSystem`n`t{`n`t`tSearchPaths`n`t`t{`n`t`t`tGame`tcitadel`n`t`t}`n`t}`n}`n")
-          [System.IO.File]::WriteAllText((Join-Path $panoDir "synclock.vjs_c"), "dummy")
+          [System.IO.File]::WriteAllText((Join-Path $panoDir "glamour.vjs_c"), "dummy")
           [System.IO.File]::WriteAllText((Join-Path (Get-Location).Path "panorama\dist\manifest.json"), "{`"schema_version`":1,`"version`":`"0.1.2`",`"files`":[]}`n")
 
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File "scripts\install.ps1" -Prefix $prefix -ConfigDir $cfgDir -CitadelDir $citadel
@@ -145,19 +192,19 @@ jobs:
             throw "Installed bundle missing panorama\dist\manifest.json"
           }
 
-          $installedPs1 = Join-Path $prefix "synclock-launch.ps1"
+          $installedPs1 = Join-Path $prefix "glamour-launch.ps1"
           $errs = $null; $toks = $null
           $null = [System.Management.Automation.Language.Parser]::ParseFile($installedPs1, [ref]$toks, [ref]$errs)
           if ($errs -and $errs.Count -gt 0) {
             throw "Parse errors in installed ${installedPs1}: $($errs | Out-String)"
           }
           if (-not (Select-String -Path $installedPs1 -SimpleMatch $cfgDir -Quiet)) {
-            throw "Installed synclock-launch.ps1 did not embed -ConfigDir ($cfgDir)"
+            throw "Installed glamour-launch.ps1 did not embed -ConfigDir ($cfgDir)"
           }
 
-          $agentExe = Join-Path $prefix "synclock-agent.exe"
+          $agentExe = Join-Path $prefix "glamour-agent.exe"
           $verOut = & $agentExe --version
-          if ($LASTEXITCODE -ne 0) { throw "synclock-agent.exe --version failed with $LASTEXITCODE" }
+          if ($LASTEXITCODE -ne 0) { throw "glamour-agent.exe --version failed with $LASTEXITCODE" }
           Write-Host "Agent version: $verOut"
 
           $prevAppDataDoc = $env:APPDATA
@@ -168,7 +215,7 @@ jobs:
             $docLines = & $agentExe doctor --json --citadel-dir $citadel --config-dir $cfgDir
             $docExit = $LASTEXITCODE
             if ($docExit -ne 0 -and $docExit -ne 1) {
-              throw "synclock-agent.exe doctor exited with unexpected code $docExit"
+              throw "glamour-agent.exe doctor exited with unexpected code $docExit"
             }
             $docReport = ($docLines -join "`n") | ConvertFrom-Json
             if ($docReport.platform -notlike "windows*") {
@@ -213,17 +260,17 @@ jobs:
 
           $prevLocalApp = $env:LOCALAPPDATA
           $env:LOCALAPPDATA = $localApp
-          $lLog = Join-Path $localApp "Synclock\synclock-launcher.log"
-          $aLog = Join-Path $localApp "Synclock\synclock-agent.log"
+          $lLog = Join-Path $localApp "Glamour\glamour-launcher.log"
+          $aLog = Join-Path $localApp "Glamour\glamour-agent.log"
           try {
-            $launchCmd = Join-Path $prefix "synclock-launch.cmd"
+            $launchCmd = Join-Path $prefix "glamour-launch.cmd"
 
             foreach ($case in @(
               @{ Name = "standalone_exe"; Line = "`"$launchCmd`" `"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -ExecutionPolicy Bypass -File `"$exeScript`" -steam" },
               @{ Name = "standalone_cmd_no_args"; Line = "`"$launchCmd`" `"$fakeGame`"" },
               @{ Name = "standalone_cmd"; Line = "`"$launchCmd`" `"$fakeGame`" -steam" },
-              @{ Name = "sbc_then_synclock"; Line = "`"$fakeSbc`" `"$launchCmd`" `"$fakeGame`" -steam" },
-              @{ Name = "synclock_then_sbc"; Line = "`"$launchCmd`" `"$fakeSbc`" `"$fakeGame`" -steam" }
+              @{ Name = "sbc_then_glamour"; Line = "`"$fakeSbc`" `"$launchCmd`" `"$fakeGame`" -steam" },
+              @{ Name = "glamour_then_sbc"; Line = "`"$launchCmd`" `"$fakeSbc`" `"$fakeGame`" -steam" }
             )) {
               Remove-Item $marker -ErrorAction SilentlyContinue
               $bat = Join-Path $work "$($case.Name).cmd"
@@ -237,12 +284,12 @@ jobs:
               if ($ranText -notmatch "-condebug") { throw "Case $($case.Name) missing -condebug" }
             }
 
-            if (-not (Test-Path $lLog)) { throw "Missing synclock-launcher.log" }
-            if (-not (Test-Path $aLog)) { throw "Missing synclock-agent.log (Start-Process failed to launch agent)" }
+            if (-not (Test-Path $lLog)) { throw "Missing glamour-launcher.log" }
+            if (-not (Test-Path $aLog)) { throw "Missing glamour-agent.log (Start-Process failed to launch agent)" }
           } finally {
-            Write-Host "=== synclock-launcher.log ==="
+            Write-Host "=== glamour-launcher.log ==="
             if (Test-Path $lLog) { Get-Content $lLog } else { Write-Host "(missing)" }
-            Write-Host "=== synclock-agent.log ==="
+            Write-Host "=== glamour-agent.log ==="
             if (Test-Path $aLog) { Get-Content $aLog } else { Write-Host "(missing)" }
             $env:LOCALAPPDATA = $prevLocalApp
           }

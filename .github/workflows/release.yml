@@ -36,9 +36,9 @@ jobs:
       - run: npm test
 
       # GitHub-hosted runners do not carry Deadlock's proprietary pak01_dir.vpk.
-      # Building with --no-game compiles Synclock's 4 standalone Panorama files
-      # (synclock_drawer.vxml_c, synclock_drawer.vcss_c, synclock_config.vjs_c,
-      # synclock.vjs_c) and intentionally omits Valve's patched host layout
+      # Building with --no-game compiles Glamour's 4 standalone Panorama files
+      # (glamour_drawer.vxml_c, glamour_drawer.vcss_c, glamour_config.vjs_c,
+      # glamour.vjs_c) and intentionally omits Valve's patched host layout
       # (panorama/layout/hud_personal_best.vxml_c) so no Valve game assets are
       # redistributed in public release archives.
       - name: Build standalone Panorama assets
@@ -53,7 +53,7 @@ jobs:
           if-no-files-found: error
 
   build-linux:
-    name: Build Linux x86_64
+    name: Build Linux CLI Archive (x86_64)
     runs-on: ubuntu-latest
     needs: build-panorama
     steps:
@@ -68,30 +68,131 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build synclock-agent (Linux)
-        run: cargo build --release -p synclock-agent --bin synclock-agent
+      - name: Build glamour-agent (Linux)
+        run: cargo build --release -p glamour-agent --bin glamour-agent
 
       - uses: actions/download-artifact@v4
         with:
           name: panorama-dist
           path: panorama/dist
 
-      - name: Package synclock-linux-x86_64.tar.gz
+      - name: Package glamour-linux-x86_64.tar.gz
         run: |
           test -f panorama/dist/manifest.json
           bash scripts/package-release.sh --skip-build --out-dir dist-release
-          tar -tzf dist-release/synclock-linux-x86_64.tar.gz | grep -q 'panorama/dist/manifest\.json$'
+          tar -tzf dist-release/glamour-linux-x86_64.tar.gz | grep -q 'panorama/dist/manifest\.json$'
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux
-          path: dist-release/synclock-linux-x86_64.tar.gz
+          path: dist-release/glamour-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  build-desktop-linux:
+    name: Build Glamour Desktop Linux (.AppImage, .deb, .rpm)
+    runs-on: ubuntu-latest
+    needs: build-panorama
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Tauri v2 Linux & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            fuse3 \
+            libfuse3-dev \
+            pkg-config \
+            libssl-dev \
+            file \
+            squashfs-tools \
+            rpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/glamour/package-lock.json
+
+      - name: Build glamour-agent (Linux)
+        run: cargo build --release -p glamour-agent --bin glamour-agent
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: panorama-dist
+          path: panorama/dist
+
+      - name: Stage Glamour runtime resources (Linux)
+        run: |
+          RUNTIME_DIR="apps/glamour/src-tauri/resources/runtime"
+          rm -rf "$RUNTIME_DIR"
+          mkdir -p "$RUNTIME_DIR/panorama/dist/files" "$RUNTIME_DIR/launcher"
+          install -m 0755 target/release/glamour-agent "$RUNTIME_DIR/glamour-agent"
+          cp -R panorama/dist/files/. "$RUNTIME_DIR/panorama/dist/files/"
+          install -m 0644 panorama/dist/manifest.json "$RUNTIME_DIR/panorama/dist/manifest.json"
+          install -m 0755 launcher/glamour-launch.sh "$RUNTIME_DIR/launcher/glamour-launch.sh"
+
+      - name: Build Glamour Linux bundles (AppImage, deb, rpm)
+        working-directory: apps/glamour
+        env:
+          NO_STRIP: "true"
+        run: |
+          npm ci
+          npx tauri build --bundles appimage,deb,rpm
+
+      - name: Collect and normalize Linux desktop installers
+        run: |
+          set -euo pipefail
+          OUT_DIR="dist-release/desktop-linux"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+
+          copy_normalized() {
+            local src="$1"
+            local base
+            base="$(basename "$src")"
+            case "$base" in
+              glamour_*) base="Glamour_${base#glamour_}" ;;
+              glamour-*) base="Glamour_${base#glamour-}" ;;
+              Glamour-*) base="Glamour_${base#Glamour-}" ;;
+            esac
+            cp -f "$src" "$OUT_DIR/$base"
+          }
+
+          shopt -s nullglob
+          for bundle_root in apps/glamour/src-tauri/target/release/bundle target/release/bundle; do
+            for f in "$bundle_root"/appimage/*.AppImage "$bundle_root"/deb/*.deb "$bundle_root"/rpm/*.rpm; do
+              copy_normalized "$f"
+            done
+          done
+
+          ls -la "$OUT_DIR"
+          appimages=("$OUT_DIR"/Glamour_*.AppImage)
+          debs=("$OUT_DIR"/Glamour_*.deb)
+          rpms=("$OUT_DIR"/Glamour_*.rpm)
+          [[ ${#appimages[@]} -ge 1 ]] || { echo "Error: missing Glamour_*.AppImage" >&2; exit 1; }
+          [[ ${#debs[@]} -ge 1 ]] || { echo "Error: missing Glamour_*.deb" >&2; exit 1; }
+          [[ ${#rpms[@]} -ge 1 ]] || { echo "Error: missing Glamour_*.rpm" >&2; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-linux
+          path: dist-release/desktop-linux/*
           if-no-files-found: error
 
   build-windows:
-    name: Build Windows x86_64
+    name: Build Windows CLI Archive (x86_64)
     runs-on: windows-latest
     needs: build-panorama
+    outputs:
+      artifact-id: ${{ steps.upload-cli-windows.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
 
@@ -99,8 +200,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build synclock-agent.exe (Windows)
-        run: cargo build --release -p synclock-agent --bin synclock-agent
+      - name: Build glamour-agent.exe (Windows)
+        run: cargo build --release -p glamour-agent --bin glamour-agent
 
       - uses: actions/download-artifact@v4
         with:
@@ -111,11 +212,11 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
-          $work = Join-Path $env:RUNNER_TEMP "synclock-release-smoke"
+          $work = Join-Path $env:RUNNER_TEMP "glamour-release-smoke"
           if (Test-Path $work) { Remove-Item -Recurse -Force $work }
           $citadel = Join-Path $work "Fake Steam (x86)\Deadlock\game\citadel"
-          $prefix  = Join-Path $work "Synclock Install"
-          $cfgDir  = Join-Path $work "Synclock Config"
+          $prefix  = Join-Path $work "Glamour Install"
+          $cfgDir  = Join-Path $work "Glamour Config"
           $localApp = Join-Path $work "Local AppData"
           New-Item -ItemType Directory -Force -Path $citadel, $localApp | Out-Null
           [System.IO.File]::WriteAllText((Join-Path $citadel "pak01_dir.vpk"), "dummy")
@@ -128,7 +229,7 @@ jobs:
             throw "Installed bundle missing panorama\dist\manifest.json"
           }
 
-          $installedPs1 = Join-Path $prefix "synclock-launch.ps1"
+          $installedPs1 = Join-Path $prefix "glamour-launch.ps1"
           $errs = $null; $toks = $null
           $null = [System.Management.Automation.Language.Parser]::ParseFile($installedPs1, [ref]$toks, [ref]$errs)
           if ($errs -and $errs.Count -gt 0) {
@@ -143,118 +244,365 @@ jobs:
 
           $prevLocalApp = $env:LOCALAPPDATA
           $env:LOCALAPPDATA = $localApp
-          $lLog = Join-Path $localApp "Synclock\synclock-launcher.log"
-          $aLog = Join-Path $localApp "Synclock\synclock-agent.log"
+          $lLog = Join-Path $localApp "Glamour\glamour-launcher.log"
+          $aLog = Join-Path $localApp "Glamour\glamour-agent.log"
           try {
-            $launchCmd = Join-Path $prefix "synclock-launch.cmd"
+            $launchCmd = Join-Path $prefix "glamour-launch.cmd"
             $bat = Join-Path $work "run_smoke.cmd"
             Set-Content -Path $bat -Encoding ASCII -Value "@echo off`r`ncall `"$fakeSbc`" `"$launchCmd`" `"$fakeGame`" -steam`r`nexit /b %ERRORLEVEL%`r`n"
             $p = Start-Process -FilePath "cmd.exe" -ArgumentList "/d /s /c `"call `"$bat`"`"" -NoNewWindow -PassThru -Wait
             if ($p.ExitCode -ne 0 -or -not (Test-Path $marker)) { throw "Release Windows launcher smoke failed (code=$($p.ExitCode))" }
             if ((Get-Content -Raw $marker) -notmatch "-condebug") { throw "Release Windows launcher smoke missing -condebug" }
-            if (-not (Test-Path $aLog)) { throw "synclock-agent.log not created" }
+            if (-not (Test-Path $aLog)) { throw "glamour-agent.log not created" }
           } finally {
-            Write-Host "=== synclock-launcher.log ==="
+            Write-Host "=== glamour-launcher.log ==="
             if (Test-Path $lLog) { Get-Content $lLog } else { Write-Host "(missing)" }
-            Write-Host "=== synclock-agent.log ==="
+            Write-Host "=== glamour-agent.log ==="
             if (Test-Path $aLog) { Get-Content $aLog } else { Write-Host "(missing)" }
             $env:LOCALAPPDATA = $prevLocalApp
           }
           Remove-Item -Recurse -Force $work
 
-      - name: Package synclock-windows-x86_64.zip
+      - name: Package glamour-windows-x86_64.zip
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $stageRoot = Join-Path $PWD "dist-release/stage/synclock-windows-x86_64"
+          $stageRoot = Join-Path $PWD "dist-release/stage/glamour-windows-x86_64"
           New-Item -ItemType Directory -Path (Join-Path $stageRoot "panorama/dist/files") -Force | Out-Null
           New-Item -ItemType Directory -Path (Join-Path $stageRoot "launcher") -Force | Out-Null
           New-Item -ItemType Directory -Path (Join-Path $stageRoot "scripts") -Force | Out-Null
 
-          Copy-Item "target/release/synclock-agent.exe" (Join-Path $stageRoot "synclock-agent.exe") -Force
+          Copy-Item "target/release/glamour-agent.exe" (Join-Path $stageRoot "glamour-agent.exe") -Force
           Copy-Item "panorama/dist/files/*" (Join-Path $stageRoot "panorama/dist/files") -Recurse -Force
           if (Test-Path "panorama/dist/manifest.json") {
             Copy-Item "panorama/dist/manifest.json" (Join-Path $stageRoot "panorama/dist/manifest.json") -Force
           }
-          Copy-Item "launcher/synclock-launch.cmd" (Join-Path $stageRoot "launcher/synclock-launch.cmd") -Force
-          Copy-Item "launcher/synclock-launch.ps1" (Join-Path $stageRoot "launcher/synclock-launch.ps1") -Force
+          Copy-Item "launcher/glamour-launch.cmd" (Join-Path $stageRoot "launcher/glamour-launch.cmd") -Force
+          Copy-Item "launcher/glamour-launch.ps1" (Join-Path $stageRoot "launcher/glamour-launch.ps1") -Force
           Copy-Item "scripts/install.ps1" (Join-Path $stageRoot "scripts/install.ps1") -Force
           Copy-Item "README.md" (Join-Path $stageRoot "README.md") -Force
           if (Test-Path "LICENSE") { Copy-Item "LICENSE" (Join-Path $stageRoot "LICENSE") -Force }
 
-          $zipPath = Join-Path $PWD "dist-release/synclock-windows-x86_64.zip"
+          $zipPath = Join-Path $PWD "dist-release/glamour-windows-x86_64.zip"
           if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
           Compress-Archive -Path $stageRoot -DestinationPath $zipPath
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload unsigned Windows CLI archive
+        id: upload-cli-windows
+        uses: actions/upload-artifact@v4
         with:
           name: release-windows
-          path: dist-release/synclock-windows-x86_64.zip
+          path: dist-release/glamour-windows-x86_64.zip
+          if-no-files-found: error
+
+  build-desktop-windows:
+    name: Build Glamour Desktop Windows (.exe NSIS, .msi WiX)
+    runs-on: windows-latest
+    needs: build-panorama
+    outputs:
+      artifact-id: ${{ steps.upload-desktop-windows.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/glamour/package-lock.json
+
+      - name: Build glamour-agent.exe (Windows)
+        run: cargo build --release -p glamour-agent --bin glamour-agent
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: panorama-dist
+          path: panorama/dist
+
+      - name: Stage Glamour runtime resources (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $runtimeDir = Join-Path $PWD "apps/glamour/src-tauri/resources/runtime"
+          if (Test-Path $runtimeDir) { Remove-Item -Recurse -Force $runtimeDir }
+          New-Item -ItemType Directory -Path (Join-Path $runtimeDir "panorama/dist/files") -Force | Out-Null
+          New-Item -ItemType Directory -Path (Join-Path $runtimeDir "launcher") -Force | Out-Null
+
+          Copy-Item "target/release/glamour-agent.exe" (Join-Path $runtimeDir "glamour-agent.exe") -Force
+          Copy-Item "panorama/dist/files/*" (Join-Path $runtimeDir "panorama/dist/files") -Recurse -Force
+          Copy-Item "panorama/dist/manifest.json" (Join-Path $runtimeDir "panorama/dist/manifest.json") -Force
+          Copy-Item "launcher/glamour-launch.cmd" (Join-Path $runtimeDir "launcher/glamour-launch.cmd") -Force
+          Copy-Item "launcher/glamour-launch.ps1" (Join-Path $runtimeDir "launcher/glamour-launch.ps1") -Force
+
+      - name: Build Glamour Windows installers (NSIS, WiX MSI)
+        working-directory: apps/glamour
+        run: |
+          npm ci
+          npx tauri build --bundles nsis,msi
+
+      - name: Collect and normalize Windows desktop installers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = Join-Path $PWD "dist-release/desktop-windows"
+          if (Test-Path $outDir) { Remove-Item -Recurse -Force $outDir }
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          $bundleRoots = @(
+            (Join-Path $PWD "apps/glamour/src-tauri/target/release/bundle"),
+            (Join-Path $PWD "target/release/bundle")
+          )
+
+          foreach ($root in $bundleRoots) {
+            foreach ($pattern in @("nsis\*.exe", "msi\*.msi")) {
+              $searchPath = Join-Path $root $pattern
+              foreach ($file in (Get-ChildItem -Path $searchPath -ErrorAction SilentlyContinue)) {
+                $name = $file.Name
+                if ($name -cmatch "^(glamour[_-]|Glamour-)") {
+                  $name = $name -creplace "^(glamour[_-]|Glamour-)", "Glamour_"
+                }
+                Copy-Item $file.FullName (Join-Path $outDir $name) -Force
+              }
+            }
+          }
+
+          Get-ChildItem $outDir | Format-Table Name, Length
+          $nsis = @(Get-ChildItem -Path (Join-Path $outDir "Glamour_*_x64-setup.exe") -ErrorAction SilentlyContinue)
+          $msi  = @(Get-ChildItem -Path (Join-Path $outDir "Glamour_*_x64_en-US.msi") -ErrorAction SilentlyContinue)
+          if ($nsis.Count -lt 1) { throw "Missing Glamour_*_x64-setup.exe in $outDir" }
+          if ($msi.Count -lt 1) { throw "Missing Glamour_*_x64_en-US.msi in $outDir" }
+
+      - name: Upload unsigned Windows desktop installers
+        id: upload-desktop-windows
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-desktop-unsigned
+          path: dist-release/desktop-windows/*
+          if-no-files-found: error
+
+  sign-windows:
+    name: Sign Windows Artifacts (SignPath)
+    runs-on: ubuntu-latest
+    needs: [build-desktop-windows, build-windows]
+    outputs:
+      signed: ${{ steps.signing-mode.outputs.signed }}
+    steps:
+      - name: Download unsigned Windows desktop installers
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-desktop-unsigned
+          path: unsigned-windows
+
+      - name: Download unsigned Windows CLI archive
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: unsigned-windows
+
+      - name: Determine SignPath signing mode
+        id: signing-mode
+        env:
+          SIGNPATH_ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          GITHUB_REF_NAME_VAL: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          ls -la unsigned-windows
+          if [[ -n "$SIGNPATH_ORG" && "$GITHUB_REF_NAME_VAL" == refs/tags/v* ]]; then
+            echo "SignPath configured for tagged release ($GITHUB_REF_NAME_VAL); submitting Windows release bundle for Authenticode signing."
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          elif [[ -z "$SIGNPATH_ORG" ]]; then
+            echo "::notice::SignPath is not configured yet (vars.SIGNPATH_ORGANIZATION_ID is empty). Passing through unsigned Windows installers cleanly; see docs/SIGNPATH_APPLICATION.md to enable SignPath Foundation signing."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping SignPath signing on non-tag ref ($GITHUB_REF_NAME_VAL) per CODE_SIGNING_POLICY.md; passing through unsigned Windows artifacts."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload combined unsigned Windows release artifact for SignPath
+        id: upload-windows-unsigned
+        if: steps.signing-mode.outputs.signed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-unsigned
+          path: unsigned-windows/*
+          if-no-files-found: error
+
+      - name: Submit Windows release bundle to SignPath
+        if: steps.signing-mode.outputs.signed == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'glamour' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG || 'default' }}
+          github-artifact-id: ${{ steps.upload-windows-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-output
+
+      - name: Unpack and verify signed Windows artifacts
+        if: steps.signing-mode.outputs.signed == 'true'
+        run: |
+          set -euo pipefail
+          rm -rf signed-windows
+          mkdir -p signed-windows
+
+          shopt -s nullglob
+          direct_installers=(signed-output/Glamour_*_x64-setup.exe signed-output/Glamour_*_x64_en-US.msi)
+          if [[ ${#direct_installers[@]} -ge 2 ]]; then
+            cp -f signed-output/Glamour_*_x64-setup.exe signed-windows/
+            cp -f signed-output/Glamour_*_x64_en-US.msi signed-windows/
+            if [[ -f signed-output/glamour-windows-x86_64.zip ]]; then
+              cp -f signed-output/glamour-windows-x86_64.zip signed-windows/
+            fi
+          else
+            wrapper_zips=()
+            for z in signed-output/*.zip; do
+              if [[ "$(basename "$z")" != "glamour-windows-x86_64.zip" ]]; then
+                wrapper_zips+=("$z")
+              fi
+            done
+            if [[ ${#wrapper_zips[@]} -eq 0 ]]; then
+              echo "Error: SignPath output directory did not contain signed installers or a wrapper zip" >&2
+              ls -la signed-output
+              exit 1
+            fi
+            for z in "${wrapper_zips[@]}"; do
+              unzip -o "$z" -d signed-windows
+            done
+          fi
+
+          ls -la signed-windows
+          nsis=(signed-windows/Glamour_*_x64-setup.exe)
+          msi=(signed-windows/Glamour_*_x64_en-US.msi)
+          [[ ${#nsis[@]} -ge 1 ]] || { echo "Error: signed output missing Glamour_*_x64-setup.exe" >&2; exit 1; }
+          [[ ${#msi[@]} -ge 1 ]] || { echo "Error: signed output missing Glamour_*_x64_en-US.msi" >&2; exit 1; }
+          [[ -f signed-windows/glamour-windows-x86_64.zip ]] || { echo "Error: signed output missing glamour-windows-x86_64.zip" >&2; exit 1; }
+
+      - name: Upload signed Windows release artifacts
+        if: steps.signing-mode.outputs.signed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-final
+          path: signed-windows/*
+          if-no-files-found: error
+
+      - name: Pass through unsigned Windows release artifacts
+        if: steps.signing-mode.outputs.signed != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-final
+          path: unsigned-windows/*
           if-no-files-found: error
 
   publish:
     name: Checksums & GitHub Release
     runs-on: ubuntu-latest
-    needs: [build-linux, build-windows]
+    needs: [build-linux, build-desktop-linux, sign-windows]
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-desktop-linux
+          path: release-assets
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-windows-final
+          path: release-assets
 
       - uses: actions/download-artifact@v4
         with:
           name: release-linux
           path: release-assets
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-windows
-          path: release-assets
-
-      - name: Generate SHA256SUMS.txt
+      - name: Generate unified SHA256SUMS.txt
         run: |
+          set -euo pipefail
           cd release-assets
-          sha256sum synclock-linux-x86_64.tar.gz synclock-windows-x86_64.zip > SHA256SUMS.txt
+          rm -f SHA256SUMS.txt
+          mapfile -t files < <(find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort)
+          [[ ${#files[@]} -ge 7 ]] || { echo "Error: expected desktop installers + CLI archives in release-assets" >&2; ls -la; exit 1; }
+          sha256sum "${files[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-bundle
-          path: |
-            release-assets/synclock-linux-x86_64.tar.gz
-            release-assets/synclock-windows-x86_64.zip
-            release-assets/SHA256SUMS.txt
+          path: release-assets/*
+          if-no-files-found: error
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ inputs.tag }}
+          WINDOWS_SIGNED: ${{ needs.sign-windows.outputs.signed }}
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             TAG="${INPUT_TAG}"
           fi
 
-          cat > release-notes.md <<'EOF'
-          ## Downloads
-          - **Linux (x86_64):** `synclock-linux-x86_64.tar.gz` — extract and run `./scripts/install.sh`
-          - **Windows (x86_64):** `synclock-windows-x86_64.zip` — extract and run `.\scripts\install.ps1` in PowerShell
-          - **Checksums:** `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt`)
+          shopt -s nullglob
+          win_nsis=(release-assets/Glamour_*_x64-setup.exe)
+          win_msi=(release-assets/Glamour_*_x64_en-US.msi)
+          lin_appimage=(release-assets/Glamour_*.AppImage)
+          lin_deb=(release-assets/Glamour_*.deb)
+          lin_rpm=(release-assets/Glamour_*.rpm)
+
+          WIN_NSIS_NAME="$(basename "${win_nsis[0]}")"
+          WIN_MSI_NAME="$(basename "${win_msi[0]}")"
+          LIN_APPIMAGE_NAME="$(basename "${lin_appimage[0]}")"
+          LIN_DEB_NAME="$(basename "${lin_deb[0]}")"
+          LIN_RPM_NAME="$(basename "${lin_rpm[0]}")"
+
+          if [[ "$WINDOWS_SIGNED" == "true" ]]; then
+            SIGNING_SECTION="$(printf '%s\n\n%s' \
+              'Windows installers and executables in this release are Authenticode-signed via SignPath Foundation.' \
+              'Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for verification commands.')"
+          else
+            SIGNING_SECTION="$(printf '%s\n\n%s' \
+              'Windows installers in this release are built on GitHub-hosted runners and are **not yet Authenticode-signed** while SignPath Foundation onboarding is pending (verify hashes against `SHA256SUMS.txt`).' \
+              'Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (onboarding pending — see [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)).')"
+          fi
+
+          cat > release-notes.md <<EOF
+          ## Glamour Desktop App (Recommended — 1-Click Installers)
+
+          ### Windows (x64)
+          - **Recommended (1-Click Setup):** \`${WIN_NSIS_NAME}\` — double-click to install Glamour, bundled \`glamour-agent\`, and guided Deadlock setup.
+          - **Enterprise / MSI:** \`${WIN_MSI_NAME}\` — standard Windows Installer package.
+
+          ### Linux (x64)
+          - **Universal (SteamOS / Arch / Fedora / Ubuntu):** \`${LIN_APPIMAGE_NAME}\` — \`chmod +x ${LIN_APPIMAGE_NAME} && ./${LIN_APPIMAGE_NAME}\`
+          - **Debian / Ubuntu / Pop!_OS:** \`${LIN_DEB_NAME}\` — \`sudo apt install ./${LIN_DEB_NAME}\`
+          - **Fedora / Nobara / openSUSE:** \`${LIN_RPM_NAME}\` — \`sudo dnf install ./${LIN_RPM_NAME}\`
+
+          ## Advanced / CLI Archives
+          - **Linux (x86_64):** \`glamour-linux-x86_64.tar.gz\` — extract and run \`./scripts/install.sh\`
+          - **Windows (x86_64):** \`glamour-windows-x86_64.zip\` — extract and run \`.\\scripts\\install.ps1\` in PowerShell
+
+          ## Checksums
+          - **SHA-256 Manifest:** \`SHA256SUMS.txt\` (\`sha256sum -c SHA256SUMS.txt --ignore-missing\`)
+
+          ## Code Signing & Trust
+          ${SIGNING_SECTION}
 
           ## Panorama Host Layout Note
-          Release archives omit Valve's proprietary `hud_personal_best.vxml_c` file (`--no-game` build). `synclock-agent` automatically patches your local `pak01_dir.vpk` host layout in memory at launch so the Escape-menu button works out of the box with no manual rebuild required.
+          Release packages omit Valve's proprietary \`hud_personal_best.vxml_c\` file (\`--no-game\` build). \`glamour-agent\` automatically patches your local \`pak01_dir.vpk\` host layout in memory at launch so the Escape-menu button works out of the box with no manual rebuild required.
           EOF
 
+          upload_files=(release-assets/*)
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              release-assets/synclock-linux-x86_64.tar.gz \
-              release-assets/synclock-windows-x86_64.zip \
-              release-assets/SHA256SUMS.txt \
-              --clobber
+            gh release upload "$TAG" "${upload_files[@]}" --clobber
           else
-            gh release create "$TAG" \
-              release-assets/synclock-linux-x86_64.tar.gz \
-              release-assets/synclock-windows-x86_64.zip \
-              release-assets/SHA256SUMS.txt \
-              --title "Synclock $TAG" \
+            gh release create "$TAG" "${upload_files[@]}" \
+              --title "Glamour $TAG" \
               --notes-file release-notes.md
           fi

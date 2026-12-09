@@ -1,5 +1,5 @@
 /**
- * Pure Node.js Source 2 VTEX / VSVG extractor for Synclock Panorama visual QA previews.
+ * Pure Node.js Source 2 VTEX / VSVG extractor for Glamour Panorama visual QA previews.
  * Decodes real Deadlock hero card portraits (BGRA8888 / RGBA8888 / embedded PNG) and
  * Panorama SVG icons directly from game/citadel/pak01_dir.vpk with zero external packages.
  */

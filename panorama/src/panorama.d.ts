@@ -60,7 +60,7 @@ export interface PanoramaPanel {
   SetImage?(src: string): void;
   SetScaling?(mode: string): void;
   ScrollToTop?(): void;
-  __SynclockStore?: Record<string, unknown>;
+  __GlamourStore?: Record<string, unknown>;
 }
 
 export interface PanoramaScheduleHandle {
@@ -80,7 +80,7 @@ export interface PanoramaDollar {
   Warning?(message: string): void;
 }
 
-export interface SynclockRuntimeConfig {
+export interface GlamourRuntimeConfig {
   bridgeUrl?: string;
   port?: number;
   token?: string;
@@ -93,5 +93,5 @@ declare global {
   // eslint-disable-next-line no-var
   var GameUI: { CustomUIConfig?(): Record<string, unknown> } | undefined;
   // eslint-disable-next-line no-var
-  var SynclockConfig: SynclockRuntimeConfig | undefined;
+  var GlamourConfig: GlamourRuntimeConfig | undefined;
 }

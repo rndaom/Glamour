@@ -74,7 +74,7 @@ export class SoloTabView {
   }
 
   render(state: StateSnapshot): void {
-    const body = this.ctx.getDrawer()?.FindChildTraverse('SynclockTabBody_solo');
+    const body = this.ctx.getDrawer()?.FindChildTraverse('GlamourTabBody_solo');
     if (!isPanelValid(body)) return;
 
     const offline = this.ctx.isOffline();
@@ -85,14 +85,14 @@ export class SoloTabView {
       this.soloRenderKey = emptyKey;
       this.soloGridItemsKey = '';
       body.RemoveAndDeleteChildren?.();
-      const box = this.ctx.make('Panel', body, 'SynclockSoloEmpty', 'SynclockEmptyCard');
-      const title = this.ctx.make('Label', box, '', 'SynclockEmptyTitle');
-      title.text = offline ? 'Waiting for Synclock' : 'No hero mods found yet';
+      const box = this.ctx.make('Panel', body, 'GlamourSoloEmpty', 'GlamourEmptyCard');
+      const title = this.ctx.make('Label', box, '', 'GlamourEmptyTitle');
+      title.text = offline ? 'Waiting for Glamour' : 'No hero mods found yet';
       title.hittest = false;
-      const desc = this.ctx.make('Label', box, '', 'SynclockEmptyDesc');
+      const desc = this.ctx.make('Label', box, '', 'GlamourEmptyDesc');
       desc.text = offline
-        ? 'Launch Deadlock with Synclock enabled in Steam to swap hero skins and sounds without restarting.'
-        : 'Install hero skins or sound packs with Deadlock Mod Manager (addons folder) or drop .vpk files in your Synclock library folder, then restart Deadlock.';
+        ? 'Launch Deadlock with Glamour enabled in Steam to swap hero skins and sounds without restarting.'
+        : 'Install hero skins or sound packs with Deadlock Mod Manager (addons folder) or drop .vpk files in your Glamour library folder, then restart Deadlock.';
       desc.hittest = false;
       return;
     }
@@ -136,17 +136,17 @@ export class SoloTabView {
     filter: SoloHeroFilter,
     moddedCount: number,
   ): void {
-    const bar = this.ctx.make('Panel', body, 'SynclockSoloFilterBar', 'SynclockFilterBar');
-    const pills = this.ctx.make('Panel', bar, 'SynclockFilterPills', 'SynclockFilterPills');
+    const bar = this.ctx.make('Panel', body, 'GlamourSoloFilterBar', 'GlamourFilterBar');
+    const pills = this.ctx.make('Panel', bar, 'GlamourFilterPills', 'GlamourFilterPills');
 
     const globalCount = state.globalPacks.length;
     const globalBtn = this.ctx.make(
       'Button',
       pills,
-      'SynclockFilterBtn_global',
-      `SynclockFilterBtn${filter === 'global' ? ' SynclockSelected' : ''}`,
+      'GlamourFilterBtn_global',
+      `GlamourFilterBtn${filter === 'global' ? ' GlamourSelected' : ''}`,
     );
-    const globalLbl = this.ctx.make('Label', globalBtn, 'SynclockFilterLbl_global', 'SynclockFilterLabel');
+    const globalLbl = this.ctx.make('Label', globalBtn, 'GlamourFilterLbl_global', 'GlamourFilterLabel');
     globalLbl.text = globalCount > 0 ? `Global (${globalCount})` : 'Global';
     globalLbl.hittest = false;
     globalBtn.SetPanelEvent('onactivate', () => {
@@ -161,10 +161,10 @@ export class SoloTabView {
     const moddedBtn = this.ctx.make(
       'Button',
       pills,
-      'SynclockFilterBtn_modded',
-      `SynclockFilterBtn${filter === 'modded' ? ' SynclockSelected' : ''}`,
+      'GlamourFilterBtn_modded',
+      `GlamourFilterBtn${filter === 'modded' ? ' GlamourSelected' : ''}`,
     );
-    const moddedLbl = this.ctx.make('Label', moddedBtn, 'SynclockFilterLbl_modded', 'SynclockFilterLabel');
+    const moddedLbl = this.ctx.make('Label', moddedBtn, 'GlamourFilterLbl_modded', 'GlamourFilterLabel');
     moddedLbl.text = `Modded (${moddedCount})`;
     moddedLbl.hittest = false;
     moddedBtn.SetPanelEvent('onactivate', () => this.setHeroFilter('modded'));
@@ -172,16 +172,16 @@ export class SoloTabView {
     const allBtn = this.ctx.make(
       'Button',
       pills,
-      'SynclockFilterBtn_all',
-      `SynclockFilterBtn${filter === 'all' ? ' SynclockSelected' : ''}`,
+      'GlamourFilterBtn_all',
+      `GlamourFilterBtn${filter === 'all' ? ' GlamourSelected' : ''}`,
     );
-    const allLbl = this.ctx.make('Label', allBtn, 'SynclockFilterLbl_all', 'SynclockFilterLabel');
+    const allLbl = this.ctx.make('Label', allBtn, 'GlamourFilterLbl_all', 'GlamourFilterLabel');
     allLbl.text = `All (${state.localHeroes.length})`;
     allLbl.hittest = false;
     allBtn.SetPanelEvent('onactivate', () => this.setHeroFilter('all'));
 
-    const rescanBtn = this.ctx.make('Button', bar, 'SynclockRescanBtn', 'SynclockRescanBtn');
-    const rescanLbl = this.ctx.make('Label', rescanBtn, 'SynclockRescanLabel', 'SynclockRescanLabel');
+    const rescanBtn = this.ctx.make('Button', bar, 'GlamourRescanBtn', 'GlamourRescanBtn');
+    const rescanLbl = this.ctx.make('Label', rescanBtn, 'GlamourRescanLabel', 'GlamourRescanLabel');
     rescanLbl.text = 'Rescan';
     rescanLbl.hittest = false;
     rescanBtn.SetPanelEvent('onactivate', () => {
@@ -256,12 +256,12 @@ export class SoloTabView {
       this.renderSoloFilterBar(body, state, filter, moddedCount);
       this.buildSkinReloadBanner(body, state);
 
-      const banner = this.ctx.make('Button', body, 'SynclockGlobalJumpBanner', 'SynclockGlobalBanner');
+      const banner = this.ctx.make('Button', body, 'GlamourGlobalJumpBanner', 'GlamourGlobalBanner');
       banner.style.visibility = hasGlobalBanner ? 'visible' : 'collapse';
-      const bannerText = this.ctx.make('Label', banner, 'SynclockGlobalJumpText', 'SynclockGlobalBannerText');
+      const bannerText = this.ctx.make('Label', banner, 'GlamourGlobalJumpText', 'GlamourGlobalBannerText');
       bannerText.text = hasGlobalBanner ? this.formatGlobalBannerText(state.globalPacks) : '';
       bannerText.hittest = false;
-      const bannerAction = this.ctx.make('Label', banner, '', 'SynclockGlobalBannerAction');
+      const bannerAction = this.ctx.make('Label', banner, '', 'GlamourGlobalBannerAction');
       bannerAction.text = 'Manage >';
       bannerAction.hittest = false;
       banner.SetPanelEvent('onactivate', () => this.setHeroFilter('global'));
@@ -270,18 +270,18 @@ export class SoloTabView {
         this.buildAllSearchBar(body);
       }
 
-      const hint = this.ctx.make('Label', body, 'SynclockGridHint', 'SynclockGridHint');
+      const hint = this.ctx.make('Label', body, 'GlamourGridHint', 'GlamourGridHint');
       hint.text = 'Click a hero portrait to pick their skin or sound pack.';
       hint.hittest = false;
 
-      const host = this.ctx.make('Panel', body, 'SynclockHeroGridHost', '');
+      const host = this.ctx.make('Panel', body, 'GlamourHeroGridHost', '');
       host.style.width = '100%';
       host.style.flowChildren = 'down';
     }
 
     this.patchSoloGridChrome(body, state, moddedCount, filter);
 
-    const gridHost = body.FindChildTraverse('SynclockHeroGridHost');
+    const gridHost = body.FindChildTraverse('GlamourHeroGridHost');
     if (!isPanelValid(gridHost)) return;
 
     const itemsKey = [
@@ -302,15 +302,15 @@ export class SoloTabView {
     gridHost.RemoveAndDeleteChildren?.();
 
     if (visible.length === 0) {
-      const box = this.ctx.make('Panel', gridHost, 'SynclockGridEmpty', 'SynclockEmptyCard');
-      const title = this.ctx.make('Label', box, '', 'SynclockEmptyTitle');
+      const box = this.ctx.make('Panel', gridHost, 'GlamourGridEmpty', 'GlamourEmptyCard');
+      const title = this.ctx.make('Label', box, '', 'GlamourEmptyTitle');
       title.text = query
         ? 'No matching heroes or mods'
         : state.globalPacks.length > 0
           ? 'No hero-specific mods active'
           : 'No modded heroes installed yet';
       title.hittest = false;
-      const desc = this.ctx.make('Label', box, '', 'SynclockEmptyDesc');
+      const desc = this.ctx.make('Label', box, '', 'GlamourEmptyDesc');
       desc.text = query
         ? `No heroes or installed mods match "${rawQuery.trim()}". Click × to clear.`
         : state.globalPacks.length > 0
@@ -320,16 +320,16 @@ export class SoloTabView {
       return;
     }
 
-    const grid = this.ctx.make('Panel', gridHost, 'SynclockHeroGrid', 'SynclockHeroGrid');
+    const grid = this.ctx.make('Panel', gridHost, 'GlamourHeroGrid', 'GlamourHeroGrid');
     for (const hero of visible) {
       this.buildHeroPortraitTile(grid, state, hero, hero.slug === activeSlug);
     }
 
     if (matchedMods.length > 0) {
-      const modsBox = this.ctx.make('Panel', gridHost, 'SynclockAllMatchedMods', 'SynclockModList');
+      const modsBox = this.ctx.make('Panel', gridHost, 'GlamourAllMatchedMods', 'GlamourModList');
       modsBox.style.marginTop = '8px';
 
-      const modsTitle = this.ctx.make('Label', modsBox, 'SynclockAllMatchedModsTitle', 'SynclockSectionTitle');
+      const modsTitle = this.ctx.make('Label', modsBox, 'GlamourAllMatchedModsTitle', 'GlamourSectionTitle');
       modsTitle.text = `Matching Mods (${matchedMods.length})`;
       modsTitle.hittest = false;
 
@@ -339,22 +339,22 @@ export class SoloTabView {
         const btn = this.ctx.make(
           'Button',
           modsBox,
-          `SynclockSearchMod_${hero.slug}_${mod.id}`,
-          `SynclockModBtn${isActive ? ' SynclockSelected' : ''}`,
+          `GlamourSearchMod_${hero.slug}_${mod.id}`,
+          `GlamourModBtn${isActive ? ' GlamourSelected' : ''}`,
         );
-        const nameLbl = this.ctx.make('Label', btn, '', 'SynclockModName');
+        const nameLbl = this.ctx.make('Label', btn, '', 'GlamourModName');
         nameLbl.text = mod.name;
         nameLbl.hittest = false;
 
-        const heroTag = this.ctx.make('Label', btn, '', 'SynclockTag');
+        const heroTag = this.ctx.make('Label', btn, '', 'GlamourTag');
         heroTag.text = isUniversal ? `GLOBAL · ${mod.packHeroCount}H` : hero.displayName;
         heroTag.hittest = false;
 
         const activePill = this.ctx.make(
           'Label',
           btn,
-          `SynclockSearchModAct_${hero.slug}_${mod.id}`,
-          'SynclockActivePill',
+          `GlamourSearchModAct_${hero.slug}_${mod.id}`,
+          'GlamourActivePill',
         );
         activePill.text = 'ACTIVE';
         activePill.hittest = false;
@@ -372,16 +372,16 @@ export class SoloTabView {
   }
 
   private buildAllSearchBar(body: PanoramaPanel): void {
-    const bar = this.ctx.make('Panel', body, 'SynclockAllSearchBar', 'SynclockAllSearchBar');
+    const bar = this.ctx.make('Panel', body, 'GlamourAllSearchBar', 'GlamourAllSearchBar');
     bar.style.width = '100%';
     bar.style.flowChildren = 'right';
     bar.style.marginBottom = '8px';
 
-    const wrap = this.ctx.make('Panel', bar, 'SynclockAllSearchWrap', '');
+    const wrap = this.ctx.make('Panel', bar, 'GlamourAllSearchWrap', '');
     wrap.style.width = 'fill-parent-flow( 1.0 )';
     wrap.style.height = '28px';
 
-    const input = this.ctx.make('TextEntry', wrap, 'SynclockAllSearchInput', 'SynclockSearchInput');
+    const input = this.ctx.make('TextEntry', wrap, 'GlamourAllSearchInput', 'GlamourSearchInput');
     input.text = this.allSearchQuery;
     input.acceptsfocus = true;
     input.acceptsinput = true;
@@ -399,8 +399,8 @@ export class SoloTabView {
     const placeholder = this.ctx.make(
       'Label',
       wrap,
-      'SynclockAllSearchPlaceholder',
-      'SynclockSearchPlaceholder',
+      'GlamourAllSearchPlaceholder',
+      'GlamourSearchPlaceholder',
     );
     placeholder.text = 'Filter heroes or mods...';
     placeholder.hittest = false;
@@ -411,7 +411,7 @@ export class SoloTabView {
     placeholder.style.color = '#FFEFD766';
     placeholder.style.visibility = this.allSearchQuery ? 'collapse' : 'visible';
 
-    const clearBtn = this.ctx.make('Button', bar, 'SynclockAllSearchClear', 'SynclockSearchClearBtn');
+    const clearBtn = this.ctx.make('Button', bar, 'GlamourAllSearchClear', 'GlamourSearchClearBtn');
     clearBtn.style.width = '28px';
     clearBtn.style.height = '28px';
     clearBtn.style.marginLeft = '6px';
@@ -420,7 +420,7 @@ export class SoloTabView {
     clearBtn.style.backgroundColor = '#12140F';
     clearBtn.style.visibility = this.allSearchQuery ? 'visible' : 'collapse';
 
-    const clearLbl = this.ctx.make('Label', clearBtn, 'SynclockAllSearchClearLbl', 'SynclockSearchClearLabel');
+    const clearLbl = this.ctx.make('Label', clearBtn, 'GlamourAllSearchClearLbl', 'GlamourSearchClearLabel');
     clearLbl.text = '×';
     clearLbl.hittest = false;
     clearLbl.style.horizontalAlign = 'center';
@@ -434,7 +434,7 @@ export class SoloTabView {
       if (next === this.allSearchQuery) return;
       this.allSearchQuery = next;
       if (this.ctx.isOpen()) {
-        const soloBody = this.ctx.getDrawer()?.FindChildTraverse('SynclockTabBody_solo');
+        const soloBody = this.ctx.getDrawer()?.FindChildTraverse('GlamourTabBody_solo');
         if (isPanelValid(soloBody)) {
           this.renderSoloGrid(soloBody, this.ctx.bridge.getState());
         }
@@ -449,7 +449,7 @@ export class SoloTabView {
         input.text = '';
       }
       if (this.ctx.isOpen()) {
-        const soloBody = this.ctx.getDrawer()?.FindChildTraverse('SynclockTabBody_solo');
+        const soloBody = this.ctx.getDrawer()?.FindChildTraverse('GlamourTabBody_solo');
         if (isPanelValid(soloBody)) {
           this.renderSoloGrid(soloBody, this.ctx.bridge.getState());
         }
@@ -458,11 +458,11 @@ export class SoloTabView {
   }
 
   private patchAllSearchBar(body: PanoramaPanel): void {
-    const placeholder = body.FindChildTraverse('SynclockAllSearchPlaceholder');
+    const placeholder = body.FindChildTraverse('GlamourAllSearchPlaceholder');
     if (isPanelValid(placeholder)) {
       placeholder.style.visibility = this.allSearchQuery ? 'collapse' : 'visible';
     }
-    const clearBtn = body.FindChildTraverse('SynclockAllSearchClear');
+    const clearBtn = body.FindChildTraverse('GlamourAllSearchClear');
     if (isPanelValid(clearBtn)) {
       clearBtn.style.visibility = this.allSearchQuery ? 'visible' : 'collapse';
     }
@@ -512,24 +512,24 @@ export class SoloTabView {
     this.renderSoloFilterBar(body, state, 'global', moddedCount);
     this.buildSkinReloadBanner(body, state);
 
-    const hint = this.ctx.make('Label', body, 'SynclockGridHint', 'SynclockGridHint');
+    const hint = this.ctx.make('Label', body, 'GlamourGridHint', 'GlamourGridHint');
     hint.text =
       'Toggle multi-hero sound and visual packs at once. Enable All preserves dedicated single-hero skins; click All On to override.';
     hint.hittest = false;
 
     if (packs.length === 0) {
-      const box = this.ctx.make('Panel', body, 'SynclockGlobalEmpty', 'SynclockEmptyCard');
-      const title = this.ctx.make('Label', box, '', 'SynclockEmptyTitle');
+      const box = this.ctx.make('Panel', body, 'GlamourGlobalEmpty', 'GlamourEmptyCard');
+      const title = this.ctx.make('Label', box, '', 'GlamourEmptyTitle');
       title.text = 'No universal packs detected';
       title.hittest = false;
-      const desc = this.ctx.make('Label', box, '', 'SynclockEmptyDesc');
+      const desc = this.ctx.make('Label', box, '', 'GlamourEmptyDesc');
       desc.text =
         'Mods that span 2 or more heroes (like full SFX packs or multi-hero graphics packs) appear here for one-click enable/disable. Single-hero skins appear under Modded.';
       desc.hittest = false;
       return;
     }
 
-    const list = this.ctx.make('Panel', body, 'SynclockGlobalList', 'SynclockGlobalList');
+    const list = this.ctx.make('Panel', body, 'GlamourGlobalList', 'GlamourGlobalList');
     for (const pack of packs) {
       this.buildGlobalPackCard(list, pack);
     }
@@ -539,22 +539,22 @@ export class SoloTabView {
     const isAllOn = pack.activeHeroCount >= pack.heroCount && pack.heroCount > 0;
     const isPartial = pack.activeHeroCount > 0 && pack.activeHeroCount < pack.heroCount;
     const cardCls = [
-      'SynclockGlobalCard',
-      isAllOn ? 'SynclockGlobalAllOn' : isPartial ? 'SynclockGlobalPartial' : '',
+      'GlamourGlobalCard',
+      isAllOn ? 'GlamourGlobalAllOn' : isPartial ? 'GlamourGlobalPartial' : '',
     ]
       .filter(Boolean)
       .join(' ');
-    const card = this.ctx.make('Panel', parent, `SynclockGlobalCard_${pack.packId}`, cardCls);
+    const card = this.ctx.make('Panel', parent, `GlamourGlobalCard_${pack.packId}`, cardCls);
 
-    const topRow = this.ctx.make('Panel', card, '', 'SynclockGlobalTopRow');
-    const info = this.ctx.make('Panel', topRow, '', 'SynclockGlobalInfo');
+    const topRow = this.ctx.make('Panel', card, '', 'GlamourGlobalTopRow');
+    const info = this.ctx.make('Panel', topRow, '', 'GlamourGlobalInfo');
 
-    const title = this.ctx.make('Label', info, `SynclockGlobalTitle_${pack.packId}`, 'SynclockGlobalTitle');
+    const title = this.ctx.make('Label', info, `GlamourGlobalTitle_${pack.packId}`, 'GlamourGlobalTitle');
     title.text = pack.name;
     title.hittest = false;
 
-    const metaRow = this.ctx.make('Panel', info, '', 'SynclockGlobalMetaRow');
-    const typeTag = this.ctx.make('Label', metaRow, '', 'SynclockTag');
+    const metaRow = this.ctx.make('Panel', info, '', 'GlamourGlobalMetaRow');
+    const typeTag = this.ctx.make('Label', metaRow, '', 'GlamourTag');
     typeTag.text =
       pack.hasVisuals && pack.hasAudio
         ? 'SKIN + SFX'
@@ -563,21 +563,21 @@ export class SoloTabView {
           : 'VISUAL';
     typeTag.hittest = false;
 
-    const countTag = this.ctx.make('Label', metaRow, '', 'SynclockTag');
+    const countTag = this.ctx.make('Label', metaRow, '', 'GlamourTag');
     countTag.text = `${pack.heroCount} HEROES`;
     countTag.hittest = false;
 
     const statusTag = this.ctx.make(
       'Label',
       metaRow,
-      `SynclockGlobalStatus_${pack.packId}`,
+      `GlamourGlobalStatus_${pack.packId}`,
       this.globalPackStatusClass(pack),
     );
     statusTag.text = this.globalPackStatusText(pack);
     statusTag.hittest = false;
 
     if (!pack.safetyOk) {
-      const warnTag = this.ctx.make('Label', metaRow, `SynclockGlobalLocalOnly_${pack.packId}`, 'SynclockTag SynclockTagWarn');
+      const warnTag = this.ctx.make('Label', metaRow, `GlamourGlobalLocalOnly_${pack.packId}`, 'GlamourTag GlamourTagWarn');
       warnTag.text = 'LOCAL ONLY';
       warnTag.hittest = true;
       this.ctx.bindTooltip(
@@ -586,15 +586,15 @@ export class SoloTabView {
       );
     }
 
-    const actions = this.ctx.make('Panel', topRow, '', 'SynclockGlobalActions');
+    const actions = this.ctx.make('Panel', topRow, '', 'GlamourGlobalActions');
 
     const enableBtn = this.ctx.make(
       'Button',
       actions,
-      `SynclockGlobalOn_${pack.packId}`,
-      'SynclockGlobalBtn SynclockGlobalBtnOn',
+      `GlamourGlobalOn_${pack.packId}`,
+      'GlamourGlobalBtn GlamourGlobalBtnOn',
     );
-    const enableLbl = this.ctx.make('Label', enableBtn, `SynclockGlobalOnLbl_${pack.packId}`, 'SynclockGlobalBtnLabel');
+    const enableLbl = this.ctx.make('Label', enableBtn, `GlamourGlobalOnLbl_${pack.packId}`, 'GlamourGlobalBtnLabel');
     enableLbl.text = isPartial ? 'All On' : 'Enable All';
     enableLbl.hittest = false;
     enableBtn.style.visibility = isAllOn ? 'collapse' : 'visible';
@@ -627,10 +627,10 @@ export class SoloTabView {
     const disableBtn = this.ctx.make(
       'Button',
       actions,
-      `SynclockGlobalOff_${pack.packId}`,
-      'SynclockGlobalBtn SynclockGlobalBtnOff',
+      `GlamourGlobalOff_${pack.packId}`,
+      'GlamourGlobalBtn GlamourGlobalBtnOff',
     );
-    const disableLbl = this.ctx.make('Label', disableBtn, `SynclockGlobalOffLbl_${pack.packId}`, 'SynclockGlobalBtnLabel');
+    const disableLbl = this.ctx.make('Label', disableBtn, `GlamourGlobalOffLbl_${pack.packId}`, 'GlamourGlobalBtnLabel');
     disableLbl.text = isPartial ? 'All Off' : 'Disable All';
     disableLbl.hittest = false;
     disableBtn.style.visibility = isAllOn || isPartial ? 'visible' : 'collapse';
@@ -649,7 +649,7 @@ export class SoloTabView {
     });
 
     if (pack.hasVisuals && pack.hasAudio) {
-      const slotRow = this.ctx.make('Panel', card, '', 'SynclockGlobalSlotRow');
+      const slotRow = this.ctx.make('Panel', card, '', 'GlamourGlobalSlotRow');
       const visualTotal = pack.visualHeroCount ?? pack.heroCount;
       const audioTotal = pack.audioHeroCount ?? pack.heroCount;
 
@@ -657,10 +657,10 @@ export class SoloTabView {
       const skinBtn = this.ctx.make(
         'Button',
         slotRow,
-        `SynclockGlobalSkin_${pack.packId}`,
-        `SynclockMiniToggle${skinOn ? ' SynclockOn' : ''}`,
+        `GlamourGlobalSkin_${pack.packId}`,
+        `GlamourMiniToggle${skinOn ? ' GlamourOn' : ''}`,
       );
-      const skinLbl = this.ctx.make('Label', skinBtn, `SynclockGlobalSkinLbl_${pack.packId}`, 'SynclockMiniToggleLabel');
+      const skinLbl = this.ctx.make('Label', skinBtn, `GlamourGlobalSkinLbl_${pack.packId}`, 'GlamourMiniToggleLabel');
       skinLbl.text = skinOn ? `Visuals: ${pack.activeSkinCount}/${visualTotal}` : 'Visuals: Off';
       skinLbl.hittest = false;
       skinBtn.SetPanelEvent('onactivate', () => {
@@ -677,10 +677,10 @@ export class SoloTabView {
       const audioBtn = this.ctx.make(
         'Button',
         slotRow,
-        `SynclockGlobalAudio_${pack.packId}`,
-        `SynclockMiniToggle${audioOn ? ' SynclockOn' : ''}`,
+        `GlamourGlobalAudio_${pack.packId}`,
+        `GlamourMiniToggle${audioOn ? ' GlamourOn' : ''}`,
       );
-      const audioLbl = this.ctx.make('Label', audioBtn, `SynclockGlobalAudioLbl_${pack.packId}`, 'SynclockMiniToggleLabel');
+      const audioLbl = this.ctx.make('Label', audioBtn, `GlamourGlobalAudioLbl_${pack.packId}`, 'GlamourMiniToggleLabel');
       audioLbl.text = audioOn ? `Audio: ${pack.activeAudioCount}/${audioTotal}` : 'Audio: Off';
       audioLbl.hittest = false;
       audioBtn.SetPanelEvent('onactivate', () => {
@@ -709,9 +709,9 @@ export class SoloTabView {
   }
 
   private globalPackStatusClass(pack: GlobalPackState): string {
-    if (pack.activeHeroCount <= 0) return 'SynclockTag';
-    if (pack.activeHeroCount >= pack.heroCount) return 'SynclockTag SynclockTagGood';
-    return 'SynclockTag SynclockTagWarn';
+    if (pack.activeHeroCount <= 0) return 'GlamourTag';
+    if (pack.activeHeroCount >= pack.heroCount) return 'GlamourTag GlamourTagGood';
+    return 'GlamourTag GlamourTagWarn';
   }
 
   private patchGlobalPacksInPlace(
@@ -720,55 +720,55 @@ export class SoloTabView {
     packs: readonly GlobalPackState[],
     moddedCount: number,
   ): void {
-    const globalLbl = body.FindChildTraverse('SynclockFilterLbl_global');
+    const globalLbl = body.FindChildTraverse('GlamourFilterLbl_global');
     if (isPanelValid(globalLbl)) {
       globalLbl.text = packs.length > 0 ? `Global (${packs.length})` : 'Global';
     }
-    const moddedLbl = body.FindChildTraverse('SynclockFilterLbl_modded');
+    const moddedLbl = body.FindChildTraverse('GlamourFilterLbl_modded');
     if (isPanelValid(moddedLbl)) moddedLbl.text = `Modded (${moddedCount})`;
-    const allLbl = body.FindChildTraverse('SynclockFilterLbl_all');
+    const allLbl = body.FindChildTraverse('GlamourFilterLbl_all');
     if (isPanelValid(allLbl)) allLbl.text = `All (${state.localHeroes.length})`;
-    setFlag(body.FindChildTraverse('SynclockFilterBtn_global'), 'SynclockSelected', true);
-    setFlag(body.FindChildTraverse('SynclockFilterBtn_modded'), 'SynclockSelected', false);
-    setFlag(body.FindChildTraverse('SynclockFilterBtn_all'), 'SynclockSelected', false);
+    setFlag(body.FindChildTraverse('GlamourFilterBtn_global'), 'GlamourSelected', true);
+    setFlag(body.FindChildTraverse('GlamourFilterBtn_modded'), 'GlamourSelected', false);
+    setFlag(body.FindChildTraverse('GlamourFilterBtn_all'), 'GlamourSelected', false);
     this.patchSkinReloadBanner(body, state);
 
     for (const pack of packs) {
       const isAllOn = pack.activeHeroCount >= pack.heroCount && pack.heroCount > 0;
       const isPartial = pack.activeHeroCount > 0 && pack.activeHeroCount < pack.heroCount;
-      const card = body.FindChildTraverse(`SynclockGlobalCard_${pack.packId}`);
-      setFlag(card, 'SynclockGlobalAllOn', isAllOn);
-      setFlag(card, 'SynclockGlobalPartial', isPartial);
+      const card = body.FindChildTraverse(`GlamourGlobalCard_${pack.packId}`);
+      setFlag(card, 'GlamourGlobalAllOn', isAllOn);
+      setFlag(card, 'GlamourGlobalPartial', isPartial);
 
-      const statusTag = body.FindChildTraverse(`SynclockGlobalStatus_${pack.packId}`);
+      const statusTag = body.FindChildTraverse(`GlamourGlobalStatus_${pack.packId}`);
       if (isPanelValid(statusTag)) {
         statusTag.text = this.globalPackStatusText(pack);
-        setFlag(statusTag, 'SynclockTagGood', isAllOn);
-        setFlag(statusTag, 'SynclockTagWarn', isPartial);
+        setFlag(statusTag, 'GlamourTagGood', isAllOn);
+        setFlag(statusTag, 'GlamourTagWarn', isPartial);
       }
 
-      const onBtn = body.FindChildTraverse(`SynclockGlobalOn_${pack.packId}`);
+      const onBtn = body.FindChildTraverse(`GlamourGlobalOn_${pack.packId}`);
       if (isPanelValid(onBtn)) onBtn.style.visibility = isAllOn ? 'collapse' : 'visible';
-      const onLbl = body.FindChildTraverse(`SynclockGlobalOnLbl_${pack.packId}`);
+      const onLbl = body.FindChildTraverse(`GlamourGlobalOnLbl_${pack.packId}`);
       if (isPanelValid(onLbl)) onLbl.text = isPartial ? 'All On' : 'Enable All';
 
-      const offBtn = body.FindChildTraverse(`SynclockGlobalOff_${pack.packId}`);
+      const offBtn = body.FindChildTraverse(`GlamourGlobalOff_${pack.packId}`);
       if (isPanelValid(offBtn)) offBtn.style.visibility = isAllOn || isPartial ? 'visible' : 'collapse';
-      const offLbl = body.FindChildTraverse(`SynclockGlobalOffLbl_${pack.packId}`);
+      const offLbl = body.FindChildTraverse(`GlamourGlobalOffLbl_${pack.packId}`);
       if (isPanelValid(offLbl)) offLbl.text = isPartial ? 'All Off' : 'Disable All';
 
       if (pack.hasVisuals && pack.hasAudio) {
         const visualTotal = pack.visualHeroCount ?? pack.heroCount;
         const audioTotal = pack.audioHeroCount ?? pack.heroCount;
         const skinOn = pack.activeSkinCount > 0;
-        setFlag(body.FindChildTraverse(`SynclockGlobalSkin_${pack.packId}`), 'SynclockOn', skinOn);
-        const skinLbl = body.FindChildTraverse(`SynclockGlobalSkinLbl_${pack.packId}`);
+        setFlag(body.FindChildTraverse(`GlamourGlobalSkin_${pack.packId}`), 'GlamourOn', skinOn);
+        const skinLbl = body.FindChildTraverse(`GlamourGlobalSkinLbl_${pack.packId}`);
         if (isPanelValid(skinLbl)) {
           skinLbl.text = skinOn ? `Visuals: ${pack.activeSkinCount}/${visualTotal}` : 'Visuals: Off';
         }
         const audioOn = pack.activeAudioCount > 0;
-        setFlag(body.FindChildTraverse(`SynclockGlobalAudio_${pack.packId}`), 'SynclockOn', audioOn);
-        const audioLbl = body.FindChildTraverse(`SynclockGlobalAudioLbl_${pack.packId}`);
+        setFlag(body.FindChildTraverse(`GlamourGlobalAudio_${pack.packId}`), 'GlamourOn', audioOn);
+        const audioLbl = body.FindChildTraverse(`GlamourGlobalAudioLbl_${pack.packId}`);
         if (isPanelValid(audioLbl)) {
           audioLbl.text = audioOn ? `Audio: ${pack.activeAudioCount}/${audioTotal}` : 'Audio: Off';
         }
@@ -788,17 +788,17 @@ export class SoloTabView {
     const hasAnyInstalled = hero.installedMods.length > 0;
 
     const cls = [
-      'SynclockHeroTile',
-      isCurrentHero ? 'SynclockCurrentHero' : '',
-      isActive ? 'SynclockTileActive' : '',
-      !hasAnyInstalled ? 'SynclockTileEmpty' : '',
+      'GlamourHeroTile',
+      isCurrentHero ? 'GlamourCurrentHero' : '',
+      isActive ? 'GlamourTileActive' : '',
+      !hasAnyInstalled ? 'GlamourTileEmpty' : '',
     ]
       .filter(Boolean)
       .join(' ');
 
-    const tile = this.ctx.make('Button', parent, `SynclockHeroTile_${hero.slug}`, cls);
+    const tile = this.ctx.make('Button', parent, `GlamourHeroTile_${hero.slug}`, cls);
 
-    const img = this.ctx.make('Image', tile, `SynclockHeroImg_${hero.slug}`, 'SynclockHeroPortraitImg');
+    const img = this.ctx.make('Image', tile, `GlamourHeroImg_${hero.slug}`, 'GlamourHeroPortraitImg');
     img.hittest = false;
     try {
       const src = portraitImageForHero(hero.slug, state.localHeroes);
@@ -808,24 +808,24 @@ export class SoloTabView {
       // ignore mock or image errors
     }
 
-    const scrim = this.ctx.make('Panel', tile, '', 'SynclockHeroTileScrim');
+    const scrim = this.ctx.make('Panel', tile, '', 'GlamourHeroTileScrim');
     scrim.hittest = false;
 
-    const namePlate = this.ctx.make('Label', tile, `SynclockTileName_${hero.slug}`, 'SynclockTileName');
+    const namePlate = this.ctx.make('Label', tile, `GlamourTileName_${hero.slug}`, 'GlamourTileName');
     namePlate.text = hero.displayName;
     namePlate.hittest = false;
 
     const badge = this.ctx.make(
       'Label',
       tile,
-      `SynclockTileBadge_${hero.slug}`,
+      `GlamourTileBadge_${hero.slug}`,
       this.tileBadgeClass(hasSkin, hasAudio, hero.installedMods.length),
     );
     badge.text = this.tileBadgeText(hasSkin, hasAudio, hero.installedMods.length);
     badge.hittest = false;
     badge.style.visibility = badge.text ? 'visible' : 'collapse';
 
-    const nowBadge = this.ctx.make('Label', tile, `SynclockTileNow_${hero.slug}`, 'SynclockTileNow');
+    const nowBadge = this.ctx.make('Label', tile, `GlamourTileNow_${hero.slug}`, 'GlamourTileNow');
     nowBadge.text = 'NOW';
     nowBadge.hittest = false;
     nowBadge.style.visibility = isCurrentHero ? 'visible' : 'collapse';
@@ -862,27 +862,27 @@ export class SoloTabView {
     moddedCount: number,
     filter: SoloHeroFilter,
   ): void {
-    const globalLbl = body.FindChildTraverse('SynclockFilterLbl_global');
+    const globalLbl = body.FindChildTraverse('GlamourFilterLbl_global');
     if (isPanelValid(globalLbl)) {
       globalLbl.text =
         state.globalPacks.length > 0 ? `Global (${state.globalPacks.length})` : 'Global';
     }
-    const moddedLbl = body.FindChildTraverse('SynclockFilterLbl_modded');
+    const moddedLbl = body.FindChildTraverse('GlamourFilterLbl_modded');
     if (isPanelValid(moddedLbl)) moddedLbl.text = `Modded (${moddedCount})`;
-    const allLbl = body.FindChildTraverse('SynclockFilterLbl_all');
+    const allLbl = body.FindChildTraverse('GlamourFilterLbl_all');
     if (isPanelValid(allLbl)) allLbl.text = `All (${state.localHeroes.length})`;
     const hasGlobalBanner = state.globalPacks.length > 0;
-    const jumpBanner = body.FindChildTraverse('SynclockGlobalJumpBanner');
+    const jumpBanner = body.FindChildTraverse('GlamourGlobalJumpBanner');
     if (isPanelValid(jumpBanner)) {
       jumpBanner.style.visibility = hasGlobalBanner ? 'visible' : 'collapse';
     }
-    const jumpText = body.FindChildTraverse('SynclockGlobalJumpText');
+    const jumpText = body.FindChildTraverse('GlamourGlobalJumpText');
     if (isPanelValid(jumpText) && hasGlobalBanner) {
       jumpText.text = this.formatGlobalBannerText(state.globalPacks);
     }
-    setFlag(body.FindChildTraverse('SynclockFilterBtn_global'), 'SynclockSelected', filter === 'global');
-    setFlag(body.FindChildTraverse('SynclockFilterBtn_modded'), 'SynclockSelected', filter === 'modded');
-    setFlag(body.FindChildTraverse('SynclockFilterBtn_all'), 'SynclockSelected', filter === 'all');
+    setFlag(body.FindChildTraverse('GlamourFilterBtn_global'), 'GlamourSelected', filter === 'global');
+    setFlag(body.FindChildTraverse('GlamourFilterBtn_modded'), 'GlamourSelected', filter === 'modded');
+    setFlag(body.FindChildTraverse('GlamourFilterBtn_all'), 'GlamourSelected', filter === 'all');
     this.patchSkinReloadBanner(body, state);
     if (filter === 'all') {
       this.patchAllSearchBar(body);
@@ -900,20 +900,20 @@ export class SoloTabView {
       const hasSkin = hero.activeSkinModId !== null;
       const hasAudio = hero.activeAudioModId !== null;
       const isCurrentHero = hero.slug === activeSlug;
-      const tile = gridHost.FindChildTraverse(`SynclockHeroTile_${hero.slug}`);
-      setFlag(tile, 'SynclockCurrentHero', isCurrentHero);
-      setFlag(tile, 'SynclockTileActive', hasSkin || hasAudio);
-      setFlag(tile, 'SynclockTileEmpty', hero.installedMods.length === 0);
+      const tile = gridHost.FindChildTraverse(`GlamourHeroTile_${hero.slug}`);
+      setFlag(tile, 'GlamourCurrentHero', isCurrentHero);
+      setFlag(tile, 'GlamourTileActive', hasSkin || hasAudio);
+      setFlag(tile, 'GlamourTileEmpty', hero.installedMods.length === 0);
 
-      const badge = gridHost.FindChildTraverse(`SynclockTileBadge_${hero.slug}`);
+      const badge = gridHost.FindChildTraverse(`GlamourTileBadge_${hero.slug}`);
       if (isPanelValid(badge)) {
         const text = this.tileBadgeText(hasSkin, hasAudio, hero.installedMods.length);
         badge.text = text;
         badge.style.visibility = text ? 'visible' : 'collapse';
-        setFlag(badge, 'SynclockTileBadgeActive', hasSkin || hasAudio);
-        setFlag(badge, 'SynclockTileBadgeAudio', !hasSkin && hasAudio);
+        setFlag(badge, 'GlamourTileBadgeActive', hasSkin || hasAudio);
+        setFlag(badge, 'GlamourTileBadgeAudio', !hasSkin && hasAudio);
       }
-      const nowBadge = gridHost.FindChildTraverse(`SynclockTileNow_${hero.slug}`);
+      const nowBadge = gridHost.FindChildTraverse(`GlamourTileNow_${hero.slug}`);
       if (isPanelValid(nowBadge)) {
         nowBadge.style.visibility = isCurrentHero ? 'visible' : 'collapse';
       }
@@ -922,11 +922,11 @@ export class SoloTabView {
     for (const { hero, mod } of matchedMods) {
       const isActive = this.isMatchedModActive(state, hero, mod);
       setFlag(
-        gridHost.FindChildTraverse(`SynclockSearchMod_${hero.slug}_${mod.id}`),
-        'SynclockSelected',
+        gridHost.FindChildTraverse(`GlamourSearchMod_${hero.slug}_${mod.id}`),
+        'GlamourSelected',
         isActive,
       );
-      const pill = gridHost.FindChildTraverse(`SynclockSearchModAct_${hero.slug}_${mod.id}`);
+      const pill = gridHost.FindChildTraverse(`GlamourSearchModAct_${hero.slug}_${mod.id}`);
       if (isPanelValid(pill)) {
         pill.style.visibility = isActive ? 'visible' : 'collapse';
       }
@@ -983,20 +983,20 @@ export class SoloTabView {
     const isCurrentHero = state.matchState.localHeroSlug === hero.slug;
 
     // Header: Back button + 1-click Reset to Default button
-    const topBar = this.ctx.make('Panel', body, 'SynclockDetailTop', 'SynclockDetailTop');
-    const backBtn = this.ctx.make('Button', topBar, 'SynclockBackBtn', 'SynclockBackBtn');
-    const backLbl = this.ctx.make('Label', backBtn, '', 'SynclockBackLabel');
+    const topBar = this.ctx.make('Panel', body, 'GlamourDetailTop', 'GlamourDetailTop');
+    const backBtn = this.ctx.make('Button', topBar, 'GlamourBackBtn', 'GlamourBackBtn');
+    const backLbl = this.ctx.make('Label', backBtn, '', 'GlamourBackLabel');
     backLbl.text = '< All Heroes';
     backLbl.hittest = false;
     backBtn.SetPanelEvent('onactivate', () => this.selectHeroDetail(null));
 
-    const spacer = this.ctx.make('Panel', topBar, '', 'SynclockFlexSpacer');
+    const spacer = this.ctx.make('Panel', topBar, '', 'GlamourFlexSpacer');
     spacer.hittest = false;
 
     const hasAnyActive = hero.activeSkinModId !== null || hero.activeAudioModId !== null;
-    const resetBtn = this.ctx.make('Button', topBar, `SynclockResetHero_${hero.slug}`, 'SynclockResetBtn');
+    const resetBtn = this.ctx.make('Button', topBar, `GlamourResetHero_${hero.slug}`, 'GlamourResetBtn');
     resetBtn.style.visibility = hasAnyActive ? 'visible' : 'collapse';
-    const resetLbl = this.ctx.make('Label', resetBtn, '', 'SynclockResetLabel');
+    const resetLbl = this.ctx.make('Label', resetBtn, '', 'GlamourResetLabel');
     resetLbl.text = 'Reset to Default';
     resetLbl.hittest = false;
     resetBtn.SetPanelEvent('onactivate', () => {
@@ -1009,13 +1009,13 @@ export class SoloTabView {
     const header = this.ctx.make(
       'Panel',
       body,
-      `SynclockDetailHeader_${hero.slug}`,
-      `SynclockDetailHeader${isCurrentHero ? ' SynclockCurrentHero' : ''}`,
+      `GlamourDetailHeader_${hero.slug}`,
+      `GlamourDetailHeader${isCurrentHero ? ' GlamourCurrentHero' : ''}`,
     );
 
-    const portraitWrap = this.ctx.make('Panel', header, '', 'SynclockDetailPortraitWrap');
+    const portraitWrap = this.ctx.make('Panel', header, '', 'GlamourDetailPortraitWrap');
     portraitWrap.hittest = false;
-    const portrait = this.ctx.make('Image', portraitWrap, `SynclockDetailImg_${hero.slug}`, 'SynclockDetailPortrait');
+    const portrait = this.ctx.make('Image', portraitWrap, `GlamourDetailImg_${hero.slug}`, 'GlamourDetailPortrait');
     portrait.hittest = false;
     try {
       const src = portraitImageForHero(hero.slug, state.localHeroes);
@@ -1025,18 +1025,18 @@ export class SoloTabView {
       // ignore
     }
 
-    const meta = this.ctx.make('Panel', header, '', 'SynclockDetailMeta');
-    const nameRow = this.ctx.make('Panel', meta, '', 'SynclockDetailNameRow');
-    const nameLbl = this.ctx.make('Label', nameRow, 'SynclockDetailHeroName', 'SynclockDetailHeroName');
+    const meta = this.ctx.make('Panel', header, '', 'GlamourDetailMeta');
+    const nameRow = this.ctx.make('Panel', meta, '', 'GlamourDetailNameRow');
+    const nameLbl = this.ctx.make('Label', nameRow, 'GlamourDetailHeroName', 'GlamourDetailHeroName');
     nameLbl.text = hero.displayName;
     nameLbl.hittest = false;
 
-    const playingTag = this.ctx.make('Label', nameRow, 'SynclockDetailPlayingTag', 'SynclockTag');
+    const playingTag = this.ctx.make('Label', nameRow, 'GlamourDetailPlayingTag', 'GlamourTag');
     playingTag.text = 'PLAYING';
     playingTag.hittest = false;
     playingTag.style.visibility = isCurrentHero ? 'visible' : 'collapse';
 
-    const summaryLbl = this.ctx.make('Label', meta, 'SynclockDetailSummary', 'SynclockDetailSummary');
+    const summaryLbl = this.ctx.make('Label', meta, 'GlamourDetailSummary', 'GlamourDetailSummary');
     summaryLbl.text = this.formatHeroActiveSummary(hero);
     summaryLbl.hittest = false;
 
@@ -1068,8 +1068,8 @@ export class SoloTabView {
     const syncHdr = this.ctx.make(
       'Label',
       body,
-      `SynclockDetailSync_${hero.slug}`,
-      'SynclockSectionTitle',
+      `GlamourDetailSync_${hero.slug}`,
+      'GlamourSectionTitle',
     );
     syncHdr.text = 'Match Sharing';
     syncHdr.hittest = false;
@@ -1084,9 +1084,9 @@ export class SoloTabView {
         : hero.preferLocal;
 
     this.buildDetailToggleRow(body, {
-      id: `SynclockDetailShare_${hero.slug}`,
+      id: `GlamourDetailShare_${hero.slug}`,
       title: 'Show mine to others',
-      desc: 'Let other Synclock players see and hear your mod when you play this hero.',
+      desc: 'Let other Glamour players see and hear your mod when you play this hero.',
       value: shareEnabled,
       onToggle: () => {
         const cur = this.ctx.bridge.getState();
@@ -1100,7 +1100,7 @@ export class SoloTabView {
     });
 
     this.buildDetailToggleRow(body, {
-      id: `SynclockDetailSeeOthers_${hero.slug}`,
+      id: `GlamourDetailSeeOthers_${hero.slug}`,
       title: "See others' mods",
       desc: "See other players' mods on this hero. Turn off to always show yours.",
       value: !preferLocal,
@@ -1126,13 +1126,13 @@ export class SoloTabView {
       onToggle: () => void;
     },
   ): void {
-    const row = this.ctx.make('Panel', parent, '', 'SynclockSetRow SynclockChildRow');
-    const head = this.ctx.make('Panel', row, '', 'SynclockSetRowHead');
-    const textCol = this.ctx.make('Panel', head, '', 'SynclockSetRowText');
-    const title = this.ctx.make('Label', textCol, '', 'SynclockSetRowTitle');
+    const row = this.ctx.make('Panel', parent, '', 'GlamourSetRow GlamourChildRow');
+    const head = this.ctx.make('Panel', row, '', 'GlamourSetRowHead');
+    const textCol = this.ctx.make('Panel', head, '', 'GlamourSetRowText');
+    const title = this.ctx.make('Label', textCol, '', 'GlamourSetRowTitle');
     title.text = spec.title;
     title.hittest = false;
-    const desc = this.ctx.make('Label', textCol, '', 'SynclockSetRowDesc');
+    const desc = this.ctx.make('Label', textCol, '', 'GlamourSetRowDesc');
     desc.text = spec.desc;
     desc.hittest = false;
 
@@ -1140,15 +1140,15 @@ export class SoloTabView {
       'Button',
       head,
       spec.id,
-      `SynclockToggle${spec.value ? ' SynclockOn' : ''}`,
+      `GlamourToggle${spec.value ? ' GlamourOn' : ''}`,
     );
-    const onText = this.ctx.make('Label', btn, '', 'SynclockToggleState SynclockToggleOnText');
+    const onText = this.ctx.make('Label', btn, '', 'GlamourToggleState GlamourToggleOnText');
     onText.text = 'On';
     onText.hittest = false;
-    const offText = this.ctx.make('Label', btn, '', 'SynclockToggleState SynclockToggleOffText');
+    const offText = this.ctx.make('Label', btn, '', 'GlamourToggleState GlamourToggleOffText');
     offText.text = 'Off';
     offText.hittest = false;
-    const thumb = this.ctx.make('Panel', btn, '', 'SynclockToggleThumb');
+    const thumb = this.ctx.make('Panel', btn, '', 'GlamourToggleThumb');
     thumb.hittest = false;
 
     btn.SetPanelEvent('onactivate', () => spec.onToggle());
@@ -1163,32 +1163,32 @@ export class SoloTabView {
     mods: readonly InstalledModInfo[],
     activeModId: string | null,
   ): void {
-    const title = this.ctx.make('Label', parent, `SynclockSlotTitle_${slot}`, 'SynclockSectionTitle');
+    const title = this.ctx.make('Label', parent, `GlamourSlotTitle_${slot}`, 'GlamourSectionTitle');
     title.text = heading;
     title.hittest = false;
 
-    const hint = this.ctx.make('Label', parent, `SynclockSlotHint_${slot}`, 'SynclockSectionHint');
+    const hint = this.ctx.make('Label', parent, `GlamourSlotHint_${slot}`, 'GlamourSectionHint');
     hint.text = subtitle;
     hint.hittest = false;
 
-    const list = this.ctx.make('Panel', parent, `SynclockSlotList_${slot}`, 'SynclockModList');
-    const prefix = slot === 'skin' ? 'SynclockSkinBtn' : 'SynclockAudioBtn';
+    const list = this.ctx.make('Panel', parent, `GlamourSlotList_${slot}`, 'GlamourModList');
+    const prefix = slot === 'skin' ? 'GlamourSkinBtn' : 'GlamourAudioBtn';
     const vanillaLabel = slot === 'skin' ? 'Default Skin' : 'Default Sounds';
 
     const vanillaBtn = this.ctx.make(
       'Button',
       list,
       `${prefix}_${hero.slug}_vanilla`,
-      `SynclockModBtn${activeModId === null ? ' SynclockSelected' : ''}`,
+      `GlamourModBtn${activeModId === null ? ' GlamourSelected' : ''}`,
     );
-    const vanillaName = this.ctx.make('Label', vanillaBtn, '', 'SynclockModName');
+    const vanillaName = this.ctx.make('Label', vanillaBtn, '', 'GlamourModName');
     vanillaName.text = vanillaLabel;
     vanillaName.hittest = false;
     const vanillaActive = this.ctx.make(
       'Label',
       vanillaBtn,
       `${prefix}_act_${hero.slug}_vanilla`,
-      'SynclockActivePill',
+      'GlamourActivePill',
     );
     vanillaActive.text = 'ACTIVE';
     vanillaActive.hittest = false;
@@ -1208,7 +1208,7 @@ export class SoloTabView {
     });
 
     if (mods.length === 0) {
-      const noneLbl = this.ctx.make('Label', list, `SynclockSlotNone_${slot}`, 'SynclockSlotEmpty');
+      const noneLbl = this.ctx.make('Label', list, `GlamourSlotNone_${slot}`, 'GlamourSlotEmpty');
       noneLbl.text =
         slot === 'skin'
           ? 'No skin mods installed for this hero yet.'
@@ -1224,7 +1224,7 @@ export class SoloTabView {
         slot === 'skin' ? (mod.skinSafetyOk ?? mod.safetyOk) : (mod.audioSafetyOk ?? mod.safetyOk);
       const bothSlotsSafe = (mod.skinSafetyOk ?? mod.safetyOk) && (mod.audioSafetyOk ?? mod.safetyOk);
       const isLocalOnly = !isCorrupt && (!slotSafe || (mod.localOnly === true && bothSlotsSafe));
-      const cls = `SynclockModBtn${selected ? ' SynclockSelected' : ''}${isCorrupt ? ' SynclockUnsafe' : ''}`;
+      const cls = `GlamourModBtn${selected ? ' GlamourSelected' : ''}${isCorrupt ? ' GlamourUnsafe' : ''}`;
       const btn = this.ctx.make('Button', list, `${prefix}_${hero.slug}_${mod.id}`, cls);
 
       let rowContainer = btn;
@@ -1236,22 +1236,22 @@ export class SoloTabView {
         rowContainer.hittest = false;
       }
 
-      const modLbl = this.ctx.make('Label', rowContainer, '', 'SynclockModName');
+      const modLbl = this.ctx.make('Label', rowContainer, '', 'GlamourModName');
       modLbl.text = mod.name;
       modLbl.hittest = false;
 
       if ((mod.packHeroCount ?? 1) >= 2) {
-        const t = this.ctx.make('Label', rowContainer, '', 'SynclockTag');
+        const t = this.ctx.make('Label', rowContainer, '', 'GlamourTag');
         t.text = `GLOBAL · ${mod.packHeroCount}H`;
         t.hittest = false;
       }
       if (mod.hasVisuals && mod.hasAudio) {
-        const t = this.ctx.make('Label', rowContainer, '', 'SynclockTag');
+        const t = this.ctx.make('Label', rowContainer, '', 'GlamourTag');
         t.text = 'SKIN + SFX';
         t.hittest = false;
       }
       if (mod.nsfw) {
-        const t = this.ctx.make('Label', rowContainer, '', 'SynclockTag SynclockTagWarn');
+        const t = this.ctx.make('Label', rowContainer, '', 'GlamourTag GlamourTagWarn');
         t.text = 'NSFW';
         t.hittest = false;
       }
@@ -1260,7 +1260,7 @@ export class SoloTabView {
           'Label',
           rowContainer,
           `${prefix}_blk_${hero.slug}_${mod.id}`,
-          'SynclockTag SynclockTagDanger',
+          'GlamourTag GlamourTagDanger',
         );
         t.text = 'BLOCKED';
         t.hittest = false;
@@ -1269,7 +1269,7 @@ export class SoloTabView {
           'Label',
           rowContainer,
           `${prefix}_loc_${hero.slug}_${mod.id}`,
-          'SynclockTag SynclockTagWarn',
+          'GlamourTag GlamourTagWarn',
         );
         t.text = formatLocalOnlyBadgeText(mod);
         t.hittest = false;
@@ -1279,7 +1279,7 @@ export class SoloTabView {
         'Label',
         rowContainer,
         `${prefix}_act_${hero.slug}_${mod.id}`,
-        'SynclockActivePill',
+        'GlamourActivePill',
       );
       activePill.text = 'ACTIVE';
       activePill.hittest = false;
@@ -1291,7 +1291,7 @@ export class SoloTabView {
           'Label',
           btn,
           `${prefix}_reason_${hero.slug}_${mod.id}`,
-          'SynclockLocalOnlyReason',
+          'GlamourLocalOnlyReason',
         );
         subLbl.text = explanation;
         subLbl.hittest = false;
@@ -1337,38 +1337,38 @@ export class SoloTabView {
   ): void {
     const isCurrentHero = state.matchState.localHeroSlug === hero.slug;
     const hasAnyActive = hero.activeSkinModId !== null || hero.activeAudioModId !== null;
-    const resetBtn = body.FindChildTraverse(`SynclockResetHero_${hero.slug}`);
+    const resetBtn = body.FindChildTraverse(`GlamourResetHero_${hero.slug}`);
     if (isPanelValid(resetBtn)) resetBtn.style.visibility = hasAnyActive ? 'visible' : 'collapse';
 
-    setFlag(body.FindChildTraverse(`SynclockDetailHeader_${hero.slug}`), 'SynclockCurrentHero', isCurrentHero);
-    const playingTag = body.FindChildTraverse('SynclockDetailPlayingTag');
+    setFlag(body.FindChildTraverse(`GlamourDetailHeader_${hero.slug}`), 'GlamourCurrentHero', isCurrentHero);
+    const playingTag = body.FindChildTraverse('GlamourDetailPlayingTag');
     if (isPanelValid(playingTag)) playingTag.style.visibility = isCurrentHero ? 'visible' : 'collapse';
-    const summaryLbl = body.FindChildTraverse('SynclockDetailSummary');
+    const summaryLbl = body.FindChildTraverse('GlamourDetailSummary');
     if (isPanelValid(summaryLbl)) summaryLbl.text = this.formatHeroActiveSummary(hero);
     this.patchSkinReloadBanner(body, state);
-    const skinHint = body.FindChildTraverse('SynclockSlotHint_skin');
+    const skinHint = body.FindChildTraverse('GlamourSlotHint_skin');
     if (isPanelValid(skinHint)) {
       skinHint.text = this.formatSkinHintText(state);
     }
-    const audioHint = body.FindChildTraverse('SynclockSlotHint_audio');
+    const audioHint = body.FindChildTraverse('GlamourSlotHint_audio');
     if (isPanelValid(audioHint)) {
       audioHint.text = this.formatAudioHintText(state);
     }
 
     const setRowActive = (prefix: string, idSuffix: string, active: boolean): void => {
-      setFlag(body.FindChildTraverse(`${prefix}_${hero.slug}_${idSuffix}`), 'SynclockSelected', active);
+      setFlag(body.FindChildTraverse(`${prefix}_${hero.slug}_${idSuffix}`), 'GlamourSelected', active);
       const pill = body.FindChildTraverse(`${prefix}_act_${hero.slug}_${idSuffix}`);
       if (isPanelValid(pill)) pill.style.visibility = active ? 'visible' : 'collapse';
     };
 
-    setRowActive('SynclockSkinBtn', 'vanilla', hero.activeSkinModId === null);
+    setRowActive('GlamourSkinBtn', 'vanilla', hero.activeSkinModId === null);
     for (const mod of visualMods) {
-      setRowActive('SynclockSkinBtn', mod.id, hero.activeSkinModId === mod.id);
+      setRowActive('GlamourSkinBtn', mod.id, hero.activeSkinModId === mod.id);
     }
 
-    setRowActive('SynclockAudioBtn', 'vanilla', hero.activeAudioModId === null);
+    setRowActive('GlamourAudioBtn', 'vanilla', hero.activeAudioModId === null);
     for (const mod of audioMods) {
-      setRowActive('SynclockAudioBtn', mod.id, hero.activeAudioModId === mod.id);
+      setRowActive('GlamourAudioBtn', mod.id, hero.activeAudioModId === mod.id);
     }
 
     const shareEnabled =
@@ -1379,8 +1379,8 @@ export class SoloTabView {
       hero.slug in state.settings.perHeroPreferLocal
         ? state.settings.perHeroPreferLocal[hero.slug]
         : hero.preferLocal;
-    setFlag(body.FindChildTraverse(`SynclockDetailShare_${hero.slug}`), 'SynclockOn', shareEnabled);
-    setFlag(body.FindChildTraverse(`SynclockDetailSeeOthers_${hero.slug}`), 'SynclockOn', !preferLocal);
+    setFlag(body.FindChildTraverse(`GlamourDetailShare_${hero.slug}`), 'GlamourOn', shareEnabled);
+    setFlag(body.FindChildTraverse(`GlamourDetailSeeOthers_${hero.slug}`), 'GlamourOn', !preferLocal);
   }
 
   private skinReloadBannerVisible(state: StateSnapshot): boolean {
@@ -1399,15 +1399,15 @@ export class SoloTabView {
   }
 
   private buildSkinReloadBanner(body: PanoramaPanel, state: StateSnapshot): void {
-    const banner = this.ctx.make('Panel', body, 'SynclockSkinReloadBanner', 'SynclockSkinReloadBanner');
+    const banner = this.ctx.make('Panel', body, 'GlamourSkinReloadBanner', 'GlamourSkinReloadBanner');
     banner.style.visibility = this.skinReloadBannerVisible(state) ? 'visible' : 'collapse';
 
-    const txt = this.ctx.make('Label', banner, 'SynclockSkinReloadText', 'SynclockSkinReloadText');
+    const txt = this.ctx.make('Label', banner, 'GlamourSkinReloadText', 'GlamourSkinReloadText');
     txt.text = this.formatSkinReloadText(state);
     txt.hittest = false;
 
-    const btn = this.ctx.make('Button', banner, 'SynclockApplySkinNowBtn', 'SynclockSkinReloadBtn');
-    const lbl = this.ctx.make('Label', btn, 'SynclockApplySkinNowLbl', 'SynclockSkinReloadBtnLabel');
+    const btn = this.ctx.make('Button', banner, 'GlamourApplySkinNowBtn', 'GlamourSkinReloadBtn');
+    const lbl = this.ctx.make('Label', btn, 'GlamourApplySkinNowLbl', 'GlamourSkinReloadBtnLabel');
     lbl.text = 'Apply Skin Now';
     lbl.hittest = false;
     btn.SetPanelEvent('onactivate', () => {
@@ -1421,11 +1421,11 @@ export class SoloTabView {
   }
 
   private patchSkinReloadBanner(body: PanoramaPanel, state: StateSnapshot): void {
-    const banner = body.FindChildTraverse('SynclockSkinReloadBanner');
+    const banner = body.FindChildTraverse('GlamourSkinReloadBanner');
     if (isPanelValid(banner)) {
       banner.style.visibility = this.skinReloadBannerVisible(state) ? 'visible' : 'collapse';
     }
-    const txt = body.FindChildTraverse('SynclockSkinReloadText');
+    const txt = body.FindChildTraverse('GlamourSkinReloadText');
     if (isPanelValid(txt)) {
       txt.text = this.formatSkinReloadText(state);
     }
@@ -1444,7 +1444,7 @@ export class SoloTabView {
         this.ctx.api.DispatchEvent('CitadelConCommand', `map ${map}`);
       }
     } catch (err) {
-      this.ctx.safeMsg(`[Synclock] quick skin reload error: ${String(err)}`);
+      this.ctx.safeMsg(`[Glamour] quick skin reload error: ${String(err)}`);
     }
   }
 
@@ -1457,10 +1457,10 @@ export class SoloTabView {
   }
 
   private tileBadgeClass(hasSkin: boolean, hasAudio: boolean, installedCount: number): string {
-    if (hasSkin) return 'SynclockTileBadge SynclockTileBadgeActive';
-    if (hasAudio) return 'SynclockTileBadge SynclockTileBadgeActive SynclockTileBadgeAudio';
-    if (installedCount > 0) return 'SynclockTileBadge';
-    return 'SynclockTileBadge';
+    if (hasSkin) return 'GlamourTileBadge GlamourTileBadgeActive';
+    if (hasAudio) return 'GlamourTileBadge GlamourTileBadgeActive GlamourTileBadgeAudio';
+    if (installedCount > 0) return 'GlamourTileBadge';
+    return 'GlamourTileBadge';
   }
 
   private formatHeroActiveSummary(hero: LocalHeroState): string {

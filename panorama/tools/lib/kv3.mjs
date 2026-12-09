@@ -533,7 +533,7 @@ export function buildScriptResource(name, sourceBuf) {
     m_InputDependencies: [
       {
         m_RelativeFilename: `panorama/scripts/${name}.js`,
-        m_SearchPath: 'citadel/synclock',
+        m_SearchPath: 'citadel/glamour',
         m_nFileCRC: u32(crc),
         m_bOptional: false,
         m_bFileExists: true,
@@ -584,7 +584,7 @@ export function buildStyleResource(name, sourceBuf) {
     m_InputDependencies: [
       {
         m_RelativeFilename: `panorama/styles/${name}.css`,
-        m_SearchPath: 'citadel/synclock',
+        m_SearchPath: 'citadel/glamour',
         m_nFileCRC: u32(crc),
         m_bOptional: false,
         m_bFileExists: true,
@@ -640,7 +640,7 @@ export function buildLayoutResource(name, rootAst) {
     m_InputDependencies: [
       {
         m_RelativeFilename: `panorama/layout/${name}.xml`,
-        m_SearchPath: 'citadel/synclock',
+        m_SearchPath: 'citadel/glamour',
         m_nFileCRC: u32(crc),
         m_bOptional: false,
         m_bFileExists: true,

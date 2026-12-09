@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { SoundGenDispatcher } from '../src/convar';
-import { bootstrapSynclock } from '../src/index';
-import { SynclockBridge } from '../src/synclock_bridge';
-import { SynclockEscapeUi } from '../src/synclock_ui';
+import { bootstrapGlamour } from '../src/index';
+import { GlamourBridge } from '../src/glamour_bridge';
+import { GlamourEscapeUi } from '../src/glamour_ui';
 import { MockPanel, type MockPanoramaEnv, createMockPanoramaEnv } from './mock_panorama';
 
 function drainBridgeOutbound(env: MockPanoramaEnv): void {
@@ -27,14 +27,14 @@ function drainBridgeOutbound(env: MockPanoramaEnv): void {
 function setupUiEnv() {
   const env = createMockPanoramaEnv();
   const convar = new SoundGenDispatcher(env.api.DispatchEvent);
-  const bridge = new SynclockBridge({
+  const bridge = new GlamourBridge({
     api: env.api,
-    config: { bridgeUrl: 'https://synclock.example/bridge.html', port: 47821, token: 't' },
+    config: { bridgeUrl: 'https://glamour.example/bridge.html', port: 47821, token: 't' },
   });
   bridge.onSoundGen((gen) => convar.sync(gen));
   bridge.start(env.contextPanel);
 
-  const ui = new SynclockEscapeUi({
+  const ui = new GlamourEscapeUi({
     api: env.api,
     rootPanel: env.contextPanel,
     bridge,
@@ -42,7 +42,7 @@ function setupUiEnv() {
   });
   ui.start();
 
-  const htmlPanel = env.contextPanel.FindChildTraverse('SynclockBridgeHtml') as MockPanel;
+  const htmlPanel = env.contextPanel.FindChildTraverse('GlamourBridgeHtml') as MockPanel;
   return { env, bridge, convar, ui, htmlPanel };
 }
 
@@ -54,30 +54,30 @@ function lastSentCommand(htmlPanel: MockPanel): Record<string, unknown> | null {
   return null;
 }
 
-describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
-  it('injects SYNCLOCK before SettingsRow in #SubOptions and shows offline banner gracefully', () => {
+describe('GlamourEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
+  it('injects GLAMOUR before SettingsRow in #SubOptions and shows offline banner gracefully', () => {
     const { env, ui } = setupUiEnv();
 
-    const menuRow = env.subOptions.FindChildTraverse('SynclockMenuRow') as MockPanel;
+    const menuRow = env.subOptions.FindChildTraverse('GlamourMenuRow') as MockPanel;
     expect(menuRow).not.toBeNull();
     expect(env.subOptions.children.indexOf(menuRow)).toBeLessThan(
       env.subOptions.children.indexOf(env.settingsRow),
     );
 
-    const offlineBadge = env.subOptions.FindChildTraverse('SynclockMenuOfflineBadge') as MockPanel;
+    const offlineBadge = env.subOptions.FindChildTraverse('GlamourMenuOfflineBadge') as MockPanel;
     expect(offlineBadge.style.visibility).toBe('visible');
 
-    // Open Escape menu and click SYNCLOCK while offline
+    // Open Escape menu and click GLAMOUR while offline
     env.hudRoot.AddClass('ShowEscapeMenu');
-    const menuBtn = env.subOptions.FindChildTraverse('SynclockMenuButton') as MockPanel;
+    const menuBtn = env.subOptions.FindChildTraverse('GlamourMenuButton') as MockPanel;
     menuBtn.trigger('onactivate');
     expect(ui.isOpen()).toBe(true);
 
-    const drawer = env.escapeMenu.FindChildTraverse('SynclockDrawer') as MockPanel;
-    expect(drawer.BHasClass('SynclockOffline')).toBe(true);
-    const offlineText = drawer.FindChildTraverse('SynclockOfflineText') as MockPanel;
+    const drawer = env.escapeMenu.FindChildTraverse('GlamourDrawer') as MockPanel;
+    expect(drawer.BHasClass('GlamourOffline')).toBe(true);
+    const offlineText = drawer.FindChildTraverse('GlamourOfflineText') as MockPanel;
     expect(offlineText.text).toBe(
-      "Synclock isn't running — launch Deadlock through Steam with Synclock's launch option.",
+      "Glamour isn't running — launch Deadlock through Steam with Glamour's launch option.",
     );
   });
 
@@ -178,30 +178,30 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       },
     });
 
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_READY:1');
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_READY:1');
     env.emitHtmlTitle(
       htmlPanel,
-      'SYNCLOCK_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}',
+      'GLAMOUR_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}',
     );
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK:1:3:' + JSON.stringify(makeSnapshot(null, null, 0)));
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR:1:3:' + JSON.stringify(makeSnapshot(null, null, 0)));
 
-    const offlineBadge = env.subOptions.FindChildTraverse('SynclockMenuOfflineBadge') as MockPanel;
+    const offlineBadge = env.subOptions.FindChildTraverse('GlamourMenuOfflineBadge') as MockPanel;
     expect(offlineBadge.style.visibility).toBe('collapse');
 
     env.hudRoot.AddClass('ShowEscapeMenu');
     ui.open();
 
     // 1a. Live Switcher starts in Hero Portrait Grid with "Modded" filter active by default
-    const atlasTile = env.escapeMenu.FindChildTraverse('SynclockHeroTile_atlas') as MockPanel;
+    const atlasTile = env.escapeMenu.FindChildTraverse('GlamourHeroTile_atlas') as MockPanel;
     expect(atlasTile).not.toBeNull();
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_chrono')).toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_chrono')).toBeNull();
 
-    const atlasImg = env.escapeMenu.FindChildTraverse('SynclockHeroImg_atlas') as MockPanel;
+    const atlasImg = env.escapeMenu.FindChildTraverse('GlamourHeroImg_atlas') as MockPanel;
     expect(atlasImg.imageSrc).toBe('s2r://panorama/images/heroes/bull_card_psd.vtex');
     expect(atlasImg.imageScaling).toBe('stretch-to-cover-preserve-aspect');
 
     // Rescan button sits in the My Mods filter bar, shows plain-English tooltip, and sends rescan_library
-    const rescanBtn = env.escapeMenu.FindChildTraverse('SynclockRescanBtn') as MockPanel;
+    const rescanBtn = env.escapeMenu.FindChildTraverse('GlamourRescanBtn') as MockPanel;
     expect(rescanBtn).not.toBeNull();
     rescanBtn.trigger('onmouseover');
     expect(env.dispatched).toContainEqual({
@@ -218,20 +218,20 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     expect(lastSentCommand(htmlPanel)).toEqual({ cmd: 'rescan_library' });
 
     // Switching filter to "All" shows unmodded hero portraits too
-    const allFilterBtn = env.escapeMenu.FindChildTraverse('SynclockFilterBtn_all') as MockPanel;
+    const allFilterBtn = env.escapeMenu.FindChildTraverse('GlamourFilterBtn_all') as MockPanel;
     allFilterBtn.trigger('onactivate');
-    const chronoTile = env.escapeMenu.FindChildTraverse('SynclockHeroTile_chrono') as MockPanel;
+    const chronoTile = env.escapeMenu.FindChildTraverse('GlamourHeroTile_chrono') as MockPanel;
     expect(chronoTile).not.toBeNull();
-    const chronoImg = env.escapeMenu.FindChildTraverse('SynclockHeroImg_chrono') as MockPanel;
+    const chronoImg = env.escapeMenu.FindChildTraverse('GlamourHeroImg_chrono') as MockPanel;
     expect(chronoImg.imageSrc).toBe('s2r://panorama/images/heroes/chrono_card_psd.vtex');
 
     // 1b. Click Abrams's portrait -> opens Abrams Detail Picker with separate Skin + SFX sections
-    const atlasTileAll = env.escapeMenu.FindChildTraverse('SynclockHeroTile_atlas') as MockPanel;
+    const atlasTileAll = env.escapeMenu.FindChildTraverse('GlamourHeroTile_atlas') as MockPanel;
     atlasTileAll.trigger('onactivate');
     expect(ui.getSelectedHeroSlug()).toBe('atlas');
 
-    const skinBtn = env.escapeMenu.FindChildTraverse('SynclockSkinBtn_atlas_abrams_skin') as MockPanel;
-    const audioBtn = env.escapeMenu.FindChildTraverse('SynclockAudioBtn_atlas_ed_sfx') as MockPanel;
+    const skinBtn = env.escapeMenu.FindChildTraverse('GlamourSkinBtn_atlas_abrams_skin') as MockPanel;
+    const audioBtn = env.escapeMenu.FindChildTraverse('GlamourAudioBtn_atlas_ed_sfx') as MockPanel;
     expect(skinBtn).not.toBeNull();
     expect(audioBtn).not.toBeNull();
 
@@ -258,15 +258,15 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     // Live state_snapshot push updates selected state IN PLACE without destroying buttons (preserves scroll!)
     env.emitHtmlTitle(
       htmlPanel,
-      'SYNCLOCK:1:4:' + JSON.stringify(makeSnapshot('abrams_skin', 'ed_sfx', 1)),
+      'GLAMOUR:1:4:' + JSON.stringify(makeSnapshot('abrams_skin', 'ed_sfx', 1)),
     );
     expect(skinBtn.valid).toBe(true);
     expect(audioBtn.valid).toBe(true);
-    expect(skinBtn.BHasClass('SynclockSelected')).toBe(true);
-    expect(audioBtn.BHasClass('SynclockSelected')).toBe(true);
-    const resetHeroBtn = env.escapeMenu.FindChildTraverse('SynclockResetHero_atlas') as MockPanel;
+    expect(skinBtn.BHasClass('GlamourSelected')).toBe(true);
+    expect(audioBtn.BHasClass('GlamourSelected')).toBe(true);
+    const resetHeroBtn = env.escapeMenu.FindChildTraverse('GlamourResetHero_atlas') as MockPanel;
     expect(resetHeroBtn.style.visibility).toBe('visible');
-    const genLabel = env.escapeMenu.FindChildTraverse('SynclockGenLabel') as MockPanel;
+    const genLabel = env.escapeMenu.FindChildTraverse('GlamourGenLabel') as MockPanel;
     expect(genLabel.text).not.toContain('AUDIO GEN');
     expect(env.dispatched).toContainEqual({
       eventName: 'CitadelConCommand',
@@ -274,30 +274,30 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     });
 
     // Unsafe mod click is blocked locally and does not replace last command
-    const unsafeBtn = env.escapeMenu.FindChildTraverse('SynclockSkinBtn_atlas_bad_mod') as MockPanel;
+    const unsafeBtn = env.escapeMenu.FindChildTraverse('GlamourSkinBtn_atlas_bad_mod') as MockPanel;
     const urlCountBeforeUnsafe = htmlPanel.urls.length;
     unsafeBtn.trigger('onactivate');
     expect(htmlPanel.urls.length).toBe(urlCountBeforeUnsafe);
 
     // Back button returns cleanly to the Hero Portrait Grid
-    const backBtn = env.escapeMenu.FindChildTraverse('SynclockBackBtn') as MockPanel;
+    const backBtn = env.escapeMenu.FindChildTraverse('GlamourBackBtn') as MockPanel;
     backBtn.trigger('onactivate');
     expect(ui.getSelectedHeroSlug()).toBeNull();
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_atlas')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_atlas')).not.toBeNull();
 
     // 2. Current Match tab: Hero portrait, Trust Peer, Mute SFX, Hide Skin, Flag NSFW, 2-step Reconnect
     ui.selectTab('match');
-    const peerImg = env.escapeMenu.FindChildTraverse('SynclockPeerImg_peer_1__nano') as MockPanel;
+    const peerImg = env.escapeMenu.FindChildTraverse('GlamourPeerImg_peer_1__nano') as MockPanel;
     expect(peerImg.imageSrc).toBe('s2r://panorama/images/heroes/nano_card_psd.vtex');
 
     // Blocked peer with missedWindow=true must NOT show LATE or ReconnectBox!
-    const blockedReconBox = env.escapeMenu.FindChildTraverse('SynclockReconnectBox') as MockPanel;
+    const blockedReconBox = env.escapeMenu.FindChildTraverse('GlamourReconnectBox') as MockPanel;
     expect(blockedReconBox.style.visibility).toBe('collapse');
-    const blockedMissedTag = env.escapeMenu.FindChildTraverse('SynclockPeerMissed_peer_1__nano') as MockPanel;
+    const blockedMissedTag = env.escapeMenu.FindChildTraverse('GlamourPeerMissed_peer_1__nano') as MockPanel;
     expect(blockedMissedTag.style.visibility).toBe('collapse');
 
-    const trustBtn = env.escapeMenu.FindChildTraverse('SynclockTrust_peer_1__nano') as MockPanel;
-    expect(trustBtn.BHasClass('SynclockActionTrustPrompt')).toBe(true);
+    const trustBtn = env.escapeMenu.FindChildTraverse('GlamourTrust_peer_1__nano') as MockPanel;
+    expect(trustBtn.BHasClass('GlamourActionTrustPrompt')).toBe(true);
     trustBtn.trigger('onactivate');
     drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
@@ -306,7 +306,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       trusted: true,
     });
 
-    const muteBtn = env.escapeMenu.FindChildTraverse('SynclockMute_peer_1__nano') as MockPanel;
+    const muteBtn = env.escapeMenu.FindChildTraverse('GlamourMute_peer_1__nano') as MockPanel;
     muteBtn.trigger('onactivate');
     drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
@@ -315,7 +315,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       muted: true,
     });
 
-    const hideBtn = env.escapeMenu.FindChildTraverse('SynclockHide_peer_1__nano') as MockPanel;
+    const hideBtn = env.escapeMenu.FindChildTraverse('GlamourHide_peer_1__nano') as MockPanel;
     hideBtn.trigger('onactivate');
     drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
@@ -324,7 +324,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       hidden: true,
     });
 
-    const flagBtn = env.escapeMenu.FindChildTraverse('SynclockFlag_peer_1__nano') as MockPanel;
+    const flagBtn = env.escapeMenu.FindChildTraverse('GlamourFlag_peer_1__nano') as MockPanel;
     flagBtn.trigger('onactivate');
     drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
@@ -336,7 +336,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     // 3. Settings tab: toggle Allow Stranger Uploads, Streamer Mode, Cache Cap 4096, Per-Hero Prefer Local
     ui.selectTab('settings');
     const strangerToggle = env.escapeMenu.FindChildTraverse(
-      'SynclockSet_allowStrangerUploads',
+      'GlamourSet_allowStrangerUploads',
     ) as MockPanel;
     strangerToggle.trigger('onactivate');
     drainBridgeOutbound(env);
@@ -346,7 +346,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     });
 
     const streamerToggle = env.escapeMenu.FindChildTraverse(
-      'SynclockSet_streamerSfwOnly',
+      'GlamourSet_streamerSfwOnly',
     ) as MockPanel;
     streamerToggle.trigger('onactivate');
     drainBridgeOutbound(env);
@@ -355,7 +355,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       patch: { streamerSfwOnly: true },
     });
 
-    const cache4gb = env.escapeMenu.FindChildTraverse('SynclockSet_cacheCapMb_4096') as MockPanel;
+    const cache4gb = env.escapeMenu.FindChildTraverse('GlamourSet_cacheCapMb_4096') as MockPanel;
     cache4gb.trigger('onactivate');
     drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
@@ -364,19 +364,19 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     });
 
     // Per-hero sharing lives strictly inside each hero's page under My Mods (not Settings)
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroPrefsHeader')).toBeNull();
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroPreferLocal_atlas')).toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroPrefsHeader')).toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroPreferLocal_atlas')).toBeNull();
 
     ui.selectTab('solo');
     ui.selectHeroDetail('atlas');
     const detailShareBtn = env.escapeMenu.FindChildTraverse(
-      'SynclockDetailShare_atlas',
+      'GlamourDetailShare_atlas',
     ) as MockPanel;
     const seeOthersBtn = env.escapeMenu.FindChildTraverse(
-      'SynclockDetailSeeOthers_atlas',
+      'GlamourDetailSeeOthers_atlas',
     ) as MockPanel;
-    expect(detailShareBtn.BHasClass('SynclockOn')).toBe(true);
-    expect(seeOthersBtn.BHasClass('SynclockOn')).toBe(true);
+    expect(detailShareBtn.BHasClass('GlamourOn')).toBe(true);
+    expect(seeOthersBtn.BHasClass('GlamourOn')).toBe(true);
 
     seeOthersBtn.trigger('onactivate');
     drainBridgeOutbound(env);
@@ -399,11 +399,11 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     // 4. Reconnect to Load requires 2 clicks so stray clicks never disconnect mid-match
     env.emitHtmlTitle(
       htmlPanel,
-      'SYNCLOCK:1:5:' + JSON.stringify(makeSnapshot('abrams_skin', 'ed_sfx', 1, true, 'Loaded')),
+      'GLAMOUR:1:5:' + JSON.stringify(makeSnapshot('abrams_skin', 'ed_sfx', 1, true, 'Loaded')),
     );
     ui.selectTab('match');
     expect(blockedReconBox.style.visibility).toBe('visible');
-    const reconBtn1 = env.escapeMenu.FindChildTraverse('SynclockReconnectBtn') as MockPanel;
+    const reconBtn1 = env.escapeMenu.FindChildTraverse('GlamourReconnectBtn') as MockPanel;
     reconBtn1.trigger('onactivate');
     expect(
       env.dispatched.some(
@@ -411,7 +411,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       ),
     ).toBe(false);
 
-    const reconBtn2 = env.escapeMenu.FindChildTraverse('SynclockReconnectBtn') as MockPanel;
+    const reconBtn2 = env.escapeMenu.FindChildTraverse('GlamourReconnectBtn') as MockPanel;
     reconBtn2.trigger('onactivate');
     expect(env.dispatched).toContainEqual({
       eventName: 'CitadelConCommand',
@@ -510,20 +510,20 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       },
     });
 
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_READY:1');
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
-    env.emitHtmlTitle(htmlPanel, `SYNCLOCK:1:3:${JSON.stringify(makeGlobalSnap(44, 0))}`);
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_READY:1');
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:3:${JSON.stringify(makeGlobalSnap(44, 0))}`);
     ui.open();
 
     // Jump banner appears on Hero Grid and switches into Global Packs view
-    const jumpBanner = env.escapeMenu.FindChildTraverse('SynclockGlobalJumpBanner') as MockPanel;
+    const jumpBanner = env.escapeMenu.FindChildTraverse('GlamourGlobalJumpBanner') as MockPanel;
     expect(jumpBanner).not.toBeNull();
     jumpBanner.trigger('onactivate');
     expect(ui.getHeroFilter()).toBe('global');
 
     // Ed Edd n Eddy is ALL ON -> Disable All is visible, Enable All collapsed
-    const edOnBtn = env.escapeMenu.FindChildTraverse('SynclockGlobalOn_pack:ed44') as MockPanel;
-    const edOffBtn = env.escapeMenu.FindChildTraverse('SynclockGlobalOff_pack:ed44') as MockPanel;
+    const edOnBtn = env.escapeMenu.FindChildTraverse('GlamourGlobalOn_pack:ed44') as MockPanel;
+    const edOffBtn = env.escapeMenu.FindChildTraverse('GlamourGlobalOff_pack:ed44') as MockPanel;
     expect(edOnBtn.style.visibility).toBe('collapse');
     expect(edOffBtn.style.visibility).toBe('visible');
 
@@ -537,7 +537,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     });
 
     // Clicking Enable All on turned-off visual pack emits enabled: true
-    const clothOnBtn = env.escapeMenu.FindChildTraverse('SynclockGlobalOn_pack:cloth38') as MockPanel;
+    const clothOnBtn = env.escapeMenu.FindChildTraverse('GlamourGlobalOn_pack:cloth38') as MockPanel;
     expect(clothOnBtn.style.visibility).toBe('visible');
     clothOnBtn.trigger('onactivate');
     drainBridgeOutbound(env);
@@ -548,8 +548,8 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     });
 
     // Partial update patches card in-place without rebuilding DOM: both All On and All Off visible
-    env.emitHtmlTitle(htmlPanel, `SYNCLOCK:1:4:${JSON.stringify(makeGlobalSnap(43, 38))}`);
-    const edStatus = env.escapeMenu.FindChildTraverse('SynclockGlobalStatus_pack:ed44') as MockPanel;
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:4:${JSON.stringify(makeGlobalSnap(43, 38))}`);
+    const edStatus = env.escapeMenu.FindChildTraverse('GlamourGlobalStatus_pack:ed44') as MockPanel;
     expect(edStatus.text).toBe('43/44 ON');
     expect(edOnBtn.style.visibility).toBe('visible');
     expect(edOffBtn.style.visibility).toBe('visible');
@@ -612,23 +612,23 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       },
     });
 
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_READY:1');
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
-    env.emitHtmlTitle(htmlPanel, `SYNCLOCK:1:3:${JSON.stringify(makeReloadSnap('dl_hideout', true, false))}`);
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_READY:1');
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:3:${JSON.stringify(makeReloadSnap('dl_hideout', true, false))}`);
     ui.open();
     ui.selectHeroDetail('nano');
 
     // Hidden before any skin change
-    const banner = env.escapeMenu.FindChildTraverse('SynclockSkinReloadBanner') as MockPanel;
+    const banner = env.escapeMenu.FindChildTraverse('GlamourSkinReloadBanner') as MockPanel;
     expect(banner.style.visibility).toBe('collapse');
 
     // Visible once pendingSkinReload turns true in solo Hideout
-    env.emitHtmlTitle(htmlPanel, `SYNCLOCK:1:4:${JSON.stringify(makeReloadSnap('dl_hideout', true, true))}`);
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:4:${JSON.stringify(makeReloadSnap('dl_hideout', true, true))}`);
     expect(banner.style.visibility).toBe('visible');
-    const txt = env.escapeMenu.FindChildTraverse('SynclockSkinReloadText') as MockPanel;
+    const txt = env.escapeMenu.FindChildTraverse('GlamourSkinReloadText') as MockPanel;
     expect(txt.text).toContain('Hideout');
 
-    const applyBtn = env.escapeMenu.FindChildTraverse('SynclockApplySkinNowBtn') as MockPanel;
+    const applyBtn = env.escapeMenu.FindChildTraverse('GlamourApplySkinNowBtn') as MockPanel;
     applyBtn.trigger('onactivate');
     expect(ui.isOpen()).toBe(false);
     expect(env.dispatched).toContainEqual({ eventName: 'CitadelConCommand', args: ['gameui_hide'] });
@@ -639,7 +639,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     ui.open();
     env.emitHtmlTitle(
       htmlPanel,
-      `SYNCLOCK:1:5:${JSON.stringify(makeReloadSnap('new_player_basics', true, true))}`,
+      `GLAMOUR:1:5:${JSON.stringify(makeReloadSnap('new_player_basics', true, true))}`,
     );
     expect(txt.text).toContain('Sandbox');
     applyBtn.trigger('onactivate');
@@ -647,7 +647,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
 
     // Never visible in a live match
     ui.open();
-    env.emitHtmlTitle(htmlPanel, `SYNCLOCK:1:6:${JSON.stringify(makeReloadSnap('start', false, true, true))}`);
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:6:${JSON.stringify(makeReloadSnap('start', false, true, true))}`);
     expect(banner.style.visibility).toBe('collapse');
   });
 
@@ -765,32 +765,32 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       },
     };
 
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_READY:1');
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
-    env.emitHtmlTitle(htmlPanel, `SYNCLOCK:1:3:${JSON.stringify(snap)}`);
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_READY:1');
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:3:${JSON.stringify(snap)}`);
     ui.open();
 
     // Abrams (only active universal pack) is NOT counted under Modded; only McGinnis is.
     expect(ui.getHeroFilter()).toBe('modded');
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_atlas')).toBeNull();
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_forge')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_atlas')).toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_forge')).not.toBeNull();
 
     // Open McGinnis detail -> direct mount hint, LOCAL ONLY clickable badge, BLOCKED non-clickable badge.
     ui.selectHeroDetail('forge');
-    const skinHint = env.escapeMenu.FindChildTraverse('SynclockSlotHint_skin') as MockPanel;
+    const skinHint = env.escapeMenu.FindChildTraverse('GlamourSlotHint_skin') as MockPanel;
     expect(skinHint.text).toContain('restarting Deadlock');
 
-    const localOnlyTag = env.escapeMenu.FindChildTraverse('SynclockSkinBtn_loc_forge_pak09_big') as MockPanel;
+    const localOnlyTag = env.escapeMenu.FindChildTraverse('GlamourSkinBtn_loc_forge_pak09_big') as MockPanel;
     expect(localOnlyTag).not.toBeNull();
     expect(localOnlyTag.text).toBe('LOCAL ONLY · 48 MiB');
     const localOnlyReason = env.escapeMenu.FindChildTraverse(
-      'SynclockSkinBtn_reason_forge_pak09_big',
+      'GlamourSkinBtn_reason_forge_pak09_big',
     ) as MockPanel;
     expect(localOnlyReason).not.toBeNull();
     expect(localOnlyReason.text).toContain('48.0 MiB');
     expect(localOnlyReason.text).toContain('locally for you');
 
-    const localOnlyBtn = env.escapeMenu.FindChildTraverse('SynclockSkinBtn_forge_pak09_big') as MockPanel;
+    const localOnlyBtn = env.escapeMenu.FindChildTraverse('GlamourSkinBtn_forge_pak09_big') as MockPanel;
     localOnlyBtn.trigger('onactivate');
     drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
@@ -802,16 +802,16 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
 
     // Settings stays uncluttered (no per-hero sharing list)
     ui.selectTab('settings');
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroPref_forge')).toBeNull();
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroPref_atlas')).toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroPref_forge')).toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroPref_atlas')).toBeNull();
     ui.selectTab('solo');
 
-    const corruptTag = env.escapeMenu.FindChildTraverse('SynclockSkinBtn_blk_forge_corrupt_skin') as MockPanel;
+    const corruptTag = env.escapeMenu.FindChildTraverse('GlamourSkinBtn_blk_forge_corrupt_skin') as MockPanel;
     expect(corruptTag).not.toBeNull();
     expect(corruptTag.text).toBe('BLOCKED');
 
     const sentCountBefore = htmlPanel.urls.length;
-    const corruptBtn = env.escapeMenu.FindChildTraverse('SynclockSkinBtn_forge_corrupt_skin') as MockPanel;
+    const corruptBtn = env.escapeMenu.FindChildTraverse('GlamourSkinBtn_forge_corrupt_skin') as MockPanel;
     corruptBtn.trigger('onactivate');
     expect(htmlPanel.urls.length).toBe(sentCountBefore);
   });
@@ -871,16 +871,16 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       },
     });
 
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_READY:1');
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
-    env.emitHtmlTitle(htmlPanel, `SYNCLOCK:1:3:${JSON.stringify(mkSnap(true, false))}`);
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_READY:1');
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:3:${JSON.stringify(mkSnap(true, false))}`);
     ui.open();
 
     // 1. Settings toggle preserves panel identity across snapshots and toggles live state cleanly.
     ui.selectTab('settings');
-    const nsfwBtnBefore = env.escapeMenu.FindChildTraverse('SynclockSet_hideNsfw') as MockPanel;
+    const nsfwBtnBefore = env.escapeMenu.FindChildTraverse('GlamourSet_hideNsfw') as MockPanel;
     expect(nsfwBtnBefore).not.toBeNull();
-    expect(nsfwBtnBefore.BHasClass('SynclockOn')).toBe(true);
+    expect(nsfwBtnBefore.BHasClass('GlamourOn')).toBe(true);
 
     nsfwBtnBefore.trigger('onactivate');
     drainBridgeOutbound(env);
@@ -889,10 +889,10 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       patch: { hideNsfw: false },
     });
 
-    env.emitHtmlTitle(htmlPanel, `SYNCLOCK:1:4:${JSON.stringify(mkSnap(false, false))}`);
-    const nsfwBtnAfter = env.escapeMenu.FindChildTraverse('SynclockSet_hideNsfw') as MockPanel;
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:4:${JSON.stringify(mkSnap(false, false))}`);
+    const nsfwBtnAfter = env.escapeMenu.FindChildTraverse('GlamourSet_hideNsfw') as MockPanel;
     expect(nsfwBtnAfter).toBe(nsfwBtnBefore); // patched in-place, not recreated!
-    expect(nsfwBtnAfter.BHasClass('SynclockOn')).toBe(false);
+    expect(nsfwBtnAfter.BHasClass('GlamourOn')).toBe(false);
 
     // Second click must read live value (false -> true), never stale closure!
     nsfwBtnAfter.trigger('onactivate');
@@ -904,7 +904,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
 
     // 2. Waiting unconfirmed peer renders in This Match with Allow button working.
     ui.selectTab('match');
-    const trustBtn = env.escapeMenu.FindChildTraverse('SynclockTrust_win_friend__') as MockPanel;
+    const trustBtn = env.escapeMenu.FindChildTraverse('GlamourTrust_win_friend__') as MockPanel;
     expect(trustBtn).not.toBeNull();
     trustBtn.trigger('onactivate');
     drainBridgeOutbound(env);
@@ -973,11 +973,11 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       },
     });
 
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_READY:1');
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_READY:1');
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
     env.emitHtmlTitle(
       htmlPanel,
-      `SYNCLOCK:1:3:${JSON.stringify(
+      `GLAMOUR:1:3:${JSON.stringify(
         mkMatchSnap([
           {
             peerId: 'peer_1',
@@ -999,33 +999,33 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     ui.open();
     ui.selectTab('match');
 
-    const peerCard = env.escapeMenu.FindChildTraverse('SynclockPeer_peer_1__nano') as MockPanel;
-    const statusBadge = env.escapeMenu.FindChildTraverse('SynclockPeerStatus_peer_1__nano') as MockPanel;
-    const modLbl = env.escapeMenu.FindChildTraverse('SynclockPeerMod_peer_1__nano') as MockPanel;
-    const missedTag = env.escapeMenu.FindChildTraverse('SynclockPeerMissed_peer_1__nano') as MockPanel;
-    const hintLbl = env.escapeMenu.FindChildTraverse('SynclockPeerHint_peer_1__nano') as MockPanel;
-    const reconBox = env.escapeMenu.FindChildTraverse('SynclockReconnectBox') as MockPanel;
-    const trustBtn = env.escapeMenu.FindChildTraverse('SynclockTrust_peer_1__nano') as MockPanel;
-    const trustLbl = env.escapeMenu.FindChildTraverse('SynclockTrustLbl_peer_1__nano') as MockPanel;
-    const hideBtn = env.escapeMenu.FindChildTraverse('SynclockHide_peer_1__nano') as MockPanel;
-    const hideLbl = env.escapeMenu.FindChildTraverse('SynclockHideLbl_peer_1__nano') as MockPanel;
-    const muteBtn = env.escapeMenu.FindChildTraverse('SynclockMute_peer_1__nano') as MockPanel;
-    const muteLbl = env.escapeMenu.FindChildTraverse('SynclockMuteLbl_peer_1__nano') as MockPanel;
-    const flagBtn = env.escapeMenu.FindChildTraverse('SynclockFlag_peer_1__nano') as MockPanel;
-    const flagLbl = env.escapeMenu.FindChildTraverse('SynclockFlagLbl_peer_1__nano') as MockPanel;
+    const peerCard = env.escapeMenu.FindChildTraverse('GlamourPeer_peer_1__nano') as MockPanel;
+    const statusBadge = env.escapeMenu.FindChildTraverse('GlamourPeerStatus_peer_1__nano') as MockPanel;
+    const modLbl = env.escapeMenu.FindChildTraverse('GlamourPeerMod_peer_1__nano') as MockPanel;
+    const missedTag = env.escapeMenu.FindChildTraverse('GlamourPeerMissed_peer_1__nano') as MockPanel;
+    const hintLbl = env.escapeMenu.FindChildTraverse('GlamourPeerHint_peer_1__nano') as MockPanel;
+    const reconBox = env.escapeMenu.FindChildTraverse('GlamourReconnectBox') as MockPanel;
+    const trustBtn = env.escapeMenu.FindChildTraverse('GlamourTrust_peer_1__nano') as MockPanel;
+    const trustLbl = env.escapeMenu.FindChildTraverse('GlamourTrustLbl_peer_1__nano') as MockPanel;
+    const hideBtn = env.escapeMenu.FindChildTraverse('GlamourHide_peer_1__nano') as MockPanel;
+    const hideLbl = env.escapeMenu.FindChildTraverse('GlamourHideLbl_peer_1__nano') as MockPanel;
+    const muteBtn = env.escapeMenu.FindChildTraverse('GlamourMute_peer_1__nano') as MockPanel;
+    const muteLbl = env.escapeMenu.FindChildTraverse('GlamourMuteLbl_peer_1__nano') as MockPanel;
+    const flagBtn = env.escapeMenu.FindChildTraverse('GlamourFlag_peer_1__nano') as MockPanel;
+    const flagLbl = env.escapeMenu.FindChildTraverse('GlamourFlagLbl_peer_1__nano') as MockPanel;
 
     expect(statusBadge.text).toBe('Needs Approval');
-    expect(statusBadge.BHasClass('SynclockStatusWarn')).toBe(true);
+    expect(statusBadge.BHasClass('GlamourStatusWarn')).toBe(true);
     expect(missedTag.style.visibility).toBe('collapse');
     expect(reconBox.style.visibility).toBe('collapse');
     expect(hintLbl.style.visibility).toBe('visible');
     expect(trustLbl.text).toBe('Allow');
-    expect(flagBtn.BHasClass('SynclockDisabled')).toBe(true);
+    expect(flagBtn.BHasClass('GlamourDisabled')).toBe(true);
 
     // Push updated peer state with same structural key (inMatch, matchId, peerId + heroSlug).
     env.emitHtmlTitle(
       htmlPanel,
-      `SYNCLOCK:1:4:${JSON.stringify(
+      `GLAMOUR:1:4:${JSON.stringify(
         mkMatchSnap([
           {
             peerId: 'peer_1',
@@ -1045,29 +1045,29 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     );
 
     // DOM nodes must be preserved in-place (not destroyed/recreated).
-    expect(env.escapeMenu.FindChildTraverse('SynclockPeer_peer_1__nano')).toBe(peerCard);
-    expect(env.escapeMenu.FindChildTraverse('SynclockTrust_peer_1__nano')).toBe(trustBtn);
-    expect(env.escapeMenu.FindChildTraverse('SynclockHide_peer_1__nano')).toBe(hideBtn);
-    expect(env.escapeMenu.FindChildTraverse('SynclockMute_peer_1__nano')).toBe(muteBtn);
-    expect(env.escapeMenu.FindChildTraverse('SynclockFlag_peer_1__nano')).toBe(flagBtn);
+    expect(env.escapeMenu.FindChildTraverse('GlamourPeer_peer_1__nano')).toBe(peerCard);
+    expect(env.escapeMenu.FindChildTraverse('GlamourTrust_peer_1__nano')).toBe(trustBtn);
+    expect(env.escapeMenu.FindChildTraverse('GlamourHide_peer_1__nano')).toBe(hideBtn);
+    expect(env.escapeMenu.FindChildTraverse('GlamourMute_peer_1__nano')).toBe(muteBtn);
+    expect(env.escapeMenu.FindChildTraverse('GlamourFlag_peer_1__nano')).toBe(flagBtn);
     expect(peerCard.valid).toBe(true);
 
     // All badges, labels, classes, and hints updated in-place.
     expect(statusBadge.text).toBe('Active');
-    expect(statusBadge.BHasClass('SynclockStatusLoaded')).toBe(true);
-    expect(statusBadge.BHasClass('SynclockStatusWarn')).toBe(false);
+    expect(statusBadge.BHasClass('GlamourStatusLoaded')).toBe(true);
+    expect(statusBadge.BHasClass('GlamourStatusWarn')).toBe(false);
     expect(modLbl.text).toBe('Cyber Calico v2');
     expect(missedTag.style.visibility).toBe('visible');
     expect(reconBox.style.visibility).toBe('visible');
     expect(hintLbl.style.visibility).toBe('collapse');
-    expect(trustBtn.BHasClass('SynclockActionTrusted')).toBe(true);
-    expect(trustBtn.BHasClass('SynclockActionTrustPrompt')).toBe(false);
+    expect(trustBtn.BHasClass('GlamourActionTrusted')).toBe(true);
+    expect(trustBtn.BHasClass('GlamourActionTrustPrompt')).toBe(false);
     expect(trustLbl.text).toBe('Allowed');
-    expect(hideBtn.BHasClass('SynclockActionActive')).toBe(true);
+    expect(hideBtn.BHasClass('GlamourActionActive')).toBe(true);
     expect(hideLbl.text).toBe('Show Skin');
-    expect(muteBtn.BHasClass('SynclockActionActive')).toBe(true);
+    expect(muteBtn.BHasClass('GlamourActionActive')).toBe(true);
     expect(muteLbl.text).toBe('Unmute SFX');
-    expect(flagBtn.BHasClass('SynclockDisabled')).toBe(false);
+    expect(flagBtn.BHasClass('GlamourDisabled')).toBe(false);
 
     // Click handlers must read LIVE peer state (not stale closure values from initial build).
     trustBtn.trigger('onactivate');
@@ -1098,14 +1098,14 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       sliceSha256: 'cafebabe99',
       reason: 'nsfw',
     });
-    expect(env.escapeMenu.FindChildTraverse('SynclockPeer_peer_1__nano')).toBe(peerCard);
+    expect(env.escapeMenu.FindChildTraverse('GlamourPeer_peer_1__nano')).toBe(peerCard);
     expect(flagLbl.text).toBe('Reported');
-    expect(flagBtn.BHasClass('SynclockDisabled')).toBe(true);
+    expect(flagBtn.BHasClass('GlamourDisabled')).toBe(true);
 
     // Adding a second peer changes structural key and rebuilds peer container cleanly.
     env.emitHtmlTitle(
       htmlPanel,
-      `SYNCLOCK:1:5:${JSON.stringify(
+      `GLAMOUR:1:5:${JSON.stringify(
         mkMatchSnap([
           {
             peerId: 'peer_1',
@@ -1137,8 +1137,8 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       )}`,
     );
     expect(peerCard.valid).toBe(false);
-    expect(env.escapeMenu.FindChildTraverse('SynclockPeer_peer_1__nano')).not.toBeNull();
-    expect(env.escapeMenu.FindChildTraverse('SynclockPeer_peer_2__atlas')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourPeer_peer_1__nano')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourPeer_peer_2__atlas')).not.toBeNull();
   });
 
   it('displays concise LOCAL ONLY reasons from sliceByteSize and safetyReason with inline local explanation', () => {
@@ -1253,24 +1253,24 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       },
     };
 
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_READY:1');
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
-    env.emitHtmlTitle(htmlPanel, `SYNCLOCK:1:3:${JSON.stringify(snap)}`);
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_READY:1');
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:3:${JSON.stringify(snap)}`);
 
     ui.open();
     ui.selectHeroDetail('forge');
 
     const badge91 = env.escapeMenu.FindChildTraverse(
-      'SynclockSkinBtn_loc_forge_oversized_91',
+      'GlamourSkinBtn_loc_forge_oversized_91',
     ) as MockPanel;
     expect(badge91.text).toBe('LOCAL ONLY · 91 MiB');
     const reason91 = env.escapeMenu.FindChildTraverse(
-      'SynclockSkinBtn_reason_forge_oversized_91',
+      'GlamourSkinBtn_reason_forge_oversized_91',
     ) as MockPanel;
     expect(reason91.text).toContain('Slice 91.0 MiB exceeds 40 MiB online sync cap');
     expect(reason91.text).toContain('locally for you');
 
-    const btn91 = env.escapeMenu.FindChildTraverse('SynclockSkinBtn_forge_oversized_91') as MockPanel;
+    const btn91 = env.escapeMenu.FindChildTraverse('GlamourSkinBtn_forge_oversized_91') as MockPanel;
     btn91.trigger('onmouseover');
     expect(env.dispatched).toContainEqual({
       eventName: 'CitadelUIShowTextTooltip',
@@ -1278,42 +1278,42 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     });
 
     const badge172 = env.escapeMenu.FindChildTraverse(
-      'SynclockSkinBtn_loc_forge_size_only_mod',
+      'GlamourSkinBtn_loc_forge_size_only_mod',
     ) as MockPanel;
     expect(badge172.text).toBe('LOCAL ONLY · 172 MiB');
 
     // Tiny sliceByteSize with missing safetyReason must NOT falsely claim exceeding 160 MiB cap!
     const badgeTiny = env.escapeMenu.FindChildTraverse(
-      'SynclockSkinBtn_loc_forge_tiny_no_reason',
+      'GlamourSkinBtn_loc_forge_tiny_no_reason',
     ) as MockPanel;
     expect(badgeTiny.text).toBe('LOCAL ONLY');
     const reasonTiny = env.escapeMenu.FindChildTraverse(
-      'SynclockSkinBtn_reason_forge_tiny_no_reason',
+      'GlamourSkinBtn_reason_forge_tiny_no_reason',
     ) as MockPanel;
     expect(reasonTiny.text).toBe('Not synced online · Still works locally for you.');
 
     // VRAM safety reason must NOT be misformatted as the 14 MiB compressed file size!
     const badgeVram = env.escapeMenu.FindChildTraverse(
-      'SynclockSkinBtn_loc_forge_vram_heavy',
+      'GlamourSkinBtn_loc_forge_vram_heavy',
     ) as MockPanel;
     expect(badgeVram.text).toBe('LOCAL ONLY · VRAM 280 MiB');
 
     // validator.rs:205 raw byte limit reason formats cleanly as MiB!
     const badgeBytes = env.escapeMenu.FindChildTraverse(
-      'SynclockSkinBtn_loc_forge_raw_bytes_limit',
+      'GlamourSkinBtn_loc_forge_raw_bytes_limit',
     ) as MockPanel;
     expect(badgeBytes.text).toBe('LOCAL ONLY · 172 MiB');
     const reasonBytes = env.escapeMenu.FindChildTraverse(
-      'SynclockSkinBtn_reason_forge_raw_bytes_limit',
+      'GlamourSkinBtn_reason_forge_raw_bytes_limit',
     ) as MockPanel;
     expect(reasonBytes.text).toContain('Bundle 172 MiB exceeds 160 MiB');
 
     const audioBadge = env.escapeMenu.FindChildTraverse(
-      'SynclockAudioBtn_loc_forge_long_audio',
+      'GlamourAudioBtn_loc_forge_long_audio',
     ) as MockPanel;
     expect(audioBadge.text).toBe('LOCAL ONLY · audio loop 22s exceeds 15s cap');
     const audioReason = env.escapeMenu.FindChildTraverse(
-      'SynclockAudioBtn_reason_forge_long_audio',
+      'GlamourAudioBtn_reason_forge_long_audio',
     ) as MockPanel;
     expect(audioReason.text).toContain('audio loop 22s exceeds 15s cap');
     expect(audioReason.text).toContain('locally for you');
@@ -1394,19 +1394,19 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       matchState: { inMatch: false, matchId: null, localHeroSlug: null, peers: [] },
     });
 
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_READY:1');
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
-    env.emitHtmlTitle(htmlPanel, `SYNCLOCK:1:3:${JSON.stringify(mkSnap())}`);
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_READY:1');
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:3:${JSON.stringify(mkSnap())}`);
     ui.open();
 
     // Search bar only appears in My Mods -> All, not Modded
     expect(ui.getHeroFilter()).toBe('modded');
-    expect(env.escapeMenu.FindChildTraverse('SynclockAllSearchInput')).toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourAllSearchInput')).toBeNull();
 
     ui.setHeroFilter('all');
-    const searchInput = env.escapeMenu.FindChildTraverse('SynclockAllSearchInput') as MockPanel;
-    const clearBtn = env.escapeMenu.FindChildTraverse('SynclockAllSearchClear') as MockPanel;
-    const placeholder = env.escapeMenu.FindChildTraverse('SynclockAllSearchPlaceholder') as MockPanel;
+    const searchInput = env.escapeMenu.FindChildTraverse('GlamourAllSearchInput') as MockPanel;
+    const clearBtn = env.escapeMenu.FindChildTraverse('GlamourAllSearchClear') as MockPanel;
+    const placeholder = env.escapeMenu.FindChildTraverse('GlamourAllSearchPlaceholder') as MockPanel;
     expect(searchInput).not.toBeNull();
     expect(searchInput.paneltype).toBe('TextEntry');
     expect(searchInput.acceptsinput).toBe(true);
@@ -1417,17 +1417,17 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     // Filter by installed mod name (case-insensitive)
     searchInput.text = 'CyBeR';
     searchInput.trigger('ontextentrychange');
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_nano')).not.toBeNull();
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_atlas')).toBeNull();
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_chrono')).toBeNull();
-    expect(env.escapeMenu.FindChildTraverse('SynclockSearchMod_nano_cyber')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_nano')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_atlas')).toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_chrono')).toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourSearchMod_nano_cyber')).not.toBeNull();
     expect(clearBtn.style.visibility).toBe('visible');
     expect(placeholder.style.visibility).toBe('collapse');
 
     // Snapshot refresh preserves TextEntry instance (no blur/recreate) and keeps filter active
     env.emitHtmlTitle(
       htmlPanel,
-      `SYNCLOCK:1:4:${JSON.stringify(
+      `GLAMOUR:1:4:${JSON.stringify(
         mkSnap([
           {
             slug: 'wraith',
@@ -1452,38 +1452,38 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
         ]),
       )}`,
     );
-    expect(env.escapeMenu.FindChildTraverse('SynclockAllSearchInput')).toBe(searchInput);
+    expect(env.escapeMenu.FindChildTraverse('GlamourAllSearchInput')).toBe(searchInput);
     expect(searchInput.valid).toBe(true);
     expect(searchInput.text).toBe('CyBeR');
     expect(ui.getAllSearchQuery()).toBe('CyBeR');
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_nano')).not.toBeNull();
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_wraith')).not.toBeNull();
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_atlas')).toBeNull();
-    expect(env.escapeMenu.FindChildTraverse('SynclockSearchMod_wraith_cyber_wraith')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_nano')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_wraith')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_atlas')).toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourSearchMod_wraith_cyber_wraith')).not.toBeNull();
 
     // Filter by hero slug ("chrono" -> Paradox)
     searchInput.text = 'chrono';
     searchInput.trigger('ontextentrychange');
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_chrono')).not.toBeNull();
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_nano')).toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_chrono')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_nano')).toBeNull();
 
     // Filter by hero display name ("abrams")
     searchInput.text = 'abrams';
     searchInput.trigger('ontextentrychange');
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_atlas')).not.toBeNull();
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_chrono')).toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_atlas')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_chrono')).toBeNull();
 
     // Clear button resets query and restores full roster while preserving TextEntry node
     clearBtn.trigger('onactivate');
-    expect(env.escapeMenu.FindChildTraverse('SynclockAllSearchInput')).toBe(searchInput);
+    expect(env.escapeMenu.FindChildTraverse('GlamourAllSearchInput')).toBe(searchInput);
     expect(searchInput.text).toBe('');
     expect(ui.getAllSearchQuery()).toBe('');
     expect(clearBtn.style.visibility).toBe('collapse');
     expect(placeholder.style.visibility).toBe('visible');
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_atlas')).not.toBeNull();
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_nano')).not.toBeNull();
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_chrono')).not.toBeNull();
-    expect(env.escapeMenu.FindChildTraverse('SynclockHeroTile_wraith')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_atlas')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_nano')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_chrono')).not.toBeNull();
+    expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_wraith')).not.toBeNull();
   });
 
   it('shows live syncProgress in footer and toggles Windows direct-mount banner by mountMode', () => {
@@ -1514,11 +1514,11 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       matchState: { inMatch: false, matchId: null, localHeroSlug: null, peers: [] },
     });
 
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_READY:1');
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_READY:1');
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
     env.emitHtmlTitle(
       htmlPanel,
-      `SYNCLOCK:1:3:${JSON.stringify(
+      `GLAMOUR:1:3:${JSON.stringify(
         mkSnap({
           mountMode: 'direct',
           syncProgress: { active: true, completed: 2, total: 5, label: 'Freddy Fazbear' },
@@ -1527,14 +1527,14 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     );
     ui.open();
 
-    const statusText = env.escapeMenu.FindChildTraverse('SynclockStatusText') as MockPanel;
-    const foot = env.escapeMenu.FindChildTraverse('SynclockFoot') as MockPanel;
-    const directBanner = env.escapeMenu.FindChildTraverse('SynclockDirectMountBanner') as MockPanel;
-    const directText = env.escapeMenu.FindChildTraverse('SynclockDirectMountText') as MockPanel;
+    const statusText = env.escapeMenu.FindChildTraverse('GlamourStatusText') as MockPanel;
+    const foot = env.escapeMenu.FindChildTraverse('GlamourFoot') as MockPanel;
+    const directBanner = env.escapeMenu.FindChildTraverse('GlamourDirectMountBanner') as MockPanel;
+    const directText = env.escapeMenu.FindChildTraverse('GlamourDirectMountText') as MockPanel;
 
     // Active sync progress with label + direct mount banner visible
     expect(statusText.text).toBe('Syncing 2/5 · Freddy Fazbear');
-    expect(foot.BHasClass('SynclockFootSyncing')).toBe(true);
+    expect(foot.BHasClass('GlamourFootSyncing')).toBe(true);
     expect(directBanner.style.visibility).toBe('visible');
     expect(directText.text).toBe(
       'Static mount mode (Windows Developer Mode off): live hot-swap & mid-match peer mods require enabling Settings -> System -> For developers -> Developer Mode.',
@@ -1543,7 +1543,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     // Active sync progress without label + fuse hides direct banner
     env.emitHtmlTitle(
       htmlPanel,
-      `SYNCLOCK:1:4:${JSON.stringify(
+      `GLAMOUR:1:4:${JSON.stringify(
         mkSnap({
           mountMode: 'fuse',
           syncProgress: { active: true, completed: 3, total: 5, label: null },
@@ -1556,7 +1556,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     // Sync progress inactive restores normal footer status; webdav hides direct banner
     env.emitHtmlTitle(
       htmlPanel,
-      `SYNCLOCK:1:5:${JSON.stringify(
+      `GLAMOUR:1:5:${JSON.stringify(
         mkSnap({
           mountMode: 'webdav',
           syncProgress: { active: false, completed: 5, total: 5, label: 'Done' },
@@ -1564,13 +1564,13 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       )}`,
     );
     expect(statusText.text).toBe('Ready · Live Sync On');
-    expect(foot.BHasClass('SynclockFootSyncing')).toBe(false);
+    expect(foot.BHasClass('GlamourFootSyncing')).toBe(false);
     expect(directBanner.style.visibility).toBe('collapse');
 
     // mountMode 'none' and omitted hide banner; total=0 or null syncProgress keeps normal footer
     env.emitHtmlTitle(
       htmlPanel,
-      `SYNCLOCK:1:6:${JSON.stringify(
+      `GLAMOUR:1:6:${JSON.stringify(
         mkSnap({
           mountMode: 'none',
           syncProgress: { active: true, completed: 0, total: 0, label: 'Empty' },
@@ -1582,7 +1582,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
 
     env.emitHtmlTitle(
       htmlPanel,
-      `SYNCLOCK:1:7:${JSON.stringify(mkSnap({ syncProgress: null, enabled: false }))}`,
+      `GLAMOUR:1:7:${JSON.stringify(mkSnap({ syncProgress: null, enabled: false }))}`,
     );
     expect(statusText.text).toBe('Ready · Sync Paused');
     expect(directBanner.style.visibility).toBe('collapse');
@@ -1590,7 +1590,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     // Rust pre-formatted syncProgress labels must NOT duplicate "Syncing X/Y · Syncing X/Y..."
     env.emitHtmlTitle(
       htmlPanel,
-      `SYNCLOCK:1:8:${JSON.stringify(
+      `GLAMOUR:1:8:${JSON.stringify(
         mkSnap({
           mountMode: 'fuse',
           syncProgress: {
@@ -1609,32 +1609,32 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     const env = createMockPanoramaEnv({ deferDeleteAsync: true });
     const g = globalThis as Record<string, unknown>;
     g.$ = env.api;
-    g.SynclockConfig = {
-      bridgeUrl: 'https://synclock.example/bridge.html',
+    g.GlamourConfig = {
+      bridgeUrl: 'https://glamour.example/bridge.html',
       port: 38471,
       token: 'tok-hot',
     };
 
     try {
-      const first = bootstrapSynclock();
+      const first = bootstrapGlamour();
       env.hudRoot.AddClass('ShowEscapeMenu');
       first.ui.open();
 
-      const oldRow = env.subOptions.FindChildTraverse('SynclockMenuRow') as MockPanel;
-      const oldHost = env.escapeMenu.FindChildTraverse('SynclockHost') as MockPanel;
-      const oldBridge = env.hudRoot.FindChildTraverse('SynclockBridgeHtml') as MockPanel;
+      const oldRow = env.subOptions.FindChildTraverse('GlamourMenuRow') as MockPanel;
+      const oldHost = env.escapeMenu.FindChildTraverse('GlamourHost') as MockPanel;
+      const oldBridge = env.hudRoot.FindChildTraverse('GlamourBridgeHtml') as MockPanel;
       expect(oldRow).not.toBeNull();
       expect(oldHost).not.toBeNull();
       expect(oldBridge).not.toBeNull();
 
       // Hot-reload on the same frame BEFORE Source 2 executes DeleteAsync(0)!
-      const second = bootstrapSynclock();
+      const second = bootstrapGlamour();
       second.ui.open();
 
-      const newBtn = env.subOptions.FindChildTraverse('SynclockMenuButton') as MockPanel;
-      const newHost = env.escapeMenu.FindChildTraverse('SynclockHost') as MockPanel;
-      const newDrawer = env.escapeMenu.FindChildTraverse('SynclockDrawer') as MockPanel;
-      const newBridge = env.hudRoot.FindChildTraverse('SynclockBridgeHtml') as MockPanel;
+      const newBtn = env.subOptions.FindChildTraverse('GlamourMenuButton') as MockPanel;
+      const newHost = env.escapeMenu.FindChildTraverse('GlamourHost') as MockPanel;
+      const newDrawer = env.escapeMenu.FindChildTraverse('GlamourDrawer') as MockPanel;
+      const newBridge = env.hudRoot.FindChildTraverse('GlamourBridgeHtml') as MockPanel;
       expect(newBtn).not.toBeNull();
       expect(newHost).not.toBe(oldHost);
       expect(newBridge).not.toBe(oldBridge);
@@ -1650,15 +1650,15 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       expect(newHost.valid).toBe(true);
       expect(newDrawer.valid).toBe(true);
       expect(newBridge.valid).toBe(true);
-      expect(env.subOptions.FindChildTraverse('SynclockMenuButton')).toBe(newBtn);
-      expect(env.escapeMenu.FindChildTraverse('SynclockHost')).toBe(newHost);
-      expect(env.hudRoot.FindChildTraverse('SynclockBridgeHtml')).toBe(newBridge);
+      expect(env.subOptions.FindChildTraverse('GlamourMenuButton')).toBe(newBtn);
+      expect(env.escapeMenu.FindChildTraverse('GlamourHost')).toBe(newHost);
+      expect(env.hudRoot.FindChildTraverse('GlamourBridgeHtml')).toBe(newBridge);
 
       second.cleanup();
       env.flushDeferredDeletes();
     } finally {
       delete g.$;
-      delete g.SynclockConfig;
+      delete g.GlamourConfig;
     }
   });
 
@@ -1774,34 +1774,34 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       },
     };
 
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_READY:1');
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
-    env.emitHtmlTitle(htmlPanel, `SYNCLOCK:1:3:${JSON.stringify(snap)}`);
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_READY:1');
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:3:${JSON.stringify(snap)}`);
     drainBridgeOutbound(env);
 
     ui.open();
     drainBridgeOutbound(env);
 
     // 1. PAN-M2: passive cmd_ack from request_state on open() MUST NOT flash "Saved"!
-    const statusText = env.escapeMenu.FindChildTraverse('SynclockStatusText') as MockPanel;
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK:1:4:{"type":"cmd_ack","ok":true,"soundGen":0}');
+    const statusText = env.escapeMenu.FindChildTraverse('GlamourStatusText') as MockPanel;
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR:1:4:{"type":"cmd_ack","ok":true,"soundGen":0}');
     expect(statusText.text).toBe('Ready · Live Sync On');
 
     // 2. PAN-L3: footer counts unique Loaded peers ("1 Player Synced", not 3 raw speculative rows!)
-    const genLabel = env.escapeMenu.FindChildTraverse('SynclockGenLabel') as MockPanel;
+    const genLabel = env.escapeMenu.FindChildTraverse('GlamourGenLabel') as MockPanel;
     expect(genLabel.text).toBe('1 Player Synced');
 
     // 3. PAN-M5 effective getHeroFilter(): with only universal packs, defaults cleanly to 'global'
     expect(ui.getHeroFilter()).toBe('global');
 
     // 4. PAN-M4: Apply Skin Now banner stays collapsed in mountMode === 'direct'
-    const reloadBanner = env.escapeMenu.FindChildTraverse('SynclockSkinReloadBanner') as MockPanel;
+    const reloadBanner = env.escapeMenu.FindChildTraverse('GlamourSkinReloadBanner') as MockPanel;
     expect(reloadBanner.style.visibility).toBe('collapse');
 
     // 5. PAN-M3 + PAN-H8: Global Pack LOCAL ONLY tag has hittest=true and Visuals/Audio mini-toggles
     //    display accurate asymmetric totals (15/18, 12/12) and toggle OFF cleanly when > 0 active!
     const localOnlyBadge = env.escapeMenu.FindChildTraverse(
-      'SynclockGlobalLocalOnly_pack:overhaul18',
+      'GlamourGlobalLocalOnly_pack:overhaul18',
     ) as MockPanel;
     expect(localOnlyBadge).not.toBeNull();
     expect(localOnlyBadge.hittest).toBe(true);
@@ -1815,12 +1815,12 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       ),
     ).toBe(true);
 
-    const skinLbl = env.escapeMenu.FindChildTraverse('SynclockGlobalSkinLbl_pack:overhaul18') as MockPanel;
-    const audioLbl = env.escapeMenu.FindChildTraverse('SynclockGlobalAudioLbl_pack:overhaul18') as MockPanel;
+    const skinLbl = env.escapeMenu.FindChildTraverse('GlamourGlobalSkinLbl_pack:overhaul18') as MockPanel;
+    const audioLbl = env.escapeMenu.FindChildTraverse('GlamourGlobalAudioLbl_pack:overhaul18') as MockPanel;
     expect(skinLbl.text).toBe('Visuals: 15/18');
     expect(audioLbl.text).toBe('Audio: 12/12');
 
-    const skinToggle = env.escapeMenu.FindChildTraverse('SynclockGlobalSkin_pack:overhaul18') as MockPanel;
+    const skinToggle = env.escapeMenu.FindChildTraverse('GlamourGlobalSkin_pack:overhaul18') as MockPanel;
     skinToggle.trigger('onactivate');
     drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
@@ -1830,7 +1830,7 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       slot: 'skin',
     });
 
-    const audioToggle = env.escapeMenu.FindChildTraverse('SynclockGlobalAudio_pack:overhaul18') as MockPanel;
+    const audioToggle = env.escapeMenu.FindChildTraverse('GlamourGlobalAudio_pack:overhaul18') as MockPanel;
     audioToggle.trigger('onactivate');
     drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
@@ -1842,30 +1842,30 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
 
     // 6. PAN-M5 Matching Mods universal pack shows ACTIVE from state.globalPacks even when hero overrides it
     ui.setHeroFilter('all');
-    const searchInput = env.escapeMenu.FindChildTraverse('SynclockAllSearchInput') as MockPanel;
+    const searchInput = env.escapeMenu.FindChildTraverse('GlamourAllSearchInput') as MockPanel;
     searchInput.text = 'noir';
     searchInput.trigger('ontextentrychange');
     const matchedBtn = env.escapeMenu.FindChildTraverse(
-      'SynclockSearchMod_atlas_global:overhaul:atlas',
+      'GlamourSearchMod_atlas_global:overhaul:atlas',
     ) as MockPanel;
     expect(matchedBtn).not.toBeNull();
-    expect(matchedBtn.BHasClass('SynclockSelected')).toBe(true);
+    expect(matchedBtn.BHasClass('GlamourSelected')).toBe(true);
 
     // 7. PAN-H6 + PAN-H4 + PAN-H7: Multi-slot speculative peers get distinct IDs & exact Report NSFW hash,
     //    and Blocked: Streamer SFW renders warn badge without LATE/ReconnectBox!
     ui.selectTab('match');
-    const matchCount = env.escapeMenu.FindChildTraverse('SynclockMatchCount') as MockPanel;
+    const matchCount = env.escapeMenu.FindChildTraverse('GlamourMatchCount') as MockPanel;
     expect(matchCount.text).toBe('2 Players'); // unique peerIds: peer_spec + peer_sfw
 
-    const sfwStatus = env.escapeMenu.FindChildTraverse('SynclockPeerStatus_peer_sfw__haze') as MockPanel;
+    const sfwStatus = env.escapeMenu.FindChildTraverse('GlamourPeerStatus_peer_sfw__haze') as MockPanel;
     expect(sfwStatus.text).toBe('Blocked (Streamer SFW)');
-    expect(sfwStatus.BHasClass('SynclockStatusWarn')).toBe(true);
-    const sfwMissed = env.escapeMenu.FindChildTraverse('SynclockPeerMissed_peer_sfw__haze') as MockPanel;
+    expect(sfwStatus.BHasClass('GlamourStatusWarn')).toBe(true);
+    const sfwMissed = env.escapeMenu.FindChildTraverse('GlamourPeerMissed_peer_sfw__haze') as MockPanel;
     expect(sfwMissed.style.visibility).toBe('collapse');
-    const reconBox = env.escapeMenu.FindChildTraverse('SynclockReconnectBox') as MockPanel;
+    const reconBox = env.escapeMenu.FindChildTraverse('GlamourReconnectBox') as MockPanel;
     expect(reconBox.style.visibility).toBe('collapse');
 
-    const flagNano = env.escapeMenu.FindChildTraverse('SynclockFlag_peer_spec__nano') as MockPanel;
+    const flagNano = env.escapeMenu.FindChildTraverse('GlamourFlag_peer_spec__nano') as MockPanel;
     flagNano.trigger('onactivate');
     drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
@@ -1876,11 +1876,11 @@ describe('SynclockEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
 
     // 8. PAN-M2: user settings edit transitions "Saving..." -> "Saved" on cmd_ack { ok: true }!
     ui.selectTab('settings');
-    const hideNsfwBtn = env.escapeMenu.FindChildTraverse('SynclockSet_hideNsfw') as MockPanel;
+    const hideNsfwBtn = env.escapeMenu.FindChildTraverse('GlamourSet_hideNsfw') as MockPanel;
     hideNsfwBtn.trigger('onactivate');
     drainBridgeOutbound(env);
     expect(statusText.text).toBe('Saving...');
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK:1:5:{"type":"cmd_ack","ok":true,"soundGen":0}');
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR:1:5:{"type":"cmd_ack","ok":true,"soundGen":0}');
     expect(statusText.text).toBe('Saved');
 
     // 9. PAN-L5: closing drawer dispatches CitadelUIHideTextTooltip

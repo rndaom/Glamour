@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { buildLayoutResource } from '../tools/lib/kv3.mjs';
 import { parseVpkBuffer, vpkWrite } from '../tools/lib/vpk.mjs';
-import { buildSynclockPanorama } from '../tools/build.mjs';
+import { buildGlamourPanorama } from '../tools/build.mjs';
 import {
   DEFAULT_HOST_REQUIRED_ANCHORS,
   DEFAULT_WATCHED_LAYOUT_ANCHORS,
@@ -656,8 +656,8 @@ describe('Deadlock Panorama stock layout drift detection', () => {
     expect(roundTrip.anchorsVerified).toBe(true);
   });
 
-  it('integrates buildSynclockPanorama manifest emission, rebase-stock, DRIFT_BREAKING abort, and --no-game CI mode', async () => {
-    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'synclock-drift-test-'));
+  it('integrates buildGlamourPanorama manifest emission, rebase-stock, DRIFT_BREAKING abort, and --no-game CI mode', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'glamour-drift-test-'));
     try {
       const gameDir = path.join(tmpRoot, 'deadlock');
       const distMatch = path.join(tmpRoot, 'dist-match');
@@ -678,7 +678,7 @@ describe('Deadlock Panorama stock layout drift detection', () => {
       fs.writeFileSync(baselinePath, `${JSON.stringify(initialBaseline, null, 2)}\n`, 'utf8');
 
       // 1. MATCH build
-      const matchBuild = await buildSynclockPanorama({
+      const matchBuild = await buildGlamourPanorama({
         game: gameDir,
         distDir: distMatch,
         baselinePath,
@@ -707,7 +707,7 @@ describe('Deadlock Panorama stock layout drift detection', () => {
       });
 
       const distCompat = path.join(tmpRoot, 'dist-compat');
-      const compatBuild = await buildSynclockPanorama({
+      const compatBuild = await buildGlamourPanorama({
         game: gameDir,
         distDir: distCompat,
         baselinePath,
@@ -716,7 +716,7 @@ describe('Deadlock Panorama stock layout drift detection', () => {
       expect(compatBuild.manifest.anchors_verified).toBe(true);
 
       const distRebased = path.join(tmpRoot, 'dist-rebased');
-      const rebasedBuild = await buildSynclockPanorama({
+      const rebasedBuild = await buildGlamourPanorama({
         game: gameDir,
         distDir: distRebased,
         baselinePath,
@@ -742,7 +742,7 @@ describe('Deadlock Panorama stock layout drift detection', () => {
       const distBreaking = path.join(tmpRoot, 'dist-breaking');
       let caughtError: (Error & { exitCode?: number }) | null = null;
       try {
-        await buildSynclockPanorama({
+        await buildGlamourPanorama({
           game: gameDir,
           distDir: distBreaking,
           baselinePath,
@@ -771,7 +771,7 @@ describe('Deadlock Panorama stock layout drift detection', () => {
 
       // 5. --no-game CI mode works cleanly without Deadlock installed
       const distNoGame = path.join(tmpRoot, 'dist-no-game');
-      const noGameBuild = await buildSynclockPanorama({
+      const noGameBuild = await buildGlamourPanorama({
         noGame: true,
         distDir: distNoGame,
         baselinePath,

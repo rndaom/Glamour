@@ -18,7 +18,7 @@ describe('bridge-page/bridge.html runtime relay', () => {
     vi.useFakeTimers();
     try {
       const titles: string[] = [];
-      let curTitle = 'SYNCLOCK_BOOT';
+      let curTitle = 'GLAMOUR_BOOT';
       const document = {
         get title() {
           return curTitle;
@@ -109,7 +109,7 @@ describe('bridge-page/bridge.html runtime relay', () => {
 
       vm.runInContext(extractBridgeScript(), ctx);
 
-      expect(titles[0]).toMatch(/^SYNCLOCK_READY:/);
+      expect(titles[0]).toMatch(/^GLAMOUR_READY:/);
       expect(wsUrls).toEqual(['ws://127.0.0.1:38471/ws?token=secret99']);
       expect(lastWs).not.toBeNull();
 
@@ -158,7 +158,7 @@ describe('bridge-page/bridge.html runtime relay', () => {
     vi.useFakeTimers();
     try {
       const titles: string[] = [];
-      let curTitle = 'SYNCLOCK_BOOT';
+      let curTitle = 'GLAMOUR_BOOT';
       const document = {
         get title() {
           return curTitle;
@@ -243,8 +243,8 @@ describe('bridge-page/bridge.html runtime relay', () => {
       // and the final decoded snapshot is rev === 3.
       const bySeq = new Map<number, { total: number; parts: Map<number, string> }>();
       for (const t of titles) {
-        if (!t.startsWith('SYNCLOCK:C:')) continue;
-        const body = t.slice('SYNCLOCK:C:'.length);
+        if (!t.startsWith('GLAMOUR:C:')) continue;
+        const body = t.slice('GLAMOUR:C:'.length);
         const c1 = body.indexOf(':');
         const c2 = body.indexOf(':', c1 + 1);
         const seq = Number(body.slice(0, c1));
@@ -284,7 +284,7 @@ describe('bridge-page/bridge.html runtime relay', () => {
     vi.useFakeTimers();
     try {
       const titleEvents: Array<{ t: number; value: string }> = [];
-      let curTitle = 'SYNCLOCK_BOOT';
+      let curTitle = 'GLAMOUR_BOOT';
       const document = {
         get title() {
           return curTitle;
@@ -363,9 +363,9 @@ describe('bridge-page/bridge.html runtime relay', () => {
 
       vm.runInContext(extractBridgeScript(), ctx);
 
-      // 1. Post-emit 16ms cooldown after single-frame SYNCLOCK_READY prevents same-tick overwrite!
+      // 1. Post-emit 16ms cooldown after single-frame GLAMOUR_READY prevents same-tick overwrite!
       expect(titleEvents).toHaveLength(1);
-      expect(titleEvents[0].value).toMatch(/^SYNCLOCK_READY:/);
+      expect(titleEvents[0].value).toMatch(/^GLAMOUR_READY:/);
 
       // Send a command while WS is still connecting (offline/connecting) and HTTP 200 succeeds ->
       // must NOT be queued for WS replay!
@@ -374,7 +374,7 @@ describe('bridge-page/bridge.html runtime relay', () => {
       for (const fn of hashListeners) fn();
       await vi.advanceTimersByTimeAsync(1);
       // Even though HTTP 200 already resolved and queued status + snapshot, title must still hold
-      // SYNCLOCK_READY until the 16ms post-emit cooldown elapses!
+      // GLAMOUR_READY until the 16ms post-emit cooldown elapses!
       expect(titleEvents).toHaveLength(1);
       await vi.advanceTimersByTimeAsync(64);
       expect(titleEvents.length).toBeGreaterThanOrEqual(3);

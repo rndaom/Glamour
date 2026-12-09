@@ -1,7 +1,7 @@
 {
-  "name": "synclock-panorama",
+  "name": "glamour-panorama",
   "version": "0.1.3",
-  "description": "In-game Deadlock Panorama UI, CitadelHTMLPanel bridge, and Source 2 VPK compiler for Synclock",
+  "description": "In-game Deadlock Panorama UI, CitadelHTMLPanel bridge, and Source 2 VPK compiler for Glamour",
   "private": true,
   "type": "module",
   "scripts": {

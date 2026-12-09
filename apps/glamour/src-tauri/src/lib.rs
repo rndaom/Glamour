@@ -1,0 +1,931 @@
+//! Tauri v2 desktop host for Glamour.
+//!
+//! Exposes the strongly-typed IPC bridge consumed by `apps/glamour/src/lib/ipc.ts`
+//! and delegates all domain logic directly to `glamour-desktop-core`.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use glamour_desktop_core::branding;
+use glamour_desktop_core::health::{
+    self, HealthCheckOptions, HealthCheckReport, RemediationOptions,
+};
+use glamour_desktop_core::installer_sync::{
+    self, SetupRequest as CoreSetupRequest, SetupStatus as CoreSetupStatus,
+    UninstallRequest as CoreUninstallRequest, UninstallStatus as CoreUninstallStatus,
+};
+use glamour_desktop_core::mod_overview::{self, WardrobeOverview, WardrobeStats};
+use glamour_desktop_core::runtime_status;
+use glamour_desktop_core::steam_vdf::{self, SteamDiscovery};
+use glamour_desktop_core::updater::{self, UpdateCheckResult};
+use serde::{Deserialize, Serialize};
+use glamour_agent::config::{
+    BridgeStateSnapshot, SettingsPatch, GlamourSettings, UiCommand, UiPeerEntry, UiSyncProgress,
+    default_cache_dir, default_config_dir,
+};
+use tauri::Manager;
+use tauri_plugin_opener::OpenerExt;
+
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const MAX_PORTRAIT_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_LOCAL_FONT_BYTES: u64 = 4 * 1024 * 1024;
+const ALLOWED_EXTERNAL_SCHEMES: &[&str] = &["https://", "http://", "steam://"];
+
+const LOCAL_DEADLOCK_FONTS: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "valveoracle-medium.ttf",
+        "DeadlockOracle",
+        "500",
+        "normal",
+        "font/ttf",
+    ),
+    (
+        "valveoracle-semibold.ttf",
+        "DeadlockOracle",
+        "700",
+        "normal",
+        "font/ttf",
+    ),
+    (
+        "valvepulp-bold.ttf",
+        "DeadlockPulp",
+        "700",
+        "normal",
+        "font/ttf",
+    ),
+    (
+        "radiance-regular.otf",
+        "DeadlockRadiance",
+        "400",
+        "normal",
+        "font/otf",
+    ),
+    (
+        "radiance-semibold.otf",
+        "DeadlockRadiance",
+        "600",
+        "normal",
+        "font/otf",
+    ),
+];
+
+// ---------------------------------------------------------------------------
+// IPC DTOs (camelCase — schema-locked with apps/glamour/src/lib/ipc.ts)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppInfo {
+    pub name: String,
+    pub version: String,
+    pub platform: String,
+    pub arch: String,
+    pub repo_url: String,
+    pub signpath_policy_url: String,
+    pub config_dir: String,
+    pub cache_dir: String,
+    pub runtime_prefix: String,
+    pub runtime_state_dir: String,
+    pub agent_log_path: String,
+    pub citadel_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveRuntimeStatus {
+    pub state: String,
+    pub agent_running: bool,
+    pub agent_pid: Option<u32>,
+    pub agent_version: Option<String>,
+    pub mount_mode: Option<String>,
+    pub bridge_port: Option<u16>,
+    pub steam_configured: bool,
+    pub deadlock_found: bool,
+    pub server_url: String,
+    pub active_match_id: Option<String>,
+    pub current_map: Option<String>,
+    pub local_hero_slug: Option<String>,
+    pub active_peers: Vec<UiPeerEntry>,
+    pub sync_progress: Option<UiSyncProgress>,
+    pub updated_at_epoch_s: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupSteamRequest {
+    #[serde(default)]
+    pub account_ids: Vec<String>,
+    #[serde(default)]
+    pub auto_restart_steam: bool,
+    pub citadel_dir: Option<String>,
+    pub config_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupResult {
+    pub status: String,
+    pub message: String,
+    pub configured_accounts: Vec<String>,
+    pub backup_paths: Vec<String>,
+    pub manual_launch_options: String,
+    pub steam_restarted: bool,
+    pub files_copied: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallRequest {
+    #[serde(default)]
+    pub account_ids: Vec<String>,
+    #[serde(default)]
+    pub auto_restart_steam: bool,
+    #[serde(default = "default_true")]
+    pub remove_runtime_files: bool,
+    #[serde(default)]
+    pub purge_user_data: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallResult {
+    pub status: String,
+    pub message: String,
+    pub restored_accounts: Vec<String>,
+    pub removed_paths: Vec<String>,
+    pub gameinfo_cleaned: bool,
+    pub prefix_removed: bool,
+    pub user_data_purged: bool,
+    pub steam_restarted: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlamourSettingsPatch {
+    pub enabled: Option<bool>,
+    pub hide_nsfw: Option<bool>,
+    pub streamer_sfw_only: Option<bool>,
+    pub allow_stranger_uploads: Option<bool>,
+    pub vanilla_when_peer_unmodded: Option<bool>,
+    pub max_download_wait_ms: Option<u64>,
+    pub cache_cap_mb: Option<u64>,
+    pub server_url: Option<String>,
+    pub per_hero_share: Option<BTreeMap<String, bool>>,
+    pub per_hero_prefer_local: Option<BTreeMap<String, bool>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportVpkResponse {
+    pub imported_path: String,
+    pub file_name: String,
+    pub byte_size: u64,
+    pub renamed: bool,
+    pub overview: WardrobeOverview,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearPeerCacheResponse {
+    pub removed_files: usize,
+    pub freed_bytes: u64,
+    pub stats: WardrobeStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthRemediationResponse {
+    pub action_id: String,
+    pub ok: bool,
+    pub needs_steam_restart: bool,
+    pub message: String,
+    pub report: HealthCheckReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDeadlockFont {
+    pub family: String,
+    pub weight: String,
+    pub style: String,
+    pub mime: String,
+    pub data_base64: String,
+}
+
+// ---------------------------------------------------------------------------
+// Internal Helpers
+// ---------------------------------------------------------------------------
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn bundled_runtime_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let res_dir = app.path().resource_dir().ok()?;
+    let runtime = res_dir.join("runtime");
+    if runtime.is_dir() {
+        Some(runtime)
+    } else if res_dir.is_dir() {
+        Some(res_dir)
+    } else {
+        None
+    }
+}
+
+fn resolve_citadel_dir() -> Option<PathBuf> {
+    steam_vdf::discover_steam(None, None).deadlock_citadel_dir
+}
+
+fn load_wardrobe_sync() -> Result<WardrobeOverview, String> {
+    let citadel_dir = resolve_citadel_dir();
+    let config_dir = default_config_dir();
+    mod_overview::get_wardrobe_overview(citadel_dir.as_deref(), &config_dir)
+        .map_err(|e| format!("failed to load wardrobe overview: {e}"))
+}
+
+fn is_valid_hero_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 64
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn read_png_as_data_url(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() < PNG_SIGNATURE.len() as u64 || meta.len() > MAX_PORTRAIT_BYTES
+    {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if !bytes.starts_with(PNG_SIGNATURE) {
+        return None;
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Some(format!("data:image/png;base64,{encoded}"))
+}
+
+// ---------------------------------------------------------------------------
+// Tauri IPC Commands (23 Commands)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+async fn get_app_info() -> Result<AppInfo, String> {
+    tokio::task::spawn_blocking(|| {
+        let info = branding::branding_info();
+        let citadel_dir = resolve_citadel_dir().map(|p| p.to_string_lossy().into_owned());
+        AppInfo {
+            name: info.app_name,
+            version: info.app_version,
+            platform: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            repo_url: format!(
+                "https://github.com/{}/{}",
+                info.github_owner, info.github_repo
+            ),
+            signpath_policy_url: info.signpath_policy_url,
+            config_dir: info.config_dir,
+            cache_dir: info.cache_dir,
+            runtime_prefix: info.runtime_prefix,
+            runtime_state_dir: info.runtime_state_dir,
+            agent_log_path: info.agent_log_path,
+            citadel_dir,
+        }
+    })
+    .await
+    .map_err(|e| format!("get_app_info task failed: {e}"))
+}
+
+#[tauri::command]
+async fn get_live_status() -> Result<LiveRuntimeStatus, String> {
+    let core = runtime_status::get_live_runtime_status(None, None, None).await;
+    let parsed_snap = core
+        .live_snapshot
+        .as_ref()
+        .and_then(|v| serde_json::from_value::<BridgeStateSnapshot>(v.clone()).ok());
+
+    let (active_match_id, current_map, local_hero_slug, active_peers, sync_progress) =
+        if let Some(snap) = parsed_snap {
+            (
+                snap.match_state.match_id,
+                snap.match_state.current_map,
+                snap.match_state.local_hero_slug,
+                snap.match_state.peers,
+                snap.sync_progress,
+            )
+        } else {
+            (None, None, None, Vec::new(), None)
+        };
+
+    Ok(LiveRuntimeStatus {
+        state: core.state,
+        agent_running: core.agent_running,
+        agent_pid: core.agent_pid,
+        agent_version: core.agent_version,
+        mount_mode: core.mount_mode,
+        bridge_port: core.bridge_port,
+        steam_configured: core.steam_configured,
+        deadlock_found: core.deadlock_found,
+        server_url: core.server_url,
+        active_match_id,
+        current_map,
+        local_hero_slug,
+        active_peers,
+        sync_progress,
+        updated_at_epoch_s: unix_now_secs(),
+    })
+}
+
+#[tauri::command]
+async fn get_steam_discovery() -> Result<SteamDiscovery, String> {
+    tokio::task::spawn_blocking(|| steam_vdf::discover_steam(None, None))
+        .await
+        .map_err(|e| format!("get_steam_discovery task failed: {e}"))
+}
+
+#[tauri::command]
+async fn setup_steam_one_click(
+    app: tauri::AppHandle,
+    req: SetupSteamRequest,
+) -> Result<SetupResult, String> {
+    let resource_dir = bundled_runtime_dir(&app);
+    tokio::task::spawn_blocking(move || {
+        let core_req = CoreSetupRequest {
+            resource_dir,
+            steam_root: None,
+            prefix: None,
+            citadel_dir: req.citadel_dir.map(PathBuf::from),
+            config_dir: req.config_dir.map(PathBuf::from),
+            server_url: None,
+            bridge_url: None,
+            account_ids: req.account_ids,
+            auto_restart_steam: req.auto_restart_steam,
+            relaunch_steam_after_patch: true,
+        };
+
+        match installer_sync::setup_steam_one_click(core_req) {
+            Ok(res) => {
+                let status = match res.status {
+                    CoreSetupStatus::Configured => "installed",
+                    CoreSetupStatus::SteamRunning => "steam_running",
+                    CoreSetupStatus::NoSteamAccounts => "steam_not_found",
+                };
+                let configured_accounts = res
+                    .patched_accounts
+                    .iter()
+                    .map(|p| p.account_id.clone())
+                    .collect();
+                let backup_paths = res
+                    .patched_accounts
+                    .iter()
+                    .filter_map(|p| {
+                        p.backup_path
+                            .as_ref()
+                            .map(|b| b.to_string_lossy().into_owned())
+                    })
+                    .collect();
+                SetupResult {
+                    status: status.to_string(),
+                    message: res.message,
+                    configured_accounts,
+                    backup_paths,
+                    manual_launch_options: res.manual_launch_options,
+                    steam_restarted: res.steam_restarted,
+                    files_copied: res.sync.files_copied,
+                }
+            }
+            Err(err) => {
+                let fallback_opts = steam_vdf::discover_steam(None, None).recommended_launch_options;
+                SetupResult {
+                    status: "error".to_string(),
+                    message: err.to_string(),
+                    configured_accounts: Vec::new(),
+                    backup_paths: Vec::new(),
+                    manual_launch_options: fallback_opts,
+                    steam_restarted: false,
+                    files_copied: 0,
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("setup_steam_one_click task failed: {e}"))
+}
+
+#[tauri::command]
+async fn uninstall_one_click(req: UninstallRequest) -> Result<UninstallResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let prefix = branding::canonical_runtime_prefix();
+        let config_dir = default_config_dir();
+        let cache_dir = default_cache_dir();
+
+        let core_req = CoreUninstallRequest {
+            steam_root: None,
+            prefix: Some(prefix.clone()),
+            citadel_dir: None,
+            config_dir: Some(config_dir.clone()),
+            cache_dir: Some(cache_dir.clone()),
+            account_ids: req.account_ids,
+            auto_restart_steam: req.auto_restart_steam,
+            relaunch_steam_after_patch: true,
+            remove_runtime_prefix: req.remove_runtime_files,
+            purge_user_data: req.purge_user_data,
+        };
+
+        match installer_sync::uninstall_one_click(core_req) {
+            Ok(res) => {
+                let status = match res.status {
+                    CoreUninstallStatus::Uninstalled => "uninstalled",
+                    CoreUninstallStatus::SteamRunning => "steam_running",
+                };
+                let restored_accounts = res
+                    .patched_accounts
+                    .iter()
+                    .filter(|p| p.changed)
+                    .map(|p| p.account_id.clone())
+                    .collect();
+                let mut removed_paths = Vec::new();
+                if res.prefix_removed {
+                    removed_paths.push(prefix.to_string_lossy().into_owned());
+                }
+                if res.user_data_purged {
+                    removed_paths.push(config_dir.to_string_lossy().into_owned());
+                    removed_paths.push(cache_dir.to_string_lossy().into_owned());
+                }
+                UninstallResult {
+                    status: status.to_string(),
+                    message: res.message,
+                    restored_accounts,
+                    removed_paths,
+                    gameinfo_cleaned: res.gameinfo_cleaned,
+                    prefix_removed: res.prefix_removed,
+                    user_data_purged: res.user_data_purged,
+                    steam_restarted: res.steam_restarted,
+                }
+            }
+            Err(err) => UninstallResult {
+                status: "error".to_string(),
+                message: err.to_string(),
+                restored_accounts: Vec::new(),
+                removed_paths: Vec::new(),
+                gameinfo_cleaned: false,
+                prefix_removed: false,
+                user_data_purged: false,
+                steam_restarted: false,
+            },
+        }
+    })
+    .await
+    .map_err(|e| format!("uninstall_one_click task failed: {e}"))
+}
+
+#[tauri::command]
+async fn launch_deadlock() -> Result<(), String> {
+    tokio::task::spawn_blocking(|| {
+        steam_vdf::launch_deadlock().map_err(|e| format!("failed to launch Deadlock: {e}"))
+    })
+    .await
+    .map_err(|e| format!("launch_deadlock task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn get_wardrobe_overview(force_rescan: Option<bool>) -> Result<WardrobeOverview, String> {
+    if force_rescan.unwrap_or(false)
+        && let Ok(cmd) = serde_json::to_value(UiCommand::RescanLibrary)
+    {
+        let _ = runtime_status::forward_live_command(&cmd).await;
+    }
+    tokio::task::spawn_blocking(load_wardrobe_sync)
+        .await
+        .map_err(|e| format!("get_wardrobe_overview task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn get_hero_portrait_data_url(hero_slug: String) -> Result<Option<String>, String> {
+    let slug = hero_slug.trim().to_ascii_lowercase();
+    if !is_valid_hero_slug(&slug) {
+        return Err("invalid hero slug".to_string());
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let cache_dir = default_cache_dir();
+        let cached_png = cache_dir.join("portraits").join(format!("{slug}.png"));
+        if let Some(url) = read_png_as_data_url(&cached_png) {
+            return Ok(Some(url));
+        }
+
+        if let Some(citadel_dir) = resolve_citadel_dir() {
+            let extracted = mod_overview::extract_hero_portraits(&citadel_dir, &cache_dir);
+            if let Some(path) = extracted.get(&slug)
+                && let Some(url) = read_png_as_data_url(path)
+            {
+                return Ok(Some(url));
+            }
+        }
+
+        Ok(None)
+    })
+    .await
+    .map_err(|e| format!("get_hero_portrait_data_url task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn select_hero_slot(
+    hero_slug: String,
+    slot: String,
+    mod_id: Option<String>,
+) -> Result<WardrobeOverview, String> {
+    let config_dir = default_config_dir();
+    mod_overview::select_hero_slot(&config_dir, &hero_slug, &slot, mod_id)
+        .await
+        .map_err(|e| format!("failed to select hero slot: {e}"))?;
+    tokio::task::spawn_blocking(load_wardrobe_sync)
+        .await
+        .map_err(|e| format!("select_hero_slot reload failed: {e}"))?
+}
+
+#[tauri::command]
+async fn select_global_pack(
+    pack_id: String,
+    enabled: bool,
+    slot: Option<String>,
+    override_custom: Option<bool>,
+) -> Result<WardrobeOverview, String> {
+    let config_dir = default_config_dir();
+    let citadel_dir = tokio::task::spawn_blocking(resolve_citadel_dir)
+        .await
+        .map_err(|e| format!("resolve_citadel_dir failed: {e}"))?;
+    mod_overview::select_global_pack(
+        &config_dir,
+        citadel_dir.as_deref(),
+        &pack_id,
+        enabled,
+        slot.as_deref(),
+        override_custom.unwrap_or(false),
+    )
+    .await
+    .map_err(|e| format!("failed to toggle global pack: {e}"))?;
+    tokio::task::spawn_blocking(load_wardrobe_sync)
+        .await
+        .map_err(|e| format!("select_global_pack reload failed: {e}"))?
+}
+
+#[tauri::command]
+async fn set_hero_sharing(
+    hero_slug: String,
+    share_mine: Option<bool>,
+    see_others: Option<bool>,
+) -> Result<WardrobeOverview, String> {
+    let config_dir = default_config_dir();
+    mod_overview::set_hero_sharing(&config_dir, &hero_slug, share_mine, see_others)
+        .await
+        .map_err(|e| format!("failed to update hero sharing: {e}"))?;
+    tokio::task::spawn_blocking(load_wardrobe_sync)
+        .await
+        .map_err(|e| format!("set_hero_sharing reload failed: {e}"))?
+}
+
+#[tauri::command]
+async fn update_settings(patch: GlamourSettingsPatch) -> Result<GlamourSettings, String> {
+    let config_dir = default_config_dir();
+    let server_url = patch.server_url;
+    let core_patch = SettingsPatch {
+        enabled: patch.enabled,
+        hide_nsfw: patch.hide_nsfw,
+        streamer_sfw_only: patch.streamer_sfw_only,
+        allow_stranger_uploads: patch.allow_stranger_uploads,
+        vanilla_when_peer_unmodded: patch.vanilla_when_peer_unmodded,
+        max_download_wait_ms: patch.max_download_wait_ms,
+        cache_cap_mb: patch.cache_cap_mb,
+        per_hero_share: patch.per_hero_share,
+        per_hero_prefer_local: patch.per_hero_prefer_local,
+    };
+
+    let mut updated = mod_overview::update_settings_and_sync(&config_dir, core_patch)
+        .await
+        .map_err(|e| format!("failed to update settings: {e}"))?
+        .settings;
+
+    if let Some(url) = server_url {
+        let settings_path = config_dir.join("settings.json");
+        updated.server_url = url;
+        updated.sanitize_in_place();
+        updated
+            .save(&settings_path)
+            .map_err(|e| format!("failed to persist serverUrl: {e}"))?;
+    }
+
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn import_vpk_file(source_path: String) -> Result<ImportVpkResponse, String> {
+    let imported = tokio::task::spawn_blocking(move || {
+        let config_dir = default_config_dir();
+        mod_overview::import_vpk_to_library(&config_dir, Path::new(&source_path))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("import_vpk_file task failed: {e}"))??;
+
+    if let Ok(cmd) = serde_json::to_value(UiCommand::RescanLibrary) {
+        let _ = runtime_status::forward_live_command(&cmd).await;
+    }
+
+    let overview = tokio::task::spawn_blocking(load_wardrobe_sync)
+        .await
+        .map_err(|e| format!("import_vpk_file reload failed: {e}"))??;
+
+    Ok(ImportVpkResponse {
+        imported_path: imported.destination_path.to_string_lossy().into_owned(),
+        file_name: imported.file_name,
+        byte_size: imported.byte_size,
+        renamed: imported.renamed,
+        overview,
+    })
+}
+
+#[tauri::command]
+async fn clear_peer_cache() -> Result<ClearPeerCacheResponse, String> {
+    tokio::task::spawn_blocking(|| {
+        let cleared = mod_overview::clear_peer_cache(None)
+            .map_err(|e| format!("failed to clear peer cache: {e}"))?;
+        let overview = load_wardrobe_sync()?;
+        Ok(ClearPeerCacheResponse {
+            removed_files: cleared.removed_files,
+            freed_bytes: cleared.freed_bytes,
+            stats: overview.stats,
+        })
+    })
+    .await
+    .map_err(|e| format!("clear_peer_cache task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn unquarantine_hash(hash: String) -> Result<GlamourSettings, String> {
+    tokio::task::spawn_blocking(move || {
+        let config_dir = default_config_dir();
+        mod_overview::unquarantine_hash(&config_dir, &hash)
+            .map_err(|e| format!("failed to unquarantine hash: {e}"))?;
+        Ok(GlamourSettings::load_or_default(
+            &config_dir.join("settings.json"),
+        ))
+    })
+    .await
+    .map_err(|e| format!("unquarantine_hash task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn remove_trusted_peer(peer_id: String) -> Result<GlamourSettings, String> {
+    let config_dir = default_config_dir();
+    mod_overview::remove_trusted_peer(&config_dir, &peer_id)
+        .await
+        .map_err(|e| format!("failed to remove trusted peer: {e}"))?;
+    Ok(GlamourSettings::load_or_default(
+        &config_dir.join("settings.json"),
+    ))
+}
+
+#[tauri::command]
+async fn run_health_check(check_network: bool) -> Result<HealthCheckReport, String> {
+    let opts = HealthCheckOptions {
+        check_network,
+        ..HealthCheckOptions::default()
+    };
+    Ok(health::run_health_check(opts).await)
+}
+
+#[tauri::command]
+async fn run_health_remediation(
+    app: tauri::AppHandle,
+    action_id: String,
+    auto_restart_steam: Option<bool>,
+) -> Result<HealthRemediationResponse, String> {
+    let resource_dir = bundled_runtime_dir(&app);
+    let action_for_task = action_id.clone();
+    let restart = auto_restart_steam.unwrap_or(false);
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        health::run_remediation(
+            &action_for_task,
+            RemediationOptions {
+                resource_dir,
+                auto_restart_steam: restart,
+                ..RemediationOptions::default()
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("run_health_remediation task failed: {e}"))?
+    .map_err(|e| e.to_string())?;
+
+    let report = health::run_health_check(HealthCheckOptions {
+        check_network: true,
+        ..HealthCheckOptions::default()
+    })
+    .await;
+
+    Ok(HealthRemediationResponse {
+        action_id: outcome.action_id,
+        ok: outcome.ok,
+        needs_steam_restart: outcome.needs_steam_restart,
+        message: outcome.message,
+        report,
+    })
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    updater::check_for_updates(branding::APP_VERSION, None)
+        .await
+        .map_err(|e| format!("update check failed: {e}"))
+}
+
+#[tauri::command]
+async fn get_recent_logs(max_lines: Option<usize>) -> Result<Vec<String>, String> {
+    let limit = max_lines.unwrap_or(200).clamp(1, 2000);
+    tokio::task::spawn_blocking(move || runtime_status::read_recent_logs(limit))
+        .await
+        .map_err(|e| format!("get_recent_logs task failed: {e}"))
+}
+
+#[tauri::command]
+async fn open_folder(app: tauri::AppHandle, target: String) -> Result<(), String> {
+    let path = tokio::task::spawn_blocking(move || match target.as_str() {
+        "library" => {
+            let dir = default_config_dir().join("library");
+            let _ = std::fs::create_dir_all(&dir);
+            Ok(dir)
+        }
+        "addons" => {
+            let citadel = resolve_citadel_dir()
+                .ok_or_else(|| "Deadlock game/citadel directory not found".to_string())?;
+            let addons = citadel.join("addons");
+            let _ = std::fs::create_dir_all(&addons);
+            Ok(addons)
+        }
+        "logs" => {
+            let dir = branding::runtime_state_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            Ok(dir)
+        }
+        "config" => {
+            let dir = default_config_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            Ok(dir)
+        }
+        "install" => {
+            let dir = branding::canonical_runtime_prefix();
+            let _ = std::fs::create_dir_all(&dir);
+            Ok(dir)
+        }
+        other => Err(format!("unknown folder target: {other}")),
+    })
+    .await
+    .map_err(|e| format!("open_folder task failed: {e}"))??;
+
+    app.opener()
+        .open_path(path.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|e| format!("failed to open folder: {e}"))
+}
+
+#[tauri::command]
+async fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    let allowed = ALLOWED_EXTERNAL_SCHEMES
+        .iter()
+        .any(|scheme| trimmed.starts_with(scheme));
+    if !allowed {
+        return Err("refused to open unsupported URL scheme".to_string());
+    }
+    app.opener()
+        .open_url(trimmed, None::<&str>)
+        .map_err(|e| format!("failed to open URL: {e}"))
+}
+
+#[tauri::command]
+async fn get_local_deadlock_fonts() -> Result<Vec<LocalDeadlockFont>, String> {
+    tokio::task::spawn_blocking(|| {
+        let steam_root = steam_vdf::discover_steam_root();
+        let Some(citadel_dir) =
+            steam_vdf::resolve_existing_citadel_dir(None, steam_root.as_deref())
+        else {
+            return Vec::new();
+        };
+        let fonts_dir = citadel_dir.join("panorama").join("fonts");
+        if !fonts_dir.is_dir() {
+            return Vec::new();
+        }
+
+        let mut loaded = Vec::with_capacity(LOCAL_DEADLOCK_FONTS.len());
+        for &(filename, family, weight, style, mime) in LOCAL_DEADLOCK_FONTS {
+            let path = fonts_dir.join(filename);
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_LOCAL_FONT_BYTES {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            loaded.push(LocalDeadlockFont {
+                family: family.to_string(),
+                weight: weight.to_string(),
+                style: style.to_string(),
+                mime: mime.to_string(),
+                data_base64,
+            });
+        }
+        loaded
+    })
+    .await
+    .map_err(|e| format!("get_local_deadlock_fonts task failed: {e}"))
+}
+
+#[tauri::command]
+async fn copy_text(text: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        let candidates: &[(&str, &[&str])] = &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ];
+        #[cfg(target_os = "macos")]
+        let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
+        #[cfg(target_os = "windows")]
+        let candidates: &[(&str, &[&str])] = &[("clip", &[])];
+
+        for &(bin, args) in candidates {
+            if let Ok(mut child) = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                if child.wait().is_ok_and(|s| s.success()) {
+                    return Ok(());
+                }
+            }
+        }
+        Err("no system clipboard utility succeeded".to_string())
+    })
+    .await
+    .map_err(|e| format!("copy_text task failed: {e}"))?
+}
+
+// ---------------------------------------------------------------------------
+// Application Bootstrap
+// ---------------------------------------------------------------------------
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .invoke_handler(tauri::generate_handler![
+            get_app_info,
+            get_live_status,
+            get_steam_discovery,
+            setup_steam_one_click,
+            uninstall_one_click,
+            launch_deadlock,
+            get_wardrobe_overview,
+            get_hero_portrait_data_url,
+            select_hero_slot,
+            select_global_pack,
+            set_hero_sharing,
+            update_settings,
+            import_vpk_file,
+            clear_peer_cache,
+            unquarantine_hash,
+            remove_trusted_peer,
+            run_health_check,
+            run_health_remediation,
+            check_for_updates,
+            get_recent_logs,
+            open_folder,
+            open_external_url,
+            get_local_deadlock_fonts,
+            copy_text,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Glamour desktop application");
+}

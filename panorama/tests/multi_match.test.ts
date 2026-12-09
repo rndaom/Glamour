@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { bootstrapSynclock } from '../src/index';
-import type { SynclockSettings } from '../src/protocol';
+import { bootstrapGlamour } from '../src/index';
+import type { GlamourSettings } from '../src/protocol';
 import { MockPanel, type MockPanoramaEnv, createMockPanoramaEnv } from './mock_panorama';
 
 function addTopBarPlayer(
@@ -62,7 +62,7 @@ function makeMatchSnapshot(opts: {
   inMatch: boolean;
   matchId: string | null;
   soundGen?: number;
-  settings?: Partial<SynclockSettings>;
+  settings?: Partial<GlamourSettings>;
 }) {
   return {
     type: 'state_snapshot',
@@ -123,7 +123,7 @@ function makeMatchSnapshot(opts: {
 
 function makeLarge60KiBSnapshot(
   rev: number,
-  settings: Partial<SynclockSettings>,
+  settings: Partial<GlamourSettings>,
   inMatch = true,
 ) {
   const localHeroes = Array.from({ length: 46 }, (_, i) => {
@@ -257,7 +257,7 @@ function splitIntoChunkTitles(seq: number, json: string, chunkSize = 2048): stri
     parts.push(json.slice(offset, offset + chunkSize));
   }
   const total = parts.length;
-  return parts.map((slice, idx) => `SYNCLOCK:C:${seq}:${idx}/${total}:${slice}`);
+  return parts.map((slice, idx) => `GLAMOUR:C:${seq}:${idx}/${total}:${slice}`);
 }
 
 const activeCleanups: Array<() => void> = [];
@@ -265,20 +265,20 @@ const activeCleanups: Array<() => void> = [];
 function bootTestRuntime(env: MockPanoramaEnv) {
   const g = globalThis as Record<string, unknown>;
   g.$ = env.api;
-  g.SynclockConfig = {
-    bridgeUrl: 'https://synclock.example/bridge.html',
+  g.GlamourConfig = {
+    bridgeUrl: 'https://glamour.example/bridge.html',
     port: 47821,
     token: 'tok-multi',
   };
 
-  const runtime = bootstrapSynclock();
+  const runtime = bootstrapGlamour();
   activeCleanups.push(() => {
     runtime.cleanup();
     delete g.$;
-    delete g.SynclockConfig;
+    delete g.GlamourConfig;
   });
 
-  const htmlPanel = env.hudRoot.FindChildTraverse('SynclockBridgeHtml') as MockPanel;
+  const htmlPanel = env.hudRoot.FindChildTraverse('GlamourBridgeHtml') as MockPanel;
   expect(htmlPanel).not.toBeNull();
   return { runtime, htmlPanel };
 }
@@ -290,14 +290,14 @@ function drainBridgePacing(env: MockPanoramaEnv): void {
 }
 
 function connectInHideout(env: MockPanoramaEnv, htmlPanel: MockPanel) {
-  env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_READY:1');
+  env.emitHtmlTitle(htmlPanel, 'GLAMOUR_READY:1');
   env.emitHtmlTitle(
     htmlPanel,
-    'SYNCLOCK_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}',
+    'GLAMOUR_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}',
   );
   env.emitHtmlTitle(
     htmlPanel,
-    `SYNCLOCK:1:3:${JSON.stringify(makeMatchSnapshot({ inMatch: false, matchId: null }))}`,
+    `GLAMOUR:1:3:${JSON.stringify(makeMatchSnapshot({ inMatch: false, matchId: null }))}`,
   );
   drainBridgePacing(env);
 }
@@ -324,14 +324,14 @@ describe('Panorama multi-match roster resync and rapid 60 KiB+ Settings resilien
     const countBeforeM1 = extractCommandsOfType(htmlPanel, 'report_roster').length;
     env.emitHtmlTitle(
       htmlPanel,
-      `SYNCLOCK:1:4:${JSON.stringify(makeMatchSnapshot({ inMatch: false, matchId: null }))}`,
+      `GLAMOUR:1:4:${JSON.stringify(makeMatchSnapshot({ inMatch: false, matchId: null }))}`,
     );
     expect(extractCommandsOfType(htmlPanel, 'report_roster')).toHaveLength(countBeforeM1);
 
     // 1. Hideout -> Match 1: forces immediate report_roster + schedules 2.0s & 5.0s follow-up scans.
     env.emitHtmlTitle(
       htmlPanel,
-      `SYNCLOCK:1:5:${JSON.stringify(makeMatchSnapshot({ inMatch: true, matchId: 'match-1', soundGen: 1 }))}`,
+      `GLAMOUR:1:5:${JSON.stringify(makeMatchSnapshot({ inMatch: true, matchId: 'match-1', soundGen: 1 }))}`,
     );
     drainBridgePacing(env);
     const reportsM1 = extractCommandsOfType(htmlPanel, 'report_roster');
@@ -355,7 +355,7 @@ describe('Panorama multi-match roster resync and rapid 60 KiB+ Settings resilien
     // 2. Return to Hideout BEFORE the 5.0s timer fires -> cancels pending Match 1 timer cleanly!
     env.emitHtmlTitle(
       htmlPanel,
-      `SYNCLOCK:1:6:${JSON.stringify(makeMatchSnapshot({ inMatch: false, matchId: null, soundGen: 1 }))}`,
+      `GLAMOUR:1:6:${JSON.stringify(makeMatchSnapshot({ inMatch: false, matchId: null, soundGen: 1 }))}`,
     );
     expect(activeTimerCountForDelay(env, 5.0)).toBe(0);
     expect(runScheduledByDelay(env, 5.0)).toBe(0);
@@ -365,7 +365,7 @@ describe('Panorama multi-match roster resync and rapid 60 KiB+ Settings resilien
     //    MUST force immediate report_roster AND schedule fresh 2.0s + 5.0s follow-up scans!
     env.emitHtmlTitle(
       htmlPanel,
-      `SYNCLOCK:1:7:${JSON.stringify(makeMatchSnapshot({ inMatch: true, matchId: 'match-2', soundGen: 2 }))}`,
+      `GLAMOUR:1:7:${JSON.stringify(makeMatchSnapshot({ inMatch: true, matchId: 'match-2', soundGen: 2 }))}`,
     );
     drainBridgePacing(env);
     expect(extractCommandsOfType(htmlPanel, 'report_roster')).toHaveLength(countBeforeM1 + 3);
@@ -393,7 +393,7 @@ describe('Panorama multi-match roster resync and rapid 60 KiB+ Settings resilien
     // Enter match-A
     env.emitHtmlTitle(
       htmlPanel,
-      `SYNCLOCK:1:10:${JSON.stringify(makeMatchSnapshot({ inMatch: true, matchId: 'match-A', soundGen: 1 }))}`,
+      `GLAMOUR:1:10:${JSON.stringify(makeMatchSnapshot({ inMatch: true, matchId: 'match-A', soundGen: 1 }))}`,
     );
     drainBridgePacing(env);
     expect(extractCommandsOfType(htmlPanel, 'report_roster')).toHaveLength(baseline + 1);
@@ -403,7 +403,7 @@ describe('Panorama multi-match roster resync and rapid 60 KiB+ Settings resilien
     // Same match-A snapshot repeated while inMatch stays true -> must NOT spam report_roster
     env.emitHtmlTitle(
       htmlPanel,
-      `SYNCLOCK:1:11:${JSON.stringify(makeMatchSnapshot({ inMatch: true, matchId: 'match-A', soundGen: 1 }))}`,
+      `GLAMOUR:1:11:${JSON.stringify(makeMatchSnapshot({ inMatch: true, matchId: 'match-A', soundGen: 1 }))}`,
     );
     drainBridgePacing(env);
     expect(extractCommandsOfType(htmlPanel, 'report_roster')).toHaveLength(baseline + 1);
@@ -412,7 +412,7 @@ describe('Panorama multi-match roster resync and rapid 60 KiB+ Settings resilien
     // replaces prior follow-up timers without duplicating them!
     env.emitHtmlTitle(
       htmlPanel,
-      `SYNCLOCK:1:12:${JSON.stringify(makeMatchSnapshot({ inMatch: true, matchId: 'match-B', soundGen: 2 }))}`,
+      `GLAMOUR:1:12:${JSON.stringify(makeMatchSnapshot({ inMatch: true, matchId: 'match-B', soundGen: 2 }))}`,
     );
     drainBridgePacing(env);
     expect(extractCommandsOfType(htmlPanel, 'report_roster')).toHaveLength(baseline + 2);
@@ -431,13 +431,13 @@ describe('Panorama multi-match roster resync and rapid 60 KiB+ Settings resilien
     const env = createMockPanoramaEnv();
     const { runtime, htmlPanel } = bootTestRuntime(env);
 
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_READY:1');
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_READY:1');
     env.emitHtmlTitle(
       htmlPanel,
-      'SYNCLOCK_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}',
+      'GLAMOUR_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}',
     );
 
-    const authoritativeSettings: Partial<SynclockSettings> = {
+    const authoritativeSettings: Partial<GlamourSettings> = {
       enabled: true,
       hideNsfw: true,
       streamerSfwOnly: false,
@@ -464,16 +464,16 @@ describe('Panorama multi-match roster resync and rapid 60 KiB+ Settings resilien
     runtime.ui.open();
     runtime.ui.selectTab('settings');
 
-    const hideNsfwBtn = env.escapeMenu.FindChildTraverse('SynclockSet_hideNsfw') as MockPanel;
+    const hideNsfwBtn = env.escapeMenu.FindChildTraverse('GlamourSet_hideNsfw') as MockPanel;
     const strangerBtn = env.escapeMenu.FindChildTraverse(
-      'SynclockSet_allowStrangerUploads',
+      'GlamourSet_allowStrangerUploads',
     ) as MockPanel;
     const streamerBtn = env.escapeMenu.FindChildTraverse(
-      'SynclockSet_streamerSfwOnly',
+      'GlamourSet_streamerSfwOnly',
     ) as MockPanel;
-    const enabledBtn = env.escapeMenu.FindChildTraverse('SynclockSet_enabled') as MockPanel;
+    const enabledBtn = env.escapeMenu.FindChildTraverse('GlamourSet_enabled') as MockPanel;
     const vanillaFallbackBtn = env.escapeMenu.FindChildTraverse(
-      'SynclockSet_unmoddedPeerFallback_vanilla',
+      'GlamourSet_unmoddedPeerFallback_vanilla',
     ) as MockPanel;
     expect(hideNsfwBtn).not.toBeNull();
     expect(strangerBtn).not.toBeNull();
@@ -573,16 +573,16 @@ describe('Panorama multi-match roster resync and rapid 60 KiB+ Settings resilien
     );
 
     // Verify every toggle panel kept exact DOM identity and matches the final Settings state.
-    expect(env.escapeMenu.FindChildTraverse('SynclockSet_hideNsfw')).toBe(hideNsfwBtn);
-    expect(env.escapeMenu.FindChildTraverse('SynclockSet_allowStrangerUploads')).toBe(strangerBtn);
-    expect(env.escapeMenu.FindChildTraverse('SynclockSet_streamerSfwOnly')).toBe(streamerBtn);
-    expect(env.escapeMenu.FindChildTraverse('SynclockSet_enabled')).toBe(enabledBtn);
+    expect(env.escapeMenu.FindChildTraverse('GlamourSet_hideNsfw')).toBe(hideNsfwBtn);
+    expect(env.escapeMenu.FindChildTraverse('GlamourSet_allowStrangerUploads')).toBe(strangerBtn);
+    expect(env.escapeMenu.FindChildTraverse('GlamourSet_streamerSfwOnly')).toBe(streamerBtn);
+    expect(env.escapeMenu.FindChildTraverse('GlamourSet_enabled')).toBe(enabledBtn);
 
-    expect(hideNsfwBtn.BHasClass('SynclockOn')).toBe(true);
-    expect(strangerBtn.BHasClass('SynclockOn')).toBe(true);
-    expect(streamerBtn.BHasClass('SynclockOn')).toBe(true);
-    expect(enabledBtn.BHasClass('SynclockOn')).toBe(false);
-    expect(vanillaFallbackBtn.BHasClass('SynclockSelected')).toBe(true);
+    expect(hideNsfwBtn.BHasClass('GlamourOn')).toBe(true);
+    expect(strangerBtn.BHasClass('GlamourOn')).toBe(true);
+    expect(streamerBtn.BHasClass('GlamourOn')).toBe(true);
+    expect(enabledBtn.BHasClass('GlamourOn')).toBe(false);
+    expect(vanillaFallbackBtn.BHasClass('GlamourSelected')).toBe(true);
 
     const finalSettings = runtime.bridge.getState().settings;
     expect(finalSettings.hideNsfw).toBe(true);
@@ -601,10 +601,10 @@ describe('Panorama multi-match roster resync and rapid 60 KiB+ Settings resilien
     expect(env.unhandledHandlerCount('GlobalClassChanged')).toBe(2);
 
     // Boot directly into an active match without prior heroIdMap -> initial scan queued hero_999.
-    env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_READY:1');
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_READY:1');
     env.emitHtmlTitle(
       htmlPanel,
-      'SYNCLOCK_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}',
+      'GLAMOUR_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}',
     );
     drainBridgePacing(env);
     const reportsBeforeConnectSnap = extractCommandsOfType(htmlPanel, 'report_roster').length;
@@ -615,7 +615,7 @@ describe('Panorama multi-match roster resync and rapid 60 KiB+ Settings resilien
       ...makeMatchSnapshot({ inMatch: true, matchId: 'rejoin-42', soundGen: 1 }),
       heroIdMap: { '6': 'atlas', '999': 'hero_newblade' },
     };
-    env.emitHtmlTitle(htmlPanel, `SYNCLOCK:1:3:${JSON.stringify(snap)}`);
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:3:${JSON.stringify(snap)}`);
     drainBridgePacing(env);
 
     const reportsAfterConnectSnap = extractCommandsOfType(htmlPanel, 'report_roster');
@@ -625,8 +625,8 @@ describe('Panorama multi-match roster resync and rapid 60 KiB+ Settings resilien
       localHeroSlug: 'newblade',
     });
 
-    // Hot-reload bootstrapSynclock(): old GlobalClassChanged listeners must be unregistered!
-    const second = bootstrapSynclock();
+    // Hot-reload bootstrapGlamour(): old GlobalClassChanged listeners must be unregistered!
+    const second = bootstrapGlamour();
     activeCleanups.push(() => second.cleanup());
     expect(env.unhandledHandlerCount('GlobalClassChanged')).toBe(2);
   });

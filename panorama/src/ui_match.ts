@@ -36,7 +36,7 @@ export class MatchTabView {
   }
 
   render(state: StateSnapshot): void {
-    const body = this.ctx.getDrawer()?.FindChildTraverse('SynclockTabBody_match');
+    const body = this.ctx.getDrawer()?.FindChildTraverse('GlamourTabBody_match');
     if (!isPanelValid(body)) return;
 
     const ms = state.matchState;
@@ -54,8 +54,8 @@ export class MatchTabView {
     this.matchRenderKey = structureKey;
     body.RemoveAndDeleteChildren?.();
 
-    const meta = this.ctx.make('Panel', body, 'SynclockMatchMeta', 'SynclockMatchMeta');
-    const lbl = this.ctx.make('Label', meta, 'SynclockMatchLabel', 'SynclockMatchLabel');
+    const meta = this.ctx.make('Panel', body, 'GlamourMatchMeta', 'GlamourMatchMeta');
+    const lbl = this.ctx.make('Label', meta, 'GlamourMatchLabel', 'GlamourMatchLabel');
     lbl.text = ms.inMatch
       ? ms.matchId
         ? `Match #${ms.matchId}`
@@ -63,51 +63,51 @@ export class MatchTabView {
       : 'In Hideout';
     lbl.hittest = false;
 
-    const count = this.ctx.make('Label', meta, 'SynclockMatchCount', 'SynclockMatchCount');
+    const count = this.ctx.make('Label', meta, 'GlamourMatchCount', 'GlamourMatchCount');
     const uniquePeerCount = new Set(ms.peers.map((p) => p.peerId)).size;
     count.text = `${uniquePeerCount} ${uniquePeerCount === 1 ? 'Player' : 'Players'}`;
     count.hittest = false;
 
     const missedCount = ms.peers.filter((p) => this.isReloadableLatePeer(p)).length;
     if (ms.inMatch) {
-      const box = this.ctx.make('Panel', body, 'SynclockReconnectBox', 'SynclockReconnectBox');
+      const box = this.ctx.make('Panel', body, 'GlamourReconnectBox', 'GlamourReconnectBox');
       box.style.visibility = missedCount > 0 ? 'visible' : 'collapse';
-      const desc = this.ctx.make('Label', box, 'SynclockReconnectText', 'SynclockReconnectText');
+      const desc = this.ctx.make('Label', box, 'GlamourReconnectText', 'GlamourReconnectText');
       desc.text = missedCount > 0 ? this.formatReconnectDesc(missedCount) : '';
       desc.hittest = false;
 
       const btn = this.ctx.make(
         'Button',
         box,
-        'SynclockReconnectBtn',
-        `SynclockReconnectBtn${this.reconnectArmed ? ' SynclockArmed' : ''}`,
+        'GlamourReconnectBtn',
+        `GlamourReconnectBtn${this.reconnectArmed ? ' GlamourArmed' : ''}`,
       );
-      const btnLbl = this.ctx.make('Label', btn, 'SynclockReconnectBtnLabel', 'SynclockReconnectBtnLabel');
+      const btnLbl = this.ctx.make('Label', btn, 'GlamourReconnectBtnLabel', 'GlamourReconnectBtnLabel');
       btnLbl.text = this.reconnectArmed ? 'Click Again to Disconnect' : 'Disconnect & Reload Skins';
       btnLbl.hittest = false;
       btn.SetPanelEvent('onactivate', () => this.onReconnectClick());
     }
 
     if (!ms.inMatch) {
-      const box = this.ctx.make('Panel', body, 'SynclockMatchEmpty', 'SynclockEmptyCard');
-      const title = this.ctx.make('Label', box, '', 'SynclockEmptyTitle');
+      const box = this.ctx.make('Panel', body, 'GlamourMatchEmpty', 'GlamourEmptyCard');
+      const title = this.ctx.make('Label', box, '', 'GlamourEmptyTitle');
       title.text = 'Not in a match';
       title.hittest = false;
-      const desc = this.ctx.make('Label', box, '', 'SynclockEmptyDesc');
+      const desc = this.ctx.make('Label', box, '', 'GlamourEmptyDesc');
       desc.text =
-        'Join a match to see other Synclock players here. You can allow friends, hide skins, or mute sounds live.';
+        'Join a match to see other Glamour players here. You can allow friends, hide skins, or mute sounds live.';
       desc.hittest = false;
       return;
     }
 
     if (ms.peers.length === 0) {
-      const box = this.ctx.make('Panel', body, 'SynclockMatchEmpty', 'SynclockEmptyCard');
-      const title = this.ctx.make('Label', box, '', 'SynclockEmptyTitle');
-      title.text = 'No other Synclock players yet';
+      const box = this.ctx.make('Panel', body, 'GlamourMatchEmpty', 'GlamourEmptyCard');
+      const title = this.ctx.make('Label', box, '', 'GlamourEmptyTitle');
+      title.text = 'No other Glamour players yet';
       title.hittest = false;
-      const desc = this.ctx.make('Label', box, '', 'SynclockEmptyDesc');
+      const desc = this.ctx.make('Label', box, '', 'GlamourEmptyDesc');
       desc.text =
-        'Players running Synclock in this match appear automatically as soon as they connect.';
+        'Players running Glamour in this match appear automatically as soon as they connect.';
       desc.hittest = false;
       return;
     }
@@ -143,7 +143,7 @@ export class MatchTabView {
     return (
       peer.modName ??
       (peer.status === 'Waiting'
-        ? 'Connected via Synclock'
+        ? 'Connected via Glamour'
         : peer.status === 'No mod'
           ? 'No custom mod'
           : 'Default')
@@ -183,7 +183,7 @@ export class MatchTabView {
 
   private patchMatchTabInPlace(body: PanoramaPanel, state: StateSnapshot): void {
     const ms = state.matchState;
-    const matchLbl = body.FindChildTraverse('SynclockMatchLabel');
+    const matchLbl = body.FindChildTraverse('GlamourMatchLabel');
     if (isPanelValid(matchLbl)) {
       matchLbl.text = ms.inMatch
         ? ms.matchId
@@ -191,23 +191,23 @@ export class MatchTabView {
           : 'In Match'
         : 'In Hideout';
     }
-    const countLbl = body.FindChildTraverse('SynclockMatchCount');
+    const countLbl = body.FindChildTraverse('GlamourMatchCount');
     if (isPanelValid(countLbl)) {
       const uniquePeerCount = new Set(ms.peers.map((p) => p.peerId)).size;
       countLbl.text = `${uniquePeerCount} ${uniquePeerCount === 1 ? 'Player' : 'Players'}`;
     }
 
     const missedCount = ms.peers.filter((p) => this.isReloadableLatePeer(p)).length;
-    const reconBox = body.FindChildTraverse('SynclockReconnectBox');
+    const reconBox = body.FindChildTraverse('GlamourReconnectBox');
     if (isPanelValid(reconBox)) {
       reconBox.style.visibility = ms.inMatch && missedCount > 0 ? 'visible' : 'collapse';
     }
-    const reconText = body.FindChildTraverse('SynclockReconnectText');
+    const reconText = body.FindChildTraverse('GlamourReconnectText');
     if (isPanelValid(reconText) && missedCount > 0) {
       reconText.text = this.formatReconnectDesc(missedCount);
     }
-    setFlag(body.FindChildTraverse('SynclockReconnectBtn'), 'SynclockArmed', this.reconnectArmed);
-    const reconBtnLbl = body.FindChildTraverse('SynclockReconnectBtnLabel');
+    setFlag(body.FindChildTraverse('GlamourReconnectBtn'), 'GlamourArmed', this.reconnectArmed);
+    const reconBtnLbl = body.FindChildTraverse('GlamourReconnectBtnLabel');
     if (isPanelValid(reconBtnLbl)) {
       reconBtnLbl.text = this.reconnectArmed
         ? 'Click Again to Disconnect'
@@ -227,13 +227,13 @@ export class MatchTabView {
     const peerId = peer.peerId;
     const heroSlug = peer.heroSlug;
     const cardKey = peerCardKey(peerId, heroSlug);
-    const card = this.ctx.make('Panel', parent, `SynclockPeer_${cardKey}`, 'SynclockPeerCard');
+    const card = this.ctx.make('Panel', parent, `GlamourPeer_${cardKey}`, 'GlamourPeerCard');
 
-    const head = this.ctx.make('Panel', card, '', 'SynclockPeerHead');
+    const head = this.ctx.make('Panel', card, '', 'GlamourPeerHead');
 
-    const portraitWrap = this.ctx.make('Panel', head, '', 'SynclockPeerPortraitWrap');
+    const portraitWrap = this.ctx.make('Panel', head, '', 'GlamourPeerPortraitWrap');
     portraitWrap.hittest = false;
-    const portrait = this.ctx.make('Image', portraitWrap, `SynclockPeerImg_${cardKey}`, 'SynclockPeerPortrait');
+    const portrait = this.ctx.make('Image', portraitWrap, `GlamourPeerImg_${cardKey}`, 'GlamourPeerPortrait');
     portrait.hittest = false;
     if (peer.heroSlug) {
       try {
@@ -247,26 +247,26 @@ export class MatchTabView {
       portraitWrap.style.visibility = 'collapse';
     }
 
-    const headText = this.ctx.make('Panel', head, '', 'SynclockPeerHeadText');
-    const nameRow = this.ctx.make('Panel', headText, '', 'SynclockPeerNameRow');
-    const name = this.ctx.make('Label', nameRow, `SynclockPeerName_${cardKey}`, 'SynclockPeerName');
+    const headText = this.ctx.make('Panel', head, '', 'GlamourPeerHeadText');
+    const nameRow = this.ctx.make('Panel', headText, '', 'GlamourPeerNameRow');
+    const name = this.ctx.make('Label', nameRow, `GlamourPeerName_${cardKey}`, 'GlamourPeerName');
     name.text = peer.playerName;
     name.hittest = false;
 
-    const hero = this.ctx.make('Label', nameRow, `SynclockPeerHero_${cardKey}`, 'SynclockPeerHero');
+    const hero = this.ctx.make('Label', nameRow, `GlamourPeerHero_${cardKey}`, 'GlamourPeerHero');
     hero.text = peer.heroSlug ? displayHeroName(peer.heroSlug, localHeroes) : 'Selecting hero...';
     hero.hittest = false;
 
-    const info = this.ctx.make('Panel', headText, '', 'SynclockPeerInfo');
-    const modLbl = this.ctx.make('Label', info, `SynclockPeerMod_${cardKey}`, 'SynclockPeerMod');
+    const info = this.ctx.make('Panel', headText, '', 'GlamourPeerInfo');
+    const modLbl = this.ctx.make('Label', info, `GlamourPeerMod_${cardKey}`, 'GlamourPeerMod');
     modLbl.text = this.formatPeerModText(peer);
     modLbl.hittest = false;
 
     const missedTag = this.ctx.make(
       'Label',
       info,
-      `SynclockPeerMissed_${cardKey}`,
-      'SynclockTag SynclockTagWarn',
+      `GlamourPeerMissed_${cardKey}`,
+      'GlamourTag GlamourTagWarn',
     );
     missedTag.text = 'LATE';
     missedTag.hittest = false;
@@ -275,38 +275,38 @@ export class MatchTabView {
     const statusKind = this.peerStatusKind(peer.status);
     const statusCls =
       statusKind === 'loaded'
-        ? 'SynclockStatusBadge SynclockStatusLoaded'
+        ? 'GlamourStatusBadge GlamourStatusLoaded'
         : statusKind === 'blocked'
-          ? 'SynclockStatusBadge SynclockStatusBlocked'
+          ? 'GlamourStatusBadge GlamourStatusBlocked'
           : statusKind === 'warn'
-            ? 'SynclockStatusBadge SynclockStatusWarn'
-            : 'SynclockStatusBadge';
-    const badge = this.ctx.make('Label', info, `SynclockPeerStatus_${cardKey}`, statusCls);
+            ? 'GlamourStatusBadge GlamourStatusWarn'
+            : 'GlamourStatusBadge';
+    const badge = this.ctx.make('Label', info, `GlamourPeerStatus_${cardKey}`, statusCls);
     badge.text = friendlyPeerStatus(peer.status);
     badge.hittest = false;
 
     const needsTrust = !peer.trusted && peer.status === 'Blocked: Unverified Upload';
-    const hint = this.ctx.make('Label', card, `SynclockPeerHint_${cardKey}`, 'SynclockPeerHint');
+    const hint = this.ctx.make('Label', card, `GlamourPeerHint_${cardKey}`, 'GlamourPeerHint');
     hint.text = 'Custom mod not listed on GameBanana — click Allow to load it.';
     hint.hittest = false;
     hint.style.visibility = needsTrust ? 'visible' : 'collapse';
 
-    const actions = this.ctx.make('Panel', card, '', 'SynclockPeerActions');
+    const actions = this.ctx.make('Panel', card, '', 'GlamourPeerActions');
 
     // Allow / Allowed friend button (unlocks custom uploads under default safe mode)
     const trustBtn = this.ctx.make(
       'Button',
       actions,
-      `SynclockTrust_${cardKey}`,
-      `SynclockActionBtn${
+      `GlamourTrust_${cardKey}`,
+      `GlamourActionBtn${
         peer.trusted
-          ? ' SynclockActionTrusted'
+          ? ' GlamourActionTrusted'
           : needsTrust
-            ? ' SynclockActionTrustPrompt'
+            ? ' GlamourActionTrustPrompt'
             : ''
       }`,
     );
-    const trustLbl = this.ctx.make('Label', trustBtn, `SynclockTrustLbl_${cardKey}`, 'SynclockActionLabel');
+    const trustLbl = this.ctx.make('Label', trustBtn, `GlamourTrustLbl_${cardKey}`, 'GlamourActionLabel');
     trustLbl.text = peer.trusted ? 'Allowed' : 'Allow';
     trustLbl.hittest = false;
     trustBtn.SetPanelEvent('onactivate', () => {
@@ -342,10 +342,10 @@ export class MatchTabView {
     const hideBtn = this.ctx.make(
       'Button',
       actions,
-      `SynclockHide_${cardKey}`,
-      `SynclockActionBtn${peer.hidden ? ' SynclockActionActive' : ''}`,
+      `GlamourHide_${cardKey}`,
+      `GlamourActionBtn${peer.hidden ? ' GlamourActionActive' : ''}`,
     );
-    const hideLbl = this.ctx.make('Label', hideBtn, `SynclockHideLbl_${cardKey}`, 'SynclockActionLabel');
+    const hideLbl = this.ctx.make('Label', hideBtn, `GlamourHideLbl_${cardKey}`, 'GlamourActionLabel');
     hideLbl.text = peer.hidden ? 'Show Skin' : 'Hide Skin';
     hideLbl.hittest = false;
     hideBtn.SetPanelEvent('onactivate', () => {
@@ -361,10 +361,10 @@ export class MatchTabView {
     const muteBtn = this.ctx.make(
       'Button',
       actions,
-      `SynclockMute_${cardKey}`,
-      `SynclockActionBtn${peer.muted ? ' SynclockActionActive' : ''}`,
+      `GlamourMute_${cardKey}`,
+      `GlamourActionBtn${peer.muted ? ' GlamourActionActive' : ''}`,
     );
-    const muteLbl = this.ctx.make('Label', muteBtn, `SynclockMuteLbl_${cardKey}`, 'SynclockActionLabel');
+    const muteLbl = this.ctx.make('Label', muteBtn, `GlamourMuteLbl_${cardKey}`, 'GlamourActionLabel');
     muteLbl.text = peer.muted ? 'Unmute SFX' : 'Mute SFX';
     muteLbl.hittest = false;
     muteBtn.SetPanelEvent('onactivate', () => {
@@ -383,10 +383,10 @@ export class MatchTabView {
     const flagBtn = this.ctx.make(
       'Button',
       actions,
-      `SynclockFlag_${cardKey}`,
-      `SynclockActionBtn SynclockActionBtnLast SynclockActionDanger${!canFlag ? ' SynclockDisabled' : ''}`,
+      `GlamourFlag_${cardKey}`,
+      `GlamourActionBtn GlamourActionBtnLast GlamourActionDanger${!canFlag ? ' GlamourDisabled' : ''}`,
     );
-    const flagLbl = this.ctx.make('Label', flagBtn, `SynclockFlagLbl_${cardKey}`, 'SynclockActionLabel');
+    const flagLbl = this.ctx.make('Label', flagBtn, `GlamourFlagLbl_${cardKey}`, 'GlamourActionLabel');
     flagLbl.text = alreadyFlagged ? 'Reported' : 'Report NSFW';
     flagLbl.hittest = false;
     flagBtn.SetPanelEvent('onactivate', () => {
@@ -410,58 +410,58 @@ export class MatchTabView {
     localHeroes: readonly LocalHeroState[],
   ): void {
     const cardKey = peerCardKey(peer.peerId, peer.heroSlug);
-    const nameLbl = body.FindChildTraverse(`SynclockPeerName_${cardKey}`);
+    const nameLbl = body.FindChildTraverse(`GlamourPeerName_${cardKey}`);
     if (isPanelValid(nameLbl)) nameLbl.text = peer.playerName;
 
-    const heroLbl = body.FindChildTraverse(`SynclockPeerHero_${cardKey}`);
+    const heroLbl = body.FindChildTraverse(`GlamourPeerHero_${cardKey}`);
     if (isPanelValid(heroLbl)) {
       heroLbl.text = peer.heroSlug ? displayHeroName(peer.heroSlug, localHeroes) : 'Selecting hero...';
     }
 
-    const modLbl = body.FindChildTraverse(`SynclockPeerMod_${cardKey}`);
+    const modLbl = body.FindChildTraverse(`GlamourPeerMod_${cardKey}`);
     if (isPanelValid(modLbl)) modLbl.text = this.formatPeerModText(peer);
 
-    const missedTag = body.FindChildTraverse(`SynclockPeerMissed_${cardKey}`);
+    const missedTag = body.FindChildTraverse(`GlamourPeerMissed_${cardKey}`);
     if (isPanelValid(missedTag)) {
       missedTag.style.visibility = this.isReloadableLatePeer(peer) ? 'visible' : 'collapse';
     }
 
-    const badge = body.FindChildTraverse(`SynclockPeerStatus_${cardKey}`);
+    const badge = body.FindChildTraverse(`GlamourPeerStatus_${cardKey}`);
     if (isPanelValid(badge)) {
       const kind = this.peerStatusKind(peer.status);
       badge.text = friendlyPeerStatus(peer.status);
-      setFlag(badge, 'SynclockStatusLoaded', kind === 'loaded');
-      setFlag(badge, 'SynclockStatusBlocked', kind === 'blocked');
-      setFlag(badge, 'SynclockStatusWarn', kind === 'warn');
+      setFlag(badge, 'GlamourStatusLoaded', kind === 'loaded');
+      setFlag(badge, 'GlamourStatusBlocked', kind === 'blocked');
+      setFlag(badge, 'GlamourStatusWarn', kind === 'warn');
     }
 
     const needsTrust = !peer.trusted && peer.status === 'Blocked: Unverified Upload';
-    const hint = body.FindChildTraverse(`SynclockPeerHint_${cardKey}`);
+    const hint = body.FindChildTraverse(`GlamourPeerHint_${cardKey}`);
     if (isPanelValid(hint)) {
       hint.style.visibility = needsTrust ? 'visible' : 'collapse';
     }
 
-    const trustBtn = body.FindChildTraverse(`SynclockTrust_${cardKey}`);
-    setFlag(trustBtn, 'SynclockActionTrusted', peer.trusted);
-    setFlag(trustBtn, 'SynclockActionTrustPrompt', needsTrust);
-    const trustLbl = body.FindChildTraverse(`SynclockTrustLbl_${cardKey}`);
+    const trustBtn = body.FindChildTraverse(`GlamourTrust_${cardKey}`);
+    setFlag(trustBtn, 'GlamourActionTrusted', peer.trusted);
+    setFlag(trustBtn, 'GlamourActionTrustPrompt', needsTrust);
+    const trustLbl = body.FindChildTraverse(`GlamourTrustLbl_${cardKey}`);
     if (isPanelValid(trustLbl)) trustLbl.text = peer.trusted ? 'Allowed' : 'Allow';
 
-    const hideBtn = body.FindChildTraverse(`SynclockHide_${cardKey}`);
-    setFlag(hideBtn, 'SynclockActionActive', peer.hidden);
-    const hideLbl = body.FindChildTraverse(`SynclockHideLbl_${cardKey}`);
+    const hideBtn = body.FindChildTraverse(`GlamourHide_${cardKey}`);
+    setFlag(hideBtn, 'GlamourActionActive', peer.hidden);
+    const hideLbl = body.FindChildTraverse(`GlamourHideLbl_${cardKey}`);
     if (isPanelValid(hideLbl)) hideLbl.text = peer.hidden ? 'Show Skin' : 'Hide Skin';
 
-    const muteBtn = body.FindChildTraverse(`SynclockMute_${cardKey}`);
-    setFlag(muteBtn, 'SynclockActionActive', peer.muted);
-    const muteLbl = body.FindChildTraverse(`SynclockMuteLbl_${cardKey}`);
+    const muteBtn = body.FindChildTraverse(`GlamourMute_${cardKey}`);
+    setFlag(muteBtn, 'GlamourActionActive', peer.muted);
+    const muteLbl = body.FindChildTraverse(`GlamourMuteLbl_${cardKey}`);
     if (isPanelValid(muteLbl)) muteLbl.text = peer.muted ? 'Unmute SFX' : 'Mute SFX';
 
     const hash = peer.sliceSha256 ?? '';
     const alreadyFlagged = Boolean(hash && this.flaggedHashes.has(hash));
     const canFlag = Boolean(hash) && !alreadyFlagged;
-    setFlag(body.FindChildTraverse(`SynclockFlag_${cardKey}`), 'SynclockDisabled', !canFlag);
-    const flagLbl = body.FindChildTraverse(`SynclockFlagLbl_${cardKey}`);
+    setFlag(body.FindChildTraverse(`GlamourFlag_${cardKey}`), 'GlamourDisabled', !canFlag);
+    const flagLbl = body.FindChildTraverse(`GlamourFlagLbl_${cardKey}`);
     if (isPanelValid(flagLbl)) flagLbl.text = alreadyFlagged ? 'Reported' : 'Report NSFW';
   }
 

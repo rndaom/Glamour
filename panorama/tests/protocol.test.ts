@@ -12,7 +12,7 @@ import {
 } from '../src/protocol';
 
 describe('protocol defaults and settings normalization', () => {
-  it('uses the required safe defaults aligned with synclock-agent', () => {
+  it('uses the required safe defaults aligned with glamour-agent', () => {
     const s = normalizeSettings(null);
     expect(s).toEqual({
       enabled: true,

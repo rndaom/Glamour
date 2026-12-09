@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Synclock installer / uninstaller for Windows (Steam).
+    Glamour installer / uninstaller for Windows (Steam).
     Works both from a git checkout and from an extracted release archive.
 
 .EXAMPLE
@@ -27,8 +27,8 @@ if ($Purge -and -not $Uninstall) {
     throw "-Purge can only be used together with -Uninstall."
 }
 
-$DefaultPrefix = Join-Path $env:LOCALAPPDATA "Synclock"
-$DefaultConfigDir = Join-Path $env:APPDATA "Synclock"
+$DefaultPrefix = Join-Path $env:LOCALAPPDATA "Glamour"
+$DefaultConfigDir = Join-Path $env:APPDATA "Glamour"
 $UsingDefaultPrefix = [string]::IsNullOrWhiteSpace($Prefix)
 $CustomConfigDir = -not [string]::IsNullOrWhiteSpace($ConfigDir)
 
@@ -36,7 +36,7 @@ if ($UsingDefaultPrefix) { $Prefix = $DefaultPrefix }
 if (-not $CustomConfigDir) { $ConfigDir = $DefaultConfigDir }
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-if ((Test-Path (Join-Path $ScriptDir "synclock-agent.exe")) -or (Test-Path (Join-Path $ScriptDir "launcher\synclock-launch.cmd"))) {
+if ((Test-Path (Join-Path $ScriptDir "glamour-agent.exe")) -or (Test-Path (Join-Path $ScriptDir "launcher\glamour-launch.cmd"))) {
     $BundleRoot = $ScriptDir
 } else {
     $BundleRoot = Split-Path -Parent $ScriptDir
@@ -197,10 +197,10 @@ $DetectedCitadel = Resolve-CitadelDir -ExplicitPath $CitadelDir
 
 if ($Uninstall) {
     $CleanupBin = Find-FirstPath @(
-        (Join-Path $Prefix "synclock-agent.exe"),
-        (Join-Path $BundleRoot "synclock-agent.exe"),
-        (Join-Path $BundleRoot "target\release\synclock-agent.exe"),
-        (Join-Path $ScriptDir "synclock-agent.exe")
+        (Join-Path $Prefix "glamour-agent.exe"),
+        (Join-Path $BundleRoot "glamour-agent.exe"),
+        (Join-Path $BundleRoot "target\release\glamour-agent.exe"),
+        (Join-Path $ScriptDir "glamour-agent.exe")
     )
 
     if ($DetectedCitadel) {
@@ -208,8 +208,8 @@ if ($Uninstall) {
         if (Test-Path $gameInfoPath) {
             if ($CleanupBin) {
                 & $CleanupBin --citadel-dir $DetectedCitadel --cleanup-gameinfo
-            } elseif ((Get-Content -Raw -Path $gameInfoPath) -match 'citadel/synclock') {
-                Write-Warning "synclock-agent.exe not found, and $gameInfoPath still references citadel/synclock. Remove that line manually or verify game files in Steam."
+            } elseif ((Get-Content -Raw -Path $gameInfoPath) -match 'citadel/(glamour|synclock)') {
+                Write-Warning "glamour-agent.exe not found, and $gameInfoPath still references citadel/glamour or citadel/synclock. Remove that line manually or verify game files in Steam."
             }
         }
     } else {
@@ -263,38 +263,38 @@ if ($Uninstall) {
     }
 
     Write-Host ""
-    Write-Host "Uninstall complete. Remember to remove synclock-launch.cmd from Deadlock's Steam Launch Options."
+    Write-Host "Uninstall complete. Remember to remove glamour-launch.cmd from Deadlock's Steam Launch Options."
     exit 0
 }
 
 $AgentSrc = Find-FirstPath @(
-    (Join-Path $BundleRoot "synclock-agent.exe"),
-    (Join-Path $BundleRoot "target\release\synclock-agent.exe"),
-    (Join-Path $ScriptDir "synclock-agent.exe")
+    (Join-Path $BundleRoot "glamour-agent.exe"),
+    (Join-Path $BundleRoot "target\release\glamour-agent.exe"),
+    (Join-Path $ScriptDir "glamour-agent.exe")
 )
 $PanoramaSrc = Find-FirstPath @(
     (Join-Path $BundleRoot "panorama\dist\files"),
     (Join-Path $ScriptDir "panorama\dist\files")
 )
 $CmdSrc = Find-FirstPath @(
-    (Join-Path $BundleRoot "launcher\synclock-launch.cmd"),
-    (Join-Path $BundleRoot "synclock-launch.cmd"),
-    (Join-Path $ScriptDir "synclock-launch.cmd")
+    (Join-Path $BundleRoot "launcher\glamour-launch.cmd"),
+    (Join-Path $BundleRoot "glamour-launch.cmd"),
+    (Join-Path $ScriptDir "glamour-launch.cmd")
 )
 $Ps1Src = Find-FirstPath @(
-    (Join-Path $BundleRoot "launcher\synclock-launch.ps1"),
-    (Join-Path $BundleRoot "synclock-launch.ps1"),
-    (Join-Path $ScriptDir "synclock-launch.ps1")
+    (Join-Path $BundleRoot "launcher\glamour-launch.ps1"),
+    (Join-Path $BundleRoot "glamour-launch.ps1"),
+    (Join-Path $ScriptDir "glamour-launch.ps1")
 )
 
 if (-not $AgentSrc) {
-    throw "synclock-agent.exe not found. Build it first with: cargo build --release -p synclock-agent --bin synclock-agent"
+    throw "glamour-agent.exe not found. Build it first with: cargo build --release -p glamour-agent --bin glamour-agent"
 }
 if (-not $PanoramaSrc) {
     throw "Compiled Panorama UI files not found (expected panorama\dist\files\). Build them first with: cd panorama; npm ci; npm run build"
 }
 if (-not $CmdSrc -or -not $Ps1Src) {
-    throw "Launcher scripts (synclock-launch.cmd / synclock-launch.ps1) not found."
+    throw "Launcher scripts (glamour-launch.cmd / glamour-launch.ps1) not found."
 }
 
 New-Item -ItemType Directory -Path $Prefix -Force | Out-Null
@@ -305,7 +305,7 @@ New-Item -ItemType Directory -Path $LibraryDir -Force | Out-Null
 $ConfigDir = (Resolve-Path $ConfigDir).Path
 $LibraryDir = Join-Path $ConfigDir "library"
 
-$InstalledAgent = Join-Path $Prefix "synclock-agent.exe"
+$InstalledAgent = Join-Path $Prefix "glamour-agent.exe"
 Copy-Item -Path $AgentSrc -Destination $InstalledAgent -Force
 
 $PanoramaDest = Join-Path $Prefix "panorama\dist\files"
@@ -323,7 +323,7 @@ if (Test-Path $ManifestSrc) {
     Remove-Item -Path $ManifestDest -Force
 }
 
-Copy-Item -Path $CmdSrc -Destination (Join-Path $Prefix "synclock-launch.cmd") -Force
+Copy-Item -Path $CmdSrc -Destination (Join-Path $Prefix "glamour-launch.cmd") -Force
 
 $ps1Content = Get-Content -Raw -Path $Ps1Src
 $escapedAgent = Escape-PsSingleQuoted $InstalledAgent
@@ -369,7 +369,7 @@ if (-not [string]::IsNullOrWhiteSpace($BridgeUrl)) {
     )
 }
 
-$installedPs1 = Join-Path $Prefix "synclock-launch.ps1"
+$installedPs1 = Join-Path $Prefix "glamour-launch.ps1"
 Set-Content -Path $installedPs1 -Value $ps1Content -Encoding UTF8
 
 $parseErrors = $null
@@ -377,10 +377,10 @@ $tokens = $null
 $null = [System.Management.Automation.Language.Parser]::ParseFile($installedPs1, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors -and $parseErrors.Count -gt 0) {
     $errList = ($parseErrors | ForEach-Object { "Line $($_.Extent.StartLineNumber): $($_.Message)" }) -join "; "
-    throw "Generated synclock-launch.ps1 has PowerShell syntax errors: $errList"
+    throw "Generated glamour-launch.ps1 has PowerShell syntax errors: $errList"
 }
 
-Write-Host "Installed Synclock to: $Prefix"
+Write-Host "Installed Glamour to: $Prefix"
 Write-Host "Solo mod library dir:  $LibraryDir"
 if ($CustomConfigDir) {
     Write-Host "Config dir (embedded): $ConfigDir"
@@ -402,25 +402,25 @@ $hostLayoutPath = Join-Path $PanoramaDest "panorama\layout\hud_personal_best.vxm
 if (-not (Test-Path $hostLayoutPath)) {
     Write-Host ""
     Write-Host "Note: This bundle omits Deadlock's proprietary hud_personal_best.vxml_c on disk;"
-    Write-Host "      synclock-agent patches your local pak01_dir.vpk host layout automatically"
+    Write-Host "      glamour-agent patches your local pak01_dir.vpk host layout automatically"
     Write-Host "      in memory when Deadlock launches."
 }
 
 Write-Host ""
 Write-Host "Steam Launch Options (Deadlock -> Properties -> General -> Launch Options):"
-Write-Host "  `"$Prefix\synclock-launch.cmd`" %command%"
+Write-Host "  `"$Prefix\glamour-launch.cmd`" %command%"
 Write-Host ""
 Write-Host "If chaining with Street Brawl Companion on Windows (use ONE %command% at the end):"
-Write-Host "  `"C:\...\sbc-launch.cmd`" `"$Prefix\synclock-launch.cmd`" %command%"
+Write-Host "  `"C:\...\sbc-launch.cmd`" `"$Prefix\glamour-launch.cmd`" %command%"
 Write-Host ""
 Write-Host "Drop optional extra solo-switcher .vpk mods into:"
 Write-Host "  $LibraryDir"
 Write-Host ""
 Write-Host "Verify your setup any time with:"
 if ($CustomConfigDir) {
-    Write-Host "  `"$Prefix\synclock-agent.exe`" doctor --config-dir `"$ConfigDir`""
+    Write-Host "  `"$Prefix\glamour-agent.exe`" doctor --config-dir `"$ConfigDir`""
 } else {
-    Write-Host "  `"$Prefix\synclock-agent.exe`" doctor"
+    Write-Host "  `"$Prefix\glamour-agent.exe`" doctor"
 }
 
 $DevModeEnabled = Test-WindowsDeveloperMode
@@ -429,23 +429,23 @@ $WebClientInfo = Get-WebClientServiceStatus
 
 if (-not $DevModeEnabled -and -not $IsElevated) {
     Write-Host ""
-    Write-Host "Notice: Synclock installed cleanly; Windows Developer Mode is currently OFF."
-    Write-Host "  Synclock will use live-refreshed DirectMaterialized VPK mode (no Developer Mode"
+    Write-Host "Notice: Glamour installed cleanly; Windows Developer Mode is currently OFF."
+    Write-Host "  Glamour will use live-refreshed DirectMaterialized VPK mode (no Developer Mode"
     Write-Host "  required; solo swaps and peer skins refresh on disk and apply on next map reload"
     Write-Host "  or Deadlock restart)."
-    Write-Host "  To allow Synclock to probe loopback WebDAV mount mode, enable Developer Mode:"
+    Write-Host "  To allow Glamour to probe loopback WebDAV mount mode, enable Developer Mode:"
     Write-Host "  Windows Settings -> System -> For developers -> Developer Mode -> On"
     Write-Host "  Quick open:     Press Win+R and run: ms-settings:developers"
 }
 
 if ($WebClientInfo.Present -and $WebClientInfo.Disabled) {
     Write-Host ""
-    Write-Host "Note: Windows WebClient service is Disabled; Synclock will use live-refreshed DirectMaterialized VPK mode."
-    Write-Host "  (Windows WebClient also enforces a default 50 MB file-size cap; Synclock probes a real"
+    Write-Host "Note: Windows WebClient service is Disabled; Glamour will use live-refreshed DirectMaterialized VPK mode."
+    Write-Host "  (Windows WebClient also enforces a default 50 MB file-size cap; Glamour probes a real"
     Write-Host "  chunk read at launch and falls back to DirectMaterialized automatically if rejected.)"
 } elseif (-not $WebClientInfo.Present -and $WebClientInfo.Status -eq "Missing") {
     Write-Host ""
-    Write-Host "Note: Windows WebClient service was not found; Synclock will use live-refreshed DirectMaterialized VPK mode."
+    Write-Host "Note: Windows WebClient service was not found; Glamour will use live-refreshed DirectMaterialized VPK mode."
 }
 
 exit 0

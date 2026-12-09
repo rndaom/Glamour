@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# Synclock installer / uninstaller for Linux (Proton / Steam).
+# Glamour installer / uninstaller for Linux (Proton / Steam).
 # Works both from a git checkout and from an extracted release archive.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [[ -x "$SCRIPT_DIR/synclock-agent" || -f "$SCRIPT_DIR/launcher/synclock-launch.sh" ]]; then
+if [[ -x "$SCRIPT_DIR/glamour-agent" || -f "$SCRIPT_DIR/launcher/glamour-launch.sh" ]]; then
   BUNDLE_ROOT="$SCRIPT_DIR"
 else
   BUNDLE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 fi
 
-PREFIX="${XDG_DATA_HOME:-$HOME/.local/share}/synclock"
-CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/synclock"
-CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/synclock"
-STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/synclock"
+PREFIX="${XDG_DATA_HOME:-$HOME/.local/share}/glamour"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/glamour"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/glamour"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/glamour"
 CUSTOM_CONFIG_DIR=0
 CITADEL_DIR=""
 SERVER_URL=""
@@ -26,16 +26,16 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [OPTIONS]
 
-Install Synclock into ~/.local/share/synclock/ (or --prefix) and print the
+Install Glamour into ~/.local/share/glamour/ (or --prefix) and print the
 Steam Launch Option for Deadlock.
 
 Options:
-  --prefix <DIR>        Install directory (default: ~/.local/share/synclock)
-  --config-dir <DIR>    Config/library directory (default: ~/.config/synclock)
+  --prefix <DIR>        Install directory (default: ~/.local/share/glamour)
+  --config-dir <DIR>    Config/library directory (default: ~/.config/glamour)
   --citadel-dir <PATH>  Path to Deadlock's game/citadel (or Deadlock root)
   --server-url <URL>    Embed custom sync server URL in installed launcher
   --bridge-url <URL>    Embed custom Panorama bridge URL in installed launcher
-  --uninstall           Remove installed Synclock files and clean gameinfo.gi
+  --uninstall           Remove installed Glamour files and clean gameinfo.gi
   --purge               With --uninstall, also remove config, cache, logs, and library/
   -h, --help            Show this help and exit
 EOF
@@ -159,9 +159,9 @@ detect_citadel_dir() {
 find_agent_src() {
   local cand
   for cand in \
-    "$BUNDLE_ROOT/synclock-agent" \
-    "$BUNDLE_ROOT/target/release/synclock-agent" \
-    "$SCRIPT_DIR/synclock-agent"; do
+    "$BUNDLE_ROOT/glamour-agent" \
+    "$BUNDLE_ROOT/target/release/glamour-agent" \
+    "$SCRIPT_DIR/glamour-agent"; do
     if [[ -x "$cand" ]]; then
       printf '%s\n' "$cand"
       return 0
@@ -186,9 +186,9 @@ find_panorama_src() {
 find_launcher_src() {
   local cand
   for cand in \
-    "$BUNDLE_ROOT/launcher/synclock-launch.sh" \
-    "$BUNDLE_ROOT/synclock-launch.sh" \
-    "$SCRIPT_DIR/synclock-launch.sh"; do
+    "$BUNDLE_ROOT/launcher/glamour-launch.sh" \
+    "$BUNDLE_ROOT/glamour-launch.sh" \
+    "$SCRIPT_DIR/glamour-launch.sh"; do
     if [[ -f "$cand" ]]; then
       printf '%s\n' "$cand"
       return 0
@@ -234,25 +234,27 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   fi
 
   CLEANUP_BIN=""
-  if [[ -x "$PREFIX/synclock-agent" ]]; then
-    CLEANUP_BIN="$PREFIX/synclock-agent"
+  if [[ -x "$PREFIX/glamour-agent" ]]; then
+    CLEANUP_BIN="$PREFIX/glamour-agent"
   else
     CLEANUP_BIN="$(find_agent_src || true)"
   fi
 
   if [[ -n "$DETECTED_CITADEL" ]]; then
-    if [[ -d "$DETECTED_CITADEL/synclock" ]] && is_mounted "$DETECTED_CITADEL/synclock"; then
-      if command -v fusermount3 >/dev/null 2>&1; then
-        fusermount3 -uz "$DETECTED_CITADEL/synclock" 2>/dev/null || true
+    for mp_sub in glamour synclock; do
+      if [[ -d "$DETECTED_CITADEL/$mp_sub" ]] && is_mounted "$DETECTED_CITADEL/$mp_sub"; then
+        if command -v fusermount3 >/dev/null 2>&1; then
+          fusermount3 -uz "$DETECTED_CITADEL/$mp_sub" 2>/dev/null || true
+        fi
       fi
-    fi
+    done
 
     if [[ -f "$DETECTED_CITADEL/gameinfo.gi" ]]; then
       if [[ -n "$CLEANUP_BIN" && -x "$CLEANUP_BIN" ]]; then
         "$CLEANUP_BIN" --citadel-dir "$DETECTED_CITADEL" --cleanup-gameinfo
-      elif grep -q "citadel/synclock" "$DETECTED_CITADEL/gameinfo.gi"; then
-        echo "Warning: synclock-agent binary not found, and $DETECTED_CITADEL/gameinfo.gi still references citadel/synclock." >&2
-        echo "         Remove the 'Game citadel/synclock' line manually or verify game files in Steam." >&2
+      elif grep -qE "citadel/(glamour|synclock)" "$DETECTED_CITADEL/gameinfo.gi"; then
+        echo "Warning: glamour-agent binary not found, and $DETECTED_CITADEL/gameinfo.gi still references citadel/glamour or citadel/synclock." >&2
+        echo "         Remove that line manually or verify game files in Steam." >&2
       fi
     fi
   else
@@ -291,7 +293,7 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   fi
 
   echo ""
-  echo "Uninstall complete. Remember to remove synclock-launch.sh from Deadlock's Steam Launch Options."
+  echo "Uninstall complete. Remember to remove glamour-launch.sh from Deadlock's Steam Launch Options."
   exit 0
 fi
 
@@ -300,8 +302,8 @@ PANORAMA_SRC="$(find_panorama_src || true)"
 LAUNCHER_SRC="$(find_launcher_src || true)"
 
 if [[ -z "$AGENT_SRC" ]]; then
-  echo "Error: synclock-agent binary not found." >&2
-  echo "Build it first with: cargo build --release -p synclock-agent --bin synclock-agent" >&2
+  echo "Error: glamour-agent binary not found." >&2
+  echo "Build it first with: cargo build --release -p glamour-agent --bin glamour-agent" >&2
   exit 1
 fi
 
@@ -312,7 +314,7 @@ if [[ -z "$PANORAMA_SRC" ]]; then
 fi
 
 if [[ -z "$LAUNCHER_SRC" ]]; then
-  echo "Error: launcher/synclock-launch.sh not found." >&2
+  echo "Error: launcher/glamour-launch.sh not found." >&2
   exit 1
 fi
 
@@ -322,7 +324,7 @@ PREFIX="$(cd "$PREFIX" && pwd)"
 mkdir -p "$CONFIG_DIR/library"
 CONFIG_DIR="$(cd "$CONFIG_DIR" && pwd)"
 
-install -m 0755 "$AGENT_SRC" "$PREFIX/synclock-agent"
+install -m 0755 "$AGENT_SRC" "$PREFIX/glamour-agent"
 
 rm -rf "$PREFIX/panorama/dist/files"
 mkdir -p "$PREFIX/panorama/dist/files"
@@ -340,48 +342,48 @@ if [[ "$CUSTOM_CONFIG_DIR" -eq 1 ]]; then
   INSTALLED_CONFIG_VAL="$CONFIG_DIR"
 fi
 
-SYNCLOCK_SET_AGENT_BIN="$PREFIX/synclock-agent" \
-SYNCLOCK_SET_PANORAMA_DIR="$PREFIX/panorama/dist/files" \
-SYNCLOCK_SET_CITADEL_DIR="$DETECTED_CITADEL" \
-SYNCLOCK_SET_CONFIG_DIR="$INSTALLED_CONFIG_VAL" \
-SYNCLOCK_SET_SERVER_URL="$SERVER_URL" \
-SYNCLOCK_SET_BRIDGE_URL="$BRIDGE_URL" \
+GLAMOUR_SET_AGENT_BIN="$PREFIX/glamour-agent" \
+GLAMOUR_SET_PANORAMA_DIR="$PREFIX/panorama/dist/files" \
+GLAMOUR_SET_CITADEL_DIR="$DETECTED_CITADEL" \
+GLAMOUR_SET_CONFIG_DIR="$INSTALLED_CONFIG_VAL" \
+GLAMOUR_SET_SERVER_URL="$SERVER_URL" \
+GLAMOUR_SET_BRIDGE_URL="$BRIDGE_URL" \
 awk '
   function sh_quote(val,    out) {
     out = val
     gsub(/\047/, "\047\"\047\"\047", out)
     return "\047" out "\047"
   }
-  $0 == "INSTALLED_AGENT_BIN=\"\"" && ENVIRON["SYNCLOCK_SET_AGENT_BIN"] != "" {
-    print "INSTALLED_AGENT_BIN=" sh_quote(ENVIRON["SYNCLOCK_SET_AGENT_BIN"])
+  $0 == "INSTALLED_AGENT_BIN=\"\"" && ENVIRON["GLAMOUR_SET_AGENT_BIN"] != "" {
+    print "INSTALLED_AGENT_BIN=" sh_quote(ENVIRON["GLAMOUR_SET_AGENT_BIN"])
     next
   }
-  $0 == "INSTALLED_PANORAMA_DIR=\"\"" && ENVIRON["SYNCLOCK_SET_PANORAMA_DIR"] != "" {
-    print "INSTALLED_PANORAMA_DIR=" sh_quote(ENVIRON["SYNCLOCK_SET_PANORAMA_DIR"])
+  $0 == "INSTALLED_PANORAMA_DIR=\"\"" && ENVIRON["GLAMOUR_SET_PANORAMA_DIR"] != "" {
+    print "INSTALLED_PANORAMA_DIR=" sh_quote(ENVIRON["GLAMOUR_SET_PANORAMA_DIR"])
     next
   }
-  $0 == "INSTALLED_CITADEL_DIR=\"\"" && ENVIRON["SYNCLOCK_SET_CITADEL_DIR"] != "" {
-    print "INSTALLED_CITADEL_DIR=" sh_quote(ENVIRON["SYNCLOCK_SET_CITADEL_DIR"])
+  $0 == "INSTALLED_CITADEL_DIR=\"\"" && ENVIRON["GLAMOUR_SET_CITADEL_DIR"] != "" {
+    print "INSTALLED_CITADEL_DIR=" sh_quote(ENVIRON["GLAMOUR_SET_CITADEL_DIR"])
     next
   }
-  $0 == "INSTALLED_CONFIG_DIR=\"\"" && ENVIRON["SYNCLOCK_SET_CONFIG_DIR"] != "" {
-    print "INSTALLED_CONFIG_DIR=" sh_quote(ENVIRON["SYNCLOCK_SET_CONFIG_DIR"])
+  $0 == "INSTALLED_CONFIG_DIR=\"\"" && ENVIRON["GLAMOUR_SET_CONFIG_DIR"] != "" {
+    print "INSTALLED_CONFIG_DIR=" sh_quote(ENVIRON["GLAMOUR_SET_CONFIG_DIR"])
     next
   }
-  $0 == "INSTALLED_SERVER_URL=\"\"" && ENVIRON["SYNCLOCK_SET_SERVER_URL"] != "" {
-    print "INSTALLED_SERVER_URL=" sh_quote(ENVIRON["SYNCLOCK_SET_SERVER_URL"])
+  $0 == "INSTALLED_SERVER_URL=\"\"" && ENVIRON["GLAMOUR_SET_SERVER_URL"] != "" {
+    print "INSTALLED_SERVER_URL=" sh_quote(ENVIRON["GLAMOUR_SET_SERVER_URL"])
     next
   }
-  $0 == "INSTALLED_BRIDGE_URL=\"\"" && ENVIRON["SYNCLOCK_SET_BRIDGE_URL"] != "" {
-    print "INSTALLED_BRIDGE_URL=" sh_quote(ENVIRON["SYNCLOCK_SET_BRIDGE_URL"])
+  $0 == "INSTALLED_BRIDGE_URL=\"\"" && ENVIRON["GLAMOUR_SET_BRIDGE_URL"] != "" {
+    print "INSTALLED_BRIDGE_URL=" sh_quote(ENVIRON["GLAMOUR_SET_BRIDGE_URL"])
     next
   }
   { print }
-' "$LAUNCHER_SRC" > "$PREFIX/synclock-launch.sh"
-chmod 0755 "$PREFIX/synclock-launch.sh"
-bash -n "$PREFIX/synclock-launch.sh"
+' "$LAUNCHER_SRC" > "$PREFIX/glamour-launch.sh"
+chmod 0755 "$PREFIX/glamour-launch.sh"
+bash -n "$PREFIX/glamour-launch.sh"
 
-echo "Installed Synclock to: $PREFIX"
+echo "Installed Glamour to: $PREFIX"
 echo "Solo mod library dir:  $CONFIG_DIR/library"
 if [[ "$CUSTOM_CONFIG_DIR" -eq 1 ]]; then
   echo "Config dir (embedded): $CONFIG_DIR"
@@ -402,7 +404,7 @@ fi
 
 if ! command -v fusermount3 >/dev/null 2>&1; then
   echo "" >&2
-  echo "Warning: fusermount3 was not found in PATH. Synclock requires FUSE3 on Linux." >&2
+  echo "Warning: fusermount3 was not found in PATH. Glamour requires FUSE3 on Linux." >&2
   echo "Install fuse3 for your distribution before launching Deadlock:" >&2
   echo "  Arch / Omarchy / CachyOS / SteamOS: sudo pacman -S fuse3" >&2
   echo "  Debian / Ubuntu / Pop!_OS:          sudo apt install fuse3" >&2
@@ -413,12 +415,12 @@ fi
 if [[ ! -f "$PREFIX/panorama/dist/files/panorama/layout/hud_personal_best.vxml_c" ]]; then
   echo ""
   echo "Note: This bundle omits Deadlock's proprietary hud_personal_best.vxml_c on disk;"
-  echo "      synclock-agent patches your local pak01_dir.vpk host layout automatically"
+  echo "      glamour-agent patches your local pak01_dir.vpk host layout automatically"
   echo "      in memory when Deadlock launches."
 fi
 
-LAUNCHER_CMD="$(quote_if_needed "$PREFIX/synclock-launch.sh")"
-DOCTOR_CMD="$(quote_if_needed "$PREFIX/synclock-agent") doctor"
+LAUNCHER_CMD="$(quote_if_needed "$PREFIX/glamour-launch.sh")"
+DOCTOR_CMD="$(quote_if_needed "$PREFIX/glamour-agent") doctor"
 if [[ "$CUSTOM_CONFIG_DIR" -eq 1 ]]; then
   DOCTOR_CMD+=" --config-dir $(quote_if_needed "$CONFIG_DIR")"
 fi

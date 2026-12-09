@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * Headless visual QA preview renderer for Synclock's Deadlock Escape-menu Panorama UI.
+ * Headless visual QA preview renderer for Glamour's Deadlock Escape-menu Panorama UI.
  *
- * Live-bundles `panorama/src/synclock_ui.ts`, `synclock_bridge.ts`, `convar.ts`, `heroes.ts`,
- * and `protocol.ts`, reads `panorama/styles/synclock_drawer.css` and `synclockDrawerLayoutAst()`
+ * Live-bundles `panorama/src/glamour_ui.ts`, `glamour_bridge.ts`, `convar.ts`, `heroes.ts`,
+ * and `protocol.ts`, reads `panorama/styles/glamour_drawer.css` and `glamourDrawerLayoutAst()`
  * live, extracts real hero portraits + SVG icons + fonts from Deadlock's `pak01_dir.vpk`,
  * and renders crisp PNG screenshots at 1920x1080 and 1280x800 via headless Chromium.
  *
@@ -17,7 +17,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { synclockDrawerLayoutAst } from '../build.mjs';
+import { glamourDrawerLayoutAst } from '../build.mjs';
 import {
   buildDeadlockFontFaces,
   PANORAMA_LAYOUT_SCRIPT,
@@ -60,13 +60,13 @@ function findHeadlessBrowser() {
 async function loadRealPanoramaRuntime(cacheDir) {
   fs.mkdirSync(cacheDir, { recursive: true });
   const entrySource = `
-    export { SynclockEscapeUi } from ${JSON.stringify(path.join(PANORAMA_ROOT, 'src', 'synclock_ui.ts'))};
-    export { SynclockBridge } from ${JSON.stringify(path.join(PANORAMA_ROOT, 'src', 'synclock_bridge.ts'))};
+    export { GlamourEscapeUi } from ${JSON.stringify(path.join(PANORAMA_ROOT, 'src', 'glamour_ui.ts'))};
+    export { GlamourBridge } from ${JSON.stringify(path.join(PANORAMA_ROOT, 'src', 'glamour_bridge.ts'))};
     export { SoundGenDispatcher } from ${JSON.stringify(path.join(PANORAMA_ROOT, 'src', 'convar.ts'))};
     export { HERO_SLUG_TO_DISPLAY_NAME, portraitImageForHero, displayHeroName } from ${JSON.stringify(path.join(PANORAMA_ROOT, 'src', 'heroes.ts'))};
     export { normalizeStateSnapshot } from ${JSON.stringify(path.join(PANORAMA_ROOT, 'src', 'protocol.ts'))};
   `;
-  const bundleOut = path.join(cacheDir, 'synclock_preview_runtime.mjs');
+  const bundleOut = path.join(cacheDir, 'glamour_preview_runtime.mjs');
   await esbuild({
     stdin: {
       contents: entrySource,
@@ -82,7 +82,7 @@ async function loadRealPanoramaRuntime(cacheDir) {
   return import(`${pathToFileURL(bundleOut).href}?t=${Date.now()}`);
 }
 
-/** Lightweight Panorama panel DOM implementation matching Source 2 APIs used by SynclockEscapeUi. */
+/** Lightweight Panorama panel DOM implementation matching Source 2 APIs used by GlamourEscapeUi. */
 class PreviewPanel {
   constructor(paneltype, id = '', onLoadLayout = null) {
     this.paneltype = paneltype;
@@ -242,9 +242,9 @@ function buildPanelsFromAst(astNode, parent, onLoadLayout) {
 }
 
 function createPreviewPanoramaEnv() {
-  const layoutAst = synclockDrawerLayoutAst();
+  const layoutAst = glamourDrawerLayoutAst();
   const onLoadLayout = (host, layoutPath) => {
-    if (layoutPath.includes('synclock_drawer.xml')) {
+    if (layoutPath.includes('glamour_drawer.xml')) {
       buildPanelsFromAst(layoutAst, host, onLoadLayout);
       return true;
     }
@@ -390,7 +390,7 @@ function panelToHtml(panel, assets) {
     if (panel.text) attrs.push(`value="${escapeHtml(panel.text)}"`);
     const placeholderAttr = panel.attrs?.get('placeholder');
     const hasSiblingPlaceholder = Boolean(
-      panel.parent?.children?.some((c) => c !== panel && c.classes?.has('SynclockSearchPlaceholder')),
+      panel.parent?.children?.some((c) => c !== panel && c.classes?.has('GlamourSearchPlaceholder')),
     );
     if (placeholderAttr && !hasSiblingPlaceholder) {
       attrs.push(`placeholder="${escapeHtml(placeholderAttr)}"`);
@@ -901,7 +901,7 @@ const SCENARIOS = [
   },
   {
     id: '04c_settings_master_off',
-    title: 'Settings — SynclockMasterOff Dimmed State',
+    title: 'Settings — GlamourMasterOff Dimmed State',
     resolutions: [{ width: 1280, height: 800, label: '1280x800' }],
     snapshotPatch: (snap) => ({
       ...snap,
@@ -930,8 +930,8 @@ const SCENARIOS = [
 function renderScenarioDom(runtime, snapshot, scenario, assets) {
   const env = createPreviewPanoramaEnv();
   const convar = new runtime.SoundGenDispatcher(() => {});
-  const bridge = new runtime.SynclockBridge({ api: env.api });
-  const ui = new runtime.SynclockEscapeUi({
+  const bridge = new runtime.GlamourBridge({ api: env.api });
+  const ui = new runtime.GlamourEscapeUi({
     api: env.api,
     rootPanel: env.contextPanel,
     bridge,
@@ -941,30 +941,30 @@ function renderScenarioDom(runtime, snapshot, scenario, assets) {
   bridge.start(env.hudRoot);
   ui.start();
 
-  const htmlPanel = env.hudRoot.FindChildTraverse('SynclockBridgeHtml');
+  const htmlPanel = env.hudRoot.FindChildTraverse('GlamourBridgeHtml');
   const scenarioSnap = scenario.snapshotPatch ? scenario.snapshotPatch(snapshot) : snapshot;
-  env.emitHtmlTitle(htmlPanel, 'SYNCLOCK_READY:1');
+  env.emitHtmlTitle(htmlPanel, 'GLAMOUR_READY:1');
   if (scenario.offline) {
     env.emitHtmlTitle(
       htmlPanel,
-      'SYNCLOCK_STATUS:2:{"wsConnected":false,"transport":"offline","error":"Connection refused"}',
+      'GLAMOUR_STATUS:2:{"wsConnected":false,"transport":"offline","error":"Connection refused"}',
     );
     env.emitHtmlTitle(
       htmlPanel,
-      `SYNCLOCK:1:3:${JSON.stringify({ ...scenarioSnap, connected: false })}`,
+      `GLAMOUR:1:3:${JSON.stringify({ ...scenarioSnap, connected: false })}`,
     );
   } else {
     env.emitHtmlTitle(
       htmlPanel,
-      'SYNCLOCK_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}',
+      'GLAMOUR_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}',
     );
-    env.emitHtmlTitle(htmlPanel, `SYNCLOCK:1:3:${JSON.stringify(scenarioSnap)}`);
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:3:${JSON.stringify(scenarioSnap)}`);
   }
 
   ui.open();
   scenario.apply(ui);
 
-  const host = env.escapeMenu.FindChildTraverse('SynclockHost');
+  const host = env.escapeMenu.FindChildTraverse('GlamourHost');
   const html = panelToHtml(host, assets);
   ui.stop();
   bridge.stop();
@@ -1016,7 +1016,7 @@ html, body {
 span { display: block; line-height: 1.2; }
 img { display: block; }
 
-/* Simulated Deadlock in-game Escape Menu scene behind #SynclockHost */
+/* Simulated Deadlock in-game Escape Menu scene behind #GlamourHost */
 #DeadlockScene {
   position: absolute;
   inset: 0;
@@ -1109,24 +1109,24 @@ img { display: block; }
   inset: 0;
   z-index: 10;
 }
-.SynclockOverlayRoot {
+.GlamourOverlayRoot {
   width: 100%;
   height: 100%;
 }
 
-/* Subtle Panorama-style scrollbar inside #SynclockBodies */
-#SynclockBodies::-webkit-scrollbar {
+/* Subtle Panorama-style scrollbar inside #GlamourBodies */
+#GlamourBodies::-webkit-scrollbar {
   width: 6px;
 }
-#SynclockBodies::-webkit-scrollbar-track {
+#GlamourBodies::-webkit-scrollbar-track {
   background: rgba(14, 16, 12, 0.45);
 }
-#SynclockBodies::-webkit-scrollbar-thumb {
+#GlamourBodies::-webkit-scrollbar-thumb {
   background: rgba(212, 180, 117, 0.35);
   border-radius: 2px;
 }
 
-/* Live translated synclock_drawer.css */
+/* Live translated glamour_drawer.css */
 ${translatedCss}
 </style>
 </head>
@@ -1135,7 +1135,7 @@ ${translatedCss}
   <div id="FakeTopBar"><span>14:32</span><span>AMBER HAND 48.2K</span><span>SAPPHIRE FLAME 46.9K</span></div>
   <div id="FakeEscLeft">
     <div class="major">RESUME</div>
-    <div class="minor activeItem">SYNCLOCK</div>
+    <div class="minor activeItem">GLAMOUR</div>
     <div class="minor">SETTINGS</div>
     <div class="minor">DISCONNECT</div>
     <div class="minor">QUIT</div>
@@ -1211,7 +1211,7 @@ function parseCliArgs(argv) {
 async function main() {
   const opts = parseCliArgs(process.argv.slice(2));
   const browserBin = findHeadlessBrowser();
-  const cacheDir = path.join(os.tmpdir(), 'synclock-panorama-preview');
+  const cacheDir = path.join(os.tmpdir(), 'glamour-panorama-preview');
   fs.mkdirSync(opts.outDir, { recursive: true });
   fs.mkdirSync(cacheDir, { recursive: true });
 
@@ -1233,7 +1233,7 @@ async function main() {
     iconUris,
   });
 
-  const rawCss = fs.readFileSync(path.join(PANORAMA_ROOT, 'styles', 'synclock_drawer.css'), 'utf8');
+  const rawCss = fs.readFileSync(path.join(PANORAMA_ROOT, 'styles', 'glamour_drawer.css'), 'utf8');
   const translatedCss = translatePanoramaCss(rawCss, assets);
   const fontFacesCss = buildDeadlockFontFaces(stats.fontsDir);
 

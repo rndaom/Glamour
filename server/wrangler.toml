@@ -1,11 +1,11 @@
-name = "synclock-server"
+name = "glamour-server"
 main = "src/index.ts"
 compatibility_date = "2026-01-01"
 workers_dev = false
 preview_urls = false
 
 routes = [
-  { pattern = "synclock.rndaom.com", custom_domain = true }
+  { pattern = "glamour.rndaom.com", custom_domain = true }
 ]
 
 [vars]
@@ -21,12 +21,12 @@ class_name = "MatchRoom"
 tag = "v1"
 new_sqlite_classes = ["MatchRoom"]
 
-# Configure R2 bucket lifecycle rules on `synclock-slices` (see DEPLOY.md):
+# Configure R2 bucket lifecycle rules on `glamour-slices` (see DEPLOY.md):
 #   1. AbortIncompleteMultipartUpload after 1 day (24h) to prevent orphaned part storage leaks.
 #   2. Expire objects under prefix `staging/` after 1 day to clean up interrupted staging assemblies.
 [[r2_buckets]]
 binding = "MOD_SLICES"
-bucket_name = "synclock-slices"
+bucket_name = "glamour-slices"
 
 [[kv_namespaces]]
 binding = "MOD_INDEX"

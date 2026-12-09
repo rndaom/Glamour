@@ -99,7 +99,7 @@ function writeAttachmentSafely(ws: WebSocket, attachment: RoomSocketAttachment):
 
 /**
  * Parses `matchId` strictly from the request URL path. Never trusts client-supplied
- * headers such as `X-Synclock-Match-Id`.
+ * headers such as `X-Glamour-Match-Id`.
  */
 function extractMatchId(request: Request): string | null {
   let url: URL;
