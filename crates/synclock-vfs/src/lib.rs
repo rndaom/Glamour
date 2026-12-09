@@ -39,13 +39,7 @@ mod tests {
     use crate::fuse_fs::SynclockFuseFs;
     use crate::gameinfo::{PatchOutcome, install_synclock_search_path, remove_synclock_search_path};
     use crate::layout::{HeroActiveState, VirtualVpkBank};
-
-    const DEADLOCK_STOCK_VPK: &str =
-        "/mnt/fast/SteamLibrary/steamapps/common/Deadlock/game/citadel/pak01_dir.vpk";
-    const SWEDISH_CALICO_VPK: &str =
-        "/home/random/Projects/GameDev/mods/deadlock/swedish-calico/build/pak01_dir.vpk";
-    const ED_EDD_EDDY_VPK: &str =
-        "/home/random/Projects/GameDev/mods/deadlock/ed-edd-n-eddy-sfx/dist/ed_edd_n_eddy_sfx_dir.vpk";
+    use synclock_vrf::{discover_stock_vpk_path, env_test_vpk_path};
 
     #[test]
     fn gameinfo_patch_and_remove_preserves_pgi_and_addons() {
@@ -87,16 +81,17 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn fuse_direct_io_live_hotswap_on_held_fd_with_real_deadlock_mods() {
-        if !Path::new(DEADLOCK_STOCK_VPK).exists()
-            || !Path::new(SWEDISH_CALICO_VPK).exists()
-            || !Path::new(ED_EDD_EDDY_VPK).exists()
-        {
+        let (Some(stock_path), Some(calico_path), Some(ed_path)) = (
+            discover_stock_vpk_path(),
+            env_test_vpk_path("SYNCLOCK_TEST_SKIN_VPK"),
+            env_test_vpk_path("SYNCLOCK_TEST_SFX_VPK"),
+        ) else {
             return;
-        }
+        };
 
-        let stock = VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap();
-        let calico_mod = VpkArchive::open(SWEDISH_CALICO_VPK).unwrap();
-        let ed_mod = VpkArchive::open(ED_EDD_EDDY_VPK).unwrap();
+        let stock = VpkArchive::open(stock_path).unwrap();
+        let calico_mod = VpkArchive::open(calico_path).unwrap();
+        let ed_mod = VpkArchive::open(ed_path).unwrap();
 
         let calico = HeroRootPaths {
             slug: "nano".into(),
@@ -271,12 +266,12 @@ mod tests {
 
     #[test]
     fn hero_sync_gate_waits_for_completion_and_falls_back_cleanly_on_timeout() {
-        if !Path::new(DEADLOCK_STOCK_VPK).exists() {
+        let Some(stock_path) = discover_stock_vpk_path() else {
             return;
-        }
+        };
         use std::time::{Duration, Instant};
 
-        let stock = VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap();
+        let stock = VpkArchive::open(stock_path).unwrap();
         let calico = HeroRootPaths {
             slug: "nano".into(),
             model_vmdl_c: Some("models/heroes_staging/nano/nano_v2/nano.vmdl_c".into()),
@@ -309,15 +304,18 @@ mod tests {
 
     #[test]
     fn loopback_webdav_serves_propfind_and_range_reads_across_live_swap() {
-        if !Path::new(DEADLOCK_STOCK_VPK).exists() || !Path::new(SWEDISH_CALICO_VPK).exists() {
+        let (Some(stock_path), Some(calico_path)) = (
+            discover_stock_vpk_path(),
+            env_test_vpk_path("SYNCLOCK_TEST_SKIN_VPK"),
+        ) else {
             return;
-        }
+        };
         use std::io::Write;
         use std::net::TcpStream;
         use crate::webdav::spawn_loopback_webdav;
 
-        let stock = VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap();
-        let calico_mod = VpkArchive::open(SWEDISH_CALICO_VPK).unwrap();
+        let stock = VpkArchive::open(stock_path).unwrap();
+        let calico_mod = VpkArchive::open(calico_path).unwrap();
         let calico = HeroRootPaths {
             slug: "nano".into(),
             model_vmdl_c: Some("models/heroes_staging/nano/nano_v2/nano.vmdl_c".into()),
@@ -726,12 +724,13 @@ mod tests {
 
     #[test]
     fn compact_fallback_with_real_deadlock_mods_omits_unmodded_hero_soundevents() {
-        if !Path::new(DEADLOCK_STOCK_VPK).exists()
-            || !Path::new(SWEDISH_CALICO_VPK).exists()
-            || !Path::new(ED_EDD_EDDY_VPK).exists()
-        {
+        let (Some(stock_path), Some(calico_path), Some(ed_path)) = (
+            discover_stock_vpk_path(),
+            env_test_vpk_path("SYNCLOCK_TEST_SKIN_VPK"),
+            env_test_vpk_path("SYNCLOCK_TEST_SFX_VPK"),
+        ) else {
             return;
-        }
+        };
         use std::collections::{BTreeMap, HashMap};
 
         use synclock_vrf::sound_switch::{
@@ -740,9 +739,9 @@ mod tests {
 
         use crate::windows_mount::materialize_compact_fallback;
 
-        let stock = Arc::new(VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap());
-        let calico_mod = VpkArchive::open(SWEDISH_CALICO_VPK).unwrap();
-        let ed_mod = VpkArchive::open(ED_EDD_EDDY_VPK).unwrap();
+        let stock = Arc::new(VpkArchive::open(stock_path).unwrap());
+        let calico_mod = VpkArchive::open(calico_path).unwrap();
+        let ed_mod = VpkArchive::open(ed_path).unwrap();
 
         let calico = HeroRootPaths {
             slug: "nano".into(),

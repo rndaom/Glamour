@@ -34,12 +34,8 @@ use synclock_agent::sync_client::SyncClient;
 use synclock_vfs::fuse_fs::SynclockFuseFs;
 use synclock_vrf::vpk::VpkArchive;
 use synclock_vrf::vrf::VrfResource;
+use synclock_vrf::{discover_stock_vpk_path, env_test_vpk_path};
 use tokio::sync::mpsc;
-
-const DEADLOCK_STOCK_VPK: &str =
-    "/mnt/fast/SteamLibrary/steamapps/common/Deadlock/game/citadel/pak01_dir.vpk";
-const SWEDISH_CALICO_VPK: &str =
-    "/home/random/Projects/GameDev/mods/deadlock/swedish-calico/build/pak01_dir.vpk";
 
 fn pick_free_port() -> u16 {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -107,10 +103,13 @@ fn spawn_wrangler_dev(server_dir: &Path, persist_dir: &Path, port: u16) -> Wrang
 async fn two_agents_sync_real_swedish_calico_through_live_wrangler_worker() {
     let server_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../server");
     let wrangler_bin = server_dir.join("node_modules/.bin/wrangler");
-    if !wrangler_bin.exists()
-        || !Path::new(DEADLOCK_STOCK_VPK).exists()
-        || !Path::new(SWEDISH_CALICO_VPK).exists()
-    {
+    let (Some(stock_path), Some(calico_path)) = (
+        discover_stock_vpk_path(),
+        env_test_vpk_path("SYNCLOCK_TEST_SKIN_VPK"),
+    ) else {
+        return;
+    };
+    if !wrangler_bin.exists() {
         return;
     }
 
@@ -156,17 +155,17 @@ async fn two_agents_sync_real_swedish_calico_through_live_wrangler_worker() {
         "Worker /bridge.html must serve canonical Panorama bridge page"
     );
 
-    let stock = Arc::new(VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap());
+    let stock = Arc::new(VpkArchive::open(stock_path).unwrap());
 
     // 2. Peer A: Swedish Calico installed in addons/ -> uploads ~32 MiB slice to real Worker R2 + KV.
     let peer_a_dir = base.join("peer_a");
     std::fs::create_dir_all(peer_a_dir.join("addons")).unwrap();
     std::fs::create_dir_all(peer_a_dir.join("library")).unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(SWEDISH_CALICO_VPK, peer_a_dir.join("addons/pak01_dir.vpk"))
+    std::os::unix::fs::symlink(&calico_path, peer_a_dir.join("addons/pak01_dir.vpk"))
         .unwrap();
     #[cfg(not(unix))]
-    std::fs::copy(SWEDISH_CALICO_VPK, peer_a_dir.join("addons/pak01_dir.vpk")).unwrap();
+    std::fs::copy(&calico_path, peer_a_dir.join("addons/pak01_dir.vpk")).unwrap();
 
     let mut cfg_a = SynclockSettings {
         server_url: srv_url.clone(),

@@ -150,7 +150,10 @@ try {
         [void]$Rest.Add("-condebug")
     }
     $RestArgLine = ($Rest | ForEach-Object { Format-WinArg $_ }) -join " "
-    $GameProc = if ($Rest.Count -gt 0) {
+    $GameProc = if ($Exe -match '\.(cmd|bat)$') {
+        $Inner = (Format-WinArg $Exe) + $(if ($RestArgLine) { " $RestArgLine" } else { "" })
+        Start-Process -FilePath "cmd.exe" -ArgumentList "/d /c `"$Inner`"" -NoNewWindow -PassThru -Wait
+    } elseif ($Rest.Count -gt 0) {
         Start-Process -FilePath $Exe -ArgumentList $RestArgLine -NoNewWindow -PassThru -Wait
     } else {
         Start-Process -FilePath $Exe -NoNewWindow -PassThru -Wait

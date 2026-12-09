@@ -123,7 +123,6 @@ detect_citadel_dir() {
     candidates+=("$(normalize_citadel_dir "$DEADLOCK_CITADEL_DIR")")
   fi
   candidates+=(
-    "/mnt/fast/SteamLibrary/steamapps/common/Deadlock/game/citadel"
     "$HOME/.local/share/Steam/steamapps/common/Deadlock/game/citadel"
     "$HOME/.steam/steam/steamapps/common/Deadlock/game/citadel"
     "$HOME/.steam/root/steamapps/common/Deadlock/game/citadel"

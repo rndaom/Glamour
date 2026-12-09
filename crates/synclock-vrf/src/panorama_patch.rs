@@ -150,20 +150,16 @@ pub fn patch_host_layout_scripts(stock_bytes: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
+    use crate::discover_stock_vpk_path;
     use crate::vpk::VpkArchive;
-
-    const DEADLOCK_STOCK_VPK: &str =
-        "/mnt/fast/SteamLibrary/steamapps/common/Deadlock/game/citadel/pak01_dir.vpk";
 
     #[test]
     fn runtime_patch_host_layout_roundtrips_real_stock_vxml() {
-        if !Path::new(DEADLOCK_STOCK_VPK).exists() {
+        let Some(stock_path) = discover_stock_vpk_path() else {
             return;
-        }
-        let stock = VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap();
+        };
+        let stock = VpkArchive::open(stock_path).unwrap();
         let raw = stock.read_entry(HOST_LAYOUT_PATH).unwrap();
         let patched = patch_host_layout_scripts(&raw).unwrap();
 

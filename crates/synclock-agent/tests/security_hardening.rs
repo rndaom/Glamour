@@ -10,7 +10,6 @@
 //! 6. Unguessable `(matchId + lobbyId)` room keys, Crash Sentinel auto-quarantine, and UI string sanitization.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -35,9 +34,7 @@ use synclock_vrf::vpk::{
     MAX_UNTRUSTED_VPK_BYTES, VPK_INLINE_ARCHIVE, VpkArchive, VpkDirSpec, build_vpk_v2_dir,
 };
 use synclock_vrf::vrf::{RerEntry, VrfBlock, VrfResource, parse_rerl, serialize_rerl};
-
-const DEADLOCK_STOCK_VPK: &str =
-    "/mnt/fast/SteamLibrary/steamapps/common/Deadlock/game/citadel/pak01_dir.vpk";
+use synclock_vrf::discover_stock_vpk_path;
 
 #[test]
 fn rejects_kv3_decompression_bomb_and_vrf_header_bombs() {
@@ -116,10 +113,10 @@ fn rejects_untrusted_vpk_external_chunks_and_path_traversal() {
 
 #[test]
 fn rejects_malicious_shaders_rerl_injection_unknown_blocks_fps_bombs_and_corrupt_mp3() {
-    if !Path::new(DEADLOCK_STOCK_VPK).exists() {
+    let Some(stock_path) = discover_stock_vpk_path() else {
         return;
-    }
-    let stock = VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap();
+    };
+    let stock = VpkArchive::open(stock_path).unwrap();
     let policy = SafetyPolicy::default();
 
     // 1. Malicious material using `citadel_flashbang_overlay.vfx` -> MUST REJECT!
@@ -259,9 +256,9 @@ fn url_allowlist_room_keys_and_string_sanitization() {
 
 #[tokio::test]
 async fn blocks_off_allowlist_redirects_and_crash_sentinel_quarantines_hashes() {
-    if !Path::new(DEADLOCK_STOCK_VPK).exists() {
+    let Some(stock_path) = discover_stock_vpk_path() else {
         return;
-    }
+    };
 
     // 1. Spin up an attacker trap server AND a fake sync server that 302-redirects to the trap server.
     let trap_hits = Arc::new(AtomicUsize::new(0));
@@ -326,7 +323,7 @@ async fn blocks_off_allowlist_redirects_and_crash_sentinel_quarantines_hashes() 
     };
     cfg.save(&base.join("settings.json")).unwrap();
 
-    let stock = Arc::new(VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap());
+    let stock = Arc::new(VpkArchive::open(stock_path).unwrap());
     let engine = SynclockEngine::initialize(
         DeviceIdentity::generate(),
         stock,
@@ -406,10 +403,10 @@ async fn blocks_off_allowlist_redirects_and_crash_sentinel_quarantines_hashes() 
 
 #[test]
 fn rejects_corrupt_vtex_payloads_and_malformed_mesh_buffers() {
-    if !Path::new(DEADLOCK_STOCK_VPK).exists() {
+    let Some(stock_path) = discover_stock_vpk_path() else {
         return;
-    }
-    let stock = VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap();
+    };
+    let stock = VpkArchive::open(stock_path).unwrap();
     let policy = SafetyPolicy::default();
 
     // 1. Truncated .vtex_c mip payload (header claims full BC7 mips, payload cut to 32 bytes).

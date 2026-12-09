@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Write};
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -26,13 +25,9 @@ use synclock_agent::sync_client::{
 };
 use synclock_vrf::hero_catalog::HeroCatalog;
 use synclock_vrf::vpk::{VPK_INLINE_ARCHIVE, VpkArchive, VpkDirSpec, build_vpk_v2_dir, crc32};
+use synclock_vrf::{discover_stock_vpk_path, env_test_vpk_path};
 use zip::CompressionMethod;
 use zip::write::SimpleFileOptions;
-
-const DEADLOCK_STOCK_VPK: &str =
-    "/mnt/fast/SteamLibrary/steamapps/common/Deadlock/game/citadel/pak01_dir.vpk";
-const SWEDISH_CALICO_VPK: &str =
-    "/home/random/Projects/GameDev/mods/deadlock/swedish-calico/build/pak01_dir.vpk";
 
 fn build_zip_bytes(entries: &[(&str, &[u8], CompressionMethod, Option<u32>)]) -> Vec<u8> {
     let mut cursor = Cursor::new(Vec::new());
@@ -351,10 +346,10 @@ fn malicious_zip_rejection_paths_executables_bombs_and_unsupported_formats() {
 
 #[test]
 fn rejects_split_multichunk_vpk_in_zip_cleanly() {
-    if !Path::new(DEADLOCK_STOCK_VPK).exists() {
+    let Some(stock_path) = discover_stock_vpk_path() else {
         return;
-    }
-    let stock = VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap();
+    };
+    let stock = VpkArchive::open(stock_path).unwrap();
     let catalog = HeroCatalog::from_stock_vpk(&stock).unwrap();
 
     // Build a split multi-chunk directory VPK (`archive_index = 0`) paired with a raw `pak01_000.vpk` chunk.
@@ -391,11 +386,14 @@ fn rejects_split_multichunk_vpk_in_zip_cleanly() {
 
 #[tokio::test]
 async fn e2e_direct_r2_slice_download_cache_and_corrupt_cache_recovery() {
-    if !Path::new(DEADLOCK_STOCK_VPK).exists() || !Path::new(SWEDISH_CALICO_VPK).exists() {
+    let (Some(stock_path), Some(calico_path)) = (
+        discover_stock_vpk_path(),
+        env_test_vpk_path("SYNCLOCK_TEST_SKIN_VPK"),
+    ) else {
         return;
-    }
-    let stock = Arc::new(VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap());
-    let sc_bytes = Arc::new(std::fs::read(SWEDISH_CALICO_VPK).unwrap());
+    };
+    let stock = Arc::new(VpkArchive::open(stock_path).unwrap());
+    let sc_bytes = Arc::new(std::fs::read(calico_path).unwrap());
     let sc_sha = sha256_hex(&sc_bytes);
     let bad_sha = "f".repeat(64);
 
@@ -516,16 +514,19 @@ async fn e2e_direct_r2_slice_download_cache_and_corrupt_cache_recovery() {
 
 #[tokio::test]
 async fn e2e_gamebanana_zip_allowlisted_redirect_multi_vpk_hero_slicing_and_derived_cache() {
-    if !Path::new(DEADLOCK_STOCK_VPK).exists() || !Path::new(SWEDISH_CALICO_VPK).exists() {
+    let (Some(stock_path), Some(calico_path)) = (
+        discover_stock_vpk_path(),
+        env_test_vpk_path("SYNCLOCK_TEST_SKIN_VPK"),
+    ) else {
         return;
-    }
-    let stock = Arc::new(VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap());
+    };
+    let stock = Arc::new(VpkArchive::open(stock_path).unwrap());
     let catalog = HeroCatalog::from_stock_vpk(&stock).unwrap();
-    let raw_sc_bytes = std::fs::read(SWEDISH_CALICO_VPK).unwrap();
+    let raw_sc_bytes = std::fs::read(&calico_path).unwrap();
 
     // Build a multi-content VPK containing ALL Swedish Calico files PLUS a global HUD file
     // (`panorama/layout/hud_extra.vxml_c`) to prove hero slicing strips non-hero/global files!
-    let sc_vpk = VpkArchive::open(SWEDISH_CALICO_VPK).unwrap();
+    let sc_vpk = VpkArchive::open(&calico_path).unwrap();
     let mut specs = Vec::new();
     let mut inline_data = Vec::new();
     for path in sc_vpk.entries.keys() {
@@ -742,11 +743,14 @@ async fn e2e_gamebanana_zip_allowlisted_redirect_multi_vpk_hero_slicing_and_deri
 
 #[tokio::test]
 async fn e2e_blocks_off_allowlist_gb_redirect_and_malicious_zip_without_r2_bypass() {
-    if !Path::new(DEADLOCK_STOCK_VPK).exists() || !Path::new(SWEDISH_CALICO_VPK).exists() {
+    let (Some(stock_path), Some(calico_path)) = (
+        discover_stock_vpk_path(),
+        env_test_vpk_path("SYNCLOCK_TEST_SKIN_VPK"),
+    ) else {
         return;
-    }
-    let stock = Arc::new(VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap());
-    let sc_bytes = Arc::new(std::fs::read(SWEDISH_CALICO_VPK).unwrap());
+    };
+    let stock = Arc::new(VpkArchive::open(stock_path).unwrap());
+    let sc_bytes = Arc::new(std::fs::read(calico_path).unwrap());
     let sc_sha = sha256_hex(&sc_bytes);
 
     // 1. Attacker trap server (NOT allowlisted).
@@ -892,11 +896,14 @@ async fn e2e_blocks_off_allowlist_gb_redirect_and_malicious_zip_without_r2_bypas
 
 #[tokio::test]
 async fn e2e_gamebanana_7z_404_and_split_vpk_cleanly_fall_back_to_r2() {
-    if !Path::new(DEADLOCK_STOCK_VPK).exists() || !Path::new(SWEDISH_CALICO_VPK).exists() {
+    let (Some(stock_path), Some(calico_path)) = (
+        discover_stock_vpk_path(),
+        env_test_vpk_path("SYNCLOCK_TEST_SKIN_VPK"),
+    ) else {
         return;
-    }
-    let stock = Arc::new(VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap());
-    let sc_bytes = Arc::new(std::fs::read(SWEDISH_CALICO_VPK).unwrap());
+    };
+    let stock = Arc::new(VpkArchive::open(stock_path).unwrap());
+    let sc_bytes = Arc::new(std::fs::read(calico_path).unwrap());
     let sc_sha = sha256_hex(&sc_bytes);
 
     // Build a split multi-chunk ZIP (`pak01_dir.vpk` referencing chunk 0 + `pak01_000.vpk`).
@@ -1070,11 +1077,14 @@ async fn e2e_gamebanana_7z_404_and_split_vpk_cleanly_fall_back_to_r2() {
 
 #[tokio::test]
 async fn e2e_gamebanana_direct_vpk_and_redirect_loop_blocked() {
-    if !Path::new(DEADLOCK_STOCK_VPK).exists() || !Path::new(SWEDISH_CALICO_VPK).exists() {
+    let (Some(stock_path), Some(calico_path)) = (
+        discover_stock_vpk_path(),
+        env_test_vpk_path("SYNCLOCK_TEST_SKIN_VPK"),
+    ) else {
         return;
-    }
-    let stock = Arc::new(VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap());
-    let sc_bytes = Arc::new(std::fs::read(SWEDISH_CALICO_VPK).unwrap());
+    };
+    let stock = Arc::new(VpkArchive::open(stock_path).unwrap());
+    let sc_bytes = Arc::new(std::fs::read(calico_path).unwrap());
     let sc_sha = sha256_hex(&sc_bytes);
 
     let sc_for_gb = Arc::clone(&sc_bytes);

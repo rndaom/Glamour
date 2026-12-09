@@ -26,7 +26,6 @@ detect_citadel_dir() {
     return 0
   fi
   local candidates=(
-    "/mnt/fast/SteamLibrary/steamapps/common/Deadlock/game/citadel"
     "$HOME/.local/share/Steam/steamapps/common/Deadlock/game/citadel"
     "$HOME/.steam/steam/steamapps/common/Deadlock/game/citadel"
     "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Deadlock/game/citadel"

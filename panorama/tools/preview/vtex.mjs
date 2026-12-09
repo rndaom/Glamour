@@ -4,30 +4,15 @@
  * Panorama SVG icons directly from game/citadel/pak01_dir.vpk with zero external packages.
  */
 import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import zlib from 'node:zlib';
+import { findGameDir } from '../check_drift.mjs';
 import { readResourceBlocks } from '../lib/kv3.mjs';
 import { readVpkFile, readVpkIndex } from '../lib/vpk.mjs';
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
-const GAME_GUESSES = [
-  '/mnt/fast/SteamLibrary/steamapps/common/Deadlock',
-  path.join(os.homedir(), '.local/share/Steam/steamapps/common/Deadlock'),
-  path.join(os.homedir(), '.steam/steam/steamapps/common/Deadlock'),
-  'C:/Program Files (x86)/Steam/steamapps/common/Deadlock',
-];
-
 export function findDeadlockDir(explicitArg) {
-  const candidates = explicitArg ? [explicitArg] : GAME_GUESSES;
-  for (const raw of candidates) {
-    const resolved = raw.startsWith('~') ? path.join(os.homedir(), raw.slice(1)) : raw;
-    if (fs.existsSync(path.join(resolved, 'game', 'citadel', 'pak01_dir.vpk'))) {
-      return resolved;
-    }
-  }
-  return null;
+  return findGameDir(explicitArg);
 }
 
 /** Minimal lossless 8-bit RGBA PNG encoder using Node's built-in zlib. */

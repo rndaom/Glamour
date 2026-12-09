@@ -41,9 +41,12 @@ export const ESCAPE_MENU_LAYOUT_PATH = 'panorama/layout/hud_escape_menu.vxml_c';
 export const HUD_LAYOUT_PATH = 'panorama/layout/hud.vxml_c';
 
 export const GAME_GUESSES = [
-  '/mnt/fast/SteamLibrary/steamapps/common/Deadlock',
   path.join(os.homedir(), '.local/share/Steam/steamapps/common/Deadlock'),
   path.join(os.homedir(), '.steam/steam/steamapps/common/Deadlock'),
+  path.join(
+    os.homedir(),
+    '.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Deadlock',
+  ),
   'C:/Program Files (x86)/Steam/steamapps/common/Deadlock',
 ];
 
@@ -94,10 +97,53 @@ export function sha256Hex(buf) {
 
 /** Locate local Deadlock installation containing game/citadel/pak01_dir.vpk. */
 export function findGameDir(explicitArg = undefined) {
-  for (const candidate of explicitArg ? [explicitArg] : GAME_GUESSES) {
-    const resolved = candidate.startsWith('~')
-      ? path.join(os.homedir(), candidate.slice(1))
-      : candidate;
+  const candidates = [];
+  const pushCandidate = (raw) => {
+    if (!raw || typeof raw !== 'string') return;
+    let resolved = raw.startsWith('~') ? path.join(os.homedir(), raw.slice(1)) : raw;
+    resolved = resolved.replace(/[\\/]+$/, '');
+    const suffix = `${path.sep}game${path.sep}citadel`;
+    if (resolved.endsWith(suffix) || resolved.endsWith('/game/citadel')) {
+      resolved = resolved.slice(0, -'/game/citadel'.length);
+    }
+    if (resolved && !candidates.includes(resolved)) {
+      candidates.push(resolved);
+    }
+  };
+
+  if (explicitArg) {
+    pushCandidate(explicitArg);
+  } else {
+    pushCandidate(process.env.DEADLOCK_DIR);
+    pushCandidate(process.env.DEADLOCK_CITADEL_DIR);
+
+    const vdfFiles = [
+      path.join(os.homedir(), '.local/share/Steam/steamapps/libraryfolders.vdf'),
+      path.join(os.homedir(), '.steam/steam/steamapps/libraryfolders.vdf'),
+      path.join(
+        os.homedir(),
+        '.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/libraryfolders.vdf',
+      ),
+      'C:/Program Files (x86)/Steam/steamapps/libraryfolders.vdf',
+    ];
+    for (const vdf of vdfFiles) {
+      try {
+        const text = fs.readFileSync(vdf, 'utf8');
+        for (const match of text.matchAll(/^\s*"path"\s+"([^"]+)"/gm)) {
+          const lib = match[1].replace(/\\\\/g, '\\');
+          pushCandidate(path.join(lib, 'steamapps', 'common', 'Deadlock'));
+        }
+      } catch {
+        // ignore missing libraryfolders.vdf
+      }
+    }
+
+    for (const guess of GAME_GUESSES) {
+      pushCandidate(guess);
+    }
+  }
+
+  for (const resolved of candidates) {
     if (fs.existsSync(path.join(resolved, 'game', 'citadel', 'pak01_dir.vpk'))) {
       return resolved;
     }

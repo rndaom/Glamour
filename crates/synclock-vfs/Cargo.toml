@@ -9,10 +9,5 @@ synclock-vrf = { path = "../synclock-vrf" }
 thiserror = "2.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ctrlc = "3.4"
 fuser = "0.15"
 libc = "0.2"
-
-[[bin]]
-name = "synclock-spike"
-path = "src/bin/synclock_spike.rs"

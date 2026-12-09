@@ -562,12 +562,9 @@ mod tests {
 
     #[test]
     fn stock_virtual_vpk_chunks_stay_within_signed_2gib_limit() {
-        let stock_path = std::path::Path::new(
-            "/mnt/fast/SteamLibrary/steamapps/common/Deadlock/game/citadel/pak01_dir.vpk",
-        );
-        if !stock_path.exists() {
+        let Some(stock_path) = synclock_vrf::discover_stock_vpk_path() else {
             return;
-        }
+        };
         let stock = VpkArchive::open(stock_path).unwrap();
         let catalog = HeroCatalog::from_stock_vpk(&stock).unwrap();
         let heroes: Vec<HeroRootPaths> =

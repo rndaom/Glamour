@@ -304,12 +304,10 @@ if (-not (Test-Path $hostLayoutPath)) {
 
 Write-Host ""
 Write-Host "Steam Launch Options (Deadlock -> Properties -> General -> Launch Options):"
-if ($UsingDefaultPrefix) {
-    Write-Host '  "%LOCALAPPDATA%\Synclock\synclock-launch.cmd" %command%'
-    Write-Host "  (Expanded path: `"$Prefix\synclock-launch.cmd`" %command%)"
-} else {
-    Write-Host "  `"$Prefix\synclock-launch.cmd`" %command%"
-}
+Write-Host "  `"$Prefix\synclock-launch.cmd`" %command%"
+Write-Host ""
+Write-Host "If chaining with Street Brawl Companion on Windows (use ONE %command% at the end):"
+Write-Host "  `"C:\...\sbc-launch.cmd`" `"$Prefix\synclock-launch.cmd`" %command%"
 Write-Host ""
 Write-Host "Drop optional extra solo-switcher .vpk mods into:"
 Write-Host "  $LibraryDir"

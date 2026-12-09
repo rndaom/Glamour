@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -40,14 +40,8 @@ use synclock_agent::sync_client::SyncClient;
 use synclock_vfs::fuse_fs::SynclockFuseFs;
 use synclock_vrf::vpk::VpkArchive;
 use synclock_vrf::vrf::VrfResource;
+use synclock_vrf::{discover_stock_vpk_path, env_test_vpk_path};
 use tokio::sync::{broadcast, mpsc};
-
-const DEADLOCK_STOCK_VPK: &str =
-    "/mnt/fast/SteamLibrary/steamapps/common/Deadlock/game/citadel/pak01_dir.vpk";
-const SWEDISH_CALICO_VPK: &str =
-    "/home/random/Projects/GameDev/mods/deadlock/swedish-calico/build/pak01_dir.vpk";
-const PANORAMA_DIST_DIR: &str =
-    "/home/random/Projects/GameDev/mods/deadlock/synclock/panorama/dist/files";
 
 #[derive(Default)]
 struct MockSyncState {
@@ -207,10 +201,14 @@ async fn drive_mock_room(
 
 #[tokio::test]
 async fn two_peer_e2e_panorama_vrf_console_log_ws_fuse_hotswap() {
-    if !Path::new(DEADLOCK_STOCK_VPK).exists()
-        || !Path::new(SWEDISH_CALICO_VPK).exists()
-        || !Path::new(PANORAMA_DIST_DIR).exists()
-    {
+    let panorama_dist_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../panorama/dist/files");
+    let (Some(stock_path), Some(calico_path)) = (
+        discover_stock_vpk_path(),
+        env_test_vpk_path("SYNCLOCK_TEST_SKIN_VPK"),
+    ) else {
+        return;
+    };
+    if !panorama_dist_dir.exists() {
         return;
     }
 
@@ -220,7 +218,7 @@ async fn two_peer_e2e_panorama_vrf_console_log_ws_fuse_hotswap() {
 
     // 1. Verify real Panorama `.vjs_c` VRF DATA config injection (port + token).
     let token_b = random_session_token();
-    let panorama_files = load_panorama_files(Path::new(PANORAMA_DIST_DIR), 41234, &token_b);
+    let panorama_files = load_panorama_files(&panorama_dist_dir, 41234, &token_b);
     assert!(
         panorama_files.contains_key("panorama/scripts/synclock_config.vjs_c"),
         "expected compiled synclock_config.vjs_c in panorama/dist/files"
@@ -242,14 +240,14 @@ async fn two_peer_e2e_panorama_vrf_console_log_ws_fuse_hotswap() {
     let (srv_addr, srv_handle) = spawn_mock_sync_server().await;
     let srv_url = format!("http://{srv_addr}");
 
-    let stock = Arc::new(VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap());
+    let stock = Arc::new(VpkArchive::open(stock_path).unwrap());
 
     // 3. Peer A: has Swedish Calico in addons/!
     let peer_a_dir = base.join("peer_a");
     std::fs::create_dir_all(peer_a_dir.join("addons")).unwrap();
     std::fs::create_dir_all(peer_a_dir.join("library")).unwrap();
     std::fs::copy(
-        SWEDISH_CALICO_VPK,
+        &calico_path,
         peer_a_dir.join("addons/pak01_dir.vpk"),
     )
     .unwrap();

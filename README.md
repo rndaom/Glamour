@@ -28,9 +28,9 @@ In-game hero mod switcher and multiplayer cosmetic/audio sync mod for Valve's *D
    .\scripts\install.ps1
    ```
    The installer auto-detects Deadlock from Steam's registry and `libraryfolders.vdf`, installs to `%LOCALAPPDATA%\Synclock\`, and creates `%APPDATA%\Synclock\library\`. Pass `-CitadelDir <PATH>` if needed.
-2. In Steam, open **Deadlock -> Properties -> General -> Launch Options** and paste:
+2. In Steam, open **Deadlock -> Properties -> General -> Launch Options** and paste the expanded path printed by the installer (Steam on Windows does not always expand `%LOCALAPPDATA%`):
    ```bat
-   "%LOCALAPPDATA%\Synclock\synclock-launch.cmd" %command%
+   "C:\Users\<you>\AppData\Local\Synclock\synclock-launch.cmd" %command%
    ```
 
 ### Adding Extra Solo Skins & Sound Packs
@@ -88,10 +88,15 @@ Synclock ships in **Public Safe** mode by default:
 ## Compatibility
 
 - **Deadlock Mod Manager (DMM) & `addons/`:** Synclock mounts a virtual read-only directory at `game/citadel/synclock/` above `game/citadel/addons/` in `gameinfo.gi`, preserving `PGIVersion` and restoring `gameinfo.gi` when Deadlock exits. Your `.vpk` files in `addons/` are never edited or deleted.
-- **CompLock HUD++ & Street Brawl Companion:** Synclock injects its Escape-menu button without replacing `hud_escape_menu.vxml_c` or colliding with CompLock / SBC layouts. Chain launch wrappers in Steam Launch Options on Linux:
+- **CompLock HUD++ & Street Brawl Companion:** Synclock injects its Escape-menu button without replacing `hud_escape_menu.vxml_c` or colliding with CompLock / SBC layouts. Chain launch wrappers in Steam Launch Options with **one** `%command%` at the end:
   ```bash
+  # Linux
   /home/<you>/.local/share/synclock/synclock-launch.sh /path/to/sbc-launch.sh %command%
   /home/<you>/.local/share/synclock/synclock-launch.sh /path/to/deadlock-launch %command%
+  ```
+  ```bat
+  :: Windows
+  "C:\...\sbc-launch.cmd" "C:\Users\<you>\AppData\Local\Synclock\synclock-launch.cmd" %command%
   ```
 
 ## Developer & Self-Hosting

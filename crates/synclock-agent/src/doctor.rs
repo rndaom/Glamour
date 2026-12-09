@@ -201,9 +201,6 @@ pub fn default_citadel_dir() -> PathBuf {
     let mut vdf_files: Vec<PathBuf> = Vec::new();
     #[cfg(not(target_os = "windows"))]
     {
-        candidates.push(PathBuf::from(
-            "/mnt/fast/SteamLibrary/steamapps/common/Deadlock/game/citadel",
-        ));
         if let Ok(home) = std::env::var("HOME") {
             let h = PathBuf::from(&home);
             candidates.push(h.join(".local/share/Steam/steamapps/common/Deadlock/game/citadel"));
@@ -2177,9 +2174,6 @@ fn is_synclock_agent_running_for(_citadel_dir: &Path) -> bool {
 mod tests {
     use super::*;
 
-    const LOCAL_DEADLOCK_CITADEL: &str =
-        "/mnt/fast/SteamLibrary/steamapps/common/Deadlock/game/citadel";
-
     fn unique_tmp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "synclock_doctor_{tag}_{}_{}",
@@ -2193,10 +2187,9 @@ mod tests {
 
     #[tokio::test]
     async fn offline_doctor_against_real_local_deadlock_install() {
-        let citadel = PathBuf::from(LOCAL_DEADLOCK_CITADEL);
-        if !citadel.join("pak01_dir.vpk").is_file() {
+        let Some(citadel) = synclock_vrf::discover_deadlock_citadel_dir() else {
             return;
-        }
+        };
 
         let tmp = unique_tmp_dir("real");
         let opts = DoctorOptions {
@@ -2337,10 +2330,9 @@ mod tests {
 
     #[test]
     fn manifest_patch_drift_triggers_rebase_stock_warning() {
-        let citadel = PathBuf::from(LOCAL_DEADLOCK_CITADEL);
-        if !citadel.join("pak01_dir.vpk").is_file() {
+        let Some(citadel) = synclock_vrf::discover_deadlock_citadel_dir() else {
             return;
-        }
+        };
         let tmp = unique_tmp_dir("drift");
         let manifest_path = tmp.join("manifest.json");
         std::fs::write(
@@ -2372,17 +2364,17 @@ mod tests {
 
         let mounts = "\
 tmpfs /tmp tmpfs rw 0 0
-synclock /mnt/fast/Steam\\040Library/Deadlock/game/citadel/synclock fuse.synclock ro,nosuid 0 0
+synclock /mnt/games/Steam\\040Library/Deadlock/game/citadel/synclock fuse.synclock ro,nosuid 0 0
 ";
         let hits = find_synclock_mounts(
             mounts,
-            Path::new("/mnt/fast/Steam Library/Deadlock/game/citadel/synclock"),
+            Path::new("/mnt/games/Steam Library/Deadlock/game/citadel/synclock"),
         );
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].0, "synclock");
         assert_eq!(
             hits[0].1,
-            "/mnt/fast/Steam Library/Deadlock/game/citadel/synclock"
+            "/mnt/games/Steam Library/Deadlock/game/citadel/synclock"
         );
     }
 }

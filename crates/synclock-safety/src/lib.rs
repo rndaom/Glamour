@@ -17,7 +17,6 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::path::Path;
 
     use synclock_vrf::hero_catalog::HeroCatalog;
     use synclock_vrf::kv3_ast::{Kv3Document, Kv3Node, Kv3Value};
@@ -28,22 +27,14 @@ mod tests {
 
     use crate::classifier::{classify_vpk, scan_addons_dir};
     use crate::validator::{SafetyPolicy, ViolationKind, validate_hero_files};
-
-    const DEADLOCK_STOCK_VPK: &str =
-        "/mnt/fast/SteamLibrary/steamapps/common/Deadlock/game/citadel/pak01_dir.vpk";
-    const DEADLOCK_ADDONS_DIR: &str =
-        "/mnt/fast/SteamLibrary/steamapps/common/Deadlock/game/citadel/addons";
-    const SWEDISH_CALICO_VPK: &str =
-        "/home/random/Projects/GameDev/mods/deadlock/swedish-calico/build/pak01_dir.vpk";
-    const ED_EDD_EDDY_VPK: &str =
-        "/home/random/Projects/GameDev/mods/deadlock/ed-edd-n-eddy-sfx/dist/ed_edd_n_eddy_sfx_dir.vpk";
+    use synclock_vrf::{discover_deadlock_citadel_dir, discover_stock_vpk_path, env_test_vpk_path};
 
     #[test]
     fn real_deadlock_catalog_and_addons_scanner() {
-        if !Path::new(DEADLOCK_STOCK_VPK).exists() {
+        let Some(citadel) = discover_deadlock_citadel_dir() else {
             return;
-        }
-        let stock = VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap();
+        };
+        let stock = VpkArchive::open(citadel.join("pak01_dir.vpk")).unwrap();
         let catalog = HeroCatalog::from_stock_vpk(&stock).unwrap();
         println!("[DIAG] HeroCatalog discovered {} active heroes", catalog.heroes.len());
         assert!(catalog.heroes.len() >= 35);
@@ -51,22 +42,23 @@ mod tests {
         assert!(catalog.get("nano").is_some());
         assert!(catalog.get("inferno").is_some());
 
-        // Scan real installed addons/ folder (CompLock HUD++ etc. should classify as global-only!).
-        if Path::new(DEADLOCK_ADDONS_DIR).exists() {
-            let scanned = scan_addons_dir(&catalog, DEADLOCK_ADDONS_DIR).unwrap();
+        // Scan real installed addons/ folder (HUD packs etc. should classify as global-only!).
+        let addons_dir = citadel.join("addons");
+        if addons_dir.exists() {
+            let scanned = scan_addons_dir(&catalog, &addons_dir).unwrap();
             println!("[DIAG] Scanned {} installed VPKs in addons/", scanned.len());
             if let Some(pak01) = scanned.iter().find(|c| c.vpk_path.ends_with("pak01_dir.vpk")) {
                 assert!(
                     pak01.heroes.is_empty(),
-                    "CompLock HUD++ pak01_dir.vpk should be global-only, got heroes: {:?}",
+                    "HUD pack pak01_dir.vpk should be global-only, got heroes: {:?}",
                     pak01.heroes.keys().collect::<Vec<_>>()
                 );
             }
         }
 
-        // Classify Swedish Calico -> strictly hero `nano`.
-        if Path::new(SWEDISH_CALICO_VPK).exists() {
-            let calico_vpk = VpkArchive::open(SWEDISH_CALICO_VPK).unwrap();
+        // Classify hero skin VPK -> strictly hero `nano`.
+        if let Some(calico_path) = env_test_vpk_path("SYNCLOCK_TEST_SKIN_VPK") {
+            let calico_vpk = VpkArchive::open(calico_path).unwrap();
             let cls = classify_vpk(&catalog, &calico_vpk).unwrap();
             assert_eq!(cls.global_only_entries, 0);
             assert!(cls.heroes.contains_key("nano"));
@@ -82,8 +74,8 @@ mod tests {
         }
 
         // Classify Ed Edd n Eddy SFX -> 30+ heroes isolated, global sounds stripped cleanly!
-        if Path::new(ED_EDD_EDDY_VPK).exists() {
-            let ed_vpk = VpkArchive::open(ED_EDD_EDDY_VPK).unwrap();
+        if let Some(ed_path) = env_test_vpk_path("SYNCLOCK_TEST_SFX_VPK") {
+            let ed_vpk = VpkArchive::open(ed_path).unwrap();
             let cls = classify_vpk(&catalog, &ed_vpk).unwrap();
             println!(
                 "[DIAG] Ed Edd n Eddy classified: {} heroes, {} global-only stripped",
@@ -98,19 +90,20 @@ mod tests {
 
     #[test]
     fn real_deadlock_safety_validator_passes_legit_mods_and_blocks_cheats() {
-        if !Path::new(DEADLOCK_STOCK_VPK).exists()
-            || !Path::new(SWEDISH_CALICO_VPK).exists()
-            || !Path::new(ED_EDD_EDDY_VPK).exists()
-        {
+        let (Some(stock_path), Some(calico_path), Some(ed_path)) = (
+            discover_stock_vpk_path(),
+            env_test_vpk_path("SYNCLOCK_TEST_SKIN_VPK"),
+            env_test_vpk_path("SYNCLOCK_TEST_SFX_VPK"),
+        ) else {
             return;
-        }
-        let stock = VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap();
+        };
+        let stock = VpkArchive::open(stock_path).unwrap();
         let catalog = HeroCatalog::from_stock_vpk(&stock).unwrap();
         let policy = SafetyPolicy::default();
 
         // 1. Legit Swedish Calico MUST PASS!
         let nano = catalog.get("nano").unwrap();
-        let calico_mod = VpkArchive::open(SWEDISH_CALICO_VPK).unwrap();
+        let calico_mod = VpkArchive::open(calico_path).unwrap();
         let cal_bundle = remap_hero_mod(&stock, &calico_mod, &nano.roots, 0).unwrap();
         let stock_nano_model = stock
             .read_entry(nano.roots.model_vmdl_c.as_deref().unwrap())
@@ -133,7 +126,7 @@ mod tests {
 
         // 2. Legit Abrams Ed Edd n Eddy slice MUST PASS!
         let atlas = catalog.get("atlas").unwrap();
-        let ed_mod = VpkArchive::open(ED_EDD_EDDY_VPK).unwrap();
+        let ed_mod = VpkArchive::open(ed_path).unwrap();
         let se_path = atlas.roots.hero_soundevents_c.as_deref().unwrap();
         let plan = HeroSoundSlotPlan::build(&stock, "atlas", se_path, 4).unwrap();
         let (r0_files, _) = plan.materialize_generation(0, Some(&ed_mod)).unwrap();
@@ -252,10 +245,10 @@ mod tests {
 
     #[test]
     fn all_stock_hero_models_and_textures_pass_structural_validation() {
-        if !Path::new(DEADLOCK_STOCK_VPK).exists() {
+        let Some(stock_path) = discover_stock_vpk_path() else {
             return;
-        }
-        let stock = VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap();
+        };
+        let stock = VpkArchive::open(stock_path).unwrap();
         let catalog = HeroCatalog::from_stock_vpk(&stock).unwrap();
         let policy = SafetyPolicy::default();
 

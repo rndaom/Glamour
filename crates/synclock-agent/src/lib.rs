@@ -133,7 +133,6 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -145,11 +144,7 @@ mod tests {
     use crate::identity::{DeviceIdentity, random_session_token};
     use crate::log_tailer::{MatchLifecycleEvent, parse_console_line};
     use crate::sync_client::SyncClient;
-
-    const DEADLOCK_STOCK_VPK: &str =
-        "/mnt/fast/SteamLibrary/steamapps/common/Deadlock/game/citadel/pak01_dir.vpk";
-    const SWEDISH_CALICO_VPK: &str =
-        "/home/random/Projects/GameDev/mods/deadlock/swedish-calico/build/pak01_dir.vpk";
+    use synclock_vrf::{discover_deadlock_citadel_dir, discover_stock_vpk_path, env_test_vpk_path};
 
     #[test]
     fn ed25519_identity_sign_and_verify() {
@@ -255,9 +250,12 @@ mod tests {
 
     #[tokio::test]
     async fn full_46_hero_engine_solo_switcher_peer_sync_and_bridge_http() {
-        if !Path::new(DEADLOCK_STOCK_VPK).exists() || !Path::new(SWEDISH_CALICO_VPK).exists() {
+        let (Some(stock_path), Some(calico_path)) = (
+            discover_stock_vpk_path(),
+            env_test_vpk_path("SYNCLOCK_TEST_SKIN_VPK"),
+        ) else {
             return;
-        }
+        };
         let base = std::env::temp_dir().join(format!("synclock_agent_e2e_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let addons_dir = base.join("addons");
@@ -267,9 +265,9 @@ mod tests {
         std::fs::create_dir_all(&addons_dir).unwrap();
         std::fs::create_dir_all(&library_dir).unwrap();
         // Put Swedish Calico into library/ (solo multi-skin library!)
-        std::fs::copy(SWEDISH_CALICO_VPK, library_dir.join("swedish_calico.vpk")).unwrap();
+        std::fs::copy(&calico_path, library_dir.join("swedish_calico.vpk")).unwrap();
 
-        let stock = Arc::new(VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap());
+        let stock = Arc::new(VpkArchive::open(stock_path).unwrap());
         let id = DeviceIdentity::generate();
 
         let t0 = Instant::now();
@@ -392,7 +390,7 @@ mod tests {
         assert_eq!(match_snap.match_state.peers[0].status, "Blocked: NSFW");
 
         // Now simulate a valid SFW peer sending Swedish Calico bytes!
-        let sc_bytes = std::fs::read(SWEDISH_CALICO_VPK).unwrap();
+        let sc_bytes = std::fs::read(&calico_path).unwrap();
         let sc_sha = crate::identity::sha256_hex(&sc_bytes);
         let mut sfw_mods = BTreeMap::new();
         sfw_mods.insert(
@@ -468,11 +466,12 @@ mod tests {
 
     #[tokio::test]
     async fn official_hero_names_and_live_ws_audio_swap_without_slot_collision() {
-        const ED_VPK: &str =
-            "/home/random/Projects/GameDev/mods/deadlock/ed-edd-n-eddy-sfx/dist/ed_edd_n_eddy_sfx_dir.vpk";
-        if !Path::new(DEADLOCK_STOCK_VPK).exists() || !Path::new(ED_VPK).exists() {
+        let (Some(stock_path), Some(ed_path)) = (
+            discover_stock_vpk_path(),
+            env_test_vpk_path("SYNCLOCK_TEST_SFX_VPK"),
+        ) else {
             return;
-        }
+        };
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
 
@@ -485,11 +484,11 @@ mod tests {
         std::fs::create_dir_all(&addons_dir).unwrap();
         std::fs::create_dir_all(&library_dir).unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(ED_VPK, library_dir.join("ed_edd_n_eddy_sfx.vpk")).unwrap();
+        std::os::unix::fs::symlink(&ed_path, library_dir.join("ed_edd_n_eddy_sfx.vpk")).unwrap();
         #[cfg(not(unix))]
-        std::fs::copy(ED_VPK, library_dir.join("ed_edd_n_eddy_sfx.vpk")).unwrap();
+        std::fs::copy(&ed_path, library_dir.join("ed_edd_n_eddy_sfx.vpk")).unwrap();
 
-        let stock = Arc::new(VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap());
+        let stock = Arc::new(VpkArchive::open(stock_path).unwrap());
         let engine = SynclockEngine::initialize(
             DeviceIdentity::generate(),
             Arc::clone(&stock),
@@ -614,7 +613,7 @@ mod tests {
             .find(|(_, c)| c.slug == "atlas")
             .unwrap();
         let plan = engine.sound_plans.get("atlas").unwrap();
-        let ed_vpk = VpkArchive::open(ED_VPK).unwrap();
+        let ed_vpk = VpkArchive::open(&ed_path).unwrap();
         let (expected_stock_logical, expected_stem) = plan
             .stock_to_slot_stem
             .iter()
@@ -692,14 +691,13 @@ mod tests {
         );
 
         // 4. Independent Skin + Audio slots on the same hero (`nano` with Swedish Calico + synthetic Calico SFX)
-        const ED_VPK: &str =
-            "/home/random/Projects/GameDev/mods/deadlock/ed-edd-n-eddy-sfx/dist/ed_edd_n_eddy_sfx_dir.vpk";
-        if Path::new(DEADLOCK_STOCK_VPK).exists()
-            && Path::new(SWEDISH_CALICO_VPK).exists()
-            && Path::new(ED_VPK).exists()
-        {
-            let stock = Arc::new(VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap());
-            let ed_vpk = VpkArchive::open(ED_VPK).unwrap();
+        if let (Some(stock_path), Some(calico_path), Some(ed_path)) = (
+            discover_stock_vpk_path(),
+            env_test_vpk_path("SYNCLOCK_TEST_SKIN_VPK"),
+            env_test_vpk_path("SYNCLOCK_TEST_SFX_VPK"),
+        ) {
+            let stock = Arc::new(VpkArchive::open(stock_path).unwrap());
+            let ed_vpk = VpkArchive::open(ed_path).unwrap();
             let addons_dir = base.join("addons");
             let library_dir = base.join("library");
             std::fs::create_dir_all(&addons_dir).unwrap();
@@ -712,9 +710,9 @@ mod tests {
             )
             .unwrap();
             #[cfg(unix)]
-            std::os::unix::fs::symlink(SWEDISH_CALICO_VPK, addons_dir.join("pak01_dir.vpk")).unwrap();
+            std::os::unix::fs::symlink(&calico_path, addons_dir.join("pak01_dir.vpk")).unwrap();
             #[cfg(not(unix))]
-            std::fs::copy(SWEDISH_CALICO_VPK, addons_dir.join("pak01_dir.vpk")).unwrap();
+            std::fs::copy(&calico_path, addons_dir.join("pak01_dir.vpk")).unwrap();
 
             // Build a small valid Calico SFX VPK in library/ using a real stock Calico sound path + real Ed Edd n Eddy vsnd_c payload!
             let calico_sound_path = stock
@@ -843,9 +841,12 @@ mod tests {
         use crate::config::RosterPlayerReport;
         use crate::engine::UiCommandEffect;
 
-        if !Path::new(DEADLOCK_STOCK_VPK).exists() || !Path::new(SWEDISH_CALICO_VPK).exists() {
+        let (Some(stock_path), Some(calico_path)) = (
+            discover_stock_vpk_path(),
+            env_test_vpk_path("SYNCLOCK_TEST_SKIN_VPK"),
+        ) else {
             return;
-        }
+        };
 
         let base = std::env::temp_dir().join(format!("synclock_rescan_filter_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -854,7 +855,7 @@ mod tests {
         std::fs::create_dir_all(&addons_dir).unwrap();
         std::fs::create_dir_all(&library_dir).unwrap();
 
-        let stock = Arc::new(VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap());
+        let stock = Arc::new(VpkArchive::open(stock_path).unwrap());
         let engine = SynclockEngine::initialize(
             DeviceIdentity::generate(),
             Arc::clone(&stock),
@@ -878,10 +879,9 @@ mod tests {
 
         // Drop a brand-new .vpk into library/ AFTER startup without restarting SynclockEngine!
         #[cfg(unix)]
-        std::os::unix::fs::symlink(SWEDISH_CALICO_VPK, library_dir.join("swedish_calico.vpk"))
-            .unwrap();
+        std::os::unix::fs::symlink(&calico_path, library_dir.join("swedish_calico.vpk")).unwrap();
         #[cfg(not(unix))]
-        std::fs::copy(SWEDISH_CALICO_VPK, library_dir.join("swedish_calico.vpk")).unwrap();
+        std::fs::copy(&calico_path, library_dir.join("swedish_calico.vpk")).unwrap();
 
         let rescan_effect = engine.handle_ui_command(UiCommand::RescanLibrary).unwrap();
         assert!(
@@ -1033,18 +1033,13 @@ mod tests {
 
     #[test]
     fn global_pack_one_click_toggle_preserves_other_hero_mods_and_bumps_sound_gen_once() {
-        let stock_path = PathBuf::from(
-            "/mnt/fast/SteamLibrary/steamapps/common/Deadlock/game/citadel/pak01_dir.vpk",
-        );
-        let calico_vpk = PathBuf::from(
-            "/home/random/Projects/GameDev/mods/deadlock/swedish-calico/build/pak01_dir.vpk",
-        );
-        let ed_vpk = PathBuf::from(
-            "/home/random/Projects/GameDev/mods/deadlock/ed-edd-n-eddy-sfx/dist/ed_edd_n_eddy_sfx_dir.vpk",
-        );
-        if !stock_path.exists() || !calico_vpk.exists() || !ed_vpk.exists() {
+        let (Some(stock_path), Some(calico_vpk), Some(ed_vpk)) = (
+            discover_stock_vpk_path(),
+            env_test_vpk_path("SYNCLOCK_TEST_SKIN_VPK"),
+            env_test_vpk_path("SYNCLOCK_TEST_SFX_VPK"),
+        ) else {
             return;
-        }
+        };
 
         let base = std::env::temp_dir().join(format!("synclock_global_pack_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -1187,14 +1182,11 @@ mod tests {
         use synclock_vrf::remap::{HeroRootPaths, remap_hero_mod};
         use synclock_vrf::sound_switch::HeroSoundSlotPlan;
 
-        let citadel = PathBuf::from(
-            "/mnt/fast/SteamLibrary/steamapps/common/Deadlock/game/citadel",
-        );
+        let Some(citadel) = discover_deadlock_citadel_dir() else {
+            return;
+        };
         let stock_path = citadel.join("pak01_dir.vpk");
         let addons_dir = citadel.join("addons");
-        if !stock_path.exists() {
-            return;
-        }
 
         let stock = Arc::new(VpkArchive::open(&stock_path).unwrap());
         let catalog = HeroCatalog::from_stock_vpk(&stock).unwrap();
@@ -1311,9 +1303,9 @@ mod tests {
         use synclock_vrf::sound_switch::HeroSoundSlotPlan;
         use synclock_vrf::vpk::{VPK_INLINE_ARCHIVE, VpkDirSpec, build_vpk_v2_dir, crc32};
 
-        if !Path::new(DEADLOCK_STOCK_VPK).exists() {
+        let Some(stock_path) = discover_stock_vpk_path() else {
             return;
-        }
+        };
 
         let base = std::env::temp_dir().join(format!("synclock_stale_split_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -1324,7 +1316,7 @@ mod tests {
         std::fs::create_dir_all(&library).unwrap();
         std::fs::create_dir_all(&cache).unwrap();
 
-        let stock = Arc::new(VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap());
+        let stock = Arc::new(VpkArchive::open(stock_path).unwrap());
         let catalog = HeroCatalog::from_stock_vpk(&stock).unwrap();
         let nano = catalog.get("nano").unwrap();
         let nano_model_path = nano.roots.model_vmdl_c.as_deref().unwrap();
@@ -1505,9 +1497,9 @@ mod tests {
         use crate::sync_client::SyncClient;
         use tokio::sync::Notify;
 
-        if !Path::new(DEADLOCK_STOCK_VPK).exists() {
+        let Some(stock_path) = discover_stock_vpk_path() else {
             return;
-        }
+        };
         let base = std::env::temp_dir().join(format!("synclock_shutdown_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let addons = base.join("addons");
@@ -1517,7 +1509,7 @@ mod tests {
         std::fs::create_dir_all(&library).unwrap();
         std::fs::create_dir_all(&cache).unwrap();
 
-        let stock = Arc::new(VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap());
+        let stock = Arc::new(VpkArchive::open(stock_path).unwrap());
         let engine = SynclockEngine::initialize(
             DeviceIdentity::generate(),
             stock,

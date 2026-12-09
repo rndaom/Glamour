@@ -26,23 +26,95 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Discovers the local Deadlock `game/citadel` directory for dev/integration tests via
+/// `DEADLOCK_CITADEL_DIR` or Steam's `libraryfolders.vdf` / standard install locations.
+pub fn discover_deadlock_citadel_dir() -> Option<std::path::PathBuf> {
+    if let Ok(env_dir) = std::env::var("DEADLOCK_CITADEL_DIR") {
+        let p = std::path::PathBuf::from(env_dir.trim());
+        let nested = p.join("game/citadel");
+        let cand = if nested.join("pak01_dir.vpk").is_file() {
+            nested
+        } else {
+            p
+        };
+        if cand.join("pak01_dir.vpk").is_file() {
+            return Some(cand);
+        }
+    }
+
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    let mut vdf_files: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        let h = std::path::PathBuf::from(home);
+        candidates.push(h.join(".local/share/Steam/steamapps/common/Deadlock/game/citadel"));
+        candidates.push(h.join(".steam/steam/steamapps/common/Deadlock/game/citadel"));
+        candidates.push(h.join(".steam/root/steamapps/common/Deadlock/game/citadel"));
+        candidates.push(
+            h.join(".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Deadlock/game/citadel"),
+        );
+        vdf_files.push(h.join(".local/share/Steam/steamapps/libraryfolders.vdf"));
+        vdf_files.push(h.join(".local/share/Steam/config/libraryfolders.vdf"));
+        vdf_files.push(h.join(".steam/steam/steamapps/libraryfolders.vdf"));
+        vdf_files.push(h.join(".steam/root/steamapps/libraryfolders.vdf"));
+        vdf_files.push(
+            h.join(".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/libraryfolders.vdf"),
+        );
+    }
+    candidates.push(std::path::PathBuf::from(
+        "C:/Program Files (x86)/Steam/steamapps/common/Deadlock/game/citadel",
+    ));
+    vdf_files.push(std::path::PathBuf::from(
+        "C:/Program Files (x86)/Steam/steamapps/libraryfolders.vdf",
+    ));
+
+    for vdf in vdf_files {
+        if let Ok(raw) = std::fs::read_to_string(vdf) {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                let Some(rest) = trimmed.strip_prefix("\"path\"") else {
+                    continue;
+                };
+                let rest = rest.trim_start();
+                if let Some(after_q) = rest.strip_prefix('"')
+                    && let Some(end) = after_q.find('"')
+                {
+                    let lib = after_q[..end].replace("\\\\", "\\");
+                    if !lib.is_empty() {
+                        candidates.push(
+                            std::path::PathBuf::from(lib)
+                                .join("steamapps/common/Deadlock/game/citadel"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    candidates
+        .into_iter()
+        .find(|cand| cand.join("pak01_dir.vpk").is_file())
+}
+
+pub fn discover_stock_vpk_path() -> Option<std::path::PathBuf> {
+    discover_deadlock_citadel_dir().map(|d| d.join("pak01_dir.vpk"))
+}
+
+pub fn env_test_vpk_path(var: &str) -> Option<std::path::PathBuf> {
+    let raw = std::env::var(var).ok()?;
+    let p = std::path::PathBuf::from(raw.trim());
+    p.is_file().then_some(p)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::path::Path;
 
     use crate::hash::resource_id_hash;
     use crate::kv3::Kv3V5Block;
     use crate::remap::{HeroRootPaths, remap_hero_mod};
     use crate::vpk::{VpkArchive, VpkDirSpec, build_vpk_v2_dir};
     use crate::vrf::VrfResource;
-
-    const DEADLOCK_STOCK_VPK: &str =
-        "/mnt/fast/SteamLibrary/steamapps/common/Deadlock/game/citadel/pak01_dir.vpk";
-    const SWEDISH_CALICO_VPK: &str =
-        "/home/random/Projects/GameDev/mods/deadlock/swedish-calico/build/pak01_dir.vpk";
-    const ED_EDD_EDDY_VPK: &str =
-        "/home/random/Projects/GameDev/mods/deadlock/ed-edd-n-eddy-sfx/dist/ed_edd_n_eddy_sfx_dir.vpk";
+    use crate::{discover_stock_vpk_path, env_test_vpk_path};
 
     #[test]
     fn vpk_v2_dir_roundtrip_and_zero_md5() {
@@ -82,10 +154,10 @@ mod tests {
 
     #[test]
     fn real_deadlock_rerl_hash_and_kv3_roundtrip() {
-        if !Path::new(DEADLOCK_STOCK_VPK).exists() {
+        let Some(stock_path) = discover_stock_vpk_path() else {
             return;
-        }
-        let stock = VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap();
+        };
+        let stock = VpkArchive::open(stock_path).unwrap();
         for target in [
             "models/heroes_staging/nano/nano_v2/nano.vmdl_c",
             "models/heroes_staging/nano/nano_v2/materials/nanov2_body.vmat_c",
@@ -126,16 +198,17 @@ mod tests {
 
     #[test]
     fn real_deadlock_remap_swedish_calico_and_ed_edd_n_eddy_abrams() {
-        if !Path::new(DEADLOCK_STOCK_VPK).exists()
-            || !Path::new(SWEDISH_CALICO_VPK).exists()
-            || !Path::new(ED_EDD_EDDY_VPK).exists()
-        {
+        let (Some(stock_path), Some(calico_path), Some(ed_path)) = (
+            discover_stock_vpk_path(),
+            env_test_vpk_path("SYNCLOCK_TEST_SKIN_VPK"),
+            env_test_vpk_path("SYNCLOCK_TEST_SFX_VPK"),
+        ) else {
             return;
-        }
-        let stock = VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap();
+        };
+        let stock = VpkArchive::open(stock_path).unwrap();
 
         // 1. Remap Swedish Calico (hybrid model + texture swap without custom .vmat_c).
-        let calico_mod = VpkArchive::open(SWEDISH_CALICO_VPK).unwrap();
+        let calico_mod = VpkArchive::open(calico_path).unwrap();
         let calico_hero = HeroRootPaths {
             slug: "nano".into(),
             model_vmdl_c: Some("models/heroes_staging/nano/nano_v2/nano.vmdl_c".into()),
@@ -189,7 +262,7 @@ mod tests {
         }
 
         // 2. Remap Abrams slice out of the 6,755-sound Ed Edd n Eddy pack!
-        let ed_mod = VpkArchive::open(ED_EDD_EDDY_VPK).unwrap();
+        let ed_mod = VpkArchive::open(ed_path).unwrap();
         let abrams_hero = HeroRootPaths {
             slug: "abrams".into(),
             model_vmdl_c: None,
@@ -248,10 +321,10 @@ mod tests {
 
     #[test]
     fn real_deadlock_all_hero_soundevents_and_sampled_models_parse_cleanly() {
-        if !Path::new(DEADLOCK_STOCK_VPK).exists() {
+        let Some(stock_path) = discover_stock_vpk_path() else {
             return;
-        }
-        let stock = VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap();
+        };
+        let stock = VpkArchive::open(stock_path).unwrap();
         let mut se_count = 0usize;
         let mut vmdl_count = 0usize;
         for path in stock.entries.keys() {
@@ -298,15 +371,18 @@ mod tests {
 
     #[test]
     fn kv3_ast_roundtrips_all_soundstacks_and_hero_soundevents_and_builds_convar_switcher() {
-        if !Path::new(DEADLOCK_STOCK_VPK).exists() || !Path::new(ED_EDD_EDDY_VPK).exists() {
+        let (Some(stock_path), Some(ed_path)) = (
+            discover_stock_vpk_path(),
+            env_test_vpk_path("SYNCLOCK_TEST_SFX_VPK"),
+        ) else {
             return;
-        }
+        };
         use crate::kv3_ast::Kv3Document;
         use crate::sound_switch::{
             EIGHT_TRACK_SOUNDSTACK_PATH, HeroSoundSlotPlan, build_convar_8track_soundstack,
         };
 
-        let stock = VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap();
+        let stock = VpkArchive::open(stock_path).unwrap();
         let mut parsed_stacks = 0usize;
         let mut parsed_hero_se = 0usize;
 
@@ -384,7 +460,7 @@ mod tests {
         );
 
         // Build multi-gen Abrams soundevents (r0..r3) and materialize r0=EdEddnEddy, r1=Vanilla!
-        let ed_mod = VpkArchive::open(ED_EDD_EDDY_VPK).unwrap();
+        let ed_mod = VpkArchive::open(ed_path).unwrap();
         let plan =
             HeroSoundSlotPlan::build(&stock, "abrams", "soundevents/hero/abrams.vsndevts_c", 4)
                 .unwrap();
@@ -403,10 +479,10 @@ mod tests {
 
     #[test]
     fn hero_catalog_extracts_verified_portraits_for_active_heroes() {
-        if !Path::new(DEADLOCK_STOCK_VPK).exists() {
+        let Some(stock_path) = discover_stock_vpk_path() else {
             return;
-        }
-        let stock = VpkArchive::open(DEADLOCK_STOCK_VPK).unwrap();
+        };
+        let stock = VpkArchive::open(stock_path).unwrap();
         let catalog = crate::hero_catalog::HeroCatalog::from_stock_vpk(&stock).unwrap();
         assert!(catalog.heroes.len() >= 40);
 
