@@ -511,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "glamour-agent"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "axum",
  "ed25519-dalek",
@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "glamour-desktop-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "glamour-safety"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "glamour-vrf",
  "sha2",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "glamour-vfs"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "fuser",
  "glamour-vrf",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "glamour-vrf"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "crc32fast",
  "lz4_flex",

@@ -4,6 +4,7 @@ pub mod gameinfo;
 pub mod layout;
 pub mod webdav;
 pub mod windows_mount;
+pub mod winfsp_fs;
 
 use thiserror::Error;
 
@@ -1890,5 +1891,442 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&no_anchor_dir);
+    }
+
+    #[test]
+    fn winfsp_abi_layout_and_virtual_fs_resolution() {
+        use std::collections::BTreeMap;
+        use std::mem::{offset_of, size_of};
+        use std::path::Path;
+
+        use crate::winfsp_fs::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_DIRECTORY_FILE,
+            FILE_NON_DIRECTORY_FILE, FSP_VOLUME_FLAG_CASE_PRESERVED_NAMES,
+            FSP_VOLUME_FLAG_FLUSH_AND_PURGE_ON_CLEANUP, FSP_VOLUME_FLAG_READ_ONLY_VOLUME,
+            FSP_VOLUME_FLAG_UNICODE_ON_DISK, FspFileSystemHeader, FspFileSystemInterface,
+            FspFsctlDirInfoHeader, FspFsctlFileInfo, FspFsctlVolumeInfo, FspFsctlVolumeParams,
+            STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_PARAMETER,
+            STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+            WinFspFsState, WinFspNode, find_winfsp_dll_path, is_winfsp_installed,
+            normalize_winfsp_mountpoint, validate_open_options,
+        };
+
+        // 1. Byte-exact WinFsp v2.2 C ABI layout assertions.
+        assert_eq!(size_of::<FspFsctlVolumeParams>(), 504);
+        assert_eq!(offset_of!(FspFsctlVolumeParams, file_info_timeout), 32);
+        assert_eq!(offset_of!(FspFsctlVolumeParams, flags_v0), 36);
+        assert_eq!(offset_of!(FspFsctlVolumeParams, prefix), 40);
+        assert_eq!(offset_of!(FspFsctlVolumeParams, file_system_name), 424);
+        assert_eq!(offset_of!(FspFsctlVolumeParams, flags_v1), 456);
+        assert_eq!(size_of::<FspFsctlVolumeInfo>(), 88);
+        assert_eq!(size_of::<FspFsctlFileInfo>(), 72);
+        assert_eq!(size_of::<FspFsctlDirInfoHeader>(), 104);
+        assert_eq!(offset_of!(FspFsctlDirInfoHeader, file_info), 8);
+        assert_eq!(
+            size_of::<FspFileSystemInterface>(),
+            64 * size_of::<usize>()
+        );
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(offset_of!(FspFileSystemHeader, user_context), 8);
+
+        // 2. Non-Windows discovery stubs must cleanly return None / false.
+        #[cfg(not(windows))]
+        {
+            assert!(find_winfsp_dll_path().is_none());
+            assert!(!is_winfsp_installed());
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(is_winfsp_installed(), find_winfsp_dll_path().is_some());
+        }
+
+        // 3. Mountpoint normalization strips extended-length prefix and trailing backslashes.
+        assert_eq!(
+            normalize_winfsp_mountpoint(Path::new(r"\\?\C:\Games\Deadlock/game/citadel/glamour\")),
+            r"C:\Games\Deadlock\game\citadel\glamour"
+        );
+        assert_eq!(
+            normalize_winfsp_mountpoint(Path::new(r"C:\citadel\glamour")),
+            r"C:\citadel\glamour"
+        );
+
+        // 4. Synthetic 2-hero bank: verify volume params, resolution, dir listing, and direct reads.
+        let vanilla_model = b"VANILLA_NANO_MODEL_BYTES_0123456789".to_vec();
+        let stock = build_synthetic_in_memory_vpk(&[(
+            "models/heroes/nano/nano.vmdl_c",
+            &vanilla_model,
+        )]);
+        let heroes = vec![
+            HeroRootPaths {
+                slug: "nano".into(),
+                model_vmdl_c: Some("models/heroes/nano/nano.vmdl_c".into()),
+                hero_soundevents_c: None,
+                vo_soundevents_c: None,
+            },
+            HeroRootPaths {
+                slug: "abrams".into(),
+                model_vmdl_c: None,
+                hero_soundevents_c: None,
+                vo_soundevents_c: None,
+            },
+        ];
+        let bank = Arc::new(VirtualVpkBank::build(&stock, &heroes, 2, false).unwrap());
+        let fs = WinFspFsState::new(Arc::clone(&bank));
+
+        let params = fs.build_volume_params();
+        assert_eq!(params.version, 504);
+        assert_eq!(params.sector_size, 4096);
+        assert_eq!(params.sectors_per_allocation_unit, 1);
+        assert_eq!(params.max_component_length, 255);
+        assert_eq!(
+            params.file_info_timeout, 0,
+            "FileInfoTimeout MUST be 0 to disable FO_CACHE_SUPPORTED"
+        );
+        let expected_flags = FSP_VOLUME_FLAG_CASE_PRESERVED_NAMES
+            | FSP_VOLUME_FLAG_UNICODE_ON_DISK
+            | FSP_VOLUME_FLAG_READ_ONLY_VOLUME
+            | FSP_VOLUME_FLAG_FLUSH_AND_PURGE_ON_CLEANUP;
+        assert_eq!(params.flags_v0, expected_flags);
+        let fs_name_len = params
+            .file_system_name
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap();
+        assert_eq!(
+            String::from_utf16(&params.file_system_name[..fs_name_len]).unwrap(),
+            "GlamourVFS"
+        );
+
+        let vol = fs.volume_info();
+        assert!(vol.total_size >= 64 * 1024 * 1024);
+        assert_eq!(vol.free_size, 0);
+        assert_eq!(vol.volume_label_length, ("Glamour".len() * 2) as u16);
+        assert_eq!(
+            String::from_utf16(&vol.volume_label[..(vol.volume_label_length as usize / 2)]).unwrap(),
+            "Glamour"
+        );
+
+        // Path resolution (case-insensitive, nested path error classification).
+        assert_eq!(fs.resolve_path(r"\"), Ok(WinFspNode::Root));
+        assert_eq!(fs.resolve_path(r"\pak01_dir.vpk"), Ok(WinFspNode::DirVpk));
+        assert_eq!(fs.resolve_path(r"\PAK01_DIR.VPK"), Ok(WinFspNode::DirVpk));
+        assert_eq!(fs.resolve_path(r"\pak01_001.vpk"), Ok(WinFspNode::Chunk(0)));
+        assert_eq!(fs.resolve_path(r"\PAK01_002.VPK"), Ok(WinFspNode::Chunk(1)));
+        assert_eq!(
+            fs.resolve_path(r"\pak01_999.vpk"),
+            Err(STATUS_OBJECT_NAME_NOT_FOUND)
+        );
+        assert_eq!(
+            fs.resolve_path(r"\pak01_dir.vpk\child"),
+            Err(STATUS_NOT_A_DIRECTORY)
+        );
+        assert_eq!(
+            fs.resolve_path(r"\missing_dir\child"),
+            Err(STATUS_OBJECT_PATH_NOT_FOUND)
+        );
+
+        // FileContext token round-trip & open option validation.
+        for node in [WinFspNode::Root, WinFspNode::DirVpk, WinFspNode::Chunk(0), WinFspNode::Chunk(1)] {
+            let tok = node.to_context_token();
+            assert_ne!(tok, 0);
+            assert_eq!(WinFspNode::from_context_token(tok, bank.chunks.len()), Some(node));
+        }
+        assert_eq!(WinFspNode::from_context_token(0, bank.chunks.len()), None);
+        assert_eq!(WinFspNode::from_context_token(999, bank.chunks.len()), None);
+
+        assert_eq!(
+            validate_open_options(WinFspNode::DirVpk, FILE_DIRECTORY_FILE),
+            Err(STATUS_NOT_A_DIRECTORY)
+        );
+        assert_eq!(
+            validate_open_options(WinFspNode::Root, FILE_NON_DIRECTORY_FILE),
+            Err(STATUS_FILE_IS_A_DIRECTORY)
+        );
+        assert!(validate_open_options(WinFspNode::Root, FILE_DIRECTORY_FILE).is_ok());
+        assert!(validate_open_options(WinFspNode::Chunk(0), FILE_NON_DIRECTORY_FILE).is_ok());
+
+        // File info & attributes.
+        let root_info = fs.file_info(WinFspNode::Root).unwrap();
+        assert_eq!(
+            root_info.file_attributes,
+            FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY
+        );
+        assert_ne!(root_info.creation_time, 0);
+        let dir_info = fs.file_info(WinFspNode::DirVpk).unwrap();
+        assert_eq!(dir_info.file_attributes, FILE_ATTRIBUTE_READONLY);
+        assert_eq!(dir_info.file_size, bank.dir_vpk_bytes.len() as u64);
+        assert!(dir_info.allocation_size >= dir_info.file_size);
+        assert_eq!(dir_info.allocation_size % 4096, 0);
+
+        // Sorted directory listing & marker resumption.
+        let all_names: Vec<&str> = fs
+            .entries_after_marker(None)
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(all_names, vec!["pak01_001.vpk", "pak01_002.vpk", "pak01_dir.vpk"]);
+        let after_first: Vec<&str> = fs
+            .entries_after_marker(Some("PAK01_001.VPK"))
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(after_first, vec!["pak01_002.vpk", "pak01_dir.vpk"]);
+        assert!(fs.entries_after_marker(Some("pak01_dir.vpk")).is_empty());
+
+        // Direct non-cached reads across live hero state swap.
+        let mut dir_buf = vec![0u8; bank.dir_vpk_bytes.len()];
+        assert_eq!(
+            fs.read_node(WinFspNode::DirVpk, 0, &mut dir_buf),
+            Ok(bank.dir_vpk_bytes.len())
+        );
+        assert_eq!(dir_buf.as_slice(), bank.dir_vpk_bytes.as_slice());
+        assert_eq!(
+            fs.read_node(WinFspNode::DirVpk, bank.dir_vpk_bytes.len() as u64, &mut [0u8; 4]),
+            Err(STATUS_END_OF_FILE)
+        );
+        assert_eq!(
+            fs.read_node(WinFspNode::Root, 0, &mut [0u8; 4]),
+            Err(STATUS_INVALID_PARAMETER)
+        );
+
+        let model_slot = bank.chunks[0]
+            .slots
+            .iter()
+            .find(|s| s.path == "models/heroes/nano/nano.vmdl_c")
+            .unwrap();
+        let mut slot_buf = vec![0u8; vanilla_model.len()];
+        assert_eq!(
+            fs.read_node(WinFspNode::Chunk(0), model_slot.offset, &mut slot_buf),
+            Ok(vanilla_model.len())
+        );
+        assert_eq!(slot_buf, vanilla_model);
+
+        let modded_model = b"MODDED_NANO_MODEL_BYTES_9876543210!".to_vec();
+        let mut mod_files = BTreeMap::new();
+        mod_files.insert("models/heroes/nano/nano.vmdl_c".into(), modded_model.clone());
+        bank.set_hero_state("nano", HeroActiveState::from_files("mod@r0", 0, mod_files))
+            .unwrap();
+
+        assert_eq!(
+            fs.read_node(WinFspNode::Chunk(0), model_slot.offset, &mut slot_buf),
+            Ok(modded_model.len())
+        );
+        assert_eq!(slot_buf, modded_model);
+    }
+
+    #[test]
+    fn dynamic_vo_vanilla_fallback_serves_stock_bytes_after_revert() {
+        use std::collections::BTreeMap;
+
+        let stock_vo = b"STOCK_DRIFTER_VO_HEADER_12_VALID_PAYLOAD".to_vec();
+        let mod_vo = b"MODDED_DRIFTER_VO_PAYLOAD_XXXXXXXXXXXXXX".to_vec();
+        let stock = build_synthetic_in_memory_vpk(&[(
+            "sounds/vo/drifter/drifter_ping_01.vsnd_c",
+            &stock_vo,
+        )]);
+        let heroes = vec![HeroRootPaths {
+            slug: "drifter".into(),
+            model_vmdl_c: None,
+            hero_soundevents_c: None,
+            vo_soundevents_c: None,
+        }];
+        let bank = VirtualVpkBank::build(&stock, &heroes, 2, false).unwrap();
+
+        let vo_slot_path = "sounds/glamour/drifter/r0/vo_sm_000.vsnd_c";
+        let vo_slot = bank.chunks[0]
+            .slots
+            .iter()
+            .find(|s| s.path == vo_slot_path)
+            .expect("vo_sm_000 slot must exist");
+
+        let mut fallbacks = BTreeMap::new();
+        fallbacks.insert(
+            vo_slot_path.to_string(),
+            "sounds/vo/drifter/drifter_ping_01.vsnd_c".to_string(),
+        );
+        bank.register_vanilla_fallbacks("drifter", &fallbacks);
+
+        let mut mod_files = BTreeMap::new();
+        mod_files.insert(vo_slot_path.to_string(), mod_vo.clone());
+        bank.set_hero_state("drifter", HeroActiveState::from_files("vo@r0", 0, mod_files))
+            .unwrap();
+        assert_eq!(
+            bank.read_chunk(0, vo_slot.offset, mod_vo.len()),
+            mod_vo,
+            "active VO override should be served while mounted"
+        );
+
+        // Reverting drifter to vanilla (or swapping to a non-VO SFX mod) must serve the stock
+        // vanilla VO bytes instead of all-zero bytes (`Invalid header version: 0 != 12`).
+        bank.set_hero_state("drifter", HeroActiveState::vanilla())
+            .unwrap();
+        assert_eq!(
+            bank.read_chunk(0, vo_slot.offset, stock_vo.len()),
+            stock_vo,
+            "reverted VO slot must lazily serve stock vanilla VO instead of zeros"
+        );
+        assert_eq!(
+            bank.read_slot_exact_bytes(0, vo_slot_path)
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(stock_vo.as_slice())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn winfsp_direct_io_live_hotswap_on_held_handle() {
+        use std::collections::BTreeMap;
+        use std::fs::OpenOptions;
+        use std::io::{Seek, SeekFrom};
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::{Duration, Instant};
+
+        use crate::windows_mount::{WindowsMountMode, WindowsMountSession};
+
+        if !crate::winfsp_fs::is_winfsp_installed() {
+            eprintln!(
+                "[glamour-vfs] skipping winfsp_direct_io_live_hotswap_on_held_handle: WinFsp is not installed"
+            );
+            return;
+        }
+
+        let vanilla_model = b"VANILLA_NANO_MODEL_WINFSP_DIRECT_IO_00001".to_vec();
+        let modded_model = b"MODDED_NANO_MODEL_WINFSP_HOTSWAP_LIVE_999".to_vec();
+        let synced_model = b"SYNCED_NANO_MODEL_AFTER_GATE_RELEASE_7777".to_vec();
+        assert_eq!(vanilla_model.len(), modded_model.len());
+        assert_eq!(vanilla_model.len(), synced_model.len());
+
+        let stock = build_synthetic_in_memory_vpk(&[(
+            "models/heroes/nano/nano.vmdl_c",
+            &vanilla_model,
+        )]);
+        let heroes = vec![
+            HeroRootPaths {
+                slug: "nano".into(),
+                model_vmdl_c: Some("models/heroes/nano/nano.vmdl_c".into()),
+                hero_soundevents_c: None,
+                vo_soundevents_c: None,
+            },
+            HeroRootPaths {
+                slug: "abrams".into(),
+                model_vmdl_c: None,
+                hero_soundevents_c: None,
+                vo_soundevents_c: None,
+            },
+        ];
+        let bank = Arc::new(VirtualVpkBank::build(&stock, &heroes, 2, false).unwrap());
+
+        let citadel_dir = unique_test_dir("winfsp_live_hotswap");
+        let mountpoint = citadel_dir.join("glamour");
+
+        {
+            let session = WindowsMountSession::mount(Arc::clone(&bank), &citadel_dir).unwrap();
+            assert_eq!(
+                session.mode(),
+                &WindowsMountMode::WinFsp,
+                "expected WinFsp live mount when WinFsp is installed (fallback: {:?})",
+                session.fallback_reason()
+            );
+
+            // 1. Verify directory listing contains pak01_dir.vpk and pak01_001.vpk.
+            let listed: Vec<String> = std::fs::read_dir(&mountpoint)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(listed.iter().any(|n| n.eq_ignore_ascii_case("pak01_dir.vpk")));
+            assert!(listed.iter().any(|n| n.eq_ignore_ascii_case("pak01_001.vpk")));
+
+            let mounted_vpk = VpkArchive::open(mountpoint.join("pak01_dir.vpk")).unwrap();
+            let model_entry = mounted_vpk
+                .get("models/heroes/nano/nano.vmdl_c")
+                .expect("nano model slot must appear in mounted pak01_dir.vpk");
+            let slot_off = model_entry.entry_offset as u64;
+
+            // 2. Open pak01_001.vpk with FILE_SHARE_READ ONLY (share_mode = 1, matching deadlock.exe)
+            //    and KEEP THIS HANDLE OPEN across live hero swaps!
+            let mut held_chunk = OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(mountpoint.join("pak01_001.vpk"))
+                .unwrap();
+
+            let mut buf = vec![0u8; vanilla_model.len()];
+            held_chunk.seek(SeekFrom::Start(slot_off)).unwrap();
+            held_chunk.read_exact(&mut buf).unwrap();
+            assert_eq!(buf, vanilla_model, "initial read must return vanilla bytes");
+
+            // 3. Hot-swap to modded bytes WITHOUT closing the FILE_SHARE_READ handle!
+            let mut mod_files = BTreeMap::new();
+            mod_files.insert(
+                "models/heroes/nano/nano.vmdl_c".into(),
+                modded_model.clone(),
+            );
+            bank.set_hero_state("nano", HeroActiveState::from_files("mod@r0", 0, mod_files))
+                .unwrap();
+
+            held_chunk.seek(SeekFrom::Start(slot_off)).unwrap();
+            held_chunk.read_exact(&mut buf).unwrap();
+            assert_eq!(
+                buf, modded_model,
+                "held FILE_SHARE_READ handle MUST observe live swapped bytes with zero kernel cache staleness"
+            );
+
+            // 4. Verify HeroSyncGate blocks hero 0 chunk reads while pak01_dir.vpk reads immediately
+            //    on another dispatcher thread!
+            bank.begin_hero_sync("nano", Instant::now() + Duration::from_secs(3));
+            let chunk_path = mountpoint.join("pak01_001.vpk");
+            let read_len = synced_model.len();
+            let reader_thread = std::thread::spawn(move || {
+                let mut f = OpenOptions::new()
+                    .read(true)
+                    .share_mode(1)
+                    .open(chunk_path)
+                    .unwrap();
+                f.seek(SeekFrom::Start(slot_off)).unwrap();
+                let mut out = vec![0u8; read_len];
+                f.read_exact(&mut out).unwrap();
+                out
+            });
+
+            std::thread::sleep(Duration::from_millis(30));
+
+            let t0 = Instant::now();
+            let dir_bytes = std::fs::read(mountpoint.join("pak01_dir.vpk")).unwrap();
+            assert!(
+                t0.elapsed() < Duration::from_millis(500),
+                "pak01_dir.vpk read was stalled by hero 0 HeroSyncGate ({:?})",
+                t0.elapsed()
+            );
+            assert_eq!(dir_bytes.as_slice(), bank.dir_vpk_bytes.as_slice());
+
+            let mut synced_files = BTreeMap::new();
+            synced_files.insert(
+                "models/heroes/nano/nano.vmdl_c".into(),
+                synced_model.clone(),
+            );
+            bank.set_hero_state(
+                "nano",
+                HeroActiveState::from_files("synced@r0", 0, synced_files),
+            )
+            .unwrap();
+            assert!(!bank.complete_hero_sync("nano"));
+
+            let synced_read = reader_thread.join().unwrap();
+            assert_eq!(
+                synced_read, synced_model,
+                "blocked chunk reader must wake up on HeroSyncGate completion and observe new bytes"
+            );
+
+            drop(held_chunk);
+        }
+
+        // 5. Dropping session cleanly removes the WinFsp mountpoint!
+        assert!(
+            std::fs::symlink_metadata(&mountpoint).is_err(),
+            "mountpoint {} must be cleanly removed after session Drop",
+            mountpoint.display()
+        );
+        let _ = std::fs::remove_dir_all(&citadel_dir);
     }
 }

@@ -177,6 +177,14 @@ fn map_doctor_check(check: DoctorCheck, has_quarantine: bool) -> HealthCheckItem
         ("gameinfo_gi", DoctorStatus::Warn | DoctorStatus::Fail) => {
             Some("repair_gameinfo".to_string())
         }
+        ("mount_backend", DoctorStatus::Warn | DoctorStatus::Fail)
+            if check
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("winfsp=missing")) =>
+        {
+            Some("install_winfsp".to_string())
+        }
         ("local_mods", _) if has_quarantine => Some("clear_quarantine".to_string()),
         ("panorama_ui", DoctorStatus::Warn | DoctorStatus::Fail) => Some("sync_bundle".to_string()),
         _ => None,
@@ -524,10 +532,179 @@ pub fn run_remediation(action_id: &str, opts: RemediationOptions) -> Result<Reme
                 message: format!("Cleared {cleared} auto-quarantined peer hash(es)."),
             })
         }
+        "install_winfsp" => install_winfsp_remediation(opts.resource_dir.as_deref()),
         other => Err(Error::InvalidInput(format!(
             "Unknown remediation action: '{other}'"
         ))),
     }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const WINFSP_MSI_FILENAME: &str = "winfsp-2.2.26323.msi";
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const WINFSP_MSI_URL: &str =
+    "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi";
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const WINFSP_MSI_SHA256: &str =
+    "36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19";
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const WINFSP_MSI_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(target_os = "windows")]
+fn sha256_file_hex(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path)?;
+    let digest = Sha256::digest(&bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+#[cfg(target_os = "windows")]
+fn find_bundled_winfsp_msi(resource_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(res) = resource_dir {
+        candidates.push(res.join(WINFSP_MSI_FILENAME));
+        candidates.push(res.join("runtime").join(WINFSP_MSI_FILENAME));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("runtime").join(WINFSP_MSI_FILENAME));
+        candidates.push(dir.join(WINFSP_MSI_FILENAME));
+    }
+    candidates.into_iter().find(|cand| {
+        cand.is_file()
+            && sha256_file_hex(cand).is_ok_and(|h| h.eq_ignore_ascii_case(WINFSP_MSI_SHA256))
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn download_verified_winfsp_msi() -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let bytes = {
+        let fetch = async {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(60))
+                .user_agent(format!("Glamour/{APP_VERSION}"))
+                .build()?;
+            let resp = client.get(WINFSP_MSI_URL).send().await?;
+            if !resp.status().is_success() {
+                return Err(Error::HttpStatus {
+                    status: resp.status().as_u16(),
+                    url: WINFSP_MSI_URL.to_string(),
+                });
+            }
+            if let Some(cl) = resp.content_length()
+                && cl > WINFSP_MSI_MAX_BYTES as u64
+            {
+                return Err(Error::InvalidInput(format!(
+                    "WinFsp installer size ({cl} bytes) exceeded safety limit"
+                )));
+            }
+            let body = resp.bytes().await?;
+            if body.len() > WINFSP_MSI_MAX_BYTES {
+                return Err(Error::InvalidInput(format!(
+                    "WinFsp installer size ({} bytes) exceeded safety limit",
+                    body.len()
+                )));
+            }
+            Ok::<Vec<u8>, Error>(body.to_vec())
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.block_on(fetch)?
+        } else {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(fetch)?
+        }
+    };
+
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    if !hex.eq_ignore_ascii_case(WINFSP_MSI_SHA256) {
+        return Err(Error::InvalidInput(format!(
+            "WinFsp installer SHA-256 verification failed (expected {WINFSP_MSI_SHA256}, got {hex})"
+        )));
+    }
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "glamour-{}-{WINFSP_MSI_FILENAME}",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, &bytes)?;
+    Ok(tmp_path)
+}
+
+#[cfg(target_os = "windows")]
+fn install_winfsp_remediation(resource_dir: Option<&Path>) -> Result<RemediationResult> {
+    if glamour_vfs::winfsp_fs::is_winfsp_installed() {
+        return Ok(RemediationResult {
+            action_id: "install_winfsp".into(),
+            ok: true,
+            needs_steam_restart: false,
+            message: "WinFsp is already installed.".into(),
+        });
+    }
+
+    let (msi_path, cleanup_temp) = match find_bundled_winfsp_msi(resource_dir) {
+        Some(bundled) => (bundled, false),
+        None => (download_verified_winfsp_msi()?, true),
+    };
+
+    let status = std::process::Command::new("msiexec.exe")
+        .arg("/i")
+        .arg(&msi_path)
+        .arg("/qb")
+        .arg("/norestart")
+        .status();
+
+    if cleanup_temp {
+        let _ = std::fs::remove_file(&msi_path);
+    }
+
+    let exit = status.map_err(Error::Io)?;
+    let code = exit.code().unwrap_or(-1);
+    if (code == 0 || code == 3010) && glamour_vfs::winfsp_fs::is_winfsp_installed() {
+        return Ok(RemediationResult {
+            action_id: "install_winfsp".into(),
+            ok: true,
+            needs_steam_restart: false,
+            message: "WinFsp installed. Live multiplayer mod sync is ready.".into(),
+        });
+    }
+    if code == 1602 || code == 1223 {
+        return Ok(RemediationResult {
+            action_id: "install_winfsp".into(),
+            ok: false,
+            needs_steam_restart: false,
+            message: "WinFsp installation was cancelled.".into(),
+        });
+    }
+    Ok(RemediationResult {
+        action_id: "install_winfsp".into(),
+        ok: false,
+        needs_steam_restart: false,
+        message: format!(
+            "WinFsp installer exited with code {code}. Try running the Glamour installer again."
+        ),
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn install_winfsp_remediation(_resource_dir: Option<&Path>) -> Result<RemediationResult> {
+    Ok(RemediationResult {
+        action_id: "install_winfsp".into(),
+        ok: false,
+        needs_steam_restart: false,
+        message: "WinFsp is only required on Windows.".into(),
+    })
 }
 
 fn format_redacted_report(

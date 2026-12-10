@@ -55,6 +55,10 @@ const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_LEAVE_TIMEOUT: Duration = Duration::from_secs(1);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
 const WS_PONG_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_JOIN_URGENT_MIN_INTERVAL: Duration = Duration::from_millis(400);
+const WS_JOIN_DEBOUNCE_IDLE: Duration = Duration::from_millis(900);
+const WS_JOIN_BATCH_INTERVAL: Duration = Duration::from_millis(3000);
+const WS_JOIN_FLUSH_CHECK_INTERVAL: Duration = Duration::from_millis(300);
 const UPLOAD_MAX_ATTEMPTS: usize = 3;
 const MAX_CONCURRENT_PEER_DOWNLOADS: usize = 3;
 const MAX_CONCURRENT_BATCH_RESOLVES: usize = 4;
@@ -565,10 +569,48 @@ async fn sleep_or_cancel(delay: Duration, cancel_rx: Option<&mut watch::Receiver
     }
 }
 
+fn sig_from_mods(mods: &BTreeMap<String, HeroModDescriptor>) -> Vec<(String, String)> {
+    mods.iter()
+        .map(|(slug, d)| (slug.clone(), d.slice_sha256.clone()))
+        .collect()
+}
+
+fn confirmed_hero_sha(local_hero: Option<&str>, sig: &[(String, String)]) -> Option<String> {
+    let slug = local_hero?;
+    sig.iter()
+        .find(|(s, _)| s == slug)
+        .map(|(_, sha)| sha.clone())
+}
+
+/// Decides whether a pending match-room `join` loadout update should be sent now.
+///
+/// - Active confirmed hero's published `slice_sha256` changed -> flush immediately once the
+///   400ms safety floor has elapsed so teammates receive our active skin without waiting for
+///   background multi-hero uploads.
+/// - Idle (`batch_sync_depth == 0`) -> flush once `WS_JOIN_DEBOUNCE_IDLE` (900ms) has elapsed
+///   so single-mod tweaks coalesce cleanly and completed batches flush promptly.
+/// - Bulk batch sync active (`batch_sync_depth > 0`) -> throttle non-urgent progress updates to
+///   at most once per `WS_JOIN_BATCH_INTERVAL` (3000ms) to avoid tripping the server's WS rate
+///   limit when enabling large multi-hero packs.
+fn should_flush_join_update(
+    elapsed_since_last_join: Duration,
+    batch_sync_depth: usize,
+    confirmed_hero_changed: bool,
+) -> bool {
+    if confirmed_hero_changed {
+        elapsed_since_last_join >= WS_JOIN_URGENT_MIN_INTERVAL
+    } else if batch_sync_depth == 0 {
+        elapsed_since_last_join >= WS_JOIN_DEBOUNCE_IDLE
+    } else {
+        elapsed_since_last_join >= WS_JOIN_BATCH_INTERVAL
+    }
+}
+
 struct SyncProgressGuard {
     engine: Arc<GlamourEngine>,
     batch_depth: Arc<AtomicUsize>,
     single_depth: Arc<AtomicUsize>,
+    batch_done_tx: Arc<watch::Sender<u64>>,
     is_batch: bool,
     counted: bool,
 }
@@ -579,7 +621,10 @@ impl Drop for SyncProgressGuard {
             return;
         }
         if self.is_batch {
-            self.batch_depth.fetch_sub(1, Ordering::SeqCst);
+            let prev = self.batch_depth.fetch_sub(1, Ordering::SeqCst);
+            if prev == 1 {
+                self.batch_done_tx.send_modify(|n| *n = n.wrapping_add(1));
+            }
         } else {
             self.single_depth.fetch_sub(1, Ordering::SeqCst);
         }
@@ -599,6 +644,7 @@ pub struct SyncClient {
     engine: Arc<GlamourEngine>,
     loopback_gb_mirrors: Arc<Vec<Url>>,
     batch_sync_depth: Arc<AtomicUsize>,
+    batch_sync_done_tx: Arc<watch::Sender<u64>>,
     batch_sync_gen: Arc<AtomicU64>,
     batch_cancel: Arc<Mutex<Option<watch::Sender<bool>>>>,
     single_sync_depth: Arc<AtomicUsize>,
@@ -760,6 +806,7 @@ impl SyncClient {
             .user_agent("Glamour/0.1")
             .build()
             .expect("reqwest upload client");
+        let (batch_sync_done_tx, _) = watch::channel(0u64);
         Self {
             http,
             transfer_http,
@@ -767,6 +814,7 @@ impl SyncClient {
             engine,
             loopback_gb_mirrors: mirrors_arc,
             batch_sync_depth: Arc::new(AtomicUsize::new(0)),
+            batch_sync_done_tx: Arc::new(batch_sync_done_tx),
             batch_sync_gen: Arc::new(AtomicU64::new(0)),
             batch_cancel: Arc::new(Mutex::new(None)),
             single_sync_depth: Arc::new(AtomicUsize::new(0)),
@@ -930,6 +978,7 @@ impl SyncClient {
             engine: Arc::clone(&self.engine),
             batch_depth: Arc::clone(&self.batch_sync_depth),
             single_depth: Arc::clone(&self.single_sync_depth),
+            batch_done_tx: Arc::clone(&self.batch_sync_done_tx),
             is_batch: true,
             counted: true,
         };
@@ -1081,6 +1130,7 @@ impl SyncClient {
             engine: Arc::clone(&self.engine),
             batch_depth: Arc::clone(&self.batch_sync_depth),
             single_depth: Arc::clone(&self.single_sync_depth),
+            batch_done_tx: Arc::clone(&self.batch_sync_done_tx),
             is_batch: false,
             counted: report_single,
         };
@@ -2264,6 +2314,7 @@ impl SyncClient {
         // never miss an event arriving while a handshake or reconnect is in flight.
         let mut hero_confirmed_rx = self.engine.subscribe_hero_confirmed();
         let mut loadout_updated_rx = self.engine.subscribe_loadout_updated();
+        let mut batch_done_rx = self.batch_sync_done_tx.subscribe();
         let mut backoff_secs = 1u64;
 
         'reconnect: loop {
@@ -2305,26 +2356,24 @@ impl SyncClient {
 
             let (mut write, mut read) = ws_stream.split();
 
-            let build_join_payload = || {
-                let (roster_heroes, mods) = self.engine.shareable_local_mods();
-                let sig_key: Vec<(String, String)> = mods
-                    .iter()
-                    .map(|(slug, d)| (slug.clone(), d.slice_sha256.clone()))
-                    .collect();
-                let (ts, sig) = self.sign_request("join", &join_payload_sha);
-                let msg = serde_json::json!({
-                    "type": "join",
-                    "deviceId": self.engine.identity.device_id,
-                    "pubKeyHex": self.engine.identity.pub_key_hex,
-                    "ts": ts,
-                    "sig": sig,
-                    "rosterHeroes": roster_heroes,
-                    "mods": mods,
-                });
-                (msg.to_string(), sig_key)
-            };
+            let serialize_join_payload =
+                |roster_heroes: Vec<String>, mods: BTreeMap<String, HeroModDescriptor>| {
+                    let (ts, sig) = self.sign_request("join", &join_payload_sha);
+                    serde_json::json!({
+                        "type": "join",
+                        "deviceId": self.engine.identity.device_id,
+                        "pubKeyHex": self.engine.identity.pub_key_hex,
+                        "ts": ts,
+                        "sig": sig,
+                        "rosterHeroes": roster_heroes,
+                        "mods": mods,
+                    })
+                    .to_string()
+                };
 
-            let (join_json, mut last_join_sig) = build_join_payload();
+            let (init_roster, init_mods) = self.engine.shareable_local_mods();
+            let mut last_join_sig = sig_from_mods(&init_mods);
+            let join_json = serialize_join_payload(init_roster, init_mods);
             eprintln!(
                 "[glamour-sync] match={match_id} sending join ({} published mod(s))",
                 last_join_sig.len()
@@ -2338,6 +2387,11 @@ impl SyncClient {
                 backoff_secs = (backoff_secs * 2).min(15);
                 continue 'reconnect;
             }
+            let mut last_join_sent_at = Instant::now();
+            let mut last_confirmed_hero_slug = self.engine.local_hero_slug();
+            let mut last_confirmed_hero_sha =
+                confirmed_hero_sha(last_confirmed_hero_slug.as_deref(), &last_join_sig);
+            let _ = batch_done_rx.borrow_and_update();
 
             // Wait for first `RoomState` before sending `hero_confirmed` so the server has finished
             // authenticating `join` (AGT-H9).
@@ -2349,9 +2403,12 @@ impl SyncClient {
             ping_tick.tick().await; // skip immediate initial tick
             let mut pong_watchdog_tick = tokio::time::interval(Duration::from_secs(5));
             let mut loadout_dirty = false;
-            let mut loadout_flush_tick = tokio::time::interval(Duration::from_millis(350));
+            let mut loadout_flush_tick = tokio::time::interval(WS_JOIN_FLUSH_CHECK_INTERVAL);
+            loadout_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loadout_flush_tick.tick().await; // skip immediate initial tick
 
             loop {
+                let mut check_join_flush = false;
                 tokio::select! {
                     _ = cancel_rx.recv() => {
                         let _ = tokio::time::timeout(WS_LEAVE_TIMEOUT, async {
@@ -2379,23 +2436,21 @@ impl SyncClient {
                         match upd {
                             Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                 loadout_dirty = true;
+                                check_join_flush = true;
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                         }
                     }
-                    _ = loadout_flush_tick.tick(), if loadout_dirty => {
-                        loadout_dirty = false;
-                        let (next_join_json, next_sig) = build_join_payload();
-                        if next_sig != last_join_sig {
-                            eprintln!(
-                                "[glamour-sync] match={match_id} re-sending join ({} published mod(s))",
-                                next_sig.len()
-                            );
-                            if write.send(Message::Text(next_join_json.into())).await.is_err() {
-                                break;
+                    res = batch_done_rx.changed() => {
+                        match res {
+                            Ok(()) => {
+                                check_join_flush = true;
                             }
-                            last_join_sig = next_sig;
+                            Err(_) => return,
                         }
+                    }
+                    _ = loadout_flush_tick.tick(), if loadout_dirty => {
+                        check_join_flush = true;
                     }
                     confirmed = hero_confirmed_rx.recv() => {
                         let maybe_slug = match confirmed {
@@ -2420,6 +2475,9 @@ impl SyncClient {
                                     break;
                                 }
                                 last_sent_hero = Some(slug);
+                            }
+                            if loadout_dirty {
+                                check_join_flush = true;
                             }
                         }
                     }
@@ -2527,6 +2585,50 @@ impl SyncClient {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+
+                if check_join_flush {
+                    let (next_roster, next_mods) = self.engine.shareable_local_mods();
+                    let next_sig = sig_from_mods(&next_mods);
+                    if next_sig == last_join_sig {
+                        loadout_dirty = false;
+                    } else {
+                        let local_hero = self.engine.local_hero_slug();
+                        if local_hero != last_confirmed_hero_slug {
+                            last_confirmed_hero_slug = local_hero.clone();
+                            last_confirmed_hero_sha =
+                                confirmed_hero_sha(local_hero.as_deref(), &last_join_sig);
+                        }
+                        let next_confirmed_hero_sha =
+                            confirmed_hero_sha(local_hero.as_deref(), &next_sig);
+                        let confirmed_hero_changed = local_hero.is_some()
+                            && next_confirmed_hero_sha != last_confirmed_hero_sha;
+                        let batch_depth = self.batch_sync_depth.load(Ordering::SeqCst);
+                        if should_flush_join_update(
+                            last_join_sent_at.elapsed(),
+                            batch_depth,
+                            confirmed_hero_changed,
+                        ) {
+                            let next_join_json = serialize_join_payload(next_roster, next_mods);
+                            eprintln!(
+                                "[glamour-sync] match={match_id} re-sending join ({} published mod(s))",
+                                next_sig.len()
+                            );
+                            if write
+                                .send(Message::Text(next_join_json.into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            last_join_sig = next_sig;
+                            last_join_sent_at = Instant::now();
+                            last_confirmed_hero_sha = next_confirmed_hero_sha;
+                            loadout_dirty = false;
+                        } else {
+                            loadout_dirty = true;
                         }
                     }
                 }
@@ -3493,6 +3595,84 @@ mod upload_tests {
         )
         .unwrap();
         (engine, base)
+    }
+
+    #[test]
+    fn join_flush_throttles_bulk_batches_and_prioritizes_confirmed_hero() {
+        // 1. Confirmed local hero change flushes immediately once the 400ms safety floor passes,
+        //    even while a bulk batch sync is active (batch_sync_depth > 0).
+        assert!(!should_flush_join_update(
+            Duration::from_millis(399),
+            1,
+            true
+        ));
+        assert!(should_flush_join_update(
+            Duration::from_millis(400),
+            1,
+            true
+        ));
+        assert!(should_flush_join_update(
+            Duration::from_millis(400),
+            0,
+            true
+        ));
+
+        // 2. Active batch sync without a confirmed-hero change throttles to WS_JOIN_BATCH_INTERVAL (3000ms).
+        assert!(!should_flush_join_update(
+            Duration::from_millis(400),
+            1,
+            false
+        ));
+        assert!(!should_flush_join_update(
+            WS_JOIN_DEBOUNCE_IDLE,
+            1,
+            false
+        ));
+        assert!(!should_flush_join_update(
+            Duration::from_millis(2999),
+            2,
+            false
+        ));
+        assert!(should_flush_join_update(
+            WS_JOIN_BATCH_INTERVAL,
+            1,
+            false
+        ));
+
+        // 3. Idle tweaks coalesce to WS_JOIN_DEBOUNCE_IDLE (900ms).
+        assert!(!should_flush_join_update(
+            Duration::from_millis(400),
+            0,
+            false
+        ));
+        assert!(!should_flush_join_update(
+            Duration::from_millis(899),
+            0,
+            false
+        ));
+        assert!(should_flush_join_update(
+            WS_JOIN_DEBOUNCE_IDLE,
+            0,
+            false
+        ));
+
+        // 4. Final flush occurs immediately once the batch ends if elapsed >= 900ms
+        //    (without waiting for the remaining 3000ms batch window).
+        let mid_batch_elapsed = Duration::from_millis(1200);
+        assert!(!should_flush_join_update(mid_batch_elapsed, 1, false));
+        assert!(should_flush_join_update(mid_batch_elapsed, 0, false));
+
+        // Verify confirmed_hero_sha extraction helper.
+        let sig = vec![
+            ("abrams".to_string(), "sha_a".to_string()),
+            ("calico".to_string(), "sha_c".to_string()),
+        ];
+        assert_eq!(confirmed_hero_sha(None, &sig), None);
+        assert_eq!(confirmed_hero_sha(Some("bebop"), &sig), None);
+        assert_eq!(
+            confirmed_hero_sha(Some("abrams"), &sig),
+            Some("sha_a".to_string())
+        );
     }
 
     #[test]

@@ -143,54 +143,34 @@ function Escape-PsSingleQuoted {
     return $Value -replace "'", "''"
 }
 
-function Test-WindowsDeveloperMode {
-    try {
-        $regPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock"
-        if (-not (Test-Path $regPath)) {
-            return $false
-        }
-        $props = Get-ItemProperty -Path $regPath -Name "AllowDevelopmentWithoutDevLicense" -ErrorAction SilentlyContinue
-        if ($null -ne $props -and $props.AllowDevelopmentWithoutDevLicense -eq 1) {
-            return $true
-        }
-    } catch {
-        # ignore inaccessible registry key
-    }
-    return $false
-}
-
-function Test-IsAdministrator {
-    try {
-        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-        if ($null -eq $identity) {
-            return $false
-        }
-        $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    } catch {
-        return $false
-    }
-}
-
-function Get-WebClientServiceStatus {
-    try {
-        $svc = Get-Service -Name "WebClient" -ErrorAction SilentlyContinue
-        if ($null -eq $svc) {
-            return @{ Present = $false; Status = "Missing"; Disabled = $false }
-        }
-        $disabled = $false
+function Test-WinFspInstalled {
+    foreach ($regPath in @(
+        "HKLM:\SOFTWARE\WOW6432Node\WinFsp",
+        "HKLM:\SOFTWARE\WinFsp"
+    )) {
         try {
-            if ($null -ne $svc.StartType -and $svc.StartType.ToString() -eq "Disabled") {
-                $disabled = $true
+            if (Test-Path $regPath) {
+                $props = Get-ItemProperty -Path $regPath -Name "InstallDir" -ErrorAction SilentlyContinue
+                if ($null -ne $props -and -not [string]::IsNullOrWhiteSpace($props.InstallDir)) {
+                    $dll = Join-Path $props.InstallDir "bin\winfsp-x64.dll"
+                    if (Test-Path $dll) {
+                        return $true
+                    }
+                }
             }
         } catch {
-            # StartType may be unavailable on older .NET runtimes
+            # ignore inaccessible registry key
         }
-        $statusText = if ($null -ne $svc.Status) { $svc.Status.ToString() } else { "Unknown" }
-        return @{ Present = $true; Status = $statusText; Disabled = $disabled }
-    } catch {
-        return @{ Present = $false; Status = "Unknown"; Disabled = $false }
     }
+    foreach ($fallback in @(
+        "C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll",
+        "C:\Program Files\WinFsp\bin\winfsp-x64.dll"
+    )) {
+        if (Test-Path $fallback) {
+            return $true
+        }
+    }
+    return $false
 }
 
 $DetectedCitadel = Resolve-CitadelDir -ExplicitPath $CitadelDir
@@ -423,29 +403,12 @@ if ($CustomConfigDir) {
     Write-Host "  `"$Prefix\glamour-agent.exe`" doctor"
 }
 
-$DevModeEnabled = Test-WindowsDeveloperMode
-$IsElevated = Test-IsAdministrator
-$WebClientInfo = Get-WebClientServiceStatus
-
-if (-not $DevModeEnabled -and -not $IsElevated) {
+if (-not (Test-WinFspInstalled)) {
     Write-Host ""
-    Write-Host "Notice: Glamour installed cleanly; Windows Developer Mode is currently OFF."
-    Write-Host "  Glamour will use live-refreshed DirectMaterialized VPK mode (no Developer Mode"
-    Write-Host "  required; solo swaps and peer skins refresh on disk and apply on next map reload"
-    Write-Host "  or Deadlock restart)."
-    Write-Host "  To allow Glamour to probe loopback WebDAV mount mode, enable Developer Mode:"
-    Write-Host "  Windows Settings -> System -> For developers -> Developer Mode -> On"
-    Write-Host "  Quick open:     Press Win+R and run: ms-settings:developers"
-}
-
-if ($WebClientInfo.Present -and $WebClientInfo.Disabled) {
-    Write-Host ""
-    Write-Host "Note: Windows WebClient service is Disabled; Glamour will use live-refreshed DirectMaterialized VPK mode."
-    Write-Host "  (Windows WebClient also enforces a default 50 MB file-size cap; Glamour probes a real"
-    Write-Host "  chunk read at launch and falls back to DirectMaterialized automatically if rejected.)"
-} elseif (-not $WebClientInfo.Present -and $WebClientInfo.Status -eq "Missing") {
-    Write-Host ""
-    Write-Host "Note: Windows WebClient service was not found; Glamour will use live-refreshed DirectMaterialized VPK mode."
+    Write-Host "Note: WinFsp (https://winfsp.dev) is not installed yet."
+    Write-Host "  Glamour uses WinFsp on Windows for live multiplayer mod sync without Developer Mode."
+    Write-Host "  Install WinFsp from https://winfsp.dev/rel/ or use the Glamour Windows installer"
+    Write-Host "  (Glamour_*_x64-setup.exe), which bundles and installs WinFsp automatically."
 }
 
 exit 0

@@ -919,6 +919,8 @@ impl GlamourEngine {
         // persisting to `blobs/` or exposing ANY bytes to Deadlock!
         let mut raw_audio_files = BTreeMap::new();
         if let Some(b) = vo_bundle {
+            self.bank
+                .register_vanilla_fallbacks(hero_slug, &b.slot_stock_fallbacks);
             raw_audio_files.extend(b.files);
         }
         if let Some(a) = audio_overrides {
@@ -1045,6 +1047,8 @@ impl GlamourEngine {
             if (vo_roots.vo_soundevents_c.is_some() || vo_roots.hero_soundevents_c.is_some())
                 && let Ok(b) = remap_hero_mod(&self.stock, &peer_vpk, &vo_roots, mount_sound_gen)
             {
+                self.bank
+                    .register_vanilla_fallbacks(hero_slug, &b.slot_stock_fallbacks);
                 refreshed_raw.extend(b.files);
             }
             if let Some(plan) = self.sound_plans.get(hero_slug)

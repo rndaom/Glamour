@@ -231,6 +231,32 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install WinFsp v2.2 (for live Windows VFS tests)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          $url = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi"
+          $expectedSha256 = "36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19"
+          $msi = Join-Path $env:RUNNER_TEMP "winfsp-2.2.26323.msi"
+          Invoke-WebRequest -Uri $url -OutFile $msi
+          $actualSha256 = (Get-FileHash $msi -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "WinFsp MSI SHA-256 mismatch: expected $expectedSha256, got $actualSha256"
+          }
+          $proc = Start-Process msiexec.exe -ArgumentList @('/i', $msi, '/qn', '/norestart') -Wait -PassThru
+          if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+            throw "WinFsp MSI installation failed with exit code $($proc.ExitCode)"
+          }
+          $dll = "C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll"
+          if (-not (Test-Path -LiteralPath $dll)) {
+            throw "Expected WinFsp DLL missing after installation: $dll"
+          }
+          Write-Host "WinFsp v2.2 installed and verified: $dll"
+
+      - name: Run live Windows VFS tests (WinFsp)
+        run: cargo test -p glamour-vfs -- --nocapture
+
       - name: Build glamour-agent.exe (Windows)
         run: cargo build --release -p glamour-agent --bin glamour-agent
 
@@ -368,6 +394,13 @@ jobs:
           Copy-Item "launcher/glamour-launch.cmd" (Join-Path $runtimeDir "launcher/glamour-launch.cmd") -Force
           Copy-Item "launcher/glamour-launch.ps1" (Join-Path $runtimeDir "launcher/glamour-launch.ps1") -Force
 
+          $winfspMsi = Join-Path $runtimeDir "winfsp-2.2.26323.msi"
+          Invoke-WebRequest -Uri "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi" -OutFile $winfspMsi
+          $winfspHash = (Get-FileHash $winfspMsi -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($winfspHash -ne "36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19") {
+            throw "WinFsp MSI SHA-256 mismatch: $winfspHash"
+          }
+
       - name: Build Glamour Windows installers (NSIS, WiX MSI)
         working-directory: apps/glamour
         run: |
@@ -388,6 +421,7 @@ jobs:
           }
           foreach ($rel in @(
             "glamour-agent.exe",
+            "winfsp-2.2.26323.msi",
             "launcher\glamour-launch.cmd",
             "launcher\glamour-launch.ps1",
             "panorama\dist\manifest.json",

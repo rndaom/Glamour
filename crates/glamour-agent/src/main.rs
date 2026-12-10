@@ -874,6 +874,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             glamour_vfs::windows_mount::WindowsMountMode::DirectMaterialized
         );
         let mount_mode_str = match session.mode() {
+            glamour_vfs::windows_mount::WindowsMountMode::WinFsp => {
+                engine.set_mount_mode("winfsp");
+                eprintln!(
+                    "[glamour-agent] mounted WinFsp live virtual VPK at {}",
+                    session.mountpoint().display()
+                );
+                "winfsp"
+            }
             glamour_vfs::windows_mount::WindowsMountMode::LoopbackWebDav { port, unc_target } => {
                 engine.set_mount_mode("webdav");
                 eprintln!(
@@ -886,7 +894,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 engine.set_mount_mode("direct");
                 let reason = session.fallback_reason().unwrap_or("direct fallback");
                 eprintln!(
-                    "[glamour-agent] mounted direct-file fallback at {} ({reason})",
+                    "[glamour-agent] mounted static local-only fallback at {} ({reason})",
                     session.mountpoint().display()
                 );
                 "direct"

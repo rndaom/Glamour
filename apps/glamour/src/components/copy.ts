@@ -84,6 +84,7 @@ interface CheckCopy {
 const CHECK_COPY: Readonly<Record<string, CheckCopy>> = {
   deadlock_install: { name: 'Deadlock', ok: 'Installed and found.' },
   gameinfo_gi: { name: 'Game mod list', ok: 'Clean, and other HUD mods are untouched.' },
+  mount_backend: { name: 'Mod loading', ok: 'Ready to load other players\u2019 mods live.' },
   vfs_mount: { name: 'Mod loading', ok: 'Ready to load mods while you play.' },
   panorama_ui: { name: 'In-game menu', ok: 'Installed.' },
   local_mods: { name: 'Your mods', ok: 'Checked and safe to share.' },
@@ -95,6 +96,7 @@ const CHECK_COPY: Readonly<Record<string, CheckCopy>> = {
 
 const FIX_COPY: Readonly<Record<string, string>> = {
   setup_steam: 'Glamour is not added to Deadlock in Steam yet.',
+  install_winfsp: 'Windows needs WinFsp (free, signed filesystem driver) to show other players\u2019 mods live in Deadlock.',
   repair_gameinfo: 'A crash left Glamour in Deadlock\u2019s mod list. Fix puts the original back.',
   clear_quarantine: 'A player\u2019s mod was blocked earlier. Fix gives it another chance.',
   sync_bundle: 'Glamour\u2019s game files are older than the app. Update brings them in line.',
@@ -102,6 +104,7 @@ const FIX_COPY: Readonly<Record<string, string>> = {
 
 export const FIX_LABEL: Readonly<Record<string, string>> = {
   setup_steam: 'Add to Steam',
+  install_winfsp: 'Install WinFsp',
   repair_gameinfo: 'Fix',
   clear_quarantine: 'Fix',
   sync_bundle: 'Update',

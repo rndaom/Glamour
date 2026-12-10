@@ -152,6 +152,11 @@ pub fn hero_generation_slots(slug: &str, gen_idx: u8) -> Vec<(String, u32)> {
 pub struct RemappedHeroBundle {
     /// Virtual VPK path (compiled `_c`) -> exact file bytes (before trailing zero-padding).
     pub files: BTreeMap<String, Vec<u8>>,
+    /// Compiled virtual VO slot path (e.g. `sounds/glamour/<slug>/r0/vo_sm_000.vsnd_c`) ->
+    /// stock VPK compiled `.vsnd_c` path, so `VirtualVpkBank` can fall back to vanilla stock
+    /// audio instead of zero-filled bytes if a VO mod is unloaded mid-match after Deadlock
+    /// already cached `generated_vo_hero_<slug>.vsndevts_c`.
+    pub slot_stock_fallbacks: BTreeMap<String, String>,
     pub model_remapped: bool,
     pub meshes_slotted: usize,
     pub materials_slotted: usize,
@@ -172,6 +177,7 @@ pub fn remap_hero_mod(
 ) -> Result<RemappedHeroBundle> {
     let mut bundle = RemappedHeroBundle {
         files: BTreeMap::new(),
+        slot_stock_fallbacks: BTreeMap::new(),
         model_remapped: false,
         meshes_slotted: 0,
         materials_slotted: 0,
@@ -578,7 +584,11 @@ fn remap_hero_soundevents(
             bundle.dropped_sounds.push(vsnd_c);
             continue;
         };
-        bundle.files.insert(format!("{slot_logical}_c"), vsnd_bytes);
+        let slot_c = format!("{slot_logical}_c");
+        if is_vo && stock.contains(&vsnd_c) {
+            bundle.slot_stock_fallbacks.insert(slot_c.clone(), vsnd_c);
+        }
+        bundle.files.insert(slot_c, vsnd_bytes);
         sound_map.insert(norm, slot_logical);
     }
 
@@ -608,4 +618,149 @@ fn remap_hero_soundevents(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv3_ast::{Kv3Document, Kv3Node, Kv3Value};
+    use crate::vpk::{VPK_INLINE_ARCHIVE, VpkDirSpec, build_vpk_v2_dir, crc32};
+    use crate::vrf::{RESOURCE_HEADER_VERSION, VrfBlock};
+
+    fn mk_kv3(root: Kv3Node) -> Vec<u8> {
+        Kv3Document {
+            format_guid: [0u8; 16],
+            comp_method: 0,
+            root,
+        }
+        .serialize(false)
+        .unwrap()
+    }
+
+    fn mk_se_vrf(events: &[(&str, &str)]) -> Vec<u8> {
+        let fields = events
+            .iter()
+            .map(|(ev_name, vsnd_path)| {
+                (
+                    (*ev_name).to_string(),
+                    Kv3Node::object(vec![(
+                        "vsnd_files".into(),
+                        Kv3Node {
+                            flag: 0,
+                            value: Kv3Value::Array(vec![Kv3Node::string(*vsnd_path)]),
+                        },
+                    )]),
+                )
+            })
+            .collect();
+        VrfResource {
+            header_version: RESOURCE_HEADER_VERSION,
+            resource_version: 1,
+            blocks: vec![VrfBlock {
+                tag: *b"DATA",
+                data: mk_kv3(Kv3Node::object(fields)),
+            }],
+            trailing_data: Vec::new(),
+        }
+        .serialize()
+        .unwrap()
+    }
+
+    fn mk_vpk(files: &[(&str, &[u8])]) -> VpkArchive {
+        let mut inline = Vec::new();
+        let mut specs = Vec::new();
+        for &(path, bytes) in files {
+            let off = inline.len() as u32;
+            inline.extend_from_slice(bytes);
+            specs.push(VpkDirSpec {
+                path: path.into(),
+                crc32: crc32(bytes),
+                archive_index: VPK_INLINE_ARCHIVE,
+                entry_offset: off,
+                entry_length: bytes.len() as u32,
+            });
+        }
+        VpkArchive::from_bytes(build_vpk_v2_dir(&specs, &inline).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn vo_remap_records_stock_fallbacks_only_for_stock_backed_vo_slots() {
+        let sfx_se = mk_se_vrf(&[("hero.ability", "sounds/abilities/atlas/cast.vsnd")]);
+        let stock_vo_se = mk_se_vrf(&[
+            ("atlas.vo.small", "sounds/vo/atlas/line_sm.vsnd"),
+            ("atlas.vo.large", "sounds/vo/atlas/line_lg.vsnd"),
+            ("atlas.vo.untouched", "sounds/vo/atlas/line_stock_only.vsnd"),
+        ]);
+        let mod_vo_se = mk_se_vrf(&[
+            ("atlas.vo.small", "sounds/vo/atlas/line_sm.vsnd"),
+            ("atlas.vo.large", "sounds/vo/atlas/line_lg.vsnd"),
+            ("atlas.vo.custom", "sounds/vo/atlas/custom_only.vsnd"),
+            ("atlas.vo.untouched", "sounds/vo/atlas/line_stock_only.vsnd"),
+        ]);
+
+        let stock_bytes = vec![0xAAu8; 128];
+        let mod_sm_bytes = vec![0x11u8; 256];
+        let mod_lg_bytes = vec![0x22u8; SLOT_VO_SM_SIZE as usize + 64];
+        let mod_custom_bytes = vec![0x33u8; 256];
+
+        let stock = mk_vpk(&[
+            ("soundevents/hero/abrams.vsndevts_c", &sfx_se),
+            ("sounds/abilities/atlas/cast.vsnd_c", &stock_bytes),
+            ("soundevents/vo/generated_vo_hero_atlas.vsndevts_c", &stock_vo_se),
+            ("sounds/vo/atlas/line_sm.vsnd_c", &stock_bytes),
+            ("sounds/vo/atlas/line_lg.vsnd_c", &stock_bytes),
+            ("sounds/vo/atlas/line_stock_only.vsnd_c", &stock_bytes),
+        ]);
+        let mod_vpk = mk_vpk(&[
+            ("sounds/abilities/atlas/cast.vsnd_c", &mod_sm_bytes),
+            ("soundevents/vo/generated_vo_hero_atlas.vsndevts_c", &mod_vo_se),
+            ("sounds/vo/atlas/line_sm.vsnd_c", &mod_sm_bytes),
+            ("sounds/vo/atlas/line_lg.vsnd_c", &mod_lg_bytes),
+            ("sounds/vo/atlas/custom_only.vsnd_c", &mod_custom_bytes),
+        ]);
+
+        let roots = HeroRootPaths {
+            slug: "atlas".into(),
+            model_vmdl_c: None,
+            hero_soundevents_c: Some("soundevents/hero/abrams.vsndevts_c".into()),
+            vo_soundevents_c: Some("soundevents/vo/generated_vo_hero_atlas.vsndevts_c".into()),
+        };
+
+        // gen_idx = 3 -> VO wraps modulo NUM_VO_ROTATING_GENS (2) to r1; SFX wraps modulo 4 to r3.
+        let bundle = remap_hero_mod(&stock, &mod_vpk, &roots, 3).unwrap();
+
+        assert_eq!(bundle.sounds_slotted, 4);
+        assert!(bundle.files.contains_key("sounds/glamour/atlas/r3/sfx_sm_000.vsnd_c"));
+        assert!(bundle.files.contains_key("sounds/glamour/atlas/r1/vo_sm_000.vsnd_c"));
+        assert!(bundle.files.contains_key("sounds/glamour/atlas/r1/vo_lg_00.vsnd_c"));
+        assert!(bundle.files.contains_key("sounds/glamour/atlas/r1/vo_sm_001.vsnd_c"));
+
+        // Stock-backed VO slots (both small and large tiers) map back to stock `.vsnd_c` paths.
+        assert_eq!(
+            bundle
+                .slot_stock_fallbacks
+                .get("sounds/glamour/atlas/r1/vo_sm_000.vsnd_c")
+                .map(String::as_str),
+            Some("sounds/vo/atlas/line_sm.vsnd_c")
+        );
+        assert_eq!(
+            bundle
+                .slot_stock_fallbacks
+                .get("sounds/glamour/atlas/r1/vo_lg_00.vsnd_c")
+                .map(String::as_str),
+            Some("sounds/vo/atlas/line_lg.vsnd_c")
+        );
+        // Mod-only VO paths (not in stock) and non-VO ability SFX slots are NOT recorded.
+        assert!(
+            !bundle
+                .slot_stock_fallbacks
+                .contains_key("sounds/glamour/atlas/r1/vo_sm_001.vsnd_c")
+        );
+        assert!(
+            !bundle
+                .slot_stock_fallbacks
+                .contains_key("sounds/glamour/atlas/r3/sfx_sm_000.vsnd_c")
+        );
+        assert_eq!(bundle.slot_stock_fallbacks.len(), 2);
+    }
 }

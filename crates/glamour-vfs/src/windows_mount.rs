@@ -1,21 +1,17 @@
-//! Windows virtual VPK mount lifecycle: zero-driver loopback WebDAV (`mrxdav.sys`)
+//! Windows virtual VPK mount lifecycle: dynamic-loaded WinFsp v2.2 non-cached live mount
 //! with automatic zero-privilege direct-file fallback and RAII teardown.
 //!
 //! Primary path on Windows:
-//! 1. Spawns `webdav::spawn_loopback_webdav` on an ephemeral `127.0.0.1:<port>`.
-//! 2. Preflights Windows `WebClient` (`mrxdav.sys`) availability & `FileSizeLimitInBytes`
-//!    and probes BOTH `pak01_dir.vpk` metadata AND an actual 64-byte `File::open` + `read`
-//!    of the first virtual hero chunk (e.g. `pak01_001.vpk`) with a bounded timeout.
-//! 3. Links `<citadel_dir>/glamour` to `\\127.0.0.1@<port>\DavWWWRoot\glamour` via a
-//!    directory symlink (`std::os::windows::fs::symlink_dir`) and verifies reads through it.
+//! 1. Prepares `<citadel_dir>/glamour` (cleaning any stale reparse point/junction or generated
+//!    `pak01_*.vpk` leftovers while preserving unrelated user files).
+//! 2. Dynamically loads `winfsp-x64.dll` via `winfsp_fs::WinFspMountHandle::mount` with
+//!    `FileInfoTimeout = 0` (100% non-cached direct I/O) and verifies reads on `pak01_dir.vpk`
+//!    plus the first virtual hero chunk (`pak01_001.vpk`).
 //!
 //! Automatic zero-privilege fallback (`DirectMaterialized`):
-//! - If `WebClient` is disabled/unavailable, rejects ~2 GiB chunks due to the default 50 MB
-//!   `FileSizeLimitInBytes` cap, or creating the directory symlink fails due to missing
-//!   privilege (Windows without Developer Mode or Administrator), or `<citadel_dir>/glamour`
-//!   already contains unrelated user files, the loopback WebDAV server is stopped and a compact,
-//!   self-contained `pak01_dir.vpk` (all inline `0x7FFF`) is materialized directly into
-//!   `<citadel_dir>/glamour/pak01_dir.vpk`.
+//! - If WinFsp is not installed, fails to mount/probe, or `<citadel_dir>/glamour` already contains
+//!   unrelated user files or locked VPKs, a compact, self-contained `pak01_dir.vpk` (all inline
+//!   `0x7FFF`) is materialized directly into `<citadel_dir>/glamour/pak01_dir.vpk`.
 //! - Only static inline files (Panorama UI, patched soundstack, and multi-gen soundevents for
 //!   heroes with active SFX/VO overrides) plus active modded hero assets are packed, keeping disk
 //!   footprint compact (~1-35 MiB instead of ~1 GiB of sparse/zero chunks) while letting unmodded
@@ -42,6 +38,7 @@ use crate::layout::{
     normalize_slug,
 };
 use crate::webdav::{LoopbackWebDavHandle, spawn_loopback_webdav};
+use crate::winfsp_fs::WinFspMountHandle;
 use crate::{Error, Result};
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -51,6 +48,8 @@ const CHUNK_PROBE_READ_BYTES: usize = 64;
 /// Active mount strategy selected by `WindowsMountSession::mount`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowsMountMode {
+    /// Live hot-swappable WinFsp v2.2 non-cached virtual filesystem mount.
+    WinFsp,
     /// Live hot-swappable loopback WebDAV symlink via Windows `WebClient` (`mrxdav.sys`).
     LoopbackWebDav { port: u16, unc_target: String },
     /// Zero-privilege direct-file fallback: compact self-contained `pak01_dir.vpk` on disk.
@@ -70,13 +69,14 @@ pub struct MaterializedReport {
 
 /// RAII Windows virtual VPK mount handle (`<citadel_dir>/glamour`).
 ///
-/// Dropping this session cleanly removes the WebDAV symlink + stops the loopback server
-/// (in `LoopbackWebDav` mode), or removes only Glamour-generated `pak01_*.vpk` files
-/// (in `DirectMaterialized` mode, never deleting unrelated user files).
+/// Dropping this session cleanly stops the WinFsp volume (in `WinFsp` mode), removes the WebDAV
+/// symlink + stops the loopback server (in `LoopbackWebDav` mode), or removes only Glamour-generated
+/// `pak01_*.vpk` files (in `DirectMaterialized` mode, never deleting unrelated user files).
 pub struct WindowsMountSession {
     mountpoint: PathBuf,
     mode: WindowsMountMode,
     bank: Arc<VirtualVpkBank>,
+    winfsp: Option<WinFspMountHandle>,
     dav: Option<LoopbackWebDavHandle>,
     fallback_reason: Option<String>,
     materialized_files: Vec<PathBuf>,
@@ -84,27 +84,84 @@ pub struct WindowsMountSession {
 }
 
 impl WindowsMountSession {
-    /// Mounts `<citadel_dir>/glamour` using loopback WebDAV when available on Windows,
-    /// automatically falling back to `DirectMaterialized` when `WebClient` rejects virtual
-    /// chunks or directory symlinks are unavailable.
+    /// Mounts `<citadel_dir>/glamour` using WinFsp v2.2 non-cached direct I/O when installed on
+    /// Windows, automatically falling back to `DirectMaterialized` when WinFsp is absent or
+    /// unavailable.
     pub fn mount(bank: Arc<VirtualVpkBank>, citadel_dir: impl AsRef<Path>) -> Result<Self> {
         #[cfg(windows)]
         {
-            Self::mount_with_probe_connector(
-                bank,
-                citadel_dir.as_ref(),
-                windows_connect_webdav_symlink,
-            )
+            let mountpoint = citadel_dir.as_ref().join("glamour");
+            let prep = prepare_mountpoint_for_mount(&mountpoint)?;
+            match prep {
+                PrepareOutcome::ExistingUserFiles => {
+                    let report = materialize_compact_fallback(&bank, &mountpoint)?;
+                    return Ok(Self {
+                        mountpoint,
+                        mode: WindowsMountMode::DirectMaterialized,
+                        bank,
+                        winfsp: None,
+                        dav: None,
+                        fallback_reason: Some(
+                            "mountpoint contains existing non-glamour files; using direct-file fallback"
+                                .into(),
+                        ),
+                        materialized_files: vec![report.dir_vpk_path],
+                        torn_down: false,
+                    });
+                }
+                PrepareOutcome::LockedGlamourFiles(detail) => {
+                    let report = materialize_compact_fallback(&bank, &mountpoint)?;
+                    return Ok(Self {
+                        mountpoint,
+                        mode: WindowsMountMode::DirectMaterialized,
+                        bank,
+                        winfsp: None,
+                        dav: None,
+                        fallback_reason: Some(format!(
+                            "existing glamour file is locked ({detail}); using direct-file fallback"
+                        )),
+                        materialized_files: vec![report.dir_vpk_path],
+                        torn_down: false,
+                    });
+                }
+                PrepareOutcome::Clean => {}
+            }
+
+            match WinFspMountHandle::mount(Arc::clone(&bank), &mountpoint) {
+                Ok(handle) => Ok(Self {
+                    mountpoint,
+                    mode: WindowsMountMode::WinFsp,
+                    bank,
+                    winfsp: Some(handle),
+                    dav: None,
+                    fallback_reason: None,
+                    materialized_files: Vec::new(),
+                    torn_down: false,
+                }),
+                Err(reason) => {
+                    let report = materialize_compact_fallback(&bank, &mountpoint)?;
+                    Ok(Self {
+                        mountpoint,
+                        mode: WindowsMountMode::DirectMaterialized,
+                        bank,
+                        winfsp: None,
+                        dav: None,
+                        fallback_reason: Some(reason),
+                        materialized_files: vec![report.dir_vpk_path],
+                        torn_down: false,
+                    })
+                }
+            }
         }
         #[cfg(not(windows))]
         {
             Self::mount_with_probe_connector(bank, citadel_dir.as_ref(), |_, _, _, _| {
-                Err("Windows WebClient (mrxdav.sys) is only available on Windows".into())
+                Err("WinFsp live mount driver is only available on Windows".into())
             })
         }
     }
 
-    /// Directly materializes `<citadel_dir>/glamour/pak01_dir.vpk` without attempting WebDAV.
+    /// Directly materializes `<citadel_dir>/glamour/pak01_dir.vpk` without attempting WinFsp/WebDAV.
     pub fn mount_direct_fallback(
         bank: Arc<VirtualVpkBank>,
         citadel_dir: impl AsRef<Path>,
@@ -116,6 +173,7 @@ impl WindowsMountSession {
             mountpoint,
             mode: WindowsMountMode::DirectMaterialized,
             bank,
+            winfsp: None,
             dav: None,
             fallback_reason: Some("direct-file fallback requested".into()),
             materialized_files: vec![report.dir_vpk_path],
@@ -139,6 +197,7 @@ impl WindowsMountSession {
         })
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn mount_with_probe_connector<F>(
         bank: Arc<VirtualVpkBank>,
         citadel_dir: &Path,
@@ -157,6 +216,7 @@ impl WindowsMountSession {
                     mountpoint,
                     mode: WindowsMountMode::DirectMaterialized,
                     bank,
+                    winfsp: None,
                     dav: None,
                     fallback_reason: Some(
                         "mountpoint contains existing non-glamour files; using direct-file fallback"
@@ -172,6 +232,7 @@ impl WindowsMountSession {
                     mountpoint,
                     mode: WindowsMountMode::DirectMaterialized,
                     bank,
+                    winfsp: None,
                     dav: None,
                     fallback_reason: Some(format!(
                         "existing glamour file is locked ({detail}); using direct-file fallback"
@@ -198,6 +259,7 @@ impl WindowsMountSession {
                 mountpoint,
                 mode: WindowsMountMode::LoopbackWebDav { port, unc_target },
                 bank,
+                winfsp: None,
                 dav: Some(dav),
                 fallback_reason: None,
                 materialized_files: Vec::new(),
@@ -210,6 +272,7 @@ impl WindowsMountSession {
                     mountpoint,
                     mode: WindowsMountMode::DirectMaterialized,
                     bank,
+                    winfsp: None,
                     dav: None,
                     fallback_reason: Some(reason),
                     materialized_files: vec![report.dir_vpk_path],
@@ -232,7 +295,7 @@ impl WindowsMountSession {
     }
 
     /// Re-materializes `pak01_dir.vpk` atomically when running in `DirectMaterialized` mode.
-    /// Returns `Ok(None)` in `LoopbackWebDav` mode (which already hot-swaps live).
+    /// Returns `Ok(None)` in `WinFsp` and `LoopbackWebDav` modes (which already hot-swap live).
     ///
     /// Safe to call repeatedly across solo swaps and peer updates; if Deadlock holds a
     /// sharing lock on `pak01_dir.vpk` on Windows, cleans up the unique temp file and
@@ -256,6 +319,11 @@ impl WindowsMountSession {
         self.torn_down = true;
 
         match self.mode {
+            WindowsMountMode::WinFsp => {
+                if let Some(mut winfsp) = self.winfsp.take() {
+                    winfsp.stop();
+                }
+            }
             WindowsMountMode::LoopbackWebDav { .. } => {
                 // Remove symlink FIRST before stopping the loopback WebDAV server.
                 let _ = remove_dir_symlink(&self.mountpoint);
@@ -481,7 +549,7 @@ pub(crate) fn prepare_mountpoint_for_mount(mountpoint: &Path) -> Result<PrepareO
         Err(e) => return Err(e.into()),
     };
 
-    if meta.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(&meta) {
         remove_dir_symlink(mountpoint)?;
         return Ok(PrepareOutcome::Clean);
     }
@@ -583,19 +651,33 @@ fn is_glamour_generated_vpk_name(name: &str) -> bool {
     is_glamour_base_vpk_name(core)
 }
 
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 fn remove_dir_symlink(path: &Path) -> std::io::Result<()> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    if !meta.file_type().is_symlink() {
+    if !is_symlink_or_reparse_point(&meta) {
         return Ok(());
     }
     #[cfg(windows)]
     {
-        // On Windows, NTFS directory symlinks have FILE_ATTRIBUTE_DIRECTORY (`meta.is_dir()`)
-        // and require `remove_dir`, while file symlinks require `remove_file`.
+        // On Windows, NTFS directory symlinks and WinFsp mount junctions have
+        // FILE_ATTRIBUTE_DIRECTORY (`meta.is_dir()`) and require `remove_dir`, while file
+        // symlinks require `remove_file`.
         if meta.is_dir() {
             std::fs::remove_dir(path).or_else(|_| std::fs::remove_file(path))
         } else {
@@ -680,6 +762,7 @@ pub(crate) fn probe_dir_and_chunk_read(
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 fn windows_webclient_preflight(chunk_probe: Option<(&str, u64)>) -> std::result::Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -745,6 +828,7 @@ pub(crate) fn parse_reg_dword_value(reg_output: &str, value_name: &str) -> Optio
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 fn windows_connect_webdav_symlink(
     mountpoint: &Path,
     unc_target: &str,
@@ -781,6 +865,7 @@ fn windows_connect_webdav_symlink(
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 fn probe_unc_dir_with_timeout(
     dir: PathBuf,
     expected_dir_len: u64,

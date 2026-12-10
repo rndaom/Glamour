@@ -70,7 +70,7 @@ export function HealthView({ report, onReport, onStatusRefresh }: HealthViewProp
             ? 'Fixed.'
             : (res.message || 'That did not work. Technical details below say why.'),
         });
-        if (check.fixAction === 'setup_steam') await onStatusRefresh();
+        if (check.fixAction === 'setup_steam' || check.fixAction === 'install_winfsp') await onStatusRefresh();
       }
     } catch (err) {
       const detail = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
@@ -143,7 +143,7 @@ export function HealthView({ report, onReport, onStatusRefresh }: HealthViewProp
                     onClick={() => void fix(c)}
                     disabled={fixing !== null}
                   >
-                    {fixing === c.id ? 'Fixing' : fixLabel(c)}
+                    {fixing === c.id ? (c.fixAction === 'install_winfsp' ? 'Installing' : 'Fixing') : fixLabel(c)}
                   </button>
                 ) : (
                   <span />

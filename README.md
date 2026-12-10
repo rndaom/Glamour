@@ -42,9 +42,8 @@ Download the latest 1-click installer from [GitHub Releases](https://github.com/
    ```powershell
    .\scripts\install.ps1
    ```
-   The installer auto-detects Deadlock from Steam's registry and `libraryfolders.vdf`, installs to `%LOCALAPPDATA%\Glamour\`, creates `%APPDATA%\Glamour\library\`, and checks Developer Mode / `WebClient` status. Pass `-CitadelDir <PATH>` or `-ConfigDir <DIR>` if needed (custom `-ConfigDir`, `-ServerUrl`, and `-BridgeUrl` values are embedded directly into the installed `glamour-launch.ps1` and passed to `glamour-agent.exe`; override at runtime with `GLAMOUR_CONFIG_DIR`, `GLAMOUR_SERVER_URL`, or `GLAMOUR_BRIDGE_URL`).
-2. **Windows mount behavior (`WebClient` vs `DirectMaterialized`):** Windows's built-in `WebClient` redirector (`mrxdav.sys`) enforces a default `50 MB` file-size cap (`FileSizeLimitInBytes`) and buffers full files on open, which can reject large virtual hero chunks. At launch, if **Windows Developer Mode** and `WebClient` are enabled, Glamour probes a real chunk read over loopback WebDAV; whenever Developer Mode is off, `WebClient` is unavailable, or `WebClient` rejects virtual chunks, Glamour automatically falls back to live-refreshed **`DirectMaterialized`** VPK mode (solo swaps and downloaded peer skins refresh cleanly on disk and apply on the next map reload or Deadlock restart).
-   - Optional Developer Mode setting: **Windows Settings -> System -> For developers -> Developer Mode -> On** (or `Win+R` -> `ms-settings:developers`).
+   The installer auto-detects Deadlock from Steam's registry and `libraryfolders.vdf`, installs to `%LOCALAPPDATA%\Glamour\`, creates `%APPDATA%\Glamour\library\`, and checks for [WinFsp](https://winfsp.dev). Pass `-CitadelDir <PATH>` or `-ConfigDir <DIR>` if needed (custom `-ConfigDir`, `-ServerUrl`, and `-BridgeUrl` values are embedded directly into the installed `glamour-launch.ps1` and passed to `glamour-agent.exe`; override at runtime with `GLAMOUR_CONFIG_DIR`, `GLAMOUR_SERVER_URL`, or `GLAMOUR_BRIDGE_URL`).
+2. **Windows mount behavior (`WinFsp` vs `DirectMaterialized`):** Glamour uses **[WinFsp](https://winfsp.dev)** (free, signed open-source Windows filesystem driver) as its live Windows virtual filesystem backend, giving exact parity with Linux `FUSE3` (live peer mod swaps, zero file-size cap, and no Windows Developer Mode or Administrator privileges required at runtime). Install it in one click from the Glamour desktop app's **Health** screen (or download directly from [winfsp.dev](https://winfsp.dev)). If WinFsp is not installed, Glamour automatically falls back to **`DirectMaterialized`** local-only VPK mode (your own hero swaps refresh on disk and apply on the next map reload or Deadlock restart).
 3. In Steam, open **Deadlock -> Properties -> General -> Launch Options** and paste the expanded path printed by the installer (Steam on Windows does not always expand `%LOCALAPPDATA%`):
    ```bat
    :: Standalone
@@ -79,7 +78,7 @@ Run the read-only environment check at any time without launching Deadlock:
 & "$env:LOCALAPPDATA\Glamour\glamour-agent.exe" doctor --check-network
 ```
 
-`doctor` verifies the Deadlock install and `pak01_dir.vpk` (including stock-layout patch-drift checks via `panorama/dist/manifest.json`), mount backend (`FUSE3` on Linux; `WebClient` + Developer Mode / `DirectMaterialized` on Windows), `gameinfo.gi`, Panorama assets, local mods, and cache storage. Pass `--config-dir <DIR>` (or set `GLAMOUR_CONFIG_DIR`) when inspecting a custom config/library directory.
+`doctor` verifies the Deadlock install and `pak01_dir.vpk` (including stock-layout patch-drift checks via `panorama/dist/manifest.json`), mount backend (`FUSE3` on Linux; `WinFsp` with automatic `DirectMaterialized` fallback on Windows), `gameinfo.gi`, Panorama assets, local mods, and cache storage. Pass `--config-dir <DIR>` (or set `GLAMOUR_CONFIG_DIR`) when inspecting a custom config/library directory.
 
 Background logs are stored in user-private directories:
 - **Linux:** `~/.local/state/glamour/glamour-agent.log` (or `$XDG_STATE_HOME/glamour/glamour-agent.log`)
@@ -136,7 +135,7 @@ Glamour ships in **Public Safe** mode by default:
 ## Compatibility
 
 - **Deadlock Mod Manager (DMM) & `addons/`:** Glamour mounts a virtual read-only directory at `game/citadel/glamour/` above `game/citadel/addons/` in `gameinfo.gi`, preserving `PGIVersion` and restoring `gameinfo.gi` when Deadlock exits. Your `.vpk` files in `addons/` are never edited or deleted.
-- **Windows Mount Modes:** When Windows Developer Mode and the built-in `WebClient` service are available, Glamour probes a real virtual chunk read over loopback WebDAV (`mrxdav.sys`). Because Windows `WebClient` enforces a default `50 MB` file-size cap (`FileSizeLimitInBytes`) and can reject large virtual chunks, Glamour automatically falls back cleanly to live-refreshed `DirectMaterialized` VPK mode whenever Developer Mode is off, `WebClient` is unavailable, or the chunk probe is rejected (swaps and peer downloads refresh on disk automatically and apply on the next map reload or restart).
+- **Windows Mount Modes:** With **[WinFsp](https://winfsp.dev)** installed (1-click install from Glamour's **Health** screen; no Developer Mode or Admin needed at runtime), Glamour mounts `game/citadel/glamour/` as a live virtual filesystem with exact parity to Linux `FUSE3`. When WinFsp is not installed, Glamour automatically falls back to local-only `DirectMaterialized` VPK mode (solo swaps refresh on disk and apply on the next map reload or restart).
 - **CompLock HUD++ & Street Brawl Companion:** Glamour injects its Escape-menu button without replacing `hud_escape_menu.vxml_c` or colliding with CompLock / SBC layouts. Chain launch wrappers in Steam Launch Options with **one** `%command%` total (extra Deadlock / DMM flags go after `%command%`):
   ```bash
   # Linux
@@ -155,7 +154,7 @@ Glamour ships in **Public Safe** mode by default:
 - `apps/glamour/` — Glamour Tauri v2 + React desktop application (1-click setup, library manager, diagnostics, and Windows/Linux installers).
 - `crates/glamour-vrf/` — VPK v2 reader/writer, Source 2 Resource v12 (`VRF`) and KV3 v5 parser/serializer, `RERL` re-hasher, `SYNC` v1 Zstd slice codec, `heroes.vdata_c` catalog, transitive hero remapper, and ConVar-driven 8-track audio switcher.
 - `crates/glamour-safety/` — Automatic `addons/` per-hero splitter and binary anti-cheat/loudness validator (`<= 160 MiB` hero slices).
-- `crates/glamour-vfs/` — Pre-slotted virtual VPK bank, Linux FUSE3 `FOPEN_DIRECT_IO` mount, Windows loopback WebDAV server with automatic `DirectMaterialized` fallback, bounded map-load sync gate, and `gameinfo.gi` patcher.
+- `crates/glamour-vfs/` — Pre-slotted virtual VPK bank, Linux FUSE3 `FOPEN_DIRECT_IO` mount, Windows WinFsp virtual filesystem mount with automatic `DirectMaterialized` fallback, bounded map-load sync gate, and `gameinfo.gi` patcher.
 - `crates/glamour-agent/` — Background agent: Ed25519 identity, persistent `scan_cache.json` `addons/` + `library/` scanner, `console.log` match detector, Cloudflare Workers + chunked R2 multipart sync client, LRU cache, Escape-menu loopback bridge, and `glamour-agent doctor`.
 - `panorama/` — CompLock-safe Deadlock Panorama Escape-menu UI, TopBar roster reader, `CitadelHTMLPanel` HTTPS bridge, and Source 2 Panorama/VPK compiler.
 - `server/` — Cloudflare Workers + Durable Objects (`MatchRoom`) + R2 + KV (`MOD_INDEX`) + GameBanana API v11 NSFW indexer.
@@ -219,3 +218,7 @@ See [server/DEPLOY.md](server/DEPLOY.md) for Cloudflare Workers, Durable Objects
 - **Signing Status:** Preparing / pending SignPath Foundation onboarding. Official tagged release workflows (`.github/workflows/release.yml`) build exclusively on GitHub-hosted runners and automatically switch to Authenticode signing upon approval.
 - **Code Signing Policy:** [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) — covers artifact scope, roles, HSM key protection, zero-telemetry privacy guarantees, verification commands, and incident response.
 - **Security Policy:** [SECURITY.md](SECURITY.md) — covers private vulnerability reporting via GitHub Security Advisories, VAC-safety architecture guarantees, and Source 2 binary safety validation.
+
+## Third-Party Attribution
+
+- WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos (https://github.com/winfsp/winfsp)

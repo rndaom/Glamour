@@ -255,6 +255,7 @@ pub struct VirtualVpkBank {
     created_unix_secs: u64,
     last_modified_secs: AtomicU64,
     vo_soundevents_by_hero: HashMap<String, String>,
+    dynamic_vanilla_fallbacks: RwLock<HashMap<String, HashMap<String, String>>>,
     read_log: RwLock<Vec<ReadLogEntry>>,
     verbose_reads: bool,
 }
@@ -484,6 +485,7 @@ impl VirtualVpkBank {
             created_unix_secs: now_secs,
             last_modified_secs: AtomicU64::new(now_secs),
             vo_soundevents_by_hero,
+            dynamic_vanilla_fallbacks: RwLock::new(HashMap::new()),
             read_log: RwLock::new(Vec::new()),
             verbose_reads,
         })
@@ -910,6 +912,40 @@ impl VirtualVpkBank {
         guard[start..].to_vec()
     }
 
+    /// Registers lazy stock vanilla fallback mappings (`slot_path_c -> stock_vpk_path_c`) for a
+    /// hero at runtime (e.g. VO slots allocated by `remap_hero_mod`). If the hero later reverts
+    /// to vanilla or swaps to a non-VO audio mod mid-match while Deadlock still caches the hero's
+    /// VO `.vsndevts_c`, reads to those VO slots serve stock vanilla audio instead of zero bytes.
+    pub fn register_vanilla_fallbacks(
+        &self,
+        slug: &str,
+        fallbacks: &BTreeMap<String, String>,
+    ) {
+        if fallbacks.is_empty() {
+            return;
+        }
+        let norm_slug = normalize_slug(slug);
+        let mut guard = write_or_recover(&self.dynamic_vanilla_fallbacks);
+        let entry = guard.entry(norm_slug).or_default();
+        for (slot_p, stock_p) in fallbacks {
+            entry.insert(normalize_path(slot_p), normalize_path(stock_p));
+        }
+    }
+
+    fn resolve_vanilla_fallback(&self, chunk: &HeroChunkLayout, slot_path: &str) -> Option<Arc<Vec<u8>>> {
+        if let Some(sp) = chunk.vanilla_stock_paths.get(slot_path) {
+            return self.load_vanilla_lazy(sp);
+        }
+        let dyn_stock_path = {
+            let guard = read_or_recover(&self.dynamic_vanilla_fallbacks);
+            guard
+                .get(&chunk.slug)
+                .and_then(|m| m.get(slot_path))
+                .cloned()
+        };
+        dyn_stock_path.and_then(|sp| self.load_vanilla_lazy(&sp))
+    }
+
     /// Directly resolves the exact unpadded payload bytes for `(chunk_idx, slot_path)` from either
     /// active overrides or lazy vanilla stock fallback WITHOUT touching `read_log` and WITHOUT
     /// waiting on `HeroSyncGate`.
@@ -926,12 +962,7 @@ impl VirtualVpkBank {
                 .get(&chunk.slug)
                 .and_then(|st| st.files.get(&norm).cloned())
         };
-        let payload = active_override.or_else(|| {
-            chunk
-                .vanilla_stock_paths
-                .get(&norm)
-                .and_then(|sp| self.load_vanilla_lazy(sp))
-        })?;
+        let payload = active_override.or_else(|| self.resolve_vanilla_fallback(chunk, &norm))?;
         if payload.is_empty() {
             return None;
         }
@@ -1032,12 +1063,7 @@ impl VirtualVpkBank {
                 .files
                 .get(&slot.path)
                 .cloned()
-                .or_else(|| {
-                    chunk
-                        .vanilla_stock_paths
-                        .get(&slot.path)
-                        .and_then(|sp| self.load_vanilla_lazy(sp))
-                });
+                .or_else(|| self.resolve_vanilla_fallback(chunk, &slot.path));
 
             let payload_len = payload.as_ref().map(|b| b.len()).unwrap_or(0);
             if let Some(bytes) = &payload

@@ -956,7 +956,7 @@ fn check_mount_backend(citadel_dir: &Path) -> DoctorCheck {
 
 /// Parses `reg query ... /v AllowDevelopmentWithoutDevLicense` output strictly.
 /// Distinguishes `0x1` / `1` from `0x10` / `0x11` and handles `\r\n` endings.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 fn parse_windows_dev_mode_reg_output(stdout: &str) -> Option<bool> {
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -990,50 +990,10 @@ fn parse_windows_dev_mode_reg_output(stdout: &str) -> Option<bool> {
 }
 
 #[cfg(target_os = "windows")]
-fn check_windows_developer_mode() -> Option<bool> {
-    let out = std::process::Command::new("reg")
-        .args([
-            "query",
-            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock",
-            "/v",
-            "AllowDevelopmentWithoutDevLicense",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return Some(false);
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_windows_dev_mode_reg_output(&text)
-}
-
-#[cfg(target_os = "windows")]
 fn check_mount_backend(citadel_dir: &Path) -> DoctorCheck {
-    let query_out = std::process::Command::new("sc")
-        .args(["query", "WebClient"])
-        .output();
-    let qc_out = std::process::Command::new("sc")
-        .args(["qc", "WebClient"])
-        .output();
-
-    let query_text = query_out
-        .as_ref()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_uppercase())
-        .unwrap_or_default();
-    let qc_text = qc_out
-        .as_ref()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_uppercase())
-        .unwrap_or_default();
-
-    let webclient_running = query_text.contains("RUNNING");
-    let webclient_disabled = qc_text.contains("DISABLED");
-    let webclient_known = !query_text.is_empty();
-    let dev_mode = check_windows_developer_mode();
-
+    let winfsp_dll = glamour_vfs::winfsp_fs::find_winfsp_dll_path();
     let mountpoint = citadel_dir.join("glamour");
-    let stale_symlink = std::fs::symlink_metadata(&mountpoint)
+    let stale_reparse = std::fs::symlink_metadata(&mountpoint)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false);
 
@@ -1043,20 +1003,10 @@ fn check_mount_backend(citadel_dir: &Path) -> DoctorCheck {
             .unwrap_or(false);
 
     let mut detail_parts = Vec::new();
-    detail_parts.push(if webclient_running {
-        "WebClient=RUNNING (loopback WebDAV available)".into()
-    } else if webclient_disabled {
-        "WebClient=DISABLED (DirectMaterialized fallback will be used)".into()
-    } else if webclient_known {
-        "WebClient=STOPPED/demand-startable (loopback WebDAV + DirectMaterialized fallback)".into()
-    } else {
-        "WebClient=unknown (sc query unavailable; DirectMaterialized fallback ready)".into()
-    });
-    detail_parts.push(match dev_mode {
-        Some(true) => "dev_mode=enabled (unprivileged symlinks OK)".into(),
-        Some(false) => "dev_mode=disabled (WebDAV symlink requires Developer Mode or Admin; DirectMaterialized fallback ready)".into(),
-        None => "dev_mode=unknown".into(),
-    });
+    match &winfsp_dll {
+        Some(path) => detail_parts.push(format!("winfsp=installed ({})", path.display())),
+        None => detail_parts.push("winfsp=missing".into()),
+    }
     detail_parts.push(format!(
         "direct_fallback={}",
         if citadel_ready {
@@ -1065,85 +1015,30 @@ fn check_mount_backend(citadel_dir: &Path) -> DoctorCheck {
             "citadel dir missing or read-only"
         }
     ));
-    if stale_symlink {
-        detail_parts.push(format!("stale_symlink={}", mountpoint.display()));
+    if stale_reparse {
+        detail_parts.push(format!("stale_mountpoint={}", mountpoint.display()));
     }
 
-    if stale_symlink {
+    if let Some(_dll) = winfsp_dll {
         return DoctorCheck {
             id: "mount_backend".into(),
             name: "Mount backend".into(),
-            status: DoctorStatus::Warn,
-            summary: format!("Leftover WebDAV symlink present at {}", mountpoint.display()),
+            status: DoctorStatus::Pass,
+            summary: "WinFsp live virtual filesystem ready (unprivileged directory mount)".into(),
             detail: Some(detail_parts.join(" | ")),
-            hint: Some(format!(
-                "Remove leftover symlink with 'rmdir \"{}\"' if glamour-agent is not running.",
-                mountpoint.display()
-            )),
+            hint: None,
         };
     }
-
-    if webclient_disabled {
-        return DoctorCheck {
-            id: "mount_backend".into(),
-            name: "Mount backend".into(),
-            status: DoctorStatus::Warn,
-            summary:
-                "WebClient service is disabled; Glamour will use DirectMaterialized compact VPK fallback"
-                    .into(),
-            detail: Some(detail_parts.join(" | ")),
-            hint: Some(
-                "Enable WebClient ('sc config WebClient start= demand') and Windows Developer Mode for live loopback WebDAV hot-swap."
-                    .into(),
-            ),
-        };
-    }
-
-    if dev_mode == Some(false) {
-        return DoctorCheck {
-            id: "mount_backend".into(),
-            name: "Mount backend".into(),
-            status: DoctorStatus::Warn,
-            summary:
-                "Windows Developer Mode is off; Glamour will use DirectMaterialized compact VPK fallback unless run elevated"
-                    .into(),
-            detail: Some(detail_parts.join(" | ")),
-            hint: Some(
-                "Enable Windows Settings -> System -> For developers -> Developer Mode for live loopback WebDAV hot-swap without restart."
-                    .into(),
-            ),
-        };
-    }
-
-    if !webclient_known {
-        return DoctorCheck {
-            id: "mount_backend".into(),
-            name: "Mount backend".into(),
-            status: DoctorStatus::Warn,
-            summary:
-                "Could not query Windows WebClient service; DirectMaterialized compact fallback remains available"
-                    .into(),
-            detail: Some(detail_parts.join(" | ")),
-            hint: Some(
-                "Verify the built-in Windows WebClient service is enabled for live WebDAV hot-swap."
-                    .into(),
-            ),
-        };
-    }
-
-    let summary = if webclient_running {
-        "Loopback WebDAV (WebClient/mrxdav.sys) running; DirectMaterialized fallback ready".into()
-    } else {
-        "Loopback WebDAV (WebClient demand-startable) and DirectMaterialized fallback ready".into()
-    };
 
     DoctorCheck {
         id: "mount_backend".into(),
         name: "Mount backend".into(),
-        status: DoctorStatus::Pass,
-        summary,
+        status: DoctorStatus::Warn,
+        summary: "WinFsp live mod-sync driver is not installed; other players' mods cannot load mid-match".into(),
         detail: Some(detail_parts.join(" | ")),
-        hint: None,
+        hint: Some(
+            "Click Install WinFsp in Glamour Health, or re-run the Glamour Windows installer.".into(),
+        ),
     }
 }
 

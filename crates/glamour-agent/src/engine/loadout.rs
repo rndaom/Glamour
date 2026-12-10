@@ -564,7 +564,11 @@ impl GlamourEngine {
         let vo_roots = self.vo_audio_roots_for(hero_info);
         if vo_roots.vo_soundevents_c.is_some() || vo_roots.hero_soundevents_c.is_some() {
             match remap_hero_mod(&self.stock, vpk, &vo_roots, sound_gen) {
-                Ok(vo_bundle) => audio_files.extend(vo_bundle.files),
+                Ok(vo_bundle) => {
+                    self.bank
+                        .register_vanilla_fallbacks(hero_slug, &vo_bundle.slot_stock_fallbacks);
+                    audio_files.extend(vo_bundle.files);
+                }
                 Err(e) => {
                     eprintln!("[glamour-engine] VO audio remap failed for {hero_slug}: {e}");
                 }
