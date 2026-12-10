@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use glamour_desktop_core::branding::{self, DEADLOCK_APP_ID};
 use glamour_desktop_core::health::{
-    HealthCheckOptions, RemediationOptions, run_health_check, run_remediation,
+    HealthCheckOptions, RemediationOptions, ps1_has_verbatim_prefix, run_health_check,
+    run_remediation,
 };
 use glamour_desktop_core::installer_sync::{
     RuntimeBundlePaths, UninstallRequest, UninstallStatus, discover_bundled_resources,
@@ -21,8 +22,8 @@ use glamour_desktop_core::runtime_status::{
 };
 use glamour_desktop_core::steam_vdf::{
     compose_launch_options, detect_chained_wrappers, discover_steam_accounts,
-    discover_steam_with_root, is_glamour_configured, is_steam_running, parse_loginusers_vdf,
-    patch_launch_options_in_vdf, patch_localconfig_file, read_launch_options,
+    discover_steam_with_root, is_glamour_configured, is_steam_running, launcher_matches_expected,
+    parse_loginusers_vdf, patch_launch_options_in_vdf, patch_localconfig_file, read_launch_options,
     steam_id64_to_account_id32, strip_launch_options,
 };
 use glamour_desktop_core::updater::{
@@ -1271,4 +1272,138 @@ fn steam_discovery_flags_legacy_or_stale_launcher_paths_for_update() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn windows_verbatim_prefix_is_stripped_repaired_and_never_written_to_vdf_or_ps1() {
+    // 1. Direct helper cases: drive paths, UNC paths, volume GUIDs, device paths, Unix paths.
+    assert_eq!(
+        branding::strip_windows_verbatim_str(r"\\?\C:\Users\steam\AppData\Local\Glamour"),
+        r"C:\Users\steam\AppData\Local\Glamour"
+    );
+    assert_eq!(
+        branding::strip_windows_verbatim_str(r"\\?\UNC\fileserver\share\Glamour"),
+        r"\\fileserver\share\Glamour"
+    );
+    assert_eq!(
+        branding::strip_windows_verbatim_str(r"\\?\unc\fileserver\share\Glamour"),
+        r"\\fileserver\share\Glamour"
+    );
+    assert_eq!(
+        branding::strip_windows_verbatim_str(r"\\?\Volume{1234}\foo"),
+        r"\\?\Volume{1234}\foo"
+    );
+    assert_eq!(
+        branding::strip_windows_verbatim_str(r"\\.\pipe\glamour"),
+        r"\\.\pipe\glamour"
+    );
+    assert_eq!(
+        branding::strip_windows_verbatim_str("/home/user/.local/share/glamour"),
+        "/home/user/.local/share/glamour"
+    );
+
+    let expected_win = Path::new(r"C:\Users\steam\AppData\Local\Glamour\glamour-launch.cmd");
+    let verbatim_win = Path::new(r"\\?\C:\Users\steam\AppData\Local\Glamour\glamour-launch.cmd");
+
+    // 2. Broken v0.2.1 Steam Launch Options (both `\\?\` and `\?\` chained after sbc-launch.cmd)
+    //    must be recognized as Glamour, flagged for update (`launcher_matches_expected == false`),
+    //    and rewritten cleanly without `\\?\`.
+    let sbc = r#""C:\Program Files (x86)\Steam\steamapps\common\Deadlock\game\citadel\addons\sbc-launch.cmd""#;
+    for broken_glamour in [
+        r#""\\?\C:\Users\steam\AppData\Local\Glamour\glamour-launch.cmd""#,
+        r#""\?\C:\Users\steam\AppData\Local\Glamour\glamour-launch.cmd""#,
+    ] {
+        let broken_opts = format!("{sbc} {broken_glamour} %command%");
+        assert!(is_glamour_configured(&broken_opts));
+        assert!(
+            !launcher_matches_expected(&broken_opts, expected_win),
+            "broken verbatim launch options must fail exact match so Update is offered: {broken_opts}"
+        );
+        assert!(
+            !launcher_matches_expected(&broken_opts, verbatim_win),
+            "even if expected_launcher had a verbatim prefix, broken LaunchOptions must fail match"
+        );
+
+        // Even if a caller passes a verbatim `\\?\` launcher path into compose_launch_options,
+        // the emitted Steam Launch Options must be completely clean.
+        let repaired = compose_launch_options(&broken_opts, verbatim_win, true);
+        assert_eq!(
+            repaired,
+            format!(
+                r#"{sbc} "C:\Users\steam\AppData\Local\Glamour\glamour-launch.cmd" %command%"#
+            )
+        );
+        assert!(!repaired.contains(r"\\?\"));
+        assert!(launcher_matches_expected(&repaired, expected_win));
+
+        // Round-trip through localconfig.vdf must preserve single backslashes and quotes verbatim
+        // (including paths whose segments start with n/r/t).
+        let vdf = sample_localconfig("");
+        let patched = patch_launch_options_in_vdf(&vdf, DEADLOCK_APP_ID, &repaired).unwrap();
+        assert_eq!(
+            read_launch_options(&patched, DEADLOCK_APP_ID).unwrap(),
+            Some(repaired.clone())
+        );
+
+        // Stripping removes only the broken Glamour token, leaving sbc-launch.cmd intact.
+        assert_eq!(strip_launch_options(&broken_opts), format!("{sbc} %command%"));
+    }
+
+    // Also verify VDF round-trip with usernames starting with n/r/t (no accidental \n/\r/\t unescaping).
+    let nrt_opts = compose_launch_options(
+        "",
+        Path::new(r"\\?\C:\Users\nick\AppData\Local\Glamour\glamour-launch.cmd"),
+        true,
+    );
+    assert_eq!(
+        nrt_opts,
+        r#""C:\Users\nick\AppData\Local\Glamour\glamour-launch.cmd" %command%"#
+    );
+    let patched_nrt =
+        patch_launch_options_in_vdf(&sample_localconfig(""), DEADLOCK_APP_ID, &nrt_opts).unwrap();
+    assert_eq!(
+        read_launch_options(&patched_nrt, DEADLOCK_APP_ID).unwrap(),
+        Some(nrt_opts)
+    );
+
+    // 3. Stamping glamour-launch.ps1 strips `\\?\` from all paths and passes ps1_has_verbatim_prefix.
+    let ps1_tpl = std::fs::read_to_string(repo_root().join("launcher/glamour-launch.ps1")).unwrap();
+    assert!(!ps1_has_verbatim_prefix(&ps1_tpl));
+    let ps1_stamped = stamp_windows_launcher_ps1(
+        &ps1_tpl,
+        Path::new(r"\\?\C:\Users\steam\AppData\Local\Glamour\glamour-agent.exe"),
+        Path::new(r"\\?\C:\Users\steam\AppData\Local\Glamour\panorama\dist\files"),
+        Some(Path::new(r"\\?\C:\Program Files (x86)\Steam\steamapps\common\Deadlock\game\citadel")),
+        Some(Path::new(r"\\?\C:\Users\steam\AppData\Roaming\Glamour")),
+        None,
+        None,
+    );
+    assert!(
+        ps1_stamped.contains(
+            "$InstalledAgentBin = 'C:\\Users\\steam\\AppData\\Local\\Glamour\\glamour-agent.exe'"
+        )
+    );
+    assert!(
+        ps1_stamped.contains(
+            "$InstalledPanoramaDir = 'C:\\Users\\steam\\AppData\\Local\\Glamour\\panorama\\dist\\files'"
+        )
+    );
+    assert!(
+        ps1_stamped.contains(
+            "$InstalledCitadelDir = 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\Deadlock\\game\\citadel'"
+        )
+    );
+    assert!(
+        ps1_stamped.contains(
+            "$InstalledConfigDir = 'C:\\Users\\steam\\AppData\\Roaming\\Glamour'"
+        )
+    );
+    assert!(!ps1_has_verbatim_prefix(&ps1_stamped));
+
+    // Confirm ps1_has_verbatim_prefix detects a legacy broken v0.2.1 glamour-launch.ps1.
+    let broken_ps1 = ps1_tpl.replace(
+        "$InstalledAgentBin = \"\"",
+        r"$InstalledAgentBin = '\\?\C:\Users\steam\AppData\Local\Glamour\glamour-agent.exe'",
+    );
+    assert!(ps1_has_verbatim_prefix(&broken_ps1));
 }

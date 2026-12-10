@@ -258,6 +258,22 @@ impl VpkFileProbe {
     }
 }
 
+fn strip_windows_verbatim_str(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest.len() >= 4
+            && rest.as_bytes()[..3].eq_ignore_ascii_case(b"unc")
+            && matches!(rest.as_bytes()[3], b'\\' | b'/')
+        {
+            return format!(r"\\{}", &rest[4..]);
+        }
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return rest.to_string();
+        }
+    }
+    s.to_string()
+}
+
 /// Normalizes a VPK file path into a stable cache map key (`canonical_parent/file_name`, `/` separators).
 /// Preserves the symlink entry name inside `addons/` or `library/` while resolving relative parent dirs.
 pub(crate) fn normalize_cache_path(path: &Path) -> String {
@@ -270,7 +286,7 @@ pub(crate) fn normalize_cache_path(path: &Path) -> String {
         }
         _ => std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
     };
-    let s = resolved.to_string_lossy().replace('\\', "/");
+    let s = strip_windows_verbatim_str(&resolved.to_string_lossy()).replace('\\', "/");
     #[cfg(target_os = "windows")]
     {
         s.to_ascii_lowercase()
@@ -284,7 +300,7 @@ pub(crate) fn normalize_cache_path(path: &Path) -> String {
 /// Normalizes a directory path with a trailing `/` matching [`normalize_cache_path`] prefixes.
 pub(crate) fn normalize_dir_prefix(dir: &Path) -> String {
     let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let mut s = resolved.to_string_lossy().replace('\\', "/");
+    let mut s = strip_windows_verbatim_str(&resolved.to_string_lossy()).replace('\\', "/");
     #[cfg(target_os = "windows")]
     {
         s = s.to_ascii_lowercase();

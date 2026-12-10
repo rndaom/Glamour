@@ -15,6 +15,7 @@ use glamour_agent::doctor::{default_citadel_dir, normalize_citadel_dir};
 
 use crate::branding::{
     DEADLOCK_APP_ID, canonical_runtime_prefix, expected_launcher_path, non_empty_env,
+    strip_windows_verbatim_prefix,
 };
 use crate::{Error, Result};
 
@@ -130,7 +131,12 @@ pub fn resolve_existing_citadel_dir(
         return Some(detected);
     }
     if let Some(root) = steam_root {
-        let direct = root.join("steamapps/common/Deadlock/game/citadel");
+        let direct = root
+            .join("steamapps")
+            .join("common")
+            .join("Deadlock")
+            .join("game")
+            .join("citadel");
         if direct.join("pak01_dir.vpk").is_file() {
             return Some(direct);
         }
@@ -138,7 +144,12 @@ pub fn resolve_existing_citadel_dir(
             let vdf_path = root.join(rel);
             if let Ok(raw) = std::fs::read_to_string(&vdf_path) {
                 for lib in parse_library_folders(&raw) {
-                    let cand = lib.join("steamapps/common/Deadlock/game/citadel");
+                    let cand = lib
+                        .join("steamapps")
+                        .join("common")
+                        .join("Deadlock")
+                        .join("game")
+                        .join("citadel");
                     if cand.join("pak01_dir.vpk").is_file() {
                         return Some(cand);
                     }
@@ -852,8 +863,13 @@ pub(crate) fn normalize_cmp_path(p: &Path) -> String {
 }
 
 /// Returns `true` when `launch_options` references `expected_launcher` cleanly.
+///
+/// Intentionally compares the configured launcher token *without* stripping Windows `\\?\`
+/// verbatim prefixes so broken `\\?\C:\...` Launch Options are flagged with
+/// `launcher_needs_update = true` and repaired automatically on setup/update.
 pub fn launcher_matches_expected(launch_options: &str, expected_launcher: &Path) -> bool {
-    let expected_norm = normalize_cmp_path(expected_launcher);
+    let expected_clean = strip_windows_verbatim_prefix(expected_launcher);
+    let expected_norm = normalize_cmp_path(&expected_clean);
     extract_configured_launcher_path(launch_options)
         .map(|s| normalize_cmp_path(Path::new(&s)))
         .as_deref()
@@ -882,7 +898,8 @@ pub fn detect_chained_wrappers(launch_options: &str) -> Vec<String> {
 }
 
 fn format_launcher_token(launcher_path: &Path, is_windows: bool) -> String {
-    let s = launcher_path.to_string_lossy();
+    let clean = strip_windows_verbatim_prefix(launcher_path);
+    let s = clean.to_string_lossy();
     let needs_quotes = is_windows
         || s.chars().any(|c| {
             c.is_whitespace()

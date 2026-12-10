@@ -404,6 +404,21 @@ fn check_runtime_bundle(prefix: &Path) -> HealthCheckItem {
         };
     }
 
+    #[cfg(target_os = "windows")]
+    if let Ok(ps1_raw) = std::fs::read_to_string(prefix.join("glamour-launch.ps1"))
+        && ps1_has_verbatim_prefix(&ps1_raw)
+    {
+        return HealthCheckItem {
+            id: "runtime_bundle".into(),
+            name: "Glamour runtime bundle".into(),
+            status: DoctorStatus::Warn,
+            summary: "Installed Windows launcher contains an invalid \\\\?\\ path prefix".into(),
+            detail: Some(detail),
+            hint: Some("Run Sync Runtime Bundle (or Setup with Steam) to rewrite clean paths.".into()),
+            fix_action: Some("sync_bundle".into()),
+        };
+    }
+
     HealthCheckItem {
         id: "runtime_bundle".into(),
         name: "Glamour runtime bundle".into(),
@@ -416,6 +431,16 @@ fn check_runtime_bundle(prefix: &Path) -> HealthCheckItem {
         hint: None,
         fix_action: None,
     }
+}
+
+/// Returns `true` if a stamped `glamour-launch.ps1` contains a Windows verbatim `\\?\` prefix
+/// in any `$Installed*` assignment.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn ps1_has_verbatim_prefix(raw: &str) -> bool {
+    raw.lines().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("$Installed") && trimmed.contains(r"\\?\")
+    })
 }
 
 /// Executes a safe 1-click remediation action advertised in [`HealthCheckItem::fix_action`].

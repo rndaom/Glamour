@@ -3,8 +3,21 @@
 #   "C:\path\to\glamour-launch.cmd" %command%
 
 $ErrorActionPreference = "SilentlyContinue"
-$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$RepoRoot = Split-Path -Parent $ScriptDir
+
+function Remove-WinVerbatimPrefix {
+    param([string]$PathValue)
+    if ([string]::IsNullOrEmpty($PathValue)) { return $PathValue }
+    if ($PathValue -match '^\\\\\?\\[Uu][Nn][Cc]\\(.+)$') {
+        return "\\" + $Matches[1]
+    }
+    if ($PathValue -match '^\\\\\?\\([A-Za-z]:.*)$') {
+        return $Matches[1]
+    }
+    return $PathValue
+}
+
+$ScriptDir = Remove-WinVerbatimPrefix (Split-Path -Parent $MyInvocation.MyCommand.Path)
+$RepoRoot = Remove-WinVerbatimPrefix (Split-Path -Parent $ScriptDir)
 
 function Format-WinArg {
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Arg)
@@ -55,9 +68,9 @@ function Find-SteamCitadelCandidates {
         [void]$out.Add((Join-Path $root "steamapps\common\Deadlock\game\citadel"))
         foreach ($vdfRel in @("steamapps\libraryfolders.vdf", "config\libraryfolders.vdf")) {
             $vdf = Join-Path $root $vdfRel
-            if (Test-Path $vdf) {
+            if (Test-Path -LiteralPath $vdf) {
                 try {
-                    foreach ($line in (Get-Content -Path $vdf -ErrorAction Stop)) {
+                    foreach ($line in (Get-Content -LiteralPath $vdf -ErrorAction Stop)) {
                         if ($line -match '^\s*"path"\s+"([^"]+)"' -or $line -match '^\s*"\d+"\s+"([A-Za-z]:[^"]+)"') {
                             $libPath = ($Matches[1] -replace '\\\\', '\').TrimEnd('\')
                             if ($libPath) {
@@ -93,19 +106,26 @@ $InstalledConfigDir = ""
 $InstalledServerUrl = ""
 $InstalledBridgeUrl = ""
 
+$InstalledAgentBin = Remove-WinVerbatimPrefix $InstalledAgentBin
+$InstalledDesktopBin = Remove-WinVerbatimPrefix $InstalledDesktopBin
+$InstalledPanoramaDir = Remove-WinVerbatimPrefix $InstalledPanoramaDir
+$InstalledCitadelDir = Remove-WinVerbatimPrefix $InstalledCitadelDir
+$InstalledConfigDir = Remove-WinVerbatimPrefix $InstalledConfigDir
+
 $AgentBin = if ($env:GLAMOUR_AGENT_BIN) {
     $env:GLAMOUR_AGENT_BIN
 } elseif ($env:SYNCLOCK_AGENT_BIN) {
     $env:SYNCLOCK_AGENT_BIN
 } elseif ($InstalledAgentBin) {
     $InstalledAgentBin
-} elseif (Test-Path (Join-Path $ScriptDir "glamour-agent.exe")) {
+} elseif (Test-Path -LiteralPath (Join-Path $ScriptDir "glamour-agent.exe")) {
     Join-Path $ScriptDir "glamour-agent.exe"
-} elseif (Test-Path (Join-Path $RepoRoot "glamour-agent.exe")) {
+} elseif (Test-Path -LiteralPath (Join-Path $RepoRoot "glamour-agent.exe")) {
     Join-Path $RepoRoot "glamour-agent.exe"
 } else {
     Join-Path $RepoRoot "target\release\glamour-agent.exe"
 }
+$AgentBin = Remove-WinVerbatimPrefix $AgentBin
 
 $PanoramaDir = if ($env:GLAMOUR_PANORAMA_DIR) {
     $env:GLAMOUR_PANORAMA_DIR
@@ -113,23 +133,24 @@ $PanoramaDir = if ($env:GLAMOUR_PANORAMA_DIR) {
     $env:SYNCLOCK_PANORAMA_DIR
 } elseif ($InstalledPanoramaDir) {
     $InstalledPanoramaDir
-} elseif (Test-Path (Join-Path $ScriptDir "panorama\dist\files")) {
+} elseif (Test-Path -LiteralPath (Join-Path $ScriptDir "panorama\dist\files")) {
     Join-Path $ScriptDir "panorama\dist\files"
 } else {
     Join-Path $RepoRoot "panorama\dist\files"
 }
+$PanoramaDir = Remove-WinVerbatimPrefix $PanoramaDir
 
 $BridgePort = if ($env:GLAMOUR_BRIDGE_PORT) { $env:GLAMOUR_BRIDGE_PORT } elseif ($env:SYNCLOCK_BRIDGE_PORT) { $env:SYNCLOCK_BRIDGE_PORT } else { "38471" }
 
-$CitadelDir = $env:DEADLOCK_CITADEL_DIR
-if (-not $CitadelDir -or -not (Test-Path (Join-Path $CitadelDir "pak01_dir.vpk"))) {
+$CitadelDir = Remove-WinVerbatimPrefix $env:DEADLOCK_CITADEL_DIR
+if (-not $CitadelDir -or -not (Test-Path -LiteralPath (Join-Path $CitadelDir "pak01_dir.vpk"))) {
     $CitadelDir = $null
-    if ($InstalledCitadelDir -and (Test-Path (Join-Path $InstalledCitadelDir "pak01_dir.vpk"))) {
+    if ($InstalledCitadelDir -and (Test-Path -LiteralPath (Join-Path $InstalledCitadelDir "pak01_dir.vpk"))) {
         $CitadelDir = $InstalledCitadelDir
     }
     if (-not $CitadelDir) {
         foreach ($cand in (Find-SteamCitadelCandidates)) {
-            if ($cand -and (Test-Path (Join-Path $cand "pak01_dir.vpk"))) {
+            if ($cand -and (Test-Path -LiteralPath (Join-Path $cand "pak01_dir.vpk"))) {
                 $CitadelDir = $cand
                 break
             }
@@ -141,7 +162,7 @@ if (-not $CitadelDir -or -not (Test-Path (Join-Path $CitadelDir "pak01_dir.vpk")
             "D:\SteamLibrary\steamapps\common\Deadlock\game\citadel",
             "E:\SteamLibrary\steamapps\common\Deadlock\game\citadel"
         )) {
-            if (Test-Path (Join-Path $cand "pak01_dir.vpk")) {
+            if (Test-Path -LiteralPath (Join-Path $cand "pak01_dir.vpk")) {
                 $CitadelDir = $cand
                 break
             }
@@ -150,7 +171,7 @@ if (-not $CitadelDir -or -not (Test-Path (Join-Path $CitadelDir "pak01_dir.vpk")
 }
 
 $LogDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Glamour" } else { $env:TEMP }
-if (-not (Test-Path $LogDir)) {
+if (-not (Test-Path -LiteralPath $LogDir)) {
     New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
 }
 $AgentLog = Join-Path $LogDir "glamour-agent.log"
@@ -167,10 +188,10 @@ function Write-LauncherLog([string]$Message) {
     } catch {}
 }
 
-$EffectiveConfigDir = if ($env:GLAMOUR_CONFIG_DIR) { $env:GLAMOUR_CONFIG_DIR } elseif ($env:SYNCLOCK_CONFIG_DIR) { $env:SYNCLOCK_CONFIG_DIR } else { $InstalledConfigDir }
+$EffectiveConfigDir = Remove-WinVerbatimPrefix $(if ($env:GLAMOUR_CONFIG_DIR) { $env:GLAMOUR_CONFIG_DIR } elseif ($env:SYNCLOCK_CONFIG_DIR) { $env:SYNCLOCK_CONFIG_DIR } else { $InstalledConfigDir })
 $EffectiveServerUrl = if ($env:GLAMOUR_SERVER_URL) { $env:GLAMOUR_SERVER_URL } elseif ($env:SYNCLOCK_SERVER_URL) { $env:SYNCLOCK_SERVER_URL } else { $InstalledServerUrl }
 $EffectiveBridgeUrl = if ($env:GLAMOUR_BRIDGE_URL) { $env:GLAMOUR_BRIDGE_URL } elseif ($env:SYNCLOCK_BRIDGE_URL) { $env:SYNCLOCK_BRIDGE_URL } else { $InstalledBridgeUrl }
-$Exe = $GameCmd[0]
+$Exe = Remove-WinVerbatimPrefix $GameCmd[0]
 $Rest = @()
 if ($GameCmd.Count -gt 1) {
     $Rest = @($GameCmd[1..($GameCmd.Count - 1)])
@@ -182,10 +203,10 @@ $RestArgLine = ($Rest | ForEach-Object { Format-WinArg $_ }) -join " "
 Write-LauncherLog ("launch | argc={0} | citadel={1} | config={2} | agent={3} | target={4} | rest={5}" -f $args.Length, $CitadelDir, $EffectiveConfigDir, $AgentBin, $Exe, $RestArgLine)
 
 try {
-    if ($CitadelDir -and (Test-Path $AgentBin)) {
+    if ($CitadelDir -and (Test-Path -LiteralPath $AgentBin)) {
         try {
             $AgentArgs = @("--citadel-dir", $CitadelDir, "--bridge-port", $BridgePort, "--ready-file", $ReadyFile)
-            if (Test-Path $PanoramaDir) {
+            if (Test-Path -LiteralPath $PanoramaDir) {
                 $AgentArgs += @("--panorama-dir", $PanoramaDir)
             }
             if ($EffectiveConfigDir) {
@@ -200,12 +221,12 @@ try {
             $AgentArgLine = ($AgentArgs | ForEach-Object { Format-WinArg $_ }) -join " "
             $AgentProc = Start-Process -FilePath $AgentBin -ArgumentList $AgentArgLine -RedirectStandardOutput $AgentOutLog -RedirectStandardError $AgentLog -NoNewWindow -PassThru -ErrorAction Stop
             for ($i = 0; $i -lt 300; $i++) {
-                if ((Test-Path $ReadyFile) -and ((Get-Item $ReadyFile).Length -gt 0)) { break }
+                if ((Test-Path -LiteralPath $ReadyFile) -and ((Get-Item -LiteralPath $ReadyFile).Length -gt 0)) { break }
                 if (-not $AgentProc -or $AgentProc.HasExited) { break }
                 Start-Sleep -Milliseconds 50
             }
             if ($AgentProc) {
-                Write-LauncherLog ("agent_started | pid={0} | exited={1} | ready={2}" -f $AgentProc.Id, $AgentProc.HasExited, (Test-Path $ReadyFile))
+                Write-LauncherLog ("agent_started | pid={0} | exited={1} | ready={2}" -f $AgentProc.Id, $AgentProc.HasExited, (Test-Path -LiteralPath $ReadyFile))
                 if ($env:GLAMOUR_NO_DESKTOP -ne "1" -and -not $AgentProc.HasExited) {
                     $DesktopBin = ""
                     if ($env:GLAMOUR_DESKTOP_BIN) {
@@ -214,14 +235,15 @@ try {
                         $DesktopBin = $InstalledDesktopBin
                     } else {
                         $DesktopPathFile = Join-Path $ScriptDir "desktop-app-path.txt"
-                        if (Test-Path $DesktopPathFile) {
+                        if (Test-Path -LiteralPath $DesktopPathFile) {
                             try {
-                                $firstLine = (Get-Content -Path $DesktopPathFile -TotalCount 1 -ErrorAction Stop)
+                                $firstLine = (Get-Content -LiteralPath $DesktopPathFile -TotalCount 1 -ErrorAction Stop)
                                 if ($firstLine) { $DesktopBin = $firstLine.Trim() }
                             } catch {}
                         }
                     }
-                    if ($DesktopBin -and (Test-Path $DesktopBin)) {
+                    $DesktopBin = Remove-WinVerbatimPrefix $DesktopBin
+                    if ($DesktopBin -and (Test-Path -LiteralPath $DesktopBin)) {
                         try {
                             $DesktopArgs = "--steam-session --minimized --agent-pid $($AgentProc.Id)"
                             Start-Process -FilePath $DesktopBin -ArgumentList $DesktopArgs -WindowStyle Minimized -ErrorAction SilentlyContinue | Out-Null
@@ -237,7 +259,7 @@ try {
             $AgentProc = $null
         }
     } else {
-        Write-LauncherLog ("agent_skipped | citadel_found={0} | agent_exists={1}" -f ([bool]$CitadelDir), (Test-Path $AgentBin))
+        Write-LauncherLog ("agent_skipped | citadel_found={0} | agent_exists={1}" -f ([bool]$CitadelDir), (Test-Path -LiteralPath $AgentBin))
     }
 
     try {
@@ -259,9 +281,9 @@ try {
 } finally {
     if ($AgentProc -and -not $AgentProc.HasExited) {
         $cleanFlag = if ($ExitCode -eq 0) { "true" } else { "false" }
-        if ((Test-Path $ReadyFile) -and ((Get-Item $ReadyFile).Length -gt 0)) {
+        if ((Test-Path -LiteralPath $ReadyFile) -and ((Get-Item -LiteralPath $ReadyFile).Length -gt 0)) {
             try {
-                $readyInfo = Get-Content -Raw -Path $ReadyFile | ConvertFrom-Json
+                $readyInfo = Get-Content -Raw -LiteralPath $ReadyFile | ConvertFrom-Json
                 if ($readyInfo -and $readyInfo.port -and $readyInfo.token) {
                     $shutdownUrl = "http://127.0.0.1:$($readyInfo.port)/api/shutdown?token=$($readyInfo.token)&clean=$cleanFlag"
                     Invoke-WebRequest -UseBasicParsing -Method Post -Uri $shutdownUrl -TimeoutSec 2 | Out-Null
@@ -273,11 +295,11 @@ try {
             Stop-Process -Id $AgentProc.Id -Force
         }
     }
-    if ($CitadelDir -and (Test-Path $AgentBin)) {
+    if ($CitadelDir -and (Test-Path -LiteralPath $AgentBin)) {
         $CleanupArgLine = (@("--citadel-dir", $CitadelDir, "--cleanup-gameinfo") | ForEach-Object { Format-WinArg $_ }) -join " "
         Start-Process -FilePath $AgentBin -ArgumentList $CleanupArgLine -NoNewWindow -Wait
     }
-    if (Test-Path $ReadyFile) { Remove-Item $ReadyFile -Force }
+    if (Test-Path -LiteralPath $ReadyFile) { Remove-Item -LiteralPath $ReadyFile -Force }
 }
 
 exit $ExitCode

@@ -159,7 +159,44 @@ pub fn agent_binary_filename() -> &'static str {
     }
 }
 
+/// Strips Windows extended-length verbatim path prefixes (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\server\share\...` -> `\\server\share\...`) that `std::fs::canonicalize`
+/// emits on Windows but that break Steam Launch Options, `cmd.exe`, and PowerShell
+/// `Test-Path`. Leaves non-verbatim paths, device paths (`\\.\...`), and volume GUID
+/// paths (`\\?\Volume{...}`) untouched.
+pub fn strip_windows_verbatim_prefix(path: &std::path::Path) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    PathBuf::from(strip_windows_verbatim_str(s))
+}
+
+/// String form of [`strip_windows_verbatim_prefix`].
+pub fn strip_windows_verbatim_str(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest.len() >= 4
+            && rest.as_bytes()[..3].eq_ignore_ascii_case(b"unc")
+            && matches!(rest.as_bytes()[3], b'\\' | b'/')
+        {
+            return format!(r"\\{}", &rest[4..]);
+        }
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return rest.to_string();
+        }
+    }
+    s.to_string()
+}
+
+/// Canonicalizes `path` (falling back to `path.to_path_buf()` if it does not yet exist)
+/// while stripping Windows `\\?\` verbatim prefixes so paths stay safe for Steam VDF,
+/// `cmd.exe`, and PowerShell scripts.
+pub fn canonicalize_clean(path: &std::path::Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_windows_verbatim_prefix(&resolved)
+}
+
 /// Full path to the expected installed launcher wrapper inside `prefix`.
 pub fn expected_launcher_path(prefix: &std::path::Path) -> PathBuf {
-    prefix.join(launcher_filename())
+    strip_windows_verbatim_prefix(prefix).join(launcher_filename())
 }

@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { GhostlyAtmosphere, type GhostlyAtmosphereVariant } from './components/GhostlyAtmosphere';
 import { Sidebar, SCREENS, type ScreenId, type StatusTone } from './components/Sidebar';
 import { SanctumView, type PlayPhase } from './components/SanctumView';
@@ -65,7 +67,9 @@ export default function App() {
   const [launchError, setLaunchError] = useState<string | null>(null);
   const launchedByAppRef = useRef(false);
   const [settingsAnchor, setSettingsAnchor] = useState<string | null>(null);
-  const [windowHidden, setWindowHidden] = useState(() => document.hidden);
+  const [documentHidden, setDocumentHidden] = useState(() => document.hidden);
+  const [nativeVisible, setNativeVisible] = useState(true);
+  const windowHidden = documentHidden || !nativeVisible;
 
   const refreshStatus = useCallback(async () => {
     try {
@@ -119,10 +123,42 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const onVisibility = () => setWindowHidden(document.hidden);
+    const onVisibility = () => setDocumentHidden(document.hidden);
     document.addEventListener('visibilitychange', onVisibility);
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
+
+  // Track native GTK/Tauri tray hide & show so WebKitGTK pauses animations while hidden.
+  useEffect(() => {
+    if (!tauri) return;
+    let alive = true;
+    let unlisten: (() => void) | null = null;
+    void invoke<boolean>('is_window_visible')
+      .then((visible) => {
+        if (alive) setNativeVisible(visible);
+      })
+      .catch(() => undefined);
+    void listen<boolean>('glamour://window-visible', (event) => {
+      if (!alive) return;
+      const visible = Boolean(event.payload);
+      setNativeVisible(visible);
+      if (visible) {
+        void refreshStatus();
+      }
+    })
+      .then((fn) => {
+        if (alive) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  }, [tauri, refreshStatus]);
 
   // Live status polling (desktop only; the preview store is static).
   useEffect(() => {

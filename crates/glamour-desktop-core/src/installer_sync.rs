@@ -12,13 +12,13 @@ use glamour_agent::identity::unix_now_secs;
 
 use crate::branding::{
     APP_VERSION, DEADLOCK_APP_ID, agent_binary_filename, canonical_runtime_prefix,
-    expected_launcher_path, runtime_state_dir,
+    canonicalize_clean, expected_launcher_path, runtime_state_dir, strip_windows_verbatim_prefix,
 };
 use crate::steam_vdf::{
     PatchLocalConfigResult, SteamAccount, compose_launch_options,
     discover_steam_accounts_for_launcher, discover_steam_root, is_steam_running, launch_steam,
-    patch_localconfig_file, request_steam_shutdown, resolve_existing_citadel_dir,
-    strip_launch_options,
+    normalize_cmp_path, patch_localconfig_file, request_steam_shutdown,
+    resolve_existing_citadel_dir, strip_launch_options,
 };
 use crate::{Error, Result};
 
@@ -40,7 +40,7 @@ pub fn detect_persistent_desktop_binary() -> Option<PathBuf> {
         }
     }
 
-    let exe = std::env::current_exe().ok()?;
+    let exe = strip_windows_verbatim_prefix(&std::env::current_exe().ok()?);
     let exe_str = exe.to_string_lossy();
     if exe_str.contains("/.mount_") || exe_str.contains("/deps/") || exe_str.contains("\\deps\\") {
         return None;
@@ -340,18 +340,21 @@ pub fn sync_runtime_prefix(
     bridge_url: Option<&str>,
 ) -> Result<SyncPrefixResult> {
     std::fs::create_dir_all(prefix)?;
-    let prefix_abs = std::fs::canonicalize(prefix).unwrap_or_else(|_| prefix.to_path_buf());
+    let prefix_abs = canonicalize_clean(prefix);
     let default_cfg = default_config_dir();
-    let default_cfg_abs = std::fs::canonicalize(&default_cfg).unwrap_or(default_cfg);
-    let config_abs_pre = std::fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
-    let custom_config_dir = (config_abs_pre != default_cfg_abs).then_some(config_abs_pre.as_path());
-    if custom_config_dir.is_none() {
+    let default_cfg_pre = canonicalize_clean(&default_cfg);
+    let config_abs_pre = canonicalize_clean(config_dir);
+    if normalize_cmp_path(&config_abs_pre) == normalize_cmp_path(&default_cfg_pre) {
         let _ = glamour_agent::config::migrate_legacy_synclock_config_if_needed(config_dir);
     }
     let library_dir = config_dir.join("library");
     std::fs::create_dir_all(&library_dir)?;
-    let config_abs = std::fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
-    let custom_config_dir = (config_abs != default_cfg_abs).then_some(config_abs.as_path());
+    let default_cfg_abs = canonicalize_clean(&default_cfg);
+    let config_abs = canonicalize_clean(config_dir);
+    let custom_config_dir = (normalize_cmp_path(&config_abs)
+        != normalize_cmp_path(&default_cfg_abs))
+    .then_some(config_abs.as_path());
+    let citadel_clean = citadel_dir.map(strip_windows_verbatim_prefix);
 
     let mut files_copied = 0usize;
 
@@ -391,7 +394,7 @@ pub fn sync_runtime_prefix(
             &raw_sh,
             &installed_agent,
             &panorama_dest,
-            citadel_dir,
+            citadel_clean.as_deref(),
             custom_config_dir,
             server_url,
             bridge_url,
@@ -412,7 +415,7 @@ pub fn sync_runtime_prefix(
             &raw_ps1,
             &installed_agent,
             &panorama_dest,
-            citadel_dir,
+            citadel_clean.as_deref(),
             custom_config_dir,
             server_url,
             bridge_url,
@@ -520,22 +523,27 @@ pub fn stamp_windows_launcher_ps1(
     server_url: Option<&str>,
     bridge_url: Option<&str>,
 ) -> String {
+    let agent_clean = strip_windows_verbatim_prefix(agent_bin);
+    let panorama_clean = strip_windows_verbatim_prefix(panorama_dir);
+    let citadel_clean = citadel_dir.map(strip_windows_verbatim_prefix);
+    let config_clean = config_dir.map(strip_windows_verbatim_prefix);
+
     let mut content = template.to_string();
     content = content.replace(
         "$InstalledAgentBin = \"\"",
         &format!(
             "$InstalledAgentBin = {}",
-            ps_single_quote(&agent_bin.to_string_lossy())
+            ps_single_quote(&agent_clean.to_string_lossy())
         ),
     );
     content = content.replace(
         "$InstalledPanoramaDir = \"\"",
         &format!(
             "$InstalledPanoramaDir = {}",
-            ps_single_quote(&panorama_dir.to_string_lossy())
+            ps_single_quote(&panorama_clean.to_string_lossy())
         ),
     );
-    if let Some(citadel) = citadel_dir {
+    if let Some(citadel) = citadel_clean.as_deref() {
         content = content.replace(
             "$InstalledCitadelDir = \"\"",
             &format!(
@@ -544,7 +552,7 @@ pub fn stamp_windows_launcher_ps1(
             ),
         );
     }
-    if let Some(cfg) = config_dir {
+    if let Some(cfg) = config_clean.as_deref() {
         content = content.replace(
             "$InstalledConfigDir = \"\"",
             &format!(
@@ -794,15 +802,15 @@ pub(crate) fn is_safe_removable_dir(dir: &Path) -> bool {
     if dir.as_os_str().is_empty() || dir.parent().is_none() {
         return false;
     }
-    let norm = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let norm = canonicalize_clean(dir);
     if norm.parent().is_none() {
         return false;
     }
+    let norm_cmp = normalize_cmp_path(&norm);
     for env_key in ["HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"] {
         if let Ok(val) = std::env::var(env_key) {
-            let p = PathBuf::from(val);
-            let p_norm = std::fs::canonicalize(&p).unwrap_or(p);
-            if norm == p_norm {
+            let p_norm = canonicalize_clean(Path::new(&val));
+            if norm_cmp == normalize_cmp_path(&p_norm) {
                 return false;
             }
         }

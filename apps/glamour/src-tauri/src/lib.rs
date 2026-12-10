@@ -31,7 +31,7 @@ use glamour_agent::config::{
 use tauri::image::Image as TauriImage;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
 
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/32x32.png");
@@ -925,10 +925,22 @@ async fn copy_text(text: String) -> Result<(), String> {
     .map_err(|e| format!("copy_text task failed: {e}"))?
 }
 
+const WINDOW_VISIBLE_EVENT: &str = "glamour://window-visible";
+
+fn emit_window_visible(window: &tauri::WebviewWindow, visible: bool) {
+    let _ = window.emit(WINDOW_VISIBLE_EVENT, visible);
+}
+
+#[tauri::command]
+fn is_window_visible(window: tauri::WebviewWindow) -> bool {
+    window.is_visible().unwrap_or(true) && !window.is_minimized().unwrap_or(false)
+}
+
 #[tauri::command]
 async fn step_aside_for_game(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.minimize();
+        emit_window_visible(&window, false);
     }
     Ok(())
 }
@@ -990,6 +1002,7 @@ fn show_and_focus_main(app: &tauri::AppHandle) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        emit_window_visible(&window, true);
     }
 }
 
@@ -999,10 +1012,12 @@ fn toggle_main_window(app: &tauri::AppHandle) {
         let is_minimized = window.is_minimized().unwrap_or(false);
         if is_visible && !is_minimized {
             let _ = window.hide();
+            emit_window_visible(&window, false);
         } else {
             let _ = window.show();
             let _ = window.unminimize();
             let _ = window.set_focus();
+            emit_window_visible(&window, true);
         }
     }
 }
@@ -1197,18 +1212,24 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event
-                && let Some(state) = window.app_handle().try_state::<LifecycleState>()
-                && state.steam_session
-                && state.tray_available.load(Ordering::Relaxed)
-                && !state.exiting.load(Ordering::Relaxed)
-            {
-                // During a Steam-launched Deadlock session, closing the window tucks it back into
-                // the tray; Glamour still exits automatically once Deadlock closes.
-                api.prevent_close();
-                let _ = window.hide();
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::Focused(true) => {
+                let _ = window.emit(WINDOW_VISIBLE_EVENT, true);
             }
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                if let Some(state) = window.app_handle().try_state::<LifecycleState>()
+                    && state.steam_session
+                    && state.tray_available.load(Ordering::Relaxed)
+                    && !state.exiting.load(Ordering::Relaxed)
+                {
+                    // During a Steam-launched Deadlock session, closing the window tucks it back into
+                    // the tray; Glamour still exits automatically once Deadlock closes.
+                    api.prevent_close();
+                    let _ = window.hide();
+                    let _ = window.emit(WINDOW_VISIBLE_EVENT, false);
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_app_info,
@@ -1235,6 +1256,7 @@ pub fn run() {
             open_external_url,
             get_local_deadlock_fonts,
             copy_text,
+            is_window_visible,
             step_aside_for_game,
         ])
         .run(tauri::generate_context!())

@@ -259,7 +259,14 @@ fn parse_steam_library_vdf_text(raw: &str) -> Vec<PathBuf> {
         let lib_root = PathBuf::from(raw_val.replace('\\', "/"));
         #[cfg(target_os = "windows")]
         let lib_root = PathBuf::from(raw_val);
-        out.push(lib_root.join("steamapps/common/Deadlock/game/citadel"));
+        out.push(
+            lib_root
+                .join("steamapps")
+                .join("common")
+                .join("Deadlock")
+                .join("game")
+                .join("citadel"),
+        );
     }
     out
 }
