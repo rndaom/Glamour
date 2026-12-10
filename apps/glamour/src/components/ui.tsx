@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Check, ChevronRight } from 'lucide-react';
 import { getHeroPortraitDataUrl } from '../lib/ipc';
 
@@ -154,8 +154,11 @@ export function Disclosure({
 // ---------------------------------------------------------------------------
 
 const portraitCache = new Map<string, Promise<string | null>>();
+const resolvedPortraitCache = new Map<string, string>();
 
 function loadPortrait(slug: string): Promise<string | null> {
+  const cached = resolvedPortraitCache.get(slug);
+  if (cached) return Promise.resolve(cached);
   let pending = portraitCache.get(slug);
   if (!pending) {
     pending = getHeroPortraitDataUrl(slug)
@@ -166,6 +169,7 @@ function loadPortrait(slug: string): Promise<string | null> {
           portraitCache.delete(slug);
           return null;
         }
+        resolvedPortraitCache.set(slug, url);
         return url;
       })
       .catch(() => {
@@ -185,11 +189,19 @@ function initials(name: string): string {
 
 /** The hero's raster portrait URL once loaded (null while loading or when there is none). */
 export function usePortraitUrl(slug: string | null, lazyRef?: RefObject<HTMLElement | null>) {
-  const [url, setUrl] = useState<string | null>(null);
+  const [url, setUrl] = useState<string | null>(() => (slug ? resolvedPortraitCache.get(slug) ?? null : null));
 
   useEffect(() => {
+    if (!slug) {
+      setUrl(null);
+      return;
+    }
+    const cached = resolvedPortraitCache.get(slug);
+    if (cached) {
+      setUrl(cached);
+      return;
+    }
     setUrl(null);
-    if (!slug) return;
     let cancelled = false;
     const start = () => {
       void loadPortrait(slug).then((u) => {
@@ -210,7 +222,7 @@ export function usePortraitUrl(slug: string | null, lazyRef?: RefObject<HTMLElem
           start();
         }
       },
-      { rootMargin: '200px' },
+      { rootMargin: '320px' },
     );
     io.observe(el);
     return () => {
@@ -234,28 +246,39 @@ export function HeroPortrait({
   eager?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const imgRef = useRef<HTMLImageElement>(null);
   const [url, setUrl] = usePortraitUrl(slug, eager ? undefined : ref);
-  const [loaded, setLoaded] = useState(false);
+  const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
+  const loaded = Boolean(url) && loadedUrl === url;
 
-  useEffect(() => {
-    setLoaded(false);
-  }, [slug, url]);
+  useLayoutEffect(() => {
+    if (!url) return;
+    const img = imgRef.current;
+    if (img && img.complete && img.naturalWidth > 0) {
+      setLoadedUrl(url);
+    }
+  }, [url]);
 
   return (
     <div className={className ? `portrait ${className}` : 'portrait'} ref={ref} data-has-art={url ? '' : undefined}>
-      {!url || !loaded ? (
+      {!loaded ? (
         <span className="crest" aria-hidden="true">
           <span className="monogram">{initials(name)}</span>
         </span>
       ) : null}
       {url ? (
         <img
+          ref={imgRef}
           src={url}
           alt=""
           decoding="async"
           data-loaded={loaded ? '' : undefined}
-          onLoad={() => setLoaded(true)}
-          onError={() => setUrl(null)}
+          onLoad={() => setLoadedUrl(url)}
+          onError={() => {
+            resolvedPortraitCache.delete(slug);
+            portraitCache.delete(slug);
+            setUrl(null);
+          }}
         />
       ) : null}
     </div>

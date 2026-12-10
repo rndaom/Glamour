@@ -17,7 +17,7 @@ use crate::branding::{
 use crate::branding::strip_windows_verbatim_prefix;
 use crate::installer_sync::{
     InstalledBundleMeta, SetupRequest, SetupStatus, discover_bundled_resources,
-    setup_steam_one_click, sync_runtime_prefix,
+    runtime_prefix_needs_sync, setup_steam_one_click, sync_runtime_prefix,
 };
 use crate::mod_overview::clear_all_quarantined;
 use crate::runtime_status::redact_log_line;
@@ -36,6 +36,8 @@ pub struct HealthCheckOptions {
     pub config_dir: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     pub prefix: Option<PathBuf>,
+    #[serde(default)]
+    pub resource_dir: Option<PathBuf>,
     pub panorama_dir: Option<PathBuf>,
     pub server_url: Option<String>,
     pub bridge_url: Option<String>,
@@ -146,7 +148,7 @@ pub async fn run_health_check(opts: HealthCheckOptions) -> HealthCheckReport {
 
     checks.push(check_steam_install(&steam));
     checks.push(check_steam_launch_options(&steam));
-    checks.push(check_runtime_bundle(&prefix));
+    checks.push(check_runtime_bundle(&prefix, opts.resource_dir.as_deref()));
 
     let mut summary = HealthSummaryCounts::default();
     for check in &checks {
@@ -362,7 +364,7 @@ fn check_steam_launch_options(steam: &SteamDiscovery) -> HealthCheckItem {
     }
 }
 
-fn check_runtime_bundle(prefix: &Path) -> HealthCheckItem {
+fn check_runtime_bundle(prefix: &Path, resource_dir: Option<&Path>) -> HealthCheckItem {
     let agent_path = prefix.join(agent_binary_filename());
     let launcher_path = expected_launcher_path(prefix);
     let panorama_dir = prefix.join("panorama").join("dist").join("files");
@@ -436,6 +438,24 @@ fn check_runtime_bundle(prefix: &Path) -> HealthCheckItem {
             summary: "Installed Windows launcher contains an invalid \\\\?\\ path prefix".into(),
             detail: Some(detail),
             hint: Some("Run Sync Runtime Bundle (or Setup with Steam) to rewrite clean paths.".into()),
+            fix_action: Some("sync_bundle".into()),
+        };
+    }
+
+    if let Some(res_dir) = resource_dir
+        && let Ok(bundle) = discover_bundled_resources(Some(res_dir))
+        && runtime_prefix_needs_sync(prefix, &bundle)
+    {
+        return HealthCheckItem {
+            id: "runtime_bundle".into(),
+            name: "Glamour runtime bundle".into(),
+            status: DoctorStatus::Warn,
+            summary: "Installed runtime files are older than this Glamour build".into(),
+            detail: Some(detail),
+            hint: Some(
+                "Run Sync Runtime Bundle to update glamour-agent and in-game Panorama UI files."
+                    .into(),
+            ),
             fix_action: Some("sync_bundle".into()),
         };
     }

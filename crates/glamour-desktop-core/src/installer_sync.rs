@@ -1,6 +1,6 @@
 //! 1-click runtime provisioning, Steam Launch Options enablement, and clean uninstall.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -494,6 +494,157 @@ pub fn sync_runtime_prefix(
         library_dir: config_abs.join("library"),
         files_copied,
         installed_version: APP_VERSION.to_string(),
+    })
+}
+
+/// Returns `true` when `prefix` is missing runtime files, has a different bundle version, or
+/// contains stale `glamour-agent` / Panorama UI files compared to `bundle`.
+pub fn runtime_prefix_needs_sync(prefix: &Path, bundle: &RuntimeBundlePaths) -> bool {
+    let installed_agent = prefix.join(agent_binary_filename());
+    let installed_launcher = expected_launcher_path(prefix);
+    let installed_panorama = prefix.join("panorama").join("dist").join("files");
+    if !installed_agent.is_file() || !installed_launcher.is_file() || !installed_panorama.is_dir() {
+        return true;
+    }
+
+    let meta_path = prefix.join("glamour-bundle.json");
+    let installed_version = std::fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<InstalledBundleMeta>(&raw).ok())
+        .map(|m| m.version);
+    if installed_version.as_deref() != Some(APP_VERSION) {
+        return true;
+    }
+
+    if !files_identical(&bundle.agent_bin, &installed_agent) {
+        return true;
+    }
+
+    if !dirs_identical(&bundle.panorama_files_dir, &installed_panorama) {
+        return true;
+    }
+
+    let installed_manifest = prefix.join("panorama").join("dist").join("manifest.json");
+    match &bundle.panorama_manifest {
+        Some(src) if src.is_file() => !files_identical(src, &installed_manifest),
+        _ => installed_manifest.exists(),
+    }
+}
+
+/// Silently refreshes an *already-installed* runtime prefix when the bundled `glamour-agent` or
+/// Panorama UI assets differ from what is installed (e.g. after upgrading the desktop app or
+/// rebuilding Panorama assets). Does nothing if Glamour has not been installed into `prefix` yet.
+pub fn sync_installed_runtime_if_needed(
+    resource_dir: Option<&Path>,
+    prefix_override: Option<&Path>,
+    config_dir_override: Option<&Path>,
+) -> Result<Option<SyncPrefixResult>> {
+    let prefix = prefix_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(canonical_runtime_prefix);
+    if !expected_launcher_path(&prefix).is_file() && !prefix.join("glamour-bundle.json").is_file() {
+        return Ok(None);
+    }
+
+    let bundle = discover_bundled_resources(resource_dir)?;
+    if !runtime_prefix_needs_sync(&prefix, &bundle) {
+        return Ok(None);
+    }
+
+    let config_dir = config_dir_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_config_dir);
+    let steam_root = discover_steam_root();
+    let citadel_dir = resolve_existing_citadel_dir(None, steam_root.as_deref());
+    let custom_server_url = {
+        let settings = glamour_agent::config::GlamourSettings::load_or_default(
+            &config_dir.join("settings.json"),
+        );
+        let trimmed = settings.server_url.trim().trim_end_matches('/');
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case(glamour_agent::config::DEFAULT_SERVER_URL)
+        {
+            Some(settings.server_url)
+        } else {
+            None
+        }
+    };
+
+    let synced = sync_runtime_prefix(
+        &bundle,
+        &prefix,
+        citadel_dir.as_deref(),
+        &config_dir,
+        custom_server_url.as_deref(),
+        None,
+    )?;
+    Ok(Some(synced))
+}
+
+fn files_identical(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return false;
+    }
+    if normalize_cmp_path(&canonicalize_clean(a)) == normalize_cmp_path(&canonicalize_clean(b)) {
+        return true;
+    }
+    let (Ok(ba), Ok(bb)) = (std::fs::read(a), std::fs::read(b)) else {
+        return false;
+    };
+    ba == bb
+}
+
+fn collect_relative_files(root: &Path, cur: &Path, out: &mut BTreeMap<PathBuf, PathBuf>) -> bool {
+    let Ok(rd) = std::fs::read_dir(cur) else {
+        return false;
+    };
+    for entry in rd {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let Ok(ft) = entry.file_type() else {
+            return false;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            if !collect_relative_files(root, &path, out) {
+                return false;
+            }
+        } else if ft.is_file() {
+            let Ok(rel) = path.strip_prefix(root) else {
+                return false;
+            };
+            out.insert(rel.to_path_buf(), path);
+        }
+    }
+    true
+}
+
+fn dirs_identical(a: &Path, b: &Path) -> bool {
+    if !a.is_dir() || !b.is_dir() {
+        return false;
+    }
+    if normalize_cmp_path(&canonicalize_clean(a)) == normalize_cmp_path(&canonicalize_clean(b)) {
+        return true;
+    }
+    let mut map_a = BTreeMap::new();
+    let mut map_b = BTreeMap::new();
+    if !collect_relative_files(a, a, &mut map_a) || !collect_relative_files(b, b, &mut map_b) {
+        return false;
+    }
+    if map_a.len() != map_b.len() {
+        return false;
+    }
+    map_a.iter().all(|(rel, pa)| {
+        map_b
+            .get(rel)
+            .is_some_and(|pb| files_identical(pa, pb))
     })
 }
 

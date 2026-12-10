@@ -8,8 +8,8 @@ use glamour_desktop_core::health::{
 };
 use glamour_desktop_core::installer_sync::{
     RuntimeBundlePaths, UninstallRequest, UninstallStatus, discover_bundled_resources,
-    stamp_linux_launcher_script, stamp_windows_launcher_ps1, sync_runtime_prefix,
-    uninstall_one_click,
+    runtime_prefix_needs_sync, stamp_linux_launcher_script, stamp_windows_launcher_ps1,
+    sync_installed_runtime_if_needed, sync_runtime_prefix, uninstall_one_click,
 };
 use glamour_desktop_core::mod_overview::{
     apply_settings_patch_offline, clear_all_quarantined, clear_peer_cache, decode_vtex_c_to_png,
@@ -1077,6 +1077,7 @@ async fn health_check_appends_desktop_checks_redacts_report_and_remediates() {
         config_dir: Some(config_dir.clone()),
         cache_dir: Some(cache_dir.clone()),
         prefix: Some(prefix.clone()),
+        resource_dir: None,
         panorama_dir: None,
         server_url: None,
         bridge_url: None,
@@ -1406,4 +1407,102 @@ fn windows_verbatim_prefix_is_stripped_repaired_and_never_written_to_vdf_or_ps1(
         r"$InstalledAgentBin = '\\?\C:\Users\steam\AppData\Local\Glamour\glamour-agent.exe'",
     );
     assert!(ps1_has_verbatim_prefix(&broken_ps1));
+}
+
+#[tokio::test]
+async fn runtime_bundle_detects_stale_panorama_and_auto_syncs_installed_prefix() {
+    let dir = make_temp_dir("runtime_drift");
+    let res_dir = dir.join("resources");
+    let prefix = dir.join("prefix");
+    let config_dir = dir.join("config");
+    let cache_dir = dir.join("cache");
+    std::fs::create_dir_all(res_dir.join("panorama/dist/files/panorama/styles")).unwrap();
+    std::fs::create_dir_all(res_dir.join("launcher")).unwrap();
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    let agent_name = branding::agent_binary_filename();
+    std::fs::write(res_dir.join(agent_name), b"agent-v1").unwrap();
+    std::fs::write(
+        res_dir.join("panorama/dist/files/panorama/styles/glamour_drawer.vcss_c"),
+        b"css-v1",
+    )
+    .unwrap();
+    std::fs::write(res_dir.join("panorama/dist/manifest.json"), b"{\"version\":\"0.2.6\",\"rev\":1}").unwrap();
+    std::fs::write(
+        res_dir.join("launcher/glamour-launch.sh"),
+        "#!/usr/bin/env bash\nINSTALLED_AGENT_BIN=\"\"\nINSTALLED_PANORAMA_DIR=\"\"\n",
+    )
+    .unwrap();
+    std::fs::write(res_dir.join("launcher/glamour-launch.cmd"), "@echo off\r\n").unwrap();
+    std::fs::write(
+        res_dir.join("launcher/glamour-launch.ps1"),
+        "$InstalledAgentBin = \"\"\r\n$InstalledPanoramaDir = \"\"\r\n",
+    )
+    .unwrap();
+
+    // Never auto-sync before Glamour has been installed into prefix.
+    assert!(
+        sync_installed_runtime_if_needed(Some(&res_dir), Some(&prefix), Some(&config_dir))
+            .unwrap()
+            .is_none()
+    );
+    assert!(!prefix.exists());
+
+    // Initial install syncs cleanly and matches bundle.
+    let bundle = discover_bundled_resources(Some(&res_dir)).unwrap();
+    sync_runtime_prefix(&bundle, &prefix, None, &config_dir, None, None).unwrap();
+    assert!(!runtime_prefix_needs_sync(&prefix, &bundle));
+
+    // Update Panorama CSS in the bundled resources without bumping APP_VERSION.
+    std::fs::write(
+        res_dir.join("panorama/dist/files/panorama/styles/glamour_drawer.vcss_c"),
+        b"css-v2-cel-shaded",
+    )
+    .unwrap();
+    std::fs::write(res_dir.join("panorama/dist/manifest.json"), b"{\"version\":\"0.2.6\",\"rev\":2}").unwrap();
+    assert!(runtime_prefix_needs_sync(&prefix, &bundle));
+
+    // Health check detects content drift against resource_dir even when glamour-bundle.json matches APP_VERSION.
+    let report = run_health_check(HealthCheckOptions {
+        check_network: false,
+        steam_root: Some(dir.join("no-steam")),
+        citadel_dir: Some(dir.join("no-citadel")),
+        config_dir: Some(config_dir.clone()),
+        cache_dir: Some(cache_dir.clone()),
+        prefix: Some(prefix.clone()),
+        resource_dir: Some(res_dir.clone()),
+        panorama_dir: None,
+        server_url: None,
+        bridge_url: None,
+    })
+    .await;
+    let bundle_check = report
+        .checks
+        .iter()
+        .find(|c| c.id == "runtime_bundle")
+        .unwrap();
+    assert_eq!(bundle_check.status, DoctorStatus::Warn);
+    assert_eq!(bundle_check.fix_action.as_deref(), Some("sync_bundle"));
+
+    // Startup auto-sync refreshes the installed prefix atomically.
+    let synced = sync_installed_runtime_if_needed(Some(&res_dir), Some(&prefix), Some(&config_dir))
+        .unwrap()
+        .expect("installed prefix with stale Panorama UI must auto-sync");
+    assert!(synced.files_copied >= 1);
+    assert!(!runtime_prefix_needs_sync(&prefix, &bundle));
+    assert_eq!(
+        std::fs::read(prefix.join("panorama/dist/files/panorama/styles/glamour_drawer.vcss_c"))
+            .unwrap(),
+        b"css-v2-cel-shaded"
+    );
+
+    // Second auto-sync is a fast no-op.
+    assert!(
+        sync_installed_runtime_if_needed(Some(&res_dir), Some(&prefix), Some(&config_dir))
+            .unwrap()
+            .is_none()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

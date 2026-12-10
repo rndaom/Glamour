@@ -852,7 +852,7 @@ function summarizeReport(
     else fail += 1;
   }
   const ok = fail === 0;
-  const lines = [`Glamour Diagnostics v0.2.5 (${platform})`, ''];
+  const lines = [`Glamour Diagnostics v0.2.6 (${platform})`, ''];
   for (const c of checks) {
     lines.push(`[${c.status.toUpperCase()}] ${c.id.padEnd(20)} ${c.name}`);
     lines.push(`       ${c.summary}`);
@@ -866,7 +866,7 @@ function summarizeReport(
 
   return {
     ok,
-    appVersion: '0.2.5',
+    appVersion: '0.2.6',
     platform,
     generatedAtEpochS: nowEpochS(),
     summary: { pass, warn, fail, total: checks.length },
@@ -903,7 +903,7 @@ export class MockGlamourStore {
 
     this.appInfo = {
       name: 'Glamour',
-      version: '0.2.5',
+      version: '0.2.6',
       platform: 'linux',
       arch: 'x86_64',
       repoUrl: 'https://github.com/rndaom/glamour',
@@ -966,7 +966,7 @@ export class MockGlamourStore {
           : 'ready',
       agentRunning: inMatch,
       agentPid: inMatch ? 41892 : null,
-      agentVersion: inMatch ? '0.2.5' : null,
+      agentVersion: inMatch ? '0.2.6' : null,
       mountMode: inMatch ? 'fuse3' : null,
       bridgePort: inMatch ? 47291 : null,
       steamConfigured,
@@ -1094,8 +1094,8 @@ export class MockGlamourStore {
         status: scenario === 'health-warn' ? 'warn' : 'pass',
         summary:
           scenario === 'health-warn'
-            ? 'Installed runtime (0.2.4) differs from Glamour (0.2.5)'
-            : 'Installed and up to date (0.2.5)',
+            ? 'Installed runtime (0.2.5) differs from Glamour (0.2.6)'
+            : 'Installed and up to date (0.2.6)',
         detail:
           'prefix=~/.local/share/glamour | agent=present | launcher=present | panorama=present',
         hint:
@@ -1118,7 +1118,7 @@ export class MockGlamourStore {
 
   private buildInitialLogs(inMatch: boolean): string[] {
     const base = [
-      '2026-12-09T15:39:11Z INFO  glamour_desktop: initialized v0.2.5 (linux/x86_64)',
+      '2026-12-09T15:39:11Z INFO  glamour_desktop: initialized v0.2.6 (linux/x86_64)',
       '2026-12-09T15:39:11Z INFO  steam_discovery: detected Steam root at ~/.local/share/Steam (2 accounts)',
       '2026-12-09T15:39:11Z INFO  library: scanned 13 installed mods across 9 heroes in 42ms (cache hit 100%)',
       '2026-12-09T15:39:12Z INFO  safety_gate: 12/13 slices verified VAC-safe & silhouette-compliant (1 local-only)',
@@ -1632,7 +1632,7 @@ export class MockGlamourStore {
       const check = this.healthChecks.find((c) => c.id === 'runtime_bundle');
       if (check) {
         check.status = 'pass';
-        check.summary = 'Installed and up to date (0.2.5)';
+        check.summary = 'Installed and up to date (0.2.6)';
         check.hint = null;
         check.fixAction = null;
       }
@@ -1640,7 +1640,7 @@ export class MockGlamourStore {
         actionId,
         ok: true,
         needsSteamRestart: false,
-        message: 'Synced 14 runtime file(s) (v0.2.5) to ~/.local/share/glamour.',
+        message: 'Synced 14 runtime file(s) (v0.2.6) to ~/.local/share/glamour.',
         report: this.runHealthCheck(checkNetwork),
       };
     }
@@ -1688,22 +1688,22 @@ export class MockGlamourStore {
   checkForUpdates(): UpdateCheckResult {
     const updateAvailable = this.scenario === 'update-available';
     const linuxAsset = {
-      name: 'Glamour_0.2.6_amd64.AppImage',
+      name: 'Glamour_0.2.7_amd64.AppImage',
       downloadUrl:
-        'https://github.com/rndaom/glamour/releases/download/v0.2.6/Glamour_0.2.6_amd64.AppImage',
+        'https://github.com/rndaom/glamour/releases/download/v0.2.7/Glamour_0.2.7_amd64.AppImage',
       sizeBytes: 24_810_496,
       contentType: 'application/octet-stream',
     };
     return {
       currentVersion: this.appInfo.version,
-      latestVersion: updateAvailable ? '0.2.6' : this.appInfo.version,
+      latestVersion: updateAvailable ? '0.2.7' : this.appInfo.version,
       updateAvailable,
-      releaseName: updateAvailable ? 'Glamour v0.2.6' : 'Glamour v0.2.5',
+      releaseName: updateAvailable ? 'Glamour v0.2.7' : 'Glamour v0.2.6',
       releaseUrl: updateAvailable
-        ? 'https://github.com/rndaom/glamour/releases/tag/v0.2.6'
-        : 'https://github.com/rndaom/glamour/releases/tag/v0.2.5',
+        ? 'https://github.com/rndaom/glamour/releases/tag/v0.2.7'
+        : 'https://github.com/rndaom/glamour/releases/tag/v0.2.6',
       releaseNotes: updateAvailable
-        ? 'Glamour v0.2.6 improves live peer sync reliability, Steam setup diagnostics, and multi-match stability.'
+        ? 'Glamour v0.2.7 improves live peer sync reliability, Steam setup diagnostics, and multi-match stability.'
         : 'You are running the latest release of Glamour.',
       publishedAt: updateAvailable
         ? '2026-12-10T14:00:00Z'
@@ -1711,7 +1711,7 @@ export class MockGlamourStore {
       recommendedAsset: updateAvailable ? linuxAsset : null,
       allAssets: updateAvailable ? [linuxAsset] : [],
       checksumsUrl: updateAvailable
-        ? 'https://github.com/rndaom/glamour/releases/download/v0.2.6/SHA256SUMS.txt'
+        ? 'https://github.com/rndaom/glamour/releases/download/v0.2.7/SHA256SUMS.txt'
         : null,
       checkedAtEpochS: nowEpochS(),
     };

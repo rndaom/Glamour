@@ -315,6 +315,26 @@ fn unix_now_secs() -> u64 {
 }
 
 fn bundled_runtime_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for anc in manifest_dir.ancestors().skip(1).take(5) {
+            if anc.join("panorama/dist/files").is_dir()
+                && anc.join("launcher").is_dir()
+                && (anc
+                    .join("target/release")
+                    .join(branding::agent_binary_filename())
+                    .is_file()
+                    || anc
+                        .join("target/debug")
+                        .join(branding::agent_binary_filename())
+                        .is_file())
+            {
+                return Some(anc.to_path_buf());
+            }
+        }
+    }
+
     let res_dir = branding::strip_windows_verbatim_prefix(&app.path().resource_dir().ok()?);
     let runtime = res_dir.join("runtime");
     if runtime.is_dir() {
@@ -913,9 +933,13 @@ async fn remove_trusted_peer(peer_id: String) -> Result<GlamourSettings, String>
 }
 
 #[tauri::command]
-async fn run_health_check(check_network: bool) -> Result<HealthCheckReport, String> {
+async fn run_health_check(
+    app: tauri::AppHandle,
+    check_network: bool,
+) -> Result<HealthCheckReport, String> {
     let opts = HealthCheckOptions {
         check_network,
+        resource_dir: bundled_runtime_dir(&app),
         ..HealthCheckOptions::default()
     };
     Ok(health::run_health_check(opts).await)
@@ -947,8 +971,10 @@ async fn run_health_remediation(
     .map_err(|e| format!("run_health_remediation task failed: {e}"))?
     .map_err(|e| e.to_string())?;
 
+    let health_resource_dir = bundled_runtime_dir(&app);
     let report = health::run_health_check(HealthCheckOptions {
         check_network: net_check,
+        resource_dir: health_resource_dir,
         ..HealthCheckOptions::default()
     })
     .await;
@@ -1432,8 +1458,20 @@ pub fn run() {
             exiting: AtomicBool::new(false),
         })
         .setup(move |app| {
-            // Keep installed runtime prefix pointing at this executable (handles moved AppImages/upgrades).
-            let _ = installer_sync::record_desktop_binary_path(&branding::canonical_runtime_prefix());
+            // Keep installed runtime prefix pointing at this executable (handles moved AppImages/upgrades)
+            // and silently refresh an already-installed runtime prefix when bundled agent or Panorama UI files change.
+            let prefix = branding::canonical_runtime_prefix();
+            let _ = installer_sync::record_desktop_binary_path(&prefix);
+            let startup_resource_dir = bundled_runtime_dir(app.handle());
+            let _ = std::thread::Builder::new()
+                .name("glamour-runtime-sync".into())
+                .spawn(move || {
+                    let _ = installer_sync::sync_installed_runtime_if_needed(
+                        startup_resource_dir.as_deref(),
+                        Some(&prefix),
+                        None,
+                    );
+                });
 
             let tray_ok = setup_system_tray(app, launch_mode.steam_session);
             if let Some(state) = app.try_state::<LifecycleState>() {
