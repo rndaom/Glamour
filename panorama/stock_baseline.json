@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "client_version": "6899",
+  "client_version": "6905",
   "stock_entry_path": "panorama/layout/hud_personal_best.vxml_c",
   "host_panel_name": "CitadelHudPersonalBest",
   "stock_host_layout_sha256": "a51ece7b6d12659325f532a216a046057b20aa2ffa23d6ab562327ebe37bf699",
@@ -25,7 +25,7 @@
       ]
     },
     "panorama/layout/citadel_hud_top_bar_player.vxml_c": {
-      "sha256": "45dbd813fa5a662338199c1288b1b4eb76ce246eede7d0e01a6d1359ae687ed0",
+      "sha256": "d883e181b5c7bc24e284c7391578c73d7795477768f29e1d74e01d11eae7d0b7",
       "required_anchors": [
         "block:LaCo",
         "block:DATA",
@@ -38,7 +38,7 @@
       ]
     },
     "panorama/layout/hud.vxml_c": {
-      "sha256": "954c7454c7a19846ad7108664eec4862e0a0cb4b5eddb947e1f36b4fc108cccc",
+      "sha256": "68dff677ea058333545eb6556655404576ccb68d09851aa87301322ab5484847",
       "required_anchors": [
         "block:LaCo",
         "block:DATA",
@@ -50,7 +50,7 @@
       ]
     },
     "panorama/layout/hud_escape_menu.vxml_c": {
-      "sha256": "3195fff4fd4ef046d1944ee0f8f92f78b78e76910b642c61582003f5d0ac5e5c",
+      "sha256": "4efcc1323847e4b9a258e8f93d6ca08fd2911297dee917e19e6d294af54e23ec",
       "required_anchors": [
         "block:LaCo",
         "block:DATA",

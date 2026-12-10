@@ -475,6 +475,30 @@ impl HeroSoundSlotPlan {
         map
     }
 
+    /// Resolves a modded override for `stock_logical` from `mod_vpk`, preferring an exact compiled
+    /// path match and falling back to the un-suffixed base cue when Valve temporarily swaps a stock
+    /// soundevent to a seasonal variant (e.g. `drifter_terror_victim_mod_lp_holidays_01.vsnd` ->
+    /// `drifter_terror_victim_mod_lp.vsnd_c`) and the base cue is not itself an active slot.
+    fn resolve_mod_override_bytes(
+        &self,
+        stock_logical: &str,
+        mod_vpk: &VpkArchive,
+    ) -> Result<Option<(String, Vec<u8>)>> {
+        let stock_c = format!("{stock_logical}_c");
+        if mod_vpk.contains(&stock_c) {
+            return Ok(Some((stock_c.clone(), mod_vpk.read_entry(&stock_c)?)));
+        }
+        if let Some(base_logical) = seasonal_base_logical_path(stock_logical)
+            && !self.stock_to_slot_stem.contains_key(&base_logical)
+        {
+            let base_c = format!("{base_logical}_c");
+            if mod_vpk.contains(&base_c) {
+                return Ok(Some((base_c.clone(), mod_vpk.read_entry(&base_c)?)));
+            }
+        }
+        Ok(None)
+    }
+
     /// Materializes ONLY the overridden `.vsnd_c` entries for generation `gen_idx`, also
     /// reporting any modded cues skipped because their byte length exceeded their slot tier.
     pub fn materialize_mod_overrides_detailed(
@@ -486,11 +510,11 @@ impl HeroSoundSlotPlan {
         let mut out = MaterializedSoundOverrides::default();
 
         for (stock_logical, stem) in &self.stock_to_slot_stem {
-            let stock_c = format!("{stock_logical}_c");
-            if !mod_vpk.contains(&stock_c) {
+            let Some((matched_c, mod_bytes)) =
+                self.resolve_mod_override_bytes(stock_logical, mod_vpk)?
+            else {
                 continue;
-            }
-            let mod_bytes = mod_vpk.read_entry(&stock_c)?;
+            };
             let max_allowed = if stem.starts_with("sfx_sm_") {
                 SLOT_SFX_SM_SIZE as usize
             } else {
@@ -502,7 +526,7 @@ impl HeroSoundSlotPlan {
                 out.modded_count += 1;
             } else {
                 out.skipped_oversized
-                    .push((stock_c, mod_bytes.len(), max_allowed));
+                    .push((matched_c, mod_bytes.len(), max_allowed));
             }
         }
         Ok(out)
@@ -542,11 +566,9 @@ impl HeroSoundSlotPlan {
 
         for (stock_logical, stem) in &self.stock_to_slot_stem {
             let slot_path_c = format!("sounds/glamour/{}/r{eff_gen}/{stem}_c", self.slug);
-            let stock_c = format!("{stock_logical}_c");
             if let Some(vpk) = mod_vpk
-                && vpk.contains(&stock_c)
+                && let Some((_, mod_bytes)) = self.resolve_mod_override_bytes(stock_logical, vpk)?
             {
-                let mod_bytes = vpk.read_entry(&stock_c)?;
                 let max_allowed = if stem.starts_with("sfx_sm_") {
                     SLOT_SFX_SM_SIZE as usize
                 } else {
@@ -579,11 +601,9 @@ impl HeroSoundSlotPlan {
 
         for (stock_logical, stem) in &self.stock_to_slot_stem {
             let slot_path_c = format!("sounds/glamour/{}/r{eff_gen}/{stem}_c", self.slug);
-            let stock_c = format!("{stock_logical}_c");
             if let Some(vpk) = mod_vpk
-                && vpk.contains(&stock_c)
+                && let Some((_, mod_bytes)) = self.resolve_mod_override_bytes(stock_logical, vpk)?
             {
-                let mod_bytes = vpk.read_entry(&stock_c)?;
                 let max_allowed = if stem.starts_with("sfx_sm_") {
                     SLOT_SFX_SM_SIZE as usize
                 } else {
@@ -605,6 +625,34 @@ impl HeroSoundSlotPlan {
     }
 }
 
+/// Strips a seasonal event suffix (optionally followed by `_NN` digits) from a stock `.vsnd`
+/// logical path so legacy hero audio mods overriding the base cue continue to work during
+/// Valve holiday events (e.g. `..._lp_holidays_01.vsnd` -> `..._lp.vsnd`).
+pub(crate) fn seasonal_base_logical_path(stock_logical: &str) -> Option<String> {
+    let stem = stock_logical.strip_suffix(".vsnd")?;
+    let trimmed = match stem.rsplit_once('_') {
+        Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => stem,
+    };
+    const SEASONAL_SUFFIXES: &[&str] = &[
+        "_holidays",
+        "_holiday",
+        "_xmas",
+        "_christmas",
+        "_winter",
+        "_halloween",
+    ];
+    for suffix in SEASONAL_SUFFIXES {
+        if let Some(base) = trimmed.strip_suffix(suffix)
+            && !base.is_empty()
+            && !base.ends_with('/')
+        {
+            return Some(format!("{base}.vsnd"));
+        }
+    }
+    None
+}
+
 fn kv3_op(fields: &[(&str, &str)]) -> Kv3Node {
     Kv3Node::object(
         fields
@@ -612,4 +660,147 @@ fn kv3_op(fields: &[(&str, &str)]) -> Kv3Node {
             .map(|(k, v)| ((*k).to_string(), Kv3Node::string(*v)))
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv3_ast::Kv3Document;
+    use crate::vpk::{VPK_INLINE_ARCHIVE, VpkDirSpec, build_vpk_v2_dir, crc32};
+    use crate::vrf::{RESOURCE_HEADER_VERSION, VrfBlock};
+
+    fn mk_vpk(files: &[(&str, &[u8])]) -> VpkArchive {
+        let mut inline = Vec::new();
+        let mut specs = Vec::new();
+        for &(p, b) in files {
+            let off = inline.len() as u32;
+            inline.extend_from_slice(b);
+            specs.push(VpkDirSpec {
+                path: p.into(),
+                crc32: crc32(b),
+                archive_index: VPK_INLINE_ARCHIVE,
+                entry_offset: off,
+                entry_length: b.len() as u32,
+            });
+        }
+        VpkArchive::from_bytes(build_vpk_v2_dir(&specs, &inline).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn seasonal_base_logical_path_parses_holiday_variants() {
+        assert_eq!(
+            seasonal_base_logical_path(
+                "sounds/abilities/drifter/a4/drifter_terror_victim_mod_lp_holidays_01.vsnd"
+            )
+            .as_deref(),
+            Some("sounds/abilities/drifter/a4/drifter_terror_victim_mod_lp.vsnd")
+        );
+        assert_eq!(
+            seasonal_base_logical_path("sounds/abilities/foo/cast_xmas.vsnd").as_deref(),
+            Some("sounds/abilities/foo/cast.vsnd")
+        );
+        assert_eq!(
+            seasonal_base_logical_path("sounds/abilities/foo/cast_01.vsnd"),
+            None
+        );
+        assert_eq!(
+            seasonal_base_logical_path("sounds/abilities/foo/_holidays_01.vsnd"),
+            None
+        );
+    }
+
+    #[test]
+    fn seasonal_holiday_slots_fall_back_to_base_cue_override() {
+        let se_doc = Kv3Document {
+            format_guid: [0u8; 16],
+            comp_method: 0,
+            root: Kv3Node::object(vec![(
+                "Drifter.Terror.Victim.Active".into(),
+                Kv3Node::object(vec![(
+                    "vsnd_files".into(),
+                    Kv3Node::array(vec![
+                        Kv3Node::string(
+                            "sounds/abilities/drifter/a4/drifter_terror_victim_mod_lp_holidays_01.vsnd",
+                        ),
+                        Kv3Node::string(
+                            "sounds/abilities/drifter/a4/drifter_terror_victim_mod_lp_holidays_02.vsnd",
+                        ),
+                    ]),
+                )]),
+            )]),
+        };
+        let se_vrf = VrfResource {
+            header_version: RESOURCE_HEADER_VERSION,
+            resource_version: 1,
+            blocks: vec![VrfBlock {
+                tag: *b"DATA",
+                data: se_doc.serialize(false).unwrap(),
+            }],
+            trailing_data: Vec::new(),
+        }
+        .serialize()
+        .unwrap();
+
+        let stock = mk_vpk(&[
+            ("soundevents/hero/drifter.vsndevts_c", &se_vrf),
+            (
+                "sounds/abilities/drifter/a4/drifter_terror_victim_mod_lp_holidays_01.vsnd_c",
+                b"STOCK_HOL_1",
+            ),
+            (
+                "sounds/abilities/drifter/a4/drifter_terror_victim_mod_lp_holidays_02.vsnd_c",
+                b"STOCK_HOL_2",
+            ),
+        ]);
+
+        let plan =
+            HeroSoundSlotPlan::build(&stock, "drifter", "soundevents/hero/drifter.vsndevts_c", 2)
+                .unwrap();
+
+        // Legacy mod overriding only the base non-holiday cue should populate both holiday slots.
+        let legacy_mod = mk_vpk(&[(
+            "sounds/abilities/drifter/a4/drifter_terror_victim_mod_lp.vsnd_c",
+            b"MOD_WHISTLE",
+        )]);
+        let (overrides, count) = plan.materialize_mod_overrides(0, &legacy_mod).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(overrides.len(), 2);
+        assert!(overrides.values().all(|v| v.as_slice() == b"MOD_WHISTLE"));
+
+        // Exact seasonal override takes precedence over base cue fallback.
+        let mixed_mod = mk_vpk(&[
+            (
+                "sounds/abilities/drifter/a4/drifter_terror_victim_mod_lp.vsnd_c",
+                b"MOD_BASE",
+            ),
+            (
+                "sounds/abilities/drifter/a4/drifter_terror_victim_mod_lp_holidays_01.vsnd_c",
+                b"MOD_HOL_1",
+            ),
+        ]);
+        let (mixed, count2) = plan.materialize_mod_overrides(0, &mixed_mod).unwrap();
+        assert_eq!(count2, 2);
+        let hol1_stem = plan
+            .stock_to_slot_stem
+            .get("sounds/abilities/drifter/a4/drifter_terror_victim_mod_lp_holidays_01.vsnd")
+            .unwrap();
+        let hol2_stem = plan
+            .stock_to_slot_stem
+            .get("sounds/abilities/drifter/a4/drifter_terror_victim_mod_lp_holidays_02.vsnd")
+            .unwrap();
+        assert_eq!(
+            mixed
+                .get(&format!("sounds/glamour/drifter/r0/{hol1_stem}_c"))
+                .unwrap()
+                .as_slice(),
+            b"MOD_HOL_1"
+        );
+        assert_eq!(
+            mixed
+                .get(&format!("sounds/glamour/drifter/r0/{hol2_stem}_c"))
+                .unwrap()
+                .as_slice(),
+            b"MOD_BASE"
+        );
+    }
 }

@@ -1666,6 +1666,16 @@ fn inspect_and_validate_slice(
                     safety_notes.push(format!("{:?}: {}", v.kind, v.detail));
                 }
             }
+        } else if sound_plan.is_some()
+            || hero_info.roots.hero_soundevents_c.is_some()
+            || hero_info.roots.vo_soundevents_c.is_some()
+        {
+            audio_safety_ok = false;
+            let msg = "No audio cues in this mod match Deadlock's current hero soundevents".to_string();
+            if first_reason.is_none() {
+                first_reason = Some(msg.clone());
+            }
+            safety_notes.push(msg);
         }
     }
 
