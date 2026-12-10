@@ -60,7 +60,7 @@ Glamour is free, MIT-licensed open-source software with a strict no-tracking gua
 
 - **Zero telemetry, zero analytics, zero ads, and zero tracking SDKs.**
 - **Zero Steam credential collection.** Steam login tokens, passwords, and private account files are never read or transmitted.
-- **Zero memory access or DLL injection.** Glamour never injects DLLs into *Deadlock*, never reads or writes *Deadlock* process memory, and installs no kernel drivers.
+- **Zero memory access or DLL injection.** Glamour never injects DLLs into *Deadlock*, never reads or writes *Deadlock* process memory, and installs no custom kernel drivers (Windows live virtual mounting uses signed open-source WinFsp, with an automatic zero-driver `DirectMaterialized` fallback when WinFsp is absent).
 
 ### Complete Inventory of Network Connections
 
@@ -82,10 +82,10 @@ Once SignPath Foundation signing is active, verify Windows installers and execut
 
 ```powershell
 # Verify Authenticode signature via PowerShell
-Get-AuthenticodeSignature .\Glamour_0.2.2_x64-setup.exe | Format-List Status, SignerCertificate, TimeStamperCertificate
+Get-AuthenticodeSignature .\Glamour_0.2.4_x64-setup.exe | Format-List Status, SignerCertificate, TimeStamperCertificate
 
 # Or verify via Windows SDK signtool
-signtool verify /pa /v .\Glamour_0.2.2_x64-setup.exe
+signtool verify /pa /v .\Glamour_0.2.4_x64-setup.exe
 ```
 
 Verify the SHA-256 checksum of any release download against `SHA256SUMS.txt`:
@@ -95,7 +95,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 ```
 
 ```powershell
-Get-FileHash .\Glamour_0.2.2_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Glamour_0.2.4_x64-setup.exe -Algorithm SHA256
 ```
 
 ## Incident Response

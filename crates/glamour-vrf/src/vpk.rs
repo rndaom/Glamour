@@ -33,6 +33,8 @@ pub struct VpkArchive {
     pub dir_path: PathBuf,
     pub version: u32,
     pub tree_end: u64,
+    /// Optional upper byte limit for VPK v2 inline data reads (`tree_end + data_size`).
+    pub data_limit: Option<u64>,
     pub entries: BTreeMap<String, VpkEntry>,
 }
 
@@ -67,6 +69,21 @@ impl VpkArchive {
         }
 
         let tree_end = tree_end_usize as u64;
+        let data_limit = if version == 2 {
+            let data_size = u32::from_le_bytes(data[12..16].try_into().unwrap()) as u64;
+            let lim = tree_end
+                .checked_add(data_size)
+                .ok_or_else(|| Error::InvalidVpk("VPK v2 data_size overflow".into()))?;
+            if lim > data.len() as u64 {
+                return Err(Error::InvalidVpk(format!(
+                    "VPK v2 data section end {lim} exceeds file length {}",
+                    data.len()
+                )));
+            }
+            Some(lim)
+        } else {
+            None
+        };
         let tree = &data[hdr_size..tree_end_usize];
         let mut cursor = 0usize;
         let mut entries = BTreeMap::new();
@@ -133,6 +150,7 @@ impl VpkArchive {
             dir_path,
             version,
             tree_end,
+            data_limit,
             entries,
         })
     }
@@ -142,7 +160,9 @@ impl VpkArchive {
     /// requires no disk I/O while preserving external chunk descriptors verbatim.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         let (version, tree_end_usize, data_limit, mut entries) = parse_vpk_header_and_tree(&bytes)?;
-        for (path, entry) in &mut entries {
+        let mut inline_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut cumulative_inline = 0usize;
+        for (path, entry) in &entries {
             if entry.archive_index == VPK_INLINE_ARCHIVE && entry.entry_length > 0 {
                 let total_len = entry
                     .preload
@@ -165,6 +185,30 @@ impl VpkArchive {
                         "inline entry '{path}' range [{data_start}..{data_end}] exceeds data section limit {data_limit}"
                     )));
                 }
+                cumulative_inline = cumulative_inline
+                    .checked_add(entry.entry_length as usize)
+                    .ok_or_else(|| Error::InvalidVpk("cumulative inline bytes overflow".into()))?;
+                if cumulative_inline > data_limit.saturating_sub(tree_end_usize) {
+                    return Err(Error::InvalidVpk(
+                        "inline VPK entries exceed available data section size".into(),
+                    ));
+                }
+                inline_ranges.push((data_start, data_end));
+            }
+        }
+        inline_ranges.sort_unstable();
+        for pair in inline_ranges.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(Error::InvalidVpk(format!(
+                    "in-memory VPK has overlapping inline entry ranges [{}..{}] and [{}..{}]",
+                    pair[0].0, pair[0].1, pair[1].0, pair[1].1
+                )));
+            }
+        }
+        for entry in entries.values_mut() {
+            if entry.archive_index == VPK_INLINE_ARCHIVE && entry.entry_length > 0 {
+                let data_start = tree_end_usize + entry.entry_offset as usize;
+                let data_end = data_start + entry.entry_length as usize;
                 entry.preload.reserve(entry.entry_length as usize);
                 entry.preload.extend_from_slice(&bytes[data_start..data_end]);
                 entry.entry_offset = 0;
@@ -175,6 +219,7 @@ impl VpkArchive {
             dir_path: PathBuf::new(),
             version,
             tree_end: tree_end_usize as u64,
+            data_limit: Some(data_limit as u64),
             entries,
         })
     }
@@ -264,6 +309,14 @@ impl VpkArchive {
                 "entry '{key}' read range [{read_offset}..{read_end}] exceeds file length {file_len}"
             )));
         }
+        if entry.archive_index == VPK_INLINE_ARCHIVE
+            && let Some(lim) = self.data_limit
+            && read_end > lim
+        {
+            return Err(Error::InvalidVpk(format!(
+                "entry '{key}' read range [{read_offset}..{read_end}] exceeds VPK v2 data section limit {lim}"
+            )));
+        }
 
         let mut out = Vec::with_capacity(total_len);
         out.extend_from_slice(&entry.preload);
@@ -294,15 +347,20 @@ pub fn build_vpk_v2_dir(entries: &[VpkDirSpec], inline_data: &[u8]) -> Result<Ve
     // Group by ext -> dir -> list of (name, spec)
     let mut tree_map: DirTree<'_> = BTreeMap::new();
     let mut seen_paths: HashSet<String> = HashSet::with_capacity(entries.len());
+    let mut seen_triples: HashSet<(String, String, String)> = HashSet::with_capacity(entries.len());
 
     for spec in entries {
         if spec.path.as_bytes().contains(&0) {
             return Err(Error::InvalidVpk("VPK entry path contains NUL byte".into()));
         }
         let norm = normalize_path(&spec.path);
-        if norm.ends_with('/') || norm.split('/').any(|seg| seg.is_empty()) {
+        if norm.ends_with('/')
+            || norm
+                .split('/')
+                .any(|seg| seg.trim().is_empty() || seg == "." || seg == "..")
+        {
             return Err(Error::InvalidVpk(format!(
-                "VPK entry path '{}' has trailing slash or empty segment",
+                "VPK entry path '{}' has invalid path segment",
                 spec.path
             )));
         }
@@ -324,6 +382,11 @@ pub fn build_vpk_v2_dir(entries: &[VpkDirSpec], inline_data: &[u8]) -> Result<Ve
             }
         }
         let (dir, name, ext) = split_vpk_path(&norm)?;
+        if !seen_triples.insert((ext.clone(), dir.clone(), name.clone())) {
+            return Err(Error::InvalidVpk(format!(
+                "duplicate VPK directory tuple ({ext}, {dir}, {name}) for '{norm}'"
+            )));
+        }
         tree_map
             .entry(ext)
             .or_default()
@@ -539,7 +602,14 @@ fn parse_vpk_header_and_tree(
 }
 
 fn validate_untrusted_raw_component(comp: &str, allow_slash: bool) -> bool {
-    if comp.contains('\\') || comp.contains('\0') || comp.contains(':') {
+    if comp.contains('\\')
+        || comp.contains('\0')
+        || comp.contains(':')
+        || comp.chars().any(char::is_control)
+    {
+        return false;
+    }
+    if comp != " " && comp.trim() != comp {
         return false;
     }
     if !allow_slash && comp.contains('/') {
@@ -549,7 +619,10 @@ fn validate_untrusted_raw_component(comp: &str, allow_slash: bool) -> bool {
         if comp.starts_with('/') || comp.ends_with('/') {
             return false;
         }
-        if comp.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        if comp
+            .split('/')
+            .any(|seg| seg.trim().is_empty() || seg.trim() != seg || seg == "." || seg == "..")
+        {
             return false;
         }
     }
@@ -603,11 +676,19 @@ fn parse_untrusted_inline_bytes(
     let tree = &bytes[hdr_size..tree_end_usize];
     let mut cursor = 0usize;
     let mut raw_entry_count = 0usize;
+    let mut tree_tokens = 0usize;
+    const MAX_UNTRUSTED_TREE_TOKENS: usize = MAX_UNTRUSTED_VPK_ENTRIES * 8;
     let mut cumulative_logical = 0usize;
     let mut entries: BTreeMap<String, VpkEntry> = BTreeMap::new();
     let mut inline_ranges: Vec<(usize, usize)> = Vec::new();
 
     loop {
+        tree_tokens += 1;
+        if tree_tokens > MAX_UNTRUSTED_TREE_TOKENS {
+            return Err(Error::InvalidVpk(format!(
+                "untrusted VPK tree token count exceeds {MAX_UNTRUSTED_TREE_TOKENS} cap"
+            )));
+        }
         let ext = read_cstr(tree, &mut cursor)?;
         if ext.is_empty() {
             break;
@@ -618,6 +699,12 @@ fn parse_untrusted_inline_bytes(
             )));
         }
         loop {
+            tree_tokens += 1;
+            if tree_tokens > MAX_UNTRUSTED_TREE_TOKENS {
+                return Err(Error::InvalidVpk(format!(
+                    "untrusted VPK tree token count exceeds {MAX_UNTRUSTED_TREE_TOKENS} cap"
+                )));
+            }
             let dir = read_cstr(tree, &mut cursor)?;
             if dir.is_empty() {
                 break;
@@ -628,6 +715,12 @@ fn parse_untrusted_inline_bytes(
                 )));
             }
             loop {
+                tree_tokens += 1;
+                if tree_tokens > MAX_UNTRUSTED_TREE_TOKENS {
+                    return Err(Error::InvalidVpk(format!(
+                        "untrusted VPK tree token count exceeds {MAX_UNTRUSTED_TREE_TOKENS} cap"
+                    )));
+                }
                 let name = read_cstr(tree, &mut cursor)?;
                 if name.is_empty() {
                     break;
@@ -772,8 +865,15 @@ fn parse_untrusted_inline_bytes(
         dir_path,
         version,
         tree_end: tree_end_usize as u64,
+        data_limit: Some(data_limit as u64),
         entries,
     })
+}
+
+/// Resolves the external chunk file path (`<prefix>_NNN.vpk` or `<prefix>_NNN.VPK`)
+/// corresponding to a `_dir.vpk` archive path (case-insensitive `_dir.vpk` suffix).
+pub fn resolve_chunk_file_path(dir_path: &Path, archive_index: u16) -> Result<PathBuf> {
+    chunk_file_path(dir_path, archive_index)
 }
 
 fn chunk_file_path(dir_path: &Path, archive_index: u16) -> Result<PathBuf> {

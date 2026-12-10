@@ -118,6 +118,35 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     }
 }
 
+fn is_valid_github_repo_slug(slug: &str) -> bool {
+    let Some((owner, repo)) = slug.split_once('/') else {
+        return false;
+    };
+    if repo.contains('/') {
+        return false;
+    }
+    for part in [owner, repo] {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.len() > 100
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_https_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("https://")
+        && trimmed.len() > "https://".len()
+        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 /// Queries GitHub Releases (`releases/latest`) and returns structured update metadata and the
 /// best matching installer asset for the current OS.
 pub async fn check_for_updates(
@@ -129,7 +158,7 @@ pub async fn check_for_updates(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format!("{GITHUB_OWNER}/{GITHUB_REPO}"));
-    if !repo_slug.contains('/') {
+    if !is_valid_github_repo_slug(&repo_slug) {
         return Err(Error::InvalidInput(format!(
             "invalid GitHub repo override '{repo_slug}' (expected 'owner/repo')"
         )));
@@ -138,6 +167,7 @@ pub async fn check_for_updates(
     let url = format!("https://api.github.com/repos/{repo_slug}/releases/latest");
     let client = reqwest::Client::builder()
         .timeout(UPDATE_CHECK_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::limited(5))
         .user_agent(format!("{APP_NAME}/{current_version}"))
         .build()?;
 
@@ -147,9 +177,22 @@ pub async fn check_for_updates(
         .send()
         .await?;
 
-    if !resp.status().is_success() {
+    let status = resp.status();
+    if status.as_u16() == 429
+        || (status.as_u16() == 403
+            && resp
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok())
+                == Some("0"))
+    {
+        return Err(Error::Process(
+            "GitHub API rate limit reached; try checking for updates again later.".into(),
+        ));
+    }
+    if !status.is_success() {
         return Err(Error::HttpStatus {
-            status: resp.status().as_u16(),
+            status: status.as_u16(),
             url,
         });
     }
@@ -188,8 +231,19 @@ pub fn parse_github_release_json(
     let release_url = payload
         .get("html_url")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|u| is_https_url(u))
         .unwrap_or("")
         .to_string();
+
+    let is_draft_or_prerelease = payload
+        .get("draft")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || payload
+            .get("prerelease")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
     let release_notes = payload
         .get("body")
@@ -209,7 +263,10 @@ pub fn parse_github_release_json(
             arr.iter()
                 .filter_map(|item| {
                     let name = item.get("name")?.as_str()?.to_string();
-                    let download_url = item.get("browser_download_url")?.as_str()?.to_string();
+                    let download_url = item.get("browser_download_url")?.as_str()?.trim().to_string();
+                    if !is_https_url(&download_url) {
+                        return None;
+                    }
                     let size_bytes = item.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
                     let content_type = item
                         .get("content_type")
@@ -228,7 +285,8 @@ pub fn parse_github_release_json(
 
     let checksums_url = find_checksums_url(&all_assets);
     let recommended_asset = select_best_asset_for_os(&all_assets, target_os);
-    let update_available = is_newer_version(current_version, &latest_version);
+    let update_available =
+        !is_draft_or_prerelease && is_newer_version(current_version, &latest_version);
 
     Ok(UpdateCheckResult {
         current_version: current_version.to_string(),
@@ -255,11 +313,40 @@ pub fn find_checksums_url(assets: &[ReleaseAsset]) -> Option<String> {
         .map(|a| a.download_url.clone())
 }
 
-/// Selects the preferred release asset for `target_os` (`"windows"` or `"linux"`).
+fn asset_matches_arch(name_lower: &str, target_arch: &str) -> bool {
+    let tokens: Vec<&str> = name_lower
+        .split(['-', '_', '.', ' '])
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has_x64 = tokens.iter().any(|t| matches!(*t, "x86_64" | "amd64" | "x64"))
+        || name_lower.contains("x86_64");
+    let has_arm64 = tokens.iter().any(|t| matches!(*t, "arm64" | "aarch64"));
+    let has_x86 = !has_x64
+        && tokens
+            .iter()
+            .any(|t| matches!(*t, "x86" | "i686" | "i386" | "win32"));
+    match target_arch {
+        "x86_64" => !has_arm64 && !has_x86,
+        "aarch64" => !has_x64 && !has_x86,
+        "x86" => !has_x64 && !has_arm64,
+        _ => true,
+    }
+}
+
+/// Selects the preferred release asset for `target_os` (`"windows"` or `"linux"`) on the host CPU arch.
 ///
-/// - Windows: `-setup.exe` -> `.msi` -> `.zip`
+/// - Windows: `-setup.exe` -> `.exe` -> `.msi` -> `.zip`
 /// - Linux: `.AppImage` -> `.deb` -> `.rpm` -> `.tar.gz`
 pub fn select_best_asset_for_os(assets: &[ReleaseAsset], target_os: &str) -> Option<ReleaseAsset> {
+    select_best_asset_for(assets, target_os, std::env::consts::ARCH)
+}
+
+/// Selects the preferred release asset for an explicit `(target_os, target_arch)` pair.
+pub fn select_best_asset_for(
+    assets: &[ReleaseAsset],
+    target_os: &str,
+    target_arch: &str,
+) -> Option<ReleaseAsset> {
     let mut ranked: Vec<(u8, &ReleaseAsset)> = Vec::new();
     for asset in assets {
         let low = asset.name.to_ascii_lowercase();
@@ -268,6 +355,7 @@ pub fn select_best_asset_for_os(assets: &[ReleaseAsset], target_os: &str) -> Opt
             || low.ends_with(".sha256")
             || low.ends_with(".txt")
             || low.contains("checksum")
+            || !asset_matches_arch(&low, target_arch)
         {
             continue;
         }
@@ -320,4 +408,50 @@ pub fn select_best_asset_for_os(assets: &[ReleaseAsset], target_os: &str) -> Opt
 
     ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
     ranked.into_iter().next().map(|(_, asset)| asset.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ReleaseAsset, is_https_url, is_valid_github_repo_slug, select_best_asset_for};
+
+    #[test]
+    fn validates_repo_slug_and_https_urls() {
+        assert!(is_valid_github_repo_slug("rndaom/glamour"));
+        assert!(is_valid_github_repo_slug("my-org/my.repo_2"));
+        assert!(!is_valid_github_repo_slug("rndaom/glamour/extra"));
+        assert!(!is_valid_github_repo_slug("../evil/repo"));
+        assert!(!is_valid_github_repo_slug("onlyowner"));
+        assert!(!is_valid_github_repo_slug("owner/repo?foo=1"));
+
+        assert!(is_https_url("https://github.com/rndaom/glamour/releases"));
+        assert!(!is_https_url("http://github.com/rndaom/glamour/releases"));
+        assert!(!is_https_url("https://"));
+        assert!(!is_https_url("https://github.com/rndaom/glamour bad"));
+    }
+
+    #[test]
+    fn selects_matching_architecture_asset() {
+        let assets = vec![
+            ReleaseAsset {
+                name: "Glamour_0.2.4_arm64-setup.exe".into(),
+                download_url: "https://github.com/rndaom/glamour/releases/download/v0.2.4/Glamour_0.2.4_arm64-setup.exe".into(),
+                size_bytes: 100,
+                content_type: None,
+            },
+            ReleaseAsset {
+                name: "Glamour_0.2.4_x64-setup.exe".into(),
+                download_url: "https://github.com/rndaom/glamour/releases/download/v0.2.4/Glamour_0.2.4_x64-setup.exe".into(),
+                size_bytes: 100,
+                content_type: None,
+            },
+        ];
+        assert_eq!(
+            select_best_asset_for(&assets, "windows", "x86_64").map(|a| a.name),
+            Some("Glamour_0.2.4_x64-setup.exe".into())
+        );
+        assert_eq!(
+            select_best_asset_for(&assets, "windows", "aarch64").map(|a| a.name),
+            Some("Glamour_0.2.4_arm64-setup.exe".into())
+        );
+    }
 }

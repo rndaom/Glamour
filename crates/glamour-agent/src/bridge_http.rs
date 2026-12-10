@@ -43,6 +43,7 @@ pub struct BridgeState {
     pub token: String,
     pub allowed_origins: Arc<Vec<String>>,
     pub shutdown_notify: Option<Arc<tokio::sync::Notify>>,
+    pub server_shutdown: Arc<tokio::sync::Notify>,
     pub clean_exit: Option<Arc<AtomicBool>>,
 }
 
@@ -58,13 +59,16 @@ struct ShutdownQuery {
 }
 
 /// Extracts `scheme://host[:port]` origin from a URL string (lowercased).
+/// Accepts `https://` origins and strictly loopback `http://` origins (`127.0.0.1`, `localhost`, `[::1]`).
 pub fn extract_url_origin(raw_url: &str) -> Option<String> {
     let url = reqwest::Url::parse(raw_url.trim()).ok()?;
     let scheme = url.scheme();
-    if scheme != "http" && scheme != "https" {
-        return None;
-    }
     let host = url.host_str()?.to_ascii_lowercase();
+    match scheme {
+        "https" => {}
+        "http" if matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1") => {}
+        _ => return None,
+    }
     match url.port() {
         Some(port) => Some(format!("{scheme}://{host}:{port}")),
         None => Some(format!("{scheme}://{host}")),
@@ -145,12 +149,15 @@ pub fn start_bridge_server_on_listener(
     }
     let allowed_origins = Arc::new(build_allowed_origins(addr.port(), &extras));
 
+    let server_shutdown = Arc::new(tokio::sync::Notify::new());
+    let server_shutdown_signal = Arc::clone(&server_shutdown);
     let state = BridgeState {
         engine,
         sync_client,
         token,
         allowed_origins,
         shutdown_notify,
+        server_shutdown,
         clean_exit,
     };
 
@@ -169,7 +176,11 @@ pub fn start_bridge_server_on_listener(
         .with_state(state);
 
     let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                server_shutdown_signal.notified().await;
+            })
+            .await;
     });
     Ok((addr, handle))
 }
@@ -186,8 +197,11 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn is_valid_loopback_host(headers: &HeaderMap) -> bool {
-    let Some(raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+    let Some(header_val) = headers.get(header::HOST) else {
         return true;
+    };
+    let Ok(raw) = header_val.to_str() else {
+        return false;
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -279,14 +293,18 @@ fn guard_host_and_origin(headers: &HeaderMap, allowed_origins: &[String]) -> Res
     if !is_valid_loopback_host(headers) {
         return Err(StatusCode::FORBIDDEN.into_response());
     }
-    if let Some(origin) = request_origin(headers)
-        && !is_origin_allowed(origin, allowed_origins)
-    {
-        return Err(with_cors(
-            headers,
-            allowed_origins,
-            StatusCode::FORBIDDEN.into_response(),
-        ));
+    if let Some(raw_origin) = headers.get(header::ORIGIN) {
+        let Ok(origin_str) = raw_origin.to_str() else {
+            return Err(StatusCode::FORBIDDEN.into_response());
+        };
+        let origin = origin_str.trim();
+        if !origin.is_empty() && !is_origin_allowed(origin, allowed_origins) {
+            return Err(with_cors(
+                headers,
+                allowed_origins,
+                StatusCode::FORBIDDEN.into_response(),
+            ));
+        }
     }
     Ok(())
 }
@@ -331,6 +349,20 @@ async fn handle_bridge_html(State(st): State<BridgeState>, headers: HeaderMap) -
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-store"),
     );
+    resp.headers_mut().insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; script-src 'unsafe-inline'; connect-src http://127.0.0.1:* ws://127.0.0.1:*; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        ),
+    );
     with_cors(&headers, &st.allowed_origins, resp)
 }
 
@@ -374,6 +406,7 @@ async fn handle_shutdown(
     if let Some(clean_flag) = &st.clean_exit {
         clean_flag.store(q.clean.unwrap_or(true), Ordering::Release);
     }
+    st.server_shutdown.notify_one();
     if let Some(notify) = &st.shutdown_notify {
         notify.notify_one();
     }
@@ -518,15 +551,29 @@ async fn drive_ws(socket: WebSocket, st: BridgeState) {
                     }
                     Message::Pong(_) | Message::Binary(_) => {}
                     Message::Text(txt) => {
+                        let cmd_seq = serde_json::from_str::<serde_json::Value>(&txt)
+                            .ok()
+                            .and_then(|v| v.get("seq").and_then(|s| s.as_u64()));
+                        let make_ack = |ok: bool, sound_gen: Option<u8>, error: Option<String>| {
+                            let mut obj = serde_json::json!({
+                                "type": "cmd_ack",
+                                "ok": ok,
+                            });
+                            if let Some(sg) = sound_gen {
+                                obj["soundGen"] = serde_json::json!(sg);
+                            }
+                            if let Some(err) = error {
+                                obj["error"] = serde_json::json!(err);
+                            }
+                            if let Some(seq) = cmd_seq {
+                                obj["seq"] = serde_json::json!(seq);
+                            }
+                            obj.to_string()
+                        };
                         let cmd = match serde_json::from_str::<UiCommand>(&txt) {
                             Ok(c) => c,
                             Err(e) => {
-                                let ack = serde_json::json!({
-                                    "type": "cmd_ack",
-                                    "ok": false,
-                                    "error": format!("Invalid command JSON: {e}"),
-                                })
-                                .to_string();
+                                let ack = make_ack(false, None, Some(format!("Invalid command JSON: {e}")));
                                 if sender.send(Message::Text(ack.into())).await.is_err() {
                                     break;
                                 }
@@ -538,36 +585,46 @@ async fn drive_ws(socket: WebSocket, st: BridgeState) {
                         match res {
                             Ok(Ok(effect)) => {
                                 spawn_ui_command_effect(effect, &st.sync_client);
-                                let ack = serde_json::json!({
-                                    "type": "cmd_ack",
-                                    "ok": true,
-                                    "soundGen": st.engine.sound_gen(),
-                                })
-                                .to_string();
+                                // Flush the latest pending snapshot queued during `handle_ui_command`
+                                // BEFORE sending `cmd_ack` so the client never sees a stale state after ack.
+                                let mut latest_snap: Option<String> = None;
+                                loop {
+                                    match ui_rx.try_recv() {
+                                        Ok(s) => latest_snap = Some(s),
+                                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                                            latest_snap = serde_json::to_string(&serde_json::json!({
+                                                "type": "state_snapshot",
+                                                "data": st.engine.snapshot()
+                                            }))
+                                            .ok();
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                if let Some(snap_json) = latest_snap
+                                    && sender.send(Message::Text(snap_json.into())).await.is_err()
+                                {
+                                    break;
+                                }
+                                let ack = make_ack(true, Some(st.engine.sound_gen()), None);
                                 if sender.send(Message::Text(ack.into())).await.is_err() {
                                     break;
                                 }
                             }
                             Ok(Err(e)) => {
                                 eprintln!("[glamour-bridge] WS command failed: {e}");
-                                let ack = serde_json::json!({
-                                    "type": "cmd_ack",
-                                    "ok": false,
-                                    "error": e.to_string(),
-                                })
-                                .to_string();
+                                let ack = make_ack(false, None, Some(e.to_string()));
                                 if sender.send(Message::Text(ack.into())).await.is_err() {
                                     break;
                                 }
                             }
                             Err(join_err) => {
                                 eprintln!("[glamour-bridge] WS command worker failed: {join_err}");
-                                let ack = serde_json::json!({
-                                    "type": "cmd_ack",
-                                    "ok": false,
-                                    "error": format!("command worker failed: {join_err}"),
-                                })
-                                .to_string();
+                                let ack = make_ack(
+                                    false,
+                                    None,
+                                    Some(format!("command worker failed: {join_err}")),
+                                );
                                 if sender.send(Message::Text(ack.into())).await.is_err() {
                                     break;
                                 }
@@ -587,10 +644,11 @@ fn spawn_ui_command_effect(effect: UiCommandEffect, sync_client: &SyncClient) {
             UiCommandEffect::FlagMod {
                 slice_sha256,
                 reason,
+                gb_mod_id,
             } => {
                 let client = sync_client.clone();
                 tokio::spawn(async move {
-                    if !client.flag_mod(&slice_sha256, &reason).await {
+                    if !client.flag_mod_with_gb(&slice_sha256, &reason, gb_mod_id).await {
                         eprintln!(
                             "[glamour-bridge] warning: failed to submit flag_mod({}, {reason}) to sync server",
                             crate::identity::short_prefix(&slice_sha256, 12)

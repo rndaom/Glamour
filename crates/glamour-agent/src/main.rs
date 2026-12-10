@@ -18,7 +18,7 @@ use glamour_agent::config::{
     migrate_legacy_synclock_config_if_needed, room_key_for_match,
 };
 use glamour_agent::doctor::{
-    DoctorOptions, default_citadel_dir, discover_panorama_files_dir, normalize_citadel_dir,
+    DoctorOptions, default_citadel_dir, normalize_citadel_dir, resolve_panorama_files_dir,
     run_doctor,
 };
 use glamour_agent::engine::GlamourEngine;
@@ -651,18 +651,25 @@ async fn wait_for_shutdown_signal() {
 
 #[cfg(target_os = "linux")]
 fn cleanup_linux_fuse_mountpoint(citadel_dir: &Path) {
+    let proc_mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let canon_parent = std::fs::canonicalize(citadel_dir).ok();
     for subdir in ["glamour", "synclock"] {
         let mountpoint = citadel_dir.join(subdir);
         let enotconn = std::fs::metadata(&mountpoint)
             .err()
             .and_then(|e| e.raw_os_error())
             == Some(107);
-        let proc_mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
         let mp_str = mountpoint.to_string_lossy();
+        let mp_canon = canon_parent
+            .as_ref()
+            .map(|p| p.join(subdir).to_string_lossy().into_owned());
         let mounted = enotconn
-            || proc_mounts
-                .lines()
-                .any(|line| line.split_whitespace().nth(1).is_some_and(|m| m == mp_str));
+            || proc_mounts.lines().any(|line| {
+                line.split_whitespace().nth(1).is_some_and(|raw| {
+                    let unescaped = glamour_agent::doctor::unescape_proc_mount_path(raw);
+                    unescaped == mp_str || mp_canon.as_deref() == Some(unescaped.as_str())
+                })
+            });
         if mounted {
             let mut unmounted = false;
             for bin in ["fusermount3", "fusermount"] {
@@ -701,12 +708,15 @@ async fn cancel_active_match(
     if let Some(cancel) = active_match_cancel.take() {
         let _ = cancel.send(()).await;
     }
-    if let Some(task) = active_match_task.take()
-        && tokio::time::timeout(Duration::from_millis(500), task)
+    if let Some(mut task) = active_match_task.take()
+        && tokio::time::timeout(Duration::from_millis(500), &mut task)
             .await
             .is_err()
     {
-        eprintln!("[glamour-agent] warning: match session shutdown exceeded 500ms timeout");
+        task.abort();
+        eprintln!(
+            "[glamour-agent] warning: match session shutdown exceeded 500ms timeout; aborted task"
+        );
     }
 }
 
@@ -728,8 +738,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let settings_path = cli.config_dir.join("settings.json");
         let mut settings = GlamourSettings::load_or_default(&settings_path);
         let cleared = settings.quarantined_hashes.len();
-        settings.quarantined_hashes.clear();
-        settings.save(&settings_path)?;
+        if cleared > 0 {
+            settings.quarantined_hashes.clear();
+            settings.save(&settings_path)?;
+        }
+        let sentinel_path = default_cache_dir().join("active_peers.json");
+        let _ = std::fs::remove_file(&sentinel_path);
         eprintln!(
             "[glamour-agent] cleared {cleared} quarantined peer hash(es) in {}",
             settings_path.display()
@@ -781,7 +795,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let bound_port = bridge_listener.local_addr()?.port();
 
     let stock_vpk = Arc::new(VpkArchive::open(cli.citadel_dir.join("pak01_dir.vpk"))?);
-    let resolved_panorama_dir = cli.panorama_dir.or_else(discover_panorama_files_dir);
+    let resolved_panorama_dir = resolve_panorama_files_dir(cli.panorama_dir.as_deref());
     let mut panorama_files = resolved_panorama_dir
         .as_deref()
         .map(|d| {
@@ -836,7 +850,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let shutdown_notify = Arc::new(Notify::new());
     let clean_exit = Arc::new(AtomicBool::new(true));
     let sync_client = SyncClient::new(Arc::clone(&engine));
-    let (bridge_addr, _bridge_handle) = start_bridge_server_on_listener(
+    let (bridge_addr, bridge_handle) = start_bridge_server_on_listener(
         bridge_listener,
         Arc::clone(&engine),
         sync_client.clone(),
@@ -1000,9 +1014,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Tail Deadlock's console.log for live match discovery.
     let (log_tx, mut log_rx) = mpsc::unbounded_channel();
-    let _tailer = spawn_console_tailer(cli.citadel_dir.join("console.log"), log_tx);
+    let tailer = spawn_console_tailer(cli.citadel_dir.join("console.log"), log_tx);
     let mut log_stream_open = true;
 
+    let mut active_match_key: Option<(String, String)> = None;
     let mut active_match_cancel: Option<mpsc::Sender<()>> = None;
     let mut active_match_task: Option<tokio::task::JoinHandle<()>> = None;
 
@@ -1027,7 +1042,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 match ev {
                     MatchLifecycleEvent::MatchFound { lobby_id, match_id } => {
+                        let key = (lobby_id.clone(), match_id.clone());
+                        if active_match_key.as_ref() == Some(&key) && engine.in_match() {
+                            continue;
+                        }
                         cancel_active_match(&mut active_match_cancel, &mut active_match_task).await;
+                        active_match_key = Some(key);
                         let wait_budget = engine.on_match_found(match_id.clone());
                         let room_key = room_key_for_match(&match_id, &lobby_id);
                         let (cancel_tx, cancel_rx) = mpsc::channel(1);
@@ -1037,7 +1057,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             sc.run_match_session(room_key, wait_budget, cancel_rx).await;
                         }));
                     }
-                    MatchLifecycleEvent::MatchEnded { .. } => {
+                    MatchLifecycleEvent::MatchEnded { match_id, .. } => {
+                        if engine.match_id().as_deref() != Some(match_id.as_str()) {
+                            continue;
+                        }
+                        active_match_key = None;
                         cancel_active_match(&mut active_match_cancel, &mut active_match_task).await;
                         engine.on_match_ended();
                     }
@@ -1053,6 +1077,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     MatchLifecycleEvent::LocalServerSpawned { map_name } => {
                         // Entering a local solo sandbox (not Hideout) terminates any prior match session.
                         if map_name != "dl_hideout" {
+                            active_match_key = None;
                             cancel_active_match(&mut active_match_cancel, &mut active_match_task).await;
                             engine.on_match_ended();
                         }
@@ -1070,6 +1095,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    tailer.abort();
+    shutdown_notify.notify_waiters();
+    let _ = tokio::time::timeout(Duration::from_millis(250), bridge_handle).await;
     cancel_active_match(&mut active_match_cancel, &mut active_match_task).await;
     if clean_exit.load(Ordering::Acquire) {
         engine.clear_crash_sentinel();

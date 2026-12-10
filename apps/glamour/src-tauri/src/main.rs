@@ -13,6 +13,7 @@ fn configure_linux_webkit_env() {
         unsafe {
             std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
         }
+        glamour_lib::mark_dmabuf_disabled_by_glamour();
     }
 
     // When spawned from Steam's Deadlock launch wrapper (`--steam-session`), strip
@@ -29,6 +30,9 @@ fn configure_linux_webkit_env() {
         "AMD_VK_PIPELINE_CACHE_FILENAME",
         "AMD_VK_USE_PIPELINE_CACHE",
         "SteamOverlayGameId",
+        "MANGOHUD",
+        "ENABLE_VKBASALT",
+        "VK_LAYER_PATH",
     ];
     for key in STEAM_GFX_ENV_VARS {
         if std::env::var_os(key).is_some() {
@@ -38,9 +42,28 @@ fn configure_linux_webkit_env() {
             }
         }
     }
+    let is_steam_session = std::env::args().skip(1).any(|a| a == "--steam-session");
+    if let Some(preload) = std::env::var_os("LD_PRELOAD") {
+        let lower = preload.to_string_lossy().to_ascii_lowercase();
+        if is_steam_session
+            || lower.contains("gameoverlayrenderer")
+            || lower.contains("mangohud")
+            || lower.contains("steam")
+        {
+            // SAFETY: Single-threaded process startup before any threads exist.
+            unsafe {
+                std::env::remove_var("LD_PRELOAD");
+            }
+        }
+    }
 }
 
 fn main() {
+    if std::env::args().skip(1).any(|a| a == "--uninstall-cleanup") {
+        glamour_lib::run_headless_uninstall_cleanup();
+        return;
+    }
+
     #[cfg(target_os = "linux")]
     configure_linux_webkit_env();
 

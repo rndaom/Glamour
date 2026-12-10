@@ -22,8 +22,7 @@
     <!-- Windows WiX MSI installer: deep-sign bundled executables first, then sign MSI -->
     <msi-file path="Glamour_*_x64_en-US.msi" min-matches="1" max-matches="1">
       <pe-file-set>
-        <include path="**/glamour*.exe" min-matches="0" max-matches="unbounded"/>
-        <include path="**/glamour-agent.exe" min-matches="0" max-matches="unbounded"/>
+        <include path="**/glamour*.exe" min-matches="1" max-matches="unbounded"/>
         <for-each>
           <authenticode-sign/>
         </for-each>
@@ -33,6 +32,7 @@
 
     <!-- Optional top-level executables (for standalone/unpacked signing runs) -->
     <pe-file-set>
+      <include path="Glamour.exe" min-matches="0" max-matches="1"/>
       <include path="glamour.exe" min-matches="0" max-matches="1"/>
       <include path="glamour-desktop.exe" min-matches="0" max-matches="1"/>
       <include path="glamour-agent.exe" min-matches="0" max-matches="1"/>

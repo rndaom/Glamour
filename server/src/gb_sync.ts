@@ -737,7 +737,8 @@ async function handleUnavailableCachedMod(
   knownNsfw: boolean,
   thresholds: FlagThresholds,
   nowIso: string,
-): Promise<number> {
+  remainingWrites: number,
+): Promise<{ writes: number; hitBudget: boolean }> {
   let writes = 0;
 
   // Revoke any hash-indexed sha256:<hash> records associated with this removed/withheld mod.
@@ -763,6 +764,9 @@ async function handleUnavailableCachedMod(
         thresholds,
       );
       if (!isModIndexRecordSemanticallyEqual(existingHash, revoked)) {
+        if (writes >= remainingWrites) {
+          return { writes, hitBudget: true };
+        }
         await putModIndexRecord(kv, revoked);
         writes++;
       }
@@ -770,24 +774,32 @@ async function handleUnavailableCachedMod(
   }
 
   if (cached && (knownNsfw || cached.nsfw)) {
-    // Keep NSFW block marker active with no downloadable files for players who still own the file.
+    // Keep NSFW + blocked marker active with no downloadable files for players who still own the file.
     const nextRecord: GbModMetaRecord = {
       ...cached,
       nsfw: true,
+      blocked: true,
       hasContentRatings: cached.hasContentRatings || knownNsfw,
       files: [],
       updatedAt: nowIso,
     };
     if (!isGbModRecordSemanticallyEqual(cached, nextRecord)) {
+      if (writes >= remainingWrites) {
+        return { writes, hitBudget: true };
+      }
       await putGbModRecord(kv, nextRecord);
       writes++;
     }
   } else if (cached) {
     // Revoke stale SFW verification if the mod was withheld/trashed/made private.
+    if (writes >= remainingWrites) {
+      return { writes, hitBudget: true };
+    }
     await kv.delete(gbModKey(gbModId));
+    writes++;
   }
 
-  return writes;
+  return { writes, hitBudget: false };
 }
 
 async function readPrevNextStartPage(kv: KVNamespace): Promise<number> {
@@ -859,6 +871,7 @@ export async function syncGameBananaDeadlockMods(
   let hitError = false;
   let hitWriteBudget = false;
   let lastDeepPageVisited: number | null = null;
+  let firstDeferredDeepPage: number | null = null;
 
   for (const page of pagePlan) {
     let parsedPage: GbIndexPage;
@@ -886,15 +899,24 @@ export async function syncGameBananaDeadlockMods(
       for (const unavailableId of parsedPage.unavailableModIds) {
         skippedCount++;
         const cachedUnavailable = await getGbModRecord(env.MOD_INDEX, unavailableId);
-        kvWrites += await handleUnavailableCachedMod(
+        const unavailRes = await handleUnavailableCachedMod(
           env.MOD_INDEX,
           unavailableId,
           cachedUnavailable,
           false,
           thresholds,
           nowIso,
+          Math.max(0, maxKvWrites - kvWrites),
         );
+        kvWrites += unavailRes.writes;
+        if (unavailRes.hitBudget) {
+          hitWriteBudget = true;
+          break;
+        }
       }
+    }
+    if (hitWriteBudget) {
+      break;
     }
 
     if (parsedPage.rawRecordCount === 0) {
@@ -918,15 +940,18 @@ export async function syncGameBananaDeadlockMods(
       let profileFetchedThisRun = false;
       let skipRecord = false;
 
-      const needsProfile =
+      const wantsProfile =
         fetchProfiles &&
         summary.hasFiles &&
         !summary.isObsolete &&
-        profilesFetched < maxProfileFetches &&
         (forceRefresh ||
           !cached ||
           cachedHasPendingAv ||
           (summary.dateModified !== undefined && cached.dateModified !== summary.dateModified));
+      const needsProfile = wantsProfile && profilesFetched < maxProfileFetches;
+      if (wantsProfile && !needsProfile && page > 1 && firstDeferredDeepPage === null) {
+        firstDeferredDeepPage = page;
+      }
 
       if (needsProfile) {
         try {
@@ -945,14 +970,20 @@ export async function syncGameBananaDeadlockMods(
           } else if (profile.isWithheld || profile.isTrashed || profile.isPrivate) {
             skippedCount++;
             skipRecord = true;
-            kvWrites += await handleUnavailableCachedMod(
+            const unavailRes = await handleUnavailableCachedMod(
               env.MOD_INDEX,
               summary.gbModId,
               cached,
               nsfw || profile.nsfw,
               thresholds,
               nowIso,
+              Math.max(0, maxKvWrites - kvWrites),
             );
+            kvWrites += unavailRes.writes;
+            if (unavailRes.hitBudget) {
+              hitWriteBudget = true;
+              break;
+            }
           } else {
             nsfw = nsfw || profile.nsfw;
             hasContentRatings = hasContentRatings || profile.hasContentRatings;
@@ -964,6 +995,9 @@ export async function syncGameBananaDeadlockMods(
           errors.push(
             `mod ${summary.gbModId}: ${error instanceof Error ? error.message : String(error)}`,
           );
+          if (page > 1 && firstDeferredDeepPage === null) {
+            firstDeferredDeepPage = page;
+          }
         }
       }
 
@@ -1052,9 +1086,17 @@ export async function syncGameBananaDeadlockMods(
           thresholds,
         );
         if (!existingHash || !isModIndexRecordSemanticallyEqual(existingHash, updatedHash)) {
+          if (kvWrites >= maxKvWrites) {
+            hitWriteBudget = true;
+            break;
+          }
           await putModIndexRecord(env.MOD_INDEX, updatedHash);
           kvWrites++;
         }
+      }
+
+      if (hitWriteBudget) {
+        break;
       }
 
       modsIndexed++;
@@ -1080,7 +1122,10 @@ export async function syncGameBananaDeadlockMods(
   }
 
   if (!hitError && !hitWriteBudget) {
-    if (reachedCatalogEnd) {
+    if (firstDeferredDeepPage !== null) {
+      // Do not advance the rolling cursor past a deep page whose profile fetches were deferred.
+      nextStartPage = firstDeferredDeepPage;
+    } else if (reachedCatalogEnd) {
       nextStartPage = 1;
     } else if (lastDeepPageVisited !== null) {
       nextStartPage = lastDeepPageVisited + 1;

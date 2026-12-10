@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Check, X } from 'lucide-react';
 import {
   selectHeroSlot,
@@ -29,8 +30,11 @@ export function HeroDrawer({ hero, onClose, onWardrobe }: HeroDrawerProps) {
   const open = hero !== null;
   // Keep the last hero rendered while the sheet slides away.
   const [shown, setShown] = useState<HeroWardrobeEntry | null>(hero);
+  const [busy, setBusy] = useState(false);
   const closeRef = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (hero) setShown(hero);
@@ -43,42 +47,49 @@ export function HeroDrawer({ hero, onClose, onWardrobe }: HeroDrawerProps) {
       const onKey = (e: KeyboardEvent) => {
         if (e.key === 'Escape') {
           e.preventDefault();
-          onClose();
+          e.stopPropagation();
+          onCloseRef.current();
         }
       };
-      window.addEventListener('keydown', onKey);
+      window.addEventListener('keydown', onKey, true);
       return () => {
         window.clearTimeout(id);
-        window.removeEventListener('keydown', onKey);
+        window.removeEventListener('keydown', onKey, true);
       };
     }
     returnFocus.current?.focus({ preventScroll: true });
     returnFocus.current = null;
     return undefined;
-  }, [open, onClose]);
+  }, [open]);
 
   const pick = async (slot: ModSlot, modId: string | null) => {
-    if (!shown) return;
+    if (!shown || busy) return;
+    setBusy(true);
     try {
       onWardrobe(await selectHeroSlot(shown.slug, slot, modId));
     } catch {
       // Selection stays as it was.
+    } finally {
+      setBusy(false);
     }
   };
 
   const share = async (shareMine?: boolean, seeOthers?: boolean) => {
-    if (!shown) return;
+    if (!shown || busy) return;
+    setBusy(true);
     try {
       onWardrobe(await setHeroSharing(shown.slug, shareMine, seeOthers));
     } catch {
       // Toggle stays as it was.
+    } finally {
+      setBusy(false);
     }
   };
 
   const h = shown;
   const modCount = h ? new Set([...h.skins, ...h.audios].map((m) => m.id)).size : 0;
 
-  return (
+  return createPortal(
     <>
       <div className="drawer-scrim" data-open={open ? '' : undefined} onClick={onClose} />
       <aside
@@ -109,6 +120,7 @@ export function HeroDrawer({ hero, onClose, onWardrobe }: HeroDrawerProps) {
                 empty={`No skins for ${h.displayName} yet. Add a .vpk from the Mods page.`}
                 mods={h.skins}
                 activeId={h.activeSkinId}
+                busy={busy}
                 onPick={(id) => void pick('skin', id)}
               />
               <OptionGroup
@@ -116,6 +128,7 @@ export function HeroDrawer({ hero, onClose, onWardrobe }: HeroDrawerProps) {
                 empty={`No audio mods for ${h.displayName} yet.`}
                 mods={h.audios}
                 activeId={h.activeAudioId}
+                busy={busy}
                 onPick={(id) => void pick('audio', id)}
               />
 
@@ -125,12 +138,14 @@ export function HeroDrawer({ hero, onClose, onWardrobe }: HeroDrawerProps) {
                   label="Show mine to others"
                   caption={`Other Glamour players see your ${h.displayName} the way you do.`}
                   checked={h.shareMine}
+                  disabled={busy}
                   onChange={(v) => void share(v, undefined)}
                 />
                 <SwitchRow
                   label={'See others\u2019 mods'}
                   caption={`See the ${h.displayName} mods other players picked.`}
                   checked={h.seeOthers}
+                  disabled={busy}
                   onChange={(v) => void share(undefined, v)}
                 />
               </section>
@@ -138,7 +153,8 @@ export function HeroDrawer({ hero, onClose, onWardrobe }: HeroDrawerProps) {
           </>
         ) : null}
       </aside>
-    </>
+    </>,
+    document.body,
   );
 }
 
@@ -156,12 +172,14 @@ function OptionGroup({
   empty,
   mods,
   activeId,
+  busy,
   onPick,
 }: {
   title: string;
   empty: string;
   mods: ModSlotCard[];
   activeId: string | null;
+  busy: boolean;
   onPick: (id: string | null) => void;
 }) {
   return (
@@ -174,7 +192,13 @@ function OptionGroup({
       ) : (
         <ul className="option-list" role="radiogroup" aria-label={title}>
           <li>
-            <Option name="Default" caption={null} selected={activeId === null} onSelect={() => onPick(null)} />
+            <Option
+              name="Default"
+              caption={null}
+              selected={activeId === null}
+              disabled={busy}
+              onSelect={() => onPick(null)}
+            />
           </li>
           {mods.map((m) => (
             <li key={m.id}>
@@ -182,7 +206,7 @@ function OptionGroup({
                 name={m.name}
                 caption={modCaption(m)}
                 selected={activeId === m.id}
-                disabled={m.corrupt}
+                disabled={busy || m.corrupt}
                 onSelect={() => onPick(m.id)}
               />
             </li>

@@ -78,6 +78,14 @@ pub fn build_convar_8track_soundstack(stock: &VpkArchive) -> Result<Vec<u8>> {
         )?;
     }
 
+    // Idempotency guard: if ConVar switching operators were already injected, return as-is.
+    if operators
+        .iter()
+        .any(|op| op.get("name").and_then(Kv3Node::as_str) == Some("get_gen_convar"))
+    {
+        return vrf.serialize();
+    }
+
     // 2. Locate `track1_parameters` and redirect its `vsnd_files_field_name` to `@final_track1_field_name.output`.
     let track1_idx = operators
         .iter()
@@ -86,9 +94,13 @@ pub fn build_convar_8track_soundstack(stock: &VpkArchive) -> Result<Vec<u8>> {
 
     let track1_op = &mut operators[track1_idx];
     let mut updated_field = false;
+    let mut original_track1_field: Option<String> = None;
     if let Some(entries) = track1_op.as_object_mut() {
         for (k, v) in entries.iter_mut() {
             if k == "vsnd_files_field_name" {
+                if original_track1_field.is_none() {
+                    original_track1_field = v.as_str().map(str::to_string);
+                }
                 *v = Kv3Node::string("@final_track1_field_name.output");
                 updated_field = true;
             }
@@ -97,8 +109,14 @@ pub fn build_convar_8track_soundstack(stock: &VpkArchive) -> Result<Vec<u8>> {
                 && let Some(ov) = v.get_mut("vsnd_files_field_name")
             {
                 if let Some(val_field) = ov.get_mut("value") {
+                    if original_track1_field.is_none() {
+                        original_track1_field = val_field.as_str().map(str::to_string);
+                    }
                     *val_field = Kv3Node::string("@final_track1_field_name.output");
                 } else {
+                    if original_track1_field.is_none() {
+                        original_track1_field = ov.as_str().map(str::to_string);
+                    }
                     *ov = Kv3Node::string("@final_track1_field_name.output");
                 }
                 updated_field = true;
@@ -110,6 +128,9 @@ pub fn build_convar_8track_soundstack(stock: &VpkArchive) -> Result<Vec<u8>> {
             "could not locate vsnd_files_field_name inside track1_parameters".into(),
         ));
     }
+    let orig_field_ref = original_track1_field
+        .as_deref()
+        .unwrap_or("@public.vsnd_files_field_name_track_1");
 
     // 3. Insert ConVar selector operators immediately before `track1_parameters`.
     let injected_ops = vec![
@@ -160,7 +181,7 @@ pub fn build_convar_8track_soundstack(stock: &VpkArchive) -> Result<Vec<u8>> {
             ("operator", "ctrl_switch_string"),
             ("execute_once", "true"),
             ("input_switch", "@public.vsnd_convar_enable"),
-            ("input1", "@public.vsnd_files_field_name_track_1"),
+            ("input1", orig_field_ref),
             ("input2", "@pick_rN.output"),
         ]),
     ];
@@ -188,6 +209,8 @@ pub struct MaterializedSoundOverrides {
 pub struct HeroSoundSlotPlan {
     pub slug: String,
     pub soundevents_path_c: String,
+    /// Number of rotating SFX slot generations (`1..=NUM_SFX_ROTATING_GENS`) baked into `compiled_soundevents`.
+    pub num_gens: u8,
     /// Multi-generation `.vsndevts_c` loaded once at startup (`vsnd_convar_enable = true`, `vsnd_files_r0..rN`).
     pub compiled_soundevents: Vec<u8>,
     /// `stock_vsnd_logical` (e.g. `sounds/abilities/abrams/foo.vsnd`) -> slot stem (`sfx_sm_000.vsnd`).
@@ -429,6 +452,7 @@ impl HeroSoundSlotPlan {
         Ok(Self {
             slug: slug.to_string(),
             soundevents_path_c: se_norm_c,
+            num_gens,
             compiled_soundevents,
             stock_to_slot_stem,
             stem_to_stock_c,
@@ -458,7 +482,7 @@ impl HeroSoundSlotPlan {
         gen_idx: u8,
         mod_vpk: &VpkArchive,
     ) -> Result<MaterializedSoundOverrides> {
-        let eff_gen = gen_idx % NUM_SFX_ROTATING_GENS;
+        let eff_gen = gen_idx % self.num_gens.max(1);
         let mut out = MaterializedSoundOverrides::default();
 
         for (stock_logical, stem) in &self.stock_to_slot_stem {
@@ -512,7 +536,7 @@ impl HeroSoundSlotPlan {
                 self.slug
             )));
         }
-        let eff_gen = gen_idx % NUM_SFX_ROTATING_GENS;
+        let eff_gen = gen_idx % self.num_gens.max(1);
         let mut out = BTreeMap::new();
         let mut modded_count = 0usize;
 
@@ -549,7 +573,7 @@ impl HeroSoundSlotPlan {
         stock: &VpkArchive,
         mod_vpk: Option<&VpkArchive>,
     ) -> Result<(BTreeMap<String, Vec<u8>>, usize)> {
-        let eff_gen = gen_idx % NUM_SFX_ROTATING_GENS;
+        let eff_gen = gen_idx % self.num_gens.max(1);
         let mut out = BTreeMap::new();
         let mut modded_count = 0usize;
 

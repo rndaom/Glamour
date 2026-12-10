@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,20 @@ use crate::{Error, Result};
 
 const BRIDGE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_LOG_TAIL_BYTES: u64 = 256 * 1024;
+
+static BRIDGE_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn bridge_http_client() -> Result<&'static reqwest::Client> {
+    if let Some(c) = BRIDGE_HTTP_CLIENT.get() {
+        return Ok(c);
+    }
+    let built = reqwest::Client::builder()
+        .timeout(BRIDGE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let _ = BRIDGE_HTTP_CLIENT.set(built);
+    Ok(BRIDGE_HTTP_CLIENT.get().expect("client initialized"))
+}
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -71,6 +86,9 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
     #[cfg(target_os = "windows")]
     {
+        if let Some(alive) = crate::steam_vdf::windows_pid_exists(pid) {
+            return alive;
+        }
         use std::os::windows::process::CommandExt;
         let filter = format!("PID eq {pid}");
         let Ok(out) = std::process::Command::new("tasklist")
@@ -94,9 +112,64 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
-/// Reads the live runtime beacon from `runtime.json`, cleaning it up automatically if its PID is dead.
+/// Checks whether `pid` is alive AND actually belongs to a `glamour-agent` process (guards
+/// against OS PID reuse leaving a stale `runtime.json` alive after a crash/reboot).
+pub fn is_glamour_agent_pid(pid: u32) -> bool {
+    if !is_pid_alive(pid) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let proc_dir = format!("/proc/{pid}");
+        let p = Path::new(&proc_dir);
+        if let Ok(comm) = std::fs::read_to_string(p.join("comm")) {
+            let trimmed = comm.trim();
+            if trimmed.eq_ignore_ascii_case("glamour-agent")
+                || trimmed.eq_ignore_ascii_case("glamour_agent")
+            {
+                return true;
+            }
+        }
+        if let Ok(exe) = std::fs::read_link(p.join("exe"))
+            && let Some(name) = exe.file_name().and_then(|s| s.to_str())
+        {
+            let clean = name.strip_suffix(" (deleted)").unwrap_or(name);
+            if clean.eq_ignore_ascii_case("glamour-agent") {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(matches) = crate::steam_vdf::windows_pid_matches_exe(pid, "glamour-agent.exe") {
+            return matches;
+        }
+        use std::os::windows::process::CommandExt;
+        let filter = format!("PID eq {pid}");
+        let Ok(out) = std::process::Command::new("tasklist")
+            .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        stdout.contains("\"glamour-agent.exe\"") && stdout.contains(&format!(",\"{pid}\","))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// Reads the live runtime beacon from `runtime.json`, cleaning it up automatically if its PID is
+/// dead or recycled to an unrelated process.
 pub fn read_live_beacon() -> Option<RuntimeBeacon> {
-    read_live_beacon_at(&runtime_beacon_path(), is_pid_alive)
+    read_live_beacon_at(&runtime_beacon_path(), is_glamour_agent_pid)
 }
 
 /// Reads and validates a runtime beacon at an explicit path using a custom PID-liveness predicate.
@@ -155,23 +228,29 @@ pub async fn get_live_runtime_status_with_beacon(
 ) -> LiveRuntimeStatus {
     if let Some(beacon) = read_live_beacon_at(beacon_path, is_pid_alive) {
         let live_snapshot = fetch_bridge_state(&beacon).await.ok();
-        let state = derive_live_state(live_snapshot.as_ref());
-        return LiveRuntimeStatus {
-            state,
-            agent_running: true,
-            agent_pid: Some(beacon.pid),
-            agent_version: Some(beacon.version),
-            mount_mode: Some(beacon.mount_mode),
-            bridge_port: Some(beacon.port),
-            live_snapshot,
-            steam_configured,
-            deadlock_found,
-            server_url: if beacon.server_url.trim().is_empty() {
-                default_server_url
-            } else {
-                beacon.server_url
-            },
-        };
+        // If the bridge did not respond AND the PID does not belong to glamour-agent,
+        // treat the beacon as a stale PID-recycled file and clean it up immediately.
+        if live_snapshot.is_none() && !is_glamour_agent_pid(beacon.pid) {
+            let _ = std::fs::remove_file(beacon_path);
+        } else {
+            let state = derive_live_state(live_snapshot.as_ref());
+            return LiveRuntimeStatus {
+                state,
+                agent_running: true,
+                agent_pid: Some(beacon.pid),
+                agent_version: Some(beacon.version),
+                mount_mode: Some(beacon.mount_mode),
+                bridge_port: Some(beacon.port),
+                live_snapshot,
+                steam_configured,
+                deadlock_found,
+                server_url: if beacon.server_url.trim().is_empty() {
+                    default_server_url
+                } else {
+                    beacon.server_url
+                },
+            };
+        }
     }
 
     let state = if steam_configured && deadlock_found {
@@ -213,9 +292,7 @@ fn derive_live_state(snapshot: Option<&serde_json::Value>) -> String {
 }
 
 async fn fetch_bridge_state(beacon: &RuntimeBeacon) -> Result<serde_json::Value> {
-    let client = reqwest::Client::builder()
-        .timeout(BRIDGE_TIMEOUT)
-        .build()?;
+    let client = bridge_http_client()?;
     let url = format!("http://127.0.0.1:{}/api/state", beacon.port);
     let resp = client
         .get(&url)
@@ -245,9 +322,7 @@ pub async fn forward_live_command_at(
     let Some(beacon) = read_live_beacon_at(beacon_path, is_pid_alive) else {
         return Ok(false);
     };
-    let client = reqwest::Client::builder()
-        .timeout(BRIDGE_TIMEOUT)
-        .build()?;
+    let client = bridge_http_client()?;
     let url = format!("http://127.0.0.1:{}/api/cmd", beacon.port);
     let resp = match client
         .post(&url)
@@ -257,7 +332,12 @@ pub async fn forward_live_command_at(
         .await
     {
         Ok(r) => r,
-        Err(_) => return Ok(false),
+        Err(_) => {
+            if !is_glamour_agent_pid(beacon.pid) {
+                let _ = std::fs::remove_file(beacon_path);
+            }
+            return Ok(false);
+        }
     };
     if resp.status().is_success() {
         return Ok(true);

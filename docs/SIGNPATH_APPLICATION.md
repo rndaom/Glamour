@@ -72,10 +72,10 @@ Architectural safety and legitimacy guarantees:
 - Zero DLL injection into Deadlock or Steam.
 - Zero process memory reading/writing (`ReadProcessMemory`, `WriteProcessMemory`,
   or debugging APIs are never used).
-- Zero third-party kernel drivers. On Windows, Glamour mounts a strictly
-  read-only Source 2 VPK overlay via userspace loopback WebDAV (Windows built-in
-  WebClient) with automatic fallback to disk-backed materialized VPKs, and
-  cleanly restores `gameinfo.gi` on exit.
+- Zero custom kernel drivers. On Windows, Glamour mounts a strictly
+  read-only Source 2 VPK overlay via signed open-source WinFsp (with an
+  automatic zero-driver fallback to disk-backed materialized VPKs when
+  WinFsp is not installed), and cleanly restores `gameinfo.gi` on exit.
 - Multi-layer safety for untrusted remote mods: strict per-hero asset isolation
   (no global HUD/map/gameplay overrides), Source 2 binary validation rejecting
   wallhack/invisible materials and abnormal hitboxes, audio re-encoding (CDR),
@@ -120,7 +120,7 @@ Approvals & key protection:
 - [x] OSI-approved open-source license (`MIT`), no commercial dual-licensing.
 - [x] Publicly accessible source repository on GitHub.
 - [x] Zero proprietary code or redistributed Valve game files (`--no-game` release builds; documented in `ASSET_PROVENANCE.md`).
-- [x] Actively maintained with public releases (`v0.1.0`–`v0.1.3`+) and clear public documentation (`README.md`).
+- [x] Actively maintained with public releases (`v0.1.0`–`v0.2.4`+) and clear public documentation (`README.md`).
 - [x] Free of malware, adware, telemetry, and security-control bypasses.
 - [x] `CODE_SIGNING_POLICY.md` published with exact SignPath Foundation attribution, artifact scope, roles, privacy policy, and incident response.
 - [x] `SECURITY.md` published with private vulnerability reporting and architecture guarantees.
@@ -133,7 +133,7 @@ Approvals & key protection:
 Complete these steps in order after SignPath Foundation approves the application:
 
 1. **Install the SignPath GitHub App:**
-   - In SignPath.io, open **Configuration -> Build Systems -> GitHub Actions** and install the SignPath GitHub App on your repository (`rndaom/glamour` or `rndaom/glamour`).
+   - In SignPath.io, open **Configuration -> Build Systems -> GitHub Actions** and install the SignPath GitHub App on your repository (`rndaom/glamour`).
    - Confirm the trusted repository URL and workflow path (`.github/workflows/release.yml`) match your repository.
 
 2. **Create the SignPath Project (`glamour`):**

@@ -35,9 +35,6 @@ pub fn install_glamour_search_path(
 
     let parsed = parse_search_paths(&raw);
     let legacy_to_remove = parsed.removable_legacy_synclock_lines();
-    if parsed.has_glamour_line() && legacy_to_remove.is_empty() {
-        return Ok(PatchOutcome::AlreadyInstalled);
-    }
 
     // Verify anchor exists BEFORE creating any backup file.
     let anchor_line_idx = parsed.first_anchor_line().ok_or_else(|| {
@@ -47,38 +44,71 @@ pub fn install_glamour_search_path(
         )
     })?;
 
+    let glamour_lines = parsed.glamour_entry_lines();
+    let already_properly_placed = glamour_lines.len() == 1
+        && glamour_lines[0] < anchor_line_idx
+        && legacy_to_remove.is_empty();
+    if already_properly_placed {
+        return Ok(PatchOutcome::AlreadyInstalled);
+    }
+
     let backup_path = citadel_dir.join(format!("gameinfo.gi.bak-{backup_date}"));
-    let created_backup = if !backup_path.exists() {
-        std::fs::copy(&gi_path, &backup_path)?;
+    let need_backup = if !backup_path.exists() {
+        true
+    } else if let Ok(existing_bak) = std::fs::read_to_string(&backup_path) {
+        !is_structurally_valid_gameinfo(&existing_bak)
+            || (!parsed.has_glamour_line()
+                && extract_pgi_version(&existing_bak) != extract_pgi_version(&raw))
+    } else {
+        true
+    };
+    let created_backup = if need_backup {
+        atomic_write_synced(citadel_dir, &backup_path, raw.as_bytes())?;
         Some(backup_path)
     } else {
         None
     };
 
-    let line_ending = if raw.contains("\r\n") { "\r\n" } else { "\n" };
-    let lines: Vec<&str> = raw.lines().collect();
-    let indent = leading_whitespace(lines[anchor_line_idx]);
-    let inserted_line = if indent.is_empty() {
-        "\t\t\tGame\t\t\t\tcitadel/glamour".to_string()
+    // Preserve each original line's exact ending (CRLF or LF); use anchor line's ending for insertion.
+    let raw_lines: Vec<&str> = split_lines_preserving_endings(&raw);
+    let anchor_raw = raw_lines[anchor_line_idx];
+    let anchor_ending = if anchor_raw.ends_with("\r\n") {
+        "\r\n"
+    } else if anchor_raw.ends_with('\n') {
+        "\n"
+    } else if raw.contains("\r\n") {
+        "\r\n"
     } else {
-        format!("{indent}Game\t\t\t\tcitadel/glamour")
+        "\n"
     };
-    let need_insert = !parsed.has_glamour_line();
+    let indent = leading_whitespace(anchor_raw);
+    let inserted_line = if indent.is_empty() {
+        format!("\t\t\tGame\t\t\t\tcitadel/glamour{anchor_ending}")
+    } else {
+        format!("{indent}Game\t\t\t\tcitadel/glamour{anchor_ending}")
+    };
 
-    let mut out: Vec<&str> = Vec::with_capacity(lines.len() + 1);
-    for (idx, line) in lines.iter().enumerate() {
-        if legacy_to_remove.contains(&idx) {
+    // If `citadel/glamour` was misplaced below `addons` or duplicated, remove the misplaced/duplicate
+    // removable lines and re-insert strictly above `anchor_line_idx`.
+    let mut to_skip = legacy_to_remove;
+    let mut need_insert = !parsed.has_glamour_line();
+    if !already_properly_placed && parsed.has_glamour_line() {
+        let removable = parsed.removable_only_glamour_lines();
+        if !removable.is_empty() {
+            to_skip.extend(removable);
+            need_insert = true;
+        }
+    }
+
+    let mut updated = String::with_capacity(raw.len() + inserted_line.len());
+    for (idx, line) in raw_lines.iter().enumerate() {
+        if to_skip.contains(&idx) {
             continue;
         }
         if need_insert && idx == anchor_line_idx {
-            out.push(&inserted_line);
+            updated.push_str(&inserted_line);
         }
-        out.push(line);
-    }
-
-    let mut updated = out.join(line_ending);
-    if raw.ends_with('\n') {
-        updated.push_str(line_ending);
+        updated.push_str(line);
     }
 
     atomic_write_synced(citadel_dir, &gi_path, updated.as_bytes())?;
@@ -99,16 +129,12 @@ pub fn remove_glamour_search_path(citadel_dir: impl AsRef<Path>) -> Result<bool>
         return Ok(false);
     }
 
-    let line_ending = if raw.contains("\r\n") { "\r\n" } else { "\n" };
-    let kept: Vec<&str> = raw
-        .lines()
-        .enumerate()
-        .filter(|(idx, _)| !to_remove.contains(idx))
-        .map(|(_, line)| line)
-        .collect();
-    let mut updated = kept.join(line_ending);
-    if raw.ends_with('\n') {
-        updated.push_str(line_ending);
+    let raw_lines = split_lines_preserving_endings(&raw);
+    let mut updated = String::with_capacity(raw.len());
+    for (idx, line) in raw_lines.iter().enumerate() {
+        if !to_remove.contains(&idx) {
+            updated.push_str(line);
+        }
     }
 
     atomic_write_synced(citadel_dir, &gi_path, updated.as_bytes())?;
@@ -162,8 +188,21 @@ pub fn recover_gameinfo_from_backup(citadel_dir: impl AsRef<Path>) -> Result<boo
         candidates.push((name_str.to_string(), mtime, path, content));
     }
 
-    // Prefer newest date suffix descending, tie-breaking on file modification time descending.
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    // Prefer strict `YYYY-MM-DD` dated Glamour backups over arbitrary user suffixes (e.g.
+    // `gameinfo.gi.bak-original`), then newest date descending, then modification time descending.
+    candidates.sort_by(|a, b| {
+        let a_dated = is_dated_backup_name(&a.0);
+        let b_dated = is_dated_backup_name(&b.0);
+        b_dated
+            .cmp(&a_dated)
+            .then_with(|| {
+                if a_dated && b_dated {
+                    b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1))
+                } else {
+                    b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0))
+                }
+            })
+    });
 
     let Some((_, _, _, backup_content)) = candidates.into_iter().next() else {
         return Ok(false);
@@ -187,11 +226,85 @@ fn atomic_write_synced(citadel_dir: &Path, target_path: &Path, bytes: &[u8]) -> 
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e.into());
     }
-    if let Err(e) = std::fs::rename(&tmp_path, target_path) {
+
+    #[cfg(windows)]
+    {
+        if let Ok(meta) = std::fs::metadata(target_path) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(target_path, perms);
+            }
+        }
+    }
+
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::fs::rename(&tmp_path, target_path) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(e) => {
+                let retryable = cfg!(windows)
+                    && matches!(e.raw_os_error(), Some(32 | 5))
+                    && attempt < 4;
+                if retryable {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    last_err = Some(e);
+                    continue;
+                }
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    if let Some(e) = last_err {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e.into());
     }
+
+    #[cfg(unix)]
+    if let Ok(dir) = File::open(citadel_dir) {
+        let _ = dir.sync_all();
+    }
     Ok(())
+}
+
+fn split_lines_preserving_endings(raw: &str) -> Vec<&str> {
+    if raw.is_empty() {
+        Vec::new()
+    } else {
+        raw.split_inclusive('\n').collect()
+    }
+}
+
+fn is_dated_backup_name(name: &str) -> bool {
+    let Some(suffix) = name.strip_prefix("gameinfo.gi.bak-") else {
+        return false;
+    };
+    let b = suffix.as_bytes();
+    b.len() == 10
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn extract_pgi_version(raw: &str) -> Option<String> {
+    let mut in_block_comment = false;
+    for line in raw.lines() {
+        let tokens = lex_kv_line(line, &mut in_block_comment);
+        if tokens.len() >= 2
+            && let (KvToken::Word(k), KvToken::Word(v)) = (&tokens[0], &tokens[1])
+            && k.eq_ignore_ascii_case("PGIVersion")
+        {
+            return Some(v.clone());
+        }
+    }
+    None
 }
 
 fn leading_whitespace(line: &str) -> &str {
@@ -249,10 +362,24 @@ impl ParsedGameInfo {
             .any(|e| is_glamour_kv(&e.key, &e.value))
     }
 
+    fn glamour_entry_lines(&self) -> Vec<usize> {
+        self.scoped_entries()
+            .filter(|e| is_glamour_kv(&e.key, &e.value))
+            .map(|e| e.line_idx)
+            .collect()
+    }
+
     fn first_anchor_line(&self) -> Option<usize> {
         self.scoped_entries()
-            .find(|e| is_anchor_kv(&e.key, &e.value))
+            .find(|e| !e.has_braces_on_line && is_anchor_kv(&e.key, &e.value))
             .map(|e| e.line_idx)
+    }
+
+    fn removable_only_glamour_lines(&self) -> HashSet<usize> {
+        self.scoped_entries()
+            .filter(|e| !e.has_braces_on_line && is_glamour_kv(&e.key, &e.value))
+            .map(|e| e.line_idx)
+            .collect()
     }
 
     fn removable_legacy_synclock_lines(&self) -> HashSet<usize> {
@@ -302,7 +429,11 @@ fn parse_search_paths(raw: &str) -> ParsedGameInfo {
                     line_words.push(w);
                 }
                 KvToken::OpenBrace => {
-                    let sec_name = if let Some(w) = line_words.pop() {
+                    let sec_name = if line_words.len() == 2 && is_kv_conditional(&line_words[1]) {
+                        let w = line_words.remove(0);
+                        line_words.clear();
+                        w.to_ascii_lowercase()
+                    } else if let Some(w) = line_words.pop() {
                         line_words.clear();
                         w.to_ascii_lowercase()
                     } else {
@@ -333,7 +464,9 @@ fn parse_search_paths(raw: &str) -> ParsedGameInfo {
             }
         }
 
-        if line_words.len() == 1 {
+        if line_words.len() == 1
+            || (line_words.len() == 2 && is_kv_conditional(&line_words[1]))
+        {
             pending_section = Some(line_words[0].to_ascii_lowercase());
         } else if line_words.len() >= 2 {
             pending_section = None;
@@ -425,10 +558,17 @@ fn lex_kv_line(line: &str, in_block_comment: &mut bool) -> Vec<KvToken> {
             i += 1;
             let mut s = String::new();
             while i < len {
-                if bytes[i] == b'\\' && i + 1 < len && bytes[i + 1] == b'"' {
-                    s.push('"');
-                    i += 2;
-                    continue;
+                if bytes[i] == b'\\' && i + 1 < len {
+                    if bytes[i + 1] == b'"' {
+                        s.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i + 1] == b'\\' {
+                        s.push('\\');
+                        i += 2;
+                        continue;
+                    }
                 }
                 if bytes[i] == b'"' {
                     i += 1;
@@ -457,6 +597,10 @@ fn lex_kv_line(line: &str, in_block_comment: &mut bool) -> Vec<KvToken> {
     }
 
     tokens
+}
+
+fn is_kv_conditional(word: &str) -> bool {
+    word.starts_with('[') && word.ends_with(']') && word.len() >= 3
 }
 
 fn is_game_search_key(key: &str) -> bool {

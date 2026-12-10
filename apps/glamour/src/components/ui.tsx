@@ -83,10 +83,12 @@ export function Checkbox({
   checked,
   onChange,
   children,
+  disabled,
 }: {
   checked: boolean;
   onChange: (next: boolean) => void;
   children: ReactNode;
+  disabled?: boolean;
 }) {
   return (
     <button
@@ -94,6 +96,7 @@ export function Checkbox({
       role="checkbox"
       aria-checked={checked}
       className="check-box"
+      disabled={disabled}
       onClick={() => onChange(!checked)}
     >
       <span className="check-box-mark">{checked ? <Check strokeWidth={3} /> : null}</span>
@@ -150,10 +153,16 @@ function loadPortrait(slug: string): Promise<string | null> {
       .then((url) => {
         // Only real raster portraits are shown. Vector placeholders (the browser
         // preview's ornate frames) fall back to the flat monogram instead.
-        if (!url || url.startsWith('data:image/svg')) return null;
+        if (!url || url.startsWith('data:image/svg')) {
+          portraitCache.delete(slug);
+          return null;
+        }
         return url;
       })
-      .catch(() => null);
+      .catch(() => {
+        portraitCache.delete(slug);
+        return null;
+      });
     portraitCache.set(slug, pending);
   }
   return pending;
@@ -218,6 +227,10 @@ export function HeroPortrait({
   const ref = useRef<HTMLDivElement>(null);
   const [url, setUrl] = usePortraitUrl(slug, eager ? undefined : ref);
   const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    setLoaded(false);
+  }, [slug, url]);
 
   return (
     <div className={className ? `portrait ${className}` : 'portrait'} ref={ref} data-has-art={url ? '' : undefined}>

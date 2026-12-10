@@ -32,6 +32,7 @@ pub enum UiCommandEffect {
     FlagMod {
         slice_sha256: String,
         reason: String,
+        gb_mod_id: Option<u64>,
     },
     FetchTrustedPeers(Vec<(String, HeroModDescriptor)>),
     SyncHeroLoadout(String),
@@ -135,6 +136,9 @@ struct ActivePeerRecord {
 
 struct MutableState {
     settings: GlamourSettings,
+    /// Optional runtime-only `--server-url` / `GLAMOUR_SERVER_URL` override kept separate from
+    /// `settings.server_url` so persisting UI settings never overwrites `settings.json` on disk.
+    server_url_override: Option<String>,
     library: LocalModLibrary,
     mount_mode: Option<String>,
     sync_progress: Option<UiSyncProgress>,
@@ -155,6 +159,9 @@ struct MutableState {
     current_map: Option<String>,
     /// True only when connected to a local solo listen server (`127.0.0.1` / `Spawn Server`), never remote party/match.
     is_local_server: bool,
+    /// Remembers whether the underlying server connection is local even while `in_match == true`,
+    /// so returning to Hideout as a match ends preserves quick-reload eligibility.
+    last_server_was_local: bool,
     /// True after a local 3D skin change until the next map load applies it.
     pending_skin_reload: bool,
     roster_names_by_hero: HashMap<String, String>,
@@ -308,6 +315,7 @@ impl GlamourEngine {
             cache_dir,
             state: RwLock::new(MutableState {
                 settings,
+                server_url_override: None,
                 library,
                 mount_mode: None,
                 sync_progress: None,
@@ -320,6 +328,7 @@ impl GlamourEngine {
                 local_hero_slug: None,
                 current_map: None,
                 is_local_server: false,
+                last_server_was_local: false,
                 pending_skin_reload: false,
                 roster_names_by_hero: HashMap::new(),
                 peer_confirmed_heroes: HashMap::new(),
@@ -363,22 +372,41 @@ impl GlamourEngine {
         self.state.read().unwrap().match_epoch
     }
 
+    pub fn match_id(&self) -> Option<String> {
+        self.state.read().unwrap().match_id.clone()
+    }
+
+    pub fn in_match(&self) -> bool {
+        self.state.read().unwrap().in_match
+    }
+
     pub fn sound_gen(&self) -> u8 {
         self.state.read().unwrap().sound_gen
     }
 
     /// Applies an in-memory runtime `--server-url` / `GLAMOUR_SERVER_URL` override without
-    /// modifying or overwriting `settings.json` on disk.
+    /// modifying or overwriting `settings.json` on disk (even across subsequent settings saves).
     pub fn set_server_url_override(&self, url: impl Into<String>) {
         let trimmed = url.into().trim().to_string();
-        if trimmed.is_empty() {
+        if !crate::config::is_valid_server_url(&trimmed) {
             return;
         }
         let mut st = self.state.write().unwrap();
-        if st.settings.server_url != trimmed {
-            st.settings.server_url = trimmed;
+        let effective = st
+            .server_url_override
+            .as_deref()
+            .unwrap_or(&st.settings.server_url);
+        if effective != trimmed {
+            st.server_url_override = Some(trimmed);
             st.published_local_descriptors.clear();
         }
+    }
+
+    pub fn effective_server_url(&self) -> String {
+        let st = self.state.read().unwrap();
+        st.server_url_override
+            .clone()
+            .unwrap_or_else(|| st.settings.server_url.clone())
     }
 
     /// Clears all auto-quarantined crash-sentinel hashes and persists `settings.json`.
@@ -433,7 +461,12 @@ impl GlamourEngine {
     }
 
     pub fn settings(&self) -> GlamourSettings {
-        self.state.read().unwrap().settings.clone()
+        let st = self.state.read().unwrap();
+        let mut out = st.settings.clone();
+        if let Some(ref ovr) = st.server_url_override {
+            out.server_url = ovr.clone();
+        }
+        out
     }
 
     pub fn set_sync_progress(&self, progress: Option<UiSyncProgress>) {
@@ -465,5 +498,11 @@ fn advance_sound_gen(st: &mut MutableState) -> u8 {
 
 fn normalize_hero_slug(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
-    lower.strip_prefix("hero_").unwrap_or(&lower).to_string()
+    if let Some(rest) = lower.strip_prefix("hero_")
+        && !rest.is_empty()
+        && !rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return rest.to_string();
+    }
+    lower
 }

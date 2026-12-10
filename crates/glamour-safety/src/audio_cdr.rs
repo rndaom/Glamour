@@ -385,6 +385,17 @@ pub fn disarm_vsnd_bytes(
     vrf.blocks
         .retain(|b| matches!(&b.tag, b"CTRL" | b"DATA" | b"RED2" | b"RERL"));
 
+    // Reject duplicate singleton blocks so a second CTRL/DATA/RED2/RERL cannot bypass CDR.
+    let mut seen_tags = std::collections::HashSet::new();
+    for blk in &vrf.blocks {
+        if !seen_tags.insert(blk.tag) {
+            return Err(format!(
+                "vsnd_c contains duplicate '{}' block",
+                String::from_utf8_lossy(&blk.tag)
+            ));
+        }
+    }
+
     let ctrl_idx = vrf
         .blocks
         .iter()
@@ -392,6 +403,19 @@ pub fn disarm_vsnd_bytes(
         .ok_or_else(|| "vsnd_c missing CTRL block".to_string())?;
 
     let mut doc = Kv3Document::parse(&vrf.blocks[ctrl_idx].data).map_err(|e| e.to_string())?;
+    if doc.has_duplicate_keys() {
+        return Err("vsnd_c CTRL KV3 contains duplicate object keys".into());
+    }
+    let class_name = doc
+        .root
+        .get("_class")
+        .and_then(Kv3Node::as_str)
+        .unwrap_or("");
+    if class_name != "CVoiceContainerDefault" {
+        return Err(format!(
+            "unsupported vsnd_c container '{class_name}' (expected CVoiceContainerDefault)"
+        ));
+    }
     let fmt = doc
         .root
         .get("m_vSound")
@@ -399,28 +423,61 @@ pub fn disarm_vsnd_bytes(
         .and_then(Kv3Node::as_str)
         .unwrap_or("")
         .to_string();
+    let kv3_usize = |n: &Kv3Node| -> Option<usize> {
+        match n.value {
+            Kv3Value::UInt8(v) => Some(v as usize),
+            Kv3Value::Int8(v) if v >= 0 => Some(v as usize),
+            Kv3Value::UInt16(v) => Some(v as usize),
+            Kv3Value::Int16(v) if v >= 0 => Some(v as usize),
+            Kv3Value::UInt32(v) => usize::try_from(v).ok(),
+            Kv3Value::Int32(v) if v >= 0 => usize::try_from(v).ok(),
+            Kv3Value::UInt64(v) => usize::try_from(v).ok(),
+            Kv3Value::Int64(v) if v >= 0 => usize::try_from(v).ok(),
+            _ => None,
+        }
+    };
     let declared_streaming_size = doc
         .root
         .get("m_vSound")
         .and_then(|vs| vs.get("m_nStreamingSize"))
-        .and_then(|n| match n.value {
-            Kv3Value::UInt32(v) => Some(v as usize),
-            Kv3Value::Int32(v) if v >= 0 => Some(v as usize),
-            Kv3Value::UInt64(v) => usize::try_from(v).ok(),
-            Kv3Value::Int64(v) if v >= 0 => usize::try_from(v).ok(),
-            _ => None,
-        })
+        .and_then(kv3_usize)
         .unwrap_or(0);
 
     if fmt == "PCM16" {
+        let channels = doc
+            .root
+            .get("m_vSound")
+            .and_then(|vs| vs.get("m_nChannels"))
+            .and_then(kv3_usize)
+            .unwrap_or(0);
+        if channels == 0 || channels > 2 {
+            return Err(format!("PCM16 m_nChannels ({channels}) invalid"));
+        }
+        if let Some(bits_node) = doc.root.get("m_vSound").and_then(|vs| vs.get("m_nBits"))
+            && kv3_usize(bits_node) != Some(16)
+        {
+            return Err("PCM16 m_nBits must be 16".into());
+        }
+        let frame_align = 2 * channels;
         if declared_streaming_size == 0
             || declared_streaming_size > vrf.trailing_data.len()
-            || !declared_streaming_size.is_multiple_of(2)
+            || !declared_streaming_size.is_multiple_of(frame_align)
         {
             return Err(format!(
-                "PCM16 m_nStreamingSize ({declared_streaming_size}) invalid for payload ({} B)",
+                "PCM16 m_nStreamingSize ({declared_streaming_size}) invalid for payload ({} B, align {frame_align})",
                 vrf.trailing_data.len()
             ));
+        }
+        let actual_frames = declared_streaming_size / frame_align;
+        if let Some(sc_node) = doc.root.get("m_vSound").and_then(|vs| vs.get("m_nSampleCount")) {
+            let Some(sc) = kv3_usize(sc_node) else {
+                return Err("PCM16 m_nSampleCount has invalid type".into());
+            };
+            if sc > actual_frames {
+                return Err(format!(
+                    "PCM16 m_nSampleCount ({sc}) exceeds actual payload frames ({actual_frames})"
+                ));
+            }
         }
         vrf.trailing_data.truncate(declared_streaming_size);
         let out = vrf.serialize().map_err(|e| e.to_string())?;
@@ -434,13 +491,13 @@ pub fn disarm_vsnd_bytes(
     }
 
     if fmt == "MP3" {
-        let effective_tail = if declared_streaming_size > 0
-            && declared_streaming_size <= vrf.trailing_data.len()
-        {
-            &vrf.trailing_data[..declared_streaming_size]
-        } else {
-            &vrf.trailing_data[..]
-        };
+        if declared_streaming_size == 0 || declared_streaming_size > vrf.trailing_data.len() {
+            return Err(format!(
+                "MP3 m_nStreamingSize ({declared_streaming_size}) invalid for payload ({} B)",
+                vrf.trailing_data.len()
+            ));
+        }
+        let effective_tail = &vrf.trailing_data[..declared_streaming_size];
         let decoded = decode_and_verify_mp3(effective_tail, max_duration_secs)?;
 
         let try_build_pcm = |pcm_bytes: Vec<u8>, ch: u32| -> Result<Vec<u8>, String> {
@@ -535,21 +592,54 @@ pub fn disarm_vsnd_bytes(
         }
 
         // 3. Sanitized MP3 fallback: strip ID3v2 header + trailing ID3v1/APEv2/junk, verify
-        //    the trimmed bitstream still decodes cleanly, rewrite `m_nStreamingSize` (fail-closed!),
-        //    and verify final serialized size fits within `max_slot_bytes`.
+        //    the trimmed bitstream still decodes cleanly (fail closed if trimming fails),
+        //    rewrite all audio header fields from the verified decode, and enforce `max_slot_bytes`.
         let stripped_head = strip_leading_id3v2(effective_tail)?;
         let candidate_clean = trim_trailing_mp3_junk(stripped_head);
-        let clean_mp3 = if !candidate_clean.is_empty()
-            && decode_and_verify_mp3(candidate_clean, max_duration_secs).is_ok()
-        {
-            candidate_clean
-        } else {
-            stripped_head
-        };
-        let clean_vec = clean_mp3.to_vec();
+        if candidate_clean.is_empty() {
+            return Err("sanitized MP3 stream empty after trimming trailing metadata".into());
+        }
+        let clean_decoded = decode_and_verify_mp3(candidate_clean, max_duration_secs)?;
+        let clean_vec = candidate_clean.to_vec();
         let clean_u32 = u32::try_from(clean_vec.len())
             .map_err(|_| "sanitized MP3 exceeds u32".to_string())?;
+        let clean_sample_count = u32::try_from(
+            clean_decoded.pcm16_le.len() / (2 * clean_decoded.channels.max(1) as usize),
+        )
+        .map_err(|_| "sanitized MP3 sample_count exceeds u32".to_string())?;
         if let Some(vs) = doc.root.get_mut("m_vSound") {
+            vs.set_field(
+                "m_nChannels",
+                Kv3Node {
+                    flag: 0,
+                    value: Kv3Value::UInt32(clean_decoded.channels),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            vs.set_field(
+                "m_nRate",
+                Kv3Node {
+                    flag: 0,
+                    value: Kv3Value::UInt32(clean_decoded.sample_rate),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            vs.set_field(
+                "m_nSampleCount",
+                Kv3Node {
+                    flag: 0,
+                    value: Kv3Value::UInt32(clean_sample_count),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            vs.set_field(
+                "m_flDuration",
+                Kv3Node {
+                    flag: 0,
+                    value: Kv3Value::Float(clean_decoded.duration_secs as f32),
+                },
+            )
+            .map_err(|e| e.to_string())?;
             vs.set_field(
                 "m_nStreamingSize",
                 Kv3Node {

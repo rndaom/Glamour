@@ -132,7 +132,7 @@ pub fn parse_console_line(raw: &str) -> Option<MatchLifecycleEvent> {
     // 1. "Lobby <lid> for Match <mid> created" / "destroyed"
     if let Some(rest) = body.strip_prefix("Lobby ") {
         let parts: Vec<&str> = rest.split_whitespace().collect();
-        if parts.len() >= 5 && parts[1] == "for" && parts[2] == "Match" {
+        if parts.len() == 5 && parts[1] == "for" && parts[2] == "Match" {
             let lobby_id = parts[0];
             let match_id = parts[3];
             let verb = parts[4].trim_end_matches('.');
@@ -186,12 +186,13 @@ pub fn parse_console_line(raw: &str) -> Option<MatchLifecycleEvent> {
     // 4. `Loading map "<name>"` (dl_hideout emits ReturnedToHideout; other maps emit MapLoading)
     if let Some(rest) = body.strip_prefix("Loading map \"")
         && let Some(end) = rest.find('"')
+        && rest[end + 1..].trim().is_empty()
     {
         let map_name = rest[..end].trim();
         if map_name == "dl_hideout" {
             return Some(MatchLifecycleEvent::ReturnedToHideout);
         }
-        if !map_name.is_empty() {
+        if !map_name.is_empty() && !map_name.contains(char::is_whitespace) {
             return Some(MatchLifecycleEvent::MapLoading {
                 map_name: map_name.to_string(),
             });
@@ -202,12 +203,13 @@ pub fn parse_console_line(raw: &str) -> Option<MatchLifecycleEvent> {
     if channel.as_deref() == Some("client")
         && let Some(rest) = body.strip_prefix("Map: \"")
         && let Some(end) = rest.find('"')
+        && rest[end + 1..].trim().is_empty()
     {
         let map_name = rest[..end].trim();
         if map_name == "dl_hideout" {
             return Some(MatchLifecycleEvent::ReturnedToHideout);
         }
-        if !map_name.is_empty() {
+        if !map_name.is_empty() && !map_name.contains(char::is_whitespace) {
             return Some(MatchLifecycleEvent::MapLoading {
                 map_name: map_name.to_string(),
             });
@@ -216,13 +218,18 @@ pub fn parse_console_line(raw: &str) -> Option<MatchLifecycleEvent> {
 
     // 6. `[Server] SV:  Spawn Server: <name>` (only emitted by local listen server: solo Hideout/Sandbox)
     if matches!(channel.as_deref(), None | Some("server")) {
-        let sv_body = body
-            .strip_prefix("SV:")
-            .map(str::trim_start)
-            .unwrap_or(body);
-        if let Some(raw_map) = sv_body.strip_prefix("Spawn Server:") {
+        let (has_sv_prefix, sv_body) = match body.strip_prefix("SV:") {
+            Some(after) => (true, after.trim_start()),
+            None => (false, body),
+        };
+        if (channel.as_deref() == Some("server") || has_sv_prefix)
+            && let Some(raw_map) = sv_body.strip_prefix("Spawn Server:")
+        {
             let map_name = raw_map.trim();
-            if !map_name.is_empty() && map_name != "<empty>" {
+            if !map_name.is_empty()
+                && map_name != "<empty>"
+                && !map_name.contains(char::is_whitespace)
+            {
                 return Some(MatchLifecycleEvent::LocalServerSpawned {
                     map_name: map_name.to_string(),
                 });
@@ -232,12 +239,14 @@ pub fn parse_console_line(raw: &str) -> Option<MatchLifecycleEvent> {
 
     // 7. `[Client] CL:  Connected to '<addr>'` (distinguishes local `127.0.0.1`/`[::1]` vs remote SDR)
     if matches!(channel.as_deref(), None | Some("client")) {
-        let cl_body = body
-            .strip_prefix("CL:")
-            .map(str::trim_start)
-            .unwrap_or(body);
-        if let Some(rest) = cl_body.strip_prefix("Connected to '")
+        let (has_cl_prefix, cl_body) = match body.strip_prefix("CL:") {
+            Some(after) => (true, after.trim_start()),
+            None => (false, body),
+        };
+        if (channel.as_deref() == Some("client") || has_cl_prefix)
+            && let Some(rest) = cl_body.strip_prefix("Connected to '")
             && let Some(end) = rest.find('\'')
+            && rest[end + 1..].trim().is_empty()
         {
             let addr = rest[..end].trim();
             if !addr.is_empty() && !addr.starts_with("loopback") {
@@ -329,10 +338,17 @@ fn poll_console_log_once(
     discard_until_newline: &mut bool,
     tx: &mpsc::UnboundedSender<MatchLifecycleEvent>,
 ) -> bool {
-    let Ok(meta) = std::fs::metadata(console_log_path) else {
-        *offset = 0;
-        *last_id = None;
-        *discard_until_newline = false;
+    let mut f = match File::open(console_log_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            *offset = 0;
+            *last_id = None;
+            *discard_until_newline = false;
+            return true;
+        }
+        Err(_) => return true,
+    };
+    let Ok(meta) = f.metadata() else {
         return true;
     };
 
@@ -349,9 +365,6 @@ fn poll_console_log_once(
         return true;
     }
 
-    let Ok(mut f) = File::open(console_log_path) else {
-        return true;
-    };
     if f.seek(SeekFrom::Start(*offset)).is_err() {
         return true;
     }

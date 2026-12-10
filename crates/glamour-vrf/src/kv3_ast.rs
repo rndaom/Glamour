@@ -190,6 +190,71 @@ pub struct Kv3Document {
 }
 
 impl Kv3Document {
+    /// Returns `true` if `raw` begins with a KV3 v4 (`\x043VK`) binary header.
+    pub fn is_kv3_v4(raw: &[u8]) -> bool {
+        raw.len() >= KV3_V4_HEADER_SIZE && raw[0..4] == KV3_V4_MAGIC
+    }
+
+    /// Collects all string literal values (not object keys) in this KV3 AST.
+    pub fn collect_strings(&self) -> Vec<String> {
+        fn walk(node: &Kv3Node, out: &mut Vec<String>) {
+            match &node.value {
+                Kv3Value::String(s) => out.push(s.clone()),
+                Kv3Value::Array(items) => {
+                    for item in items {
+                        walk(item, out);
+                    }
+                }
+                Kv3Value::Object(entries) => {
+                    for (_, v) in entries {
+                        walk(v, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.root, &mut out);
+        out
+    }
+
+    /// Rewrites matching string literal values (by normalized path) across this KV3 AST.
+    pub fn rewrite_strings(&mut self, map: &HashMap<String, String>) -> Result<usize> {
+        fn walk(node: &mut Kv3Node, map: &HashMap<String, String>) -> Result<usize> {
+            let mut changed = 0usize;
+            match &mut node.value {
+                Kv3Value::String(s) => {
+                    let norm = crate::vpk::normalize_path(s);
+                    if let Some(new_val) = map.get(&norm) {
+                        if new_val.as_bytes().contains(&0) {
+                            return Err(Error::InvalidKv3(
+                                "KV3 replacement string contains NUL byte".into(),
+                            ));
+                        }
+                        *s = new_val.clone();
+                        changed += 1;
+                    }
+                }
+                Kv3Value::Array(items) => {
+                    for item in items {
+                        changed += walk(item, map)?;
+                    }
+                }
+                Kv3Value::Object(entries) => {
+                    for (_, v) in entries {
+                        changed += walk(v, map)?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(changed)
+        }
+        if map.is_empty() {
+            return Ok(0);
+        }
+        walk(&mut self.root, map)
+    }
+
     /// Returns `true` if any object anywhere in this KV3 AST contains duplicate keys.
     pub fn has_duplicate_keys(&self) -> bool {
         self.root.has_duplicate_keys()
@@ -373,6 +438,7 @@ impl Kv3Document {
             blob_pos: 0,
             depth: 0,
             nodes_seen: 0,
+            string_bytes_seen: 0,
         };
 
         let root = reader.read_node(None)?;
@@ -537,6 +603,7 @@ impl Kv3Document {
             blob_pos: 0,
             depth: 0,
             nodes_seen: 0,
+            string_bytes_seen: 0,
         };
 
         let root = reader.read_node(None)?;
@@ -817,10 +884,10 @@ fn decode_kv3_blobs(
                 ));
             }
             if blobs_total_bytes > 256 * 1024
-                && blobs_total_bytes > blob_payload.len().saturating_mul(1024)
+                && blobs_total_bytes > blob_payload.len().saturating_mul(260)
             {
                 return Err(Error::InvalidKv3(format!(
-                    "KV3 LZ4 blob declared ratio ({blobs_total_bytes} / {}) exceeds 1024x cap",
+                    "KV3 LZ4 blob declared ratio ({blobs_total_bytes} / {}) exceeds 260x cap",
                     blob_payload.len()
                 )));
             }
@@ -879,10 +946,14 @@ fn decode_kv3_blobs(
                     rem -= chunk_u;
                 }
             }
-            if in_pos != blob_payload.len() || out_pos != blobs_total_bytes {
+            if in_pos != blob_payload.len()
+                || out_pos != blobs_total_bytes
+                || blk_idx != block_lens.len()
+            {
                 return Err(Error::InvalidKv3(format!(
-                    "KV3 LZ4 blob stream mismatch: consumed {in_pos}/{}, produced {out_pos}/{blobs_total_bytes}",
-                    blob_payload.len()
+                    "KV3 LZ4 blob stream mismatch: consumed {in_pos}/{}, produced {out_pos}/{blobs_total_bytes}, blocks {blk_idx}/{}",
+                    blob_payload.len(),
+                    block_lens.len()
                 )));
             }
             out
@@ -934,6 +1005,7 @@ struct Kv3Reader<'a> {
     blob_pos: usize,
     depth: usize,
     nodes_seen: usize,
+    string_bytes_seen: usize,
 }
 
 impl<'a> Kv3Reader<'a> {
@@ -1027,14 +1099,21 @@ impl<'a> Kv3Reader<'a> {
         Ok(blob.clone())
     }
 
-    fn lookup_str(&self, idx: i32) -> Result<String> {
+    fn lookup_str(&mut self, idx: i32) -> Result<String> {
         if idx < 0 {
             return Ok(String::new());
         }
-        self.strings
+        let s = self
+            .strings
             .get(idx as usize)
-            .cloned()
-            .ok_or_else(|| Error::InvalidKv3(format!("string index {idx} out of range")))
+            .ok_or_else(|| Error::InvalidKv3(format!("string index {idx} out of range")))?;
+        self.string_bytes_seen = self.string_bytes_seen.saturating_add(s.len());
+        if self.string_bytes_seen > MAX_KV3_UNCOMP_BYTES {
+            return Err(Error::InvalidKv3(format!(
+                "KV3 AST cumulative materialized string bytes exceeds {MAX_KV3_UNCOMP_BYTES} cap"
+            )));
+        }
+        Ok(s.clone())
     }
 
     fn read_node(&mut self, forced_type: Option<(u8, u8)>) -> Result<Kv3Node> {

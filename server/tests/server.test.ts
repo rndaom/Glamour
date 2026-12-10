@@ -3235,4 +3235,103 @@ describe("Server Security & Hardening Regression Suite", () => {
     expect(json.descriptor.heroSlug).toBe("atlas");
     expect(json.descriptor.displayName).toBe("Legacy Client Skin");
   });
+
+  it("returns X-Glamour-Server-Time on /health, returns 404 (not 304) for missing slice ETag, preserves GB NSFW source, and supports gbModId flag fallback", async () => {
+    const { env, ctx } = createTestEnv();
+    const reporter = await generateDeviceKeypair();
+    const now = Math.floor(Date.now() / 1000);
+
+    // 1. /health includes X-Glamour-Server-Time header
+    const healthRes = await callWorker(new Request("https://glamour.test/health"), env, ctx);
+    expect(healthRes.status).toBe(200);
+    expect(healthRes.headers.get(AUTH_HEADER_SERVER_TIME)).toMatch(/^\d+$/);
+
+    // 2. GET /v1/slices/<missing> with matching If-None-Match MUST return 404, not 304
+    const missingSha = await sha256Hex("nonexistent-slice-for-etag-test");
+    const etagRes = await callWorker(
+      new Request(`https://glamour.test/v1/slices/${missingSha}`, {
+        headers: { "If-None-Match": `"${missingSha}"` },
+      }),
+      env,
+      ctx,
+    );
+    expect(etagRes.status).toBe(404);
+
+    // 3. GameBanana NSFW mod preserves source="gamebanana" + nsfw=true + verifiedSfw=false
+    await putGbModRecord(env.MOD_INDEX, {
+      gbModId: 901234,
+      displayName: "NSFW GB Skin",
+      nsfw: true,
+      hasContentRatings: true,
+      blocked: false,
+      files: [
+        {
+          gbFileId: 888001,
+          fileName: "nsfw_skin.zip",
+          downloadUrl: "https://gamebanana.com/dl/888001",
+          byteSize: 2048,
+          avPending: false,
+          unsafe: false,
+        },
+      ],
+      updatedAt: new Date(now * 1000).toISOString(),
+    });
+    const gbNsfwSha = await sha256Hex("gb-nsfw-unindexed-slice");
+    const enriched = await enrichHeroModDescriptor(env.MOD_INDEX, {
+      heroSlug: "haze",
+      sliceSha256: gbNsfwSha,
+      source: "gamebanana",
+      gbModId: 901234,
+      gbFileId: 888001,
+      downloadUrl: "https://gamebanana.com/dl/888001",
+      displayName: "NSFW GB Skin",
+      byteSize: 2048,
+      hasVisuals: true,
+      hasAudio: false,
+      nsfw: false,
+      verifiedSfw: true,
+    });
+    expect(enriched?.source).toBe("gamebanana");
+    expect(enriched?.nsfw).toBe(true);
+    expect(enriched?.verifiedSfw).toBe(false);
+    expect(enriched?.downloadUrl).toBe("https://gamebanana.com/dl/888001");
+
+    // 4. Flagging a GB mod whose slice hash is not yet in hash:<sha> succeeds via gbModId fallback
+    const flagBody = JSON.stringify({
+      sha256: gbNsfwSha,
+      reason: "nsfw",
+      gbModId: 901234,
+    });
+    const flagHeaders = await buildSignedAuthHeaders(
+      reporter.privateKey,
+      reporter.pubKeyHex,
+      now,
+      AUTH_ACTIONS.FLAG,
+      await sha256Hex(flagBody),
+    );
+    const flagRes = await callWorker(
+      new Request("https://glamour.test/v1/flag", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "::ffff:cb00:7101",
+          ...flagHeaders,
+        },
+        body: flagBody,
+      }),
+      env,
+      ctx,
+    );
+    expect(flagRes.status).toBe(200);
+    const flagJson = (await flagRes.json()) as {
+      accepted: boolean;
+      flagCounts: { nsfw: number; broken: number; cheat: number };
+      nsfw: boolean;
+      verifiedSfw: boolean;
+    };
+    expect(flagJson.accepted).toBe(true);
+    expect(flagJson.flagCounts.nsfw).toBe(1);
+    expect(flagJson.nsfw).toBe(true);
+    expect(flagJson.verifiedSfw).toBe(false);
+  });
 });

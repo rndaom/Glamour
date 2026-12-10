@@ -102,6 +102,9 @@ mkdir -p "$STAGE_DIR/panorama/dist/files" "$STAGE_DIR/launcher" "$STAGE_DIR/scri
 
 install -m 0755 "$AGENT_BIN" "$STAGE_DIR/glamour-agent"
 cp -R "$PANORAMA_FILES"/. "$STAGE_DIR/panorama/dist/files/"
+if [[ "$NO_GAME" -eq 1 ]]; then
+  rm -f "$STAGE_DIR/panorama/dist/files/panorama/layout/hud_personal_best.vxml_c"
+fi
 if [[ -f "$PANORAMA_MANIFEST" ]]; then
   install -m 0644 "$PANORAMA_MANIFEST" "$STAGE_DIR/panorama/dist/manifest.json"
 fi

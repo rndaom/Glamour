@@ -669,11 +669,11 @@ jobs:
           if [[ "$WINDOWS_SIGNED" == "true" ]]; then
             SIGNING_SECTION="$(printf '%s\n\n%s' \
               'Windows installers and executables in this release are Authenticode-signed via SignPath Foundation.' \
-              'Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for verification commands.')"
+              'Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See [CODE_SIGNING_POLICY.md](https://github.com/rndaom/glamour/blob/main/CODE_SIGNING_POLICY.md) for verification commands.')"
           else
             SIGNING_SECTION="$(printf '%s\n\n%s' \
               'Windows installers in this release are built on GitHub-hosted runners and are **not yet Authenticode-signed** while SignPath Foundation onboarding is pending (verify hashes against `SHA256SUMS.txt`).' \
-              'Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (onboarding pending — see [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)).')"
+              'Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (onboarding pending — see [CODE_SIGNING_POLICY.md](https://github.com/rndaom/glamour/blob/main/CODE_SIGNING_POLICY.md)).')"
           fi
 
           cat > release-notes.md <<EOF

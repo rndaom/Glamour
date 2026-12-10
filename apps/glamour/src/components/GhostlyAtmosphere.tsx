@@ -284,6 +284,7 @@ const CSS = `
 
 .ga-root[data-variant='live'] .ga-aura-anchor { transform: translate3d(34vw, 52vh, 0) scale(0.9); opacity: 0.5; }
 .ga-root[data-variant='live'] .ga-plumes { opacity: 0; transform: translate3d(18%, 10%, 0); }
+.ga-root[data-variant='live'] .ga-plume { animation-play-state: paused; }
 .ga-root[data-variant='live'] .ga-bank-far { opacity: 0.4; transform: translate3d(0, 12%, 0); }
 .ga-root[data-variant='live'] .ga-bank-mid { opacity: 0.7; transform: translate3d(0, 10%, 0); }
 .ga-root[data-variant='live'] .ga-bank-near { opacity: 0.75; transform: translate3d(0, 8%, 0); }
@@ -301,7 +302,11 @@ const CSS = `
 .ga-root[data-variant='subtle'] .ga-horizon { opacity: 0.35; }
 .ga-root[data-variant='subtle'] .ga-corner { opacity: 1; }
 .ga-root[data-variant='subtle'] .ga-plume,
+.ga-root[data-variant='subtle'] .ga-aura,
+.ga-root[data-variant='subtle'] .ga-bank-far *,
+.ga-root[data-variant='subtle'] .ga-bank-mid *,
 .ga-root[data-variant='subtle'] .ga-motes .ga-mote { animation-play-state: paused; }
+.ga-root:not([data-variant='subtle']) .ga-corner-fog { animation-play-state: paused; }
 
 .ga-root[data-paused] * { animation-play-state: paused !important; }
 

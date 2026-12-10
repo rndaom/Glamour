@@ -6,9 +6,8 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuser::consts::FOPEN_DIRECT_IO;
 use fuser::{
@@ -23,13 +22,33 @@ const TTL_ZERO: Duration = Duration::ZERO;
 pub(crate) const ROOT_INO: u64 = 1;
 pub(crate) const DIR_VPK_INO: u64 = 2;
 pub(crate) const FIRST_CHUNK_INO: u64 = 3;
-const MAX_SYNC_READ_WORKERS: usize = 32;
+const SYNC_READ_POOL_SIZE: usize = 8;
+
+struct SyncReadJob {
+    chunk_idx: usize,
+    offset: u64,
+    len: usize,
+    reply: ReplyData,
+}
+
+/// RAII handle for a mounted Linux FUSE3 session that releases all pending `HeroSyncGate` waiters
+/// before tearing down the underlying `fuser::BackgroundSession`, ensuring unmount never stalls.
+pub struct FuseMountSession {
+    bank: Arc<VirtualVpkBank>,
+    _session: BackgroundSession,
+}
+
+impl Drop for FuseMountSession {
+    fn drop(&mut self) {
+        self.bank.clear_all_sync_gates();
+    }
+}
 
 pub struct GlamourFuseFs {
     bank: Arc<VirtualVpkBank>,
     uid: u32,
     gid: u32,
-    sync_workers: Arc<AtomicUsize>,
+    sync_tx: mpsc::Sender<SyncReadJob>,
 }
 
 impl GlamourFuseFs {
@@ -37,40 +56,71 @@ impl GlamourFuseFs {
         // SAFETY: POSIX getuid/getgid are always safe to call.
         let uid = unsafe { libc::getuid() };
         let gid = unsafe { libc::getgid() };
+        let (sync_tx, sync_rx) = mpsc::channel::<SyncReadJob>();
+        let shared_rx = Arc::new(Mutex::new(sync_rx));
+        for worker_id in 0..SYNC_READ_POOL_SIZE {
+            let rx = Arc::clone(&shared_rx);
+            let bank_clone = Arc::clone(&bank);
+            let _ = std::thread::Builder::new()
+                .name(format!("glamour-fuse-sync-{worker_id}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.recv()
+                        };
+                        let Ok(job) = job else {
+                            break;
+                        };
+                        let data = bank_clone.read_chunk(job.chunk_idx, job.offset, job.len);
+                        job.reply.data(&data);
+                    }
+                });
+        }
         Self {
             bank,
             uid,
             gid,
-            sync_workers: Arc::new(AtomicUsize::new(0)),
+            sync_tx,
         }
     }
 
     pub fn spawn_mount(
         bank: Arc<VirtualVpkBank>,
         mountpoint: impl AsRef<Path>,
-    ) -> Result<BackgroundSession> {
+    ) -> Result<FuseMountSession> {
         let mountpoint = mountpoint.as_ref();
         prepare_fuse_mountpoint(mountpoint)?;
         std::fs::create_dir_all(mountpoint)?;
-        let fs = Self::new(bank);
+        let fs = Self::new(Arc::clone(&bank));
         let options = vec![
             MountOption::RO,
             MountOption::FSName("glamour".into()),
             MountOption::DefaultPermissions,
         ];
         let session = fuser::spawn_mount2(fs, mountpoint, &options)?;
-        Ok(session)
+        Ok(FuseMountSession {
+            bank,
+            _session: session,
+        })
+    }
+
+    fn timestamps(&self) -> (SystemTime, SystemTime) {
+        let created = UNIX_EPOCH + Duration::from_secs(self.bank.created_unix_secs());
+        let modified = UNIX_EPOCH + Duration::from_secs(self.bank.last_modified_unix_secs());
+        (created, modified)
     }
 
     fn dir_attr(&self) -> FileAttr {
+        let (created, modified) = self.timestamps();
         FileAttr {
             ino: ROOT_INO,
             size: 0,
             blocks: 0,
-            atime: UNIX_EPOCH,
-            mtime: UNIX_EPOCH,
-            ctime: UNIX_EPOCH,
-            crtime: UNIX_EPOCH,
+            atime: modified,
+            mtime: modified,
+            ctime: modified,
+            crtime: created,
             kind: FileType::Directory,
             perm: 0o555,
             nlink: 2,
@@ -83,14 +133,15 @@ impl GlamourFuseFs {
     }
 
     fn file_attr(&self, ino: u64, size: u64) -> FileAttr {
+        let (created, modified) = self.timestamps();
         FileAttr {
             ino,
             size,
             blocks: size.div_ceil(512),
-            atime: UNIX_EPOCH,
-            mtime: UNIX_EPOCH,
-            ctime: UNIX_EPOCH,
-            crtime: UNIX_EPOCH,
+            atime: modified,
+            mtime: modified,
+            ctime: modified,
+            crtime: created,
             kind: FileType::RegularFile,
             perm: 0o444,
             nlink: 1,
@@ -160,12 +211,12 @@ fn prepare_fuse_mountpoint(mountpoint: &Path) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTCONN | libc::EIO)) => {
             // Stale/defunct FUSE mount left behind by an abrupt crash.
-            unmount_stale_fuse(mountpoint);
+            unmount_stale_fuse(mountpoint)?;
             Ok(())
         }
         Err(_) => {
             if is_fuse_mount_in_mountinfo(mountpoint) {
-                unmount_stale_fuse(mountpoint);
+                unmount_stale_fuse(mountpoint)?;
             }
             Ok(())
         }
@@ -183,18 +234,37 @@ fn prepare_fuse_mountpoint(mountpoint: &Path) -> Result<()> {
     }
 }
 
-fn unmount_stale_fuse(mountpoint: &Path) {
+fn unmount_stale_fuse(mountpoint: &Path) -> Result<()> {
     let f3 = std::process::Command::new("fusermount3")
         .arg("-uz")
         .arg(mountpoint)
         .output();
-    let ok = f3.as_ref().is_ok_and(|o| o.status.success());
-    if !ok {
-        let _ = std::process::Command::new("fusermount")
-            .arg("-uz")
-            .arg(mountpoint)
-            .output();
+    if f3.as_ref().is_ok_and(|o| o.status.success()) {
+        return Ok(());
     }
+    let f2 = std::process::Command::new("fusermount")
+        .arg("-uz")
+        .arg(mountpoint)
+        .output();
+    if f2.as_ref().is_ok_and(|o| o.status.success()) {
+        return Ok(());
+    }
+    let describe = |res: std::io::Result<std::process::Output>| -> String {
+        match res {
+            Ok(o) => format!(
+                "exit {}: {}",
+                o.status,
+                String::from_utf8_lossy(&o.stderr).trim()
+            ),
+            Err(e) => e.to_string(),
+        }
+    };
+    Err(Error::Layout(format!(
+        "failed to unmount stale FUSE mountpoint '{}' (fusermount3: {}; fusermount: {})",
+        mountpoint.display(),
+        describe(f3),
+        describe(f2)
+    )))
 }
 
 fn is_fuse_mount_in_mountinfo(mountpoint: &Path) -> bool {
@@ -227,6 +297,11 @@ fn resolve_mount_target_path(mountpoint: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(mountpoint) {
         return canon;
     }
+    if let (Some(parent), Some(name)) = (mountpoint.parent(), mountpoint.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
     if mountpoint.is_absolute() {
         mountpoint.to_path_buf()
     } else if let Ok(cwd) = std::env::current_dir() {
@@ -258,14 +333,6 @@ fn unescape_mountinfo_path(raw: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-struct SyncWorkerGuard(Arc<AtomicUsize>);
-
-impl Drop for SyncWorkerGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
 }
 
 impl Filesystem for GlamourFuseFs {
@@ -333,6 +400,10 @@ impl Filesystem for GlamourFuseFs {
         let off = offset as u64;
         let len = size as usize;
 
+        if ino == ROOT_INO {
+            reply.error(libc::EISDIR);
+            return;
+        }
         if ino == DIR_VPK_INO {
             reply.data(self.dir_vpk_read_slice(off, len));
             return;
@@ -342,28 +413,24 @@ impl Filesystem for GlamourFuseFs {
             && let Ok(chunk_idx) = usize::try_from(raw_idx)
             && chunk_idx < self.bank.chunks.len()
         {
-            if self.bank.is_chunk_syncing(chunk_idx) {
-                let prev = self.sync_workers.fetch_add(1, Ordering::AcqRel);
-                if prev < MAX_SYNC_READ_WORKERS {
-                    let bank = Arc::clone(&self.bank);
-                    let workers = Arc::clone(&self.sync_workers);
-                    let spawned = std::thread::Builder::new()
-                        .name(format!("glamour-fuse-sync-{chunk_idx}"))
-                        .spawn(move || {
-                            let _guard = SyncWorkerGuard(workers);
-                            let data = bank.read_chunk(chunk_idx, off, len);
-                            reply.data(&data);
-                        });
-                    if spawned.is_err() {
-                        // `reply` drops inside the failed closure, replying EIO cleanly.
-                        self.sync_workers.fetch_sub(1, Ordering::AcqRel);
-                    }
-                    return;
-                }
-                self.sync_workers.fetch_sub(1, Ordering::AcqRel);
+            if let Some(data) = self.bank.try_read_chunk_nonblocking(chunk_idx, off, len) {
+                reply.data(&data);
+                return;
             }
-            let data = self.bank.read_chunk(chunk_idx, off, len);
-            reply.data(&data);
+            // Hero has an active unexpired sync gate: dispatch off the single-threaded FUSE loop
+            // onto our fixed worker pool so other heroes/files never stall.
+            if self
+                .sync_tx
+                .send(SyncReadJob {
+                    chunk_idx,
+                    offset: off,
+                    len,
+                    reply,
+                })
+                .is_err()
+            {
+                // Channel closed during teardown: ReplyData drops inside the returned Err and replies EIO.
+            }
             return;
         }
 

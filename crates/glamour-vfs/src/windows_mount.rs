@@ -110,17 +110,16 @@ impl WindowsMountSession {
                     });
                 }
                 PrepareOutcome::LockedGlamourFiles(detail) => {
-                    let report = materialize_compact_fallback(&bank, &mountpoint)?;
+                    let (dir_vpk_path, reason) =
+                        materialize_or_reuse_locked(&bank, &mountpoint, &detail)?;
                     return Ok(Self {
                         mountpoint,
                         mode: WindowsMountMode::DirectMaterialized,
                         bank,
                         winfsp: None,
                         dav: None,
-                        fallback_reason: Some(format!(
-                            "existing glamour file is locked ({detail}); using direct-file fallback"
-                        )),
-                        materialized_files: vec![report.dir_vpk_path],
+                        fallback_reason: Some(reason),
+                        materialized_files: vec![dir_vpk_path],
                         torn_down: false,
                     });
                 }
@@ -155,8 +154,37 @@ impl WindowsMountSession {
         }
         #[cfg(not(windows))]
         {
-            Self::mount_with_probe_connector(bank, citadel_dir.as_ref(), |_, _, _, _| {
-                Err("WinFsp live mount driver is only available on Windows".into())
+            let mountpoint = citadel_dir.as_ref().join("glamour");
+            let prep = prepare_mountpoint_for_mount(&mountpoint)?;
+            let (dir_vpk_path, fallback_reason) = match prep {
+                PrepareOutcome::ExistingUserFiles => {
+                    let report = materialize_compact_fallback(&bank, &mountpoint)?;
+                    (
+                        report.dir_vpk_path,
+                        "mountpoint contains existing non-glamour files; using direct-file fallback"
+                            .to_string(),
+                    )
+                }
+                PrepareOutcome::LockedGlamourFiles(detail) => {
+                    materialize_or_reuse_locked(&bank, &mountpoint, &detail)?
+                }
+                PrepareOutcome::Clean => {
+                    let report = materialize_compact_fallback(&bank, &mountpoint)?;
+                    (
+                        report.dir_vpk_path,
+                        "WinFsp live mount driver is only available on Windows".to_string(),
+                    )
+                }
+            };
+            Ok(Self {
+                mountpoint,
+                mode: WindowsMountMode::DirectMaterialized,
+                bank,
+                winfsp: None,
+                dav: None,
+                fallback_reason: Some(fallback_reason),
+                materialized_files: vec![dir_vpk_path],
+                torn_down: false,
             })
         }
     }
@@ -227,17 +255,16 @@ impl WindowsMountSession {
                 });
             }
             PrepareOutcome::LockedGlamourFiles(detail) => {
-                let report = materialize_compact_fallback(&bank, &mountpoint)?;
+                let (dir_vpk_path, reason) =
+                    materialize_or_reuse_locked(&bank, &mountpoint, &detail)?;
                 return Ok(Self {
                     mountpoint,
                     mode: WindowsMountMode::DirectMaterialized,
                     bank,
                     winfsp: None,
                     dav: None,
-                    fallback_reason: Some(format!(
-                        "existing glamour file is locked ({detail}); using direct-file fallback"
-                    )),
-                    materialized_files: vec![report.dir_vpk_path],
+                    fallback_reason: Some(reason),
+                    materialized_files: vec![dir_vpk_path],
                     torn_down: false,
                 });
             }
@@ -301,7 +328,7 @@ impl WindowsMountSession {
     /// sharing lock on `pak01_dir.vpk` on Windows, cleans up the unique temp file and
     /// returns a clean non-fatal `Err(Error::Io(...))` while leaving the existing file intact.
     pub fn refresh_materialized(&mut self) -> Result<Option<MaterializedReport>> {
-        if self.mode != WindowsMountMode::DirectMaterialized {
+        if self.torn_down || self.mode != WindowsMountMode::DirectMaterialized {
             return Ok(None);
         }
         let report = materialize_compact_fallback(&self.bank, &self.mountpoint)?;
@@ -397,7 +424,7 @@ pub fn materialize_compact_fallback(
             } else if let Some(g) = extract_vo_slot_gen(&path) {
                 has_active_vo = true;
                 active_vo_gens.insert(g);
-            } else if is_vo_soundevent_path(&path, None) {
+            } else if is_vo_soundevent_path(&path, bank.vo_soundevent_path(&chunk.slug)) {
                 has_active_vo = true;
             } else if path.ends_with(".vsndevts_c") {
                 has_active_sfx = true;
@@ -420,7 +447,7 @@ pub fn materialize_compact_fallback(
             for slot in &chunk.slots {
                 if !sfx_prefixes.iter().any(|p| slot.path.starts_with(p))
                     || active_mod_files.contains_key(&slot.path)
-                    || !chunk.vanilla_stock_paths.contains_key(&slot.path)
+                    || !bank.has_vanilla_fallback(chunk, &slot.path)
                 {
                     continue;
                 }
@@ -443,7 +470,7 @@ pub fn materialize_compact_fallback(
             for slot in &chunk.slots {
                 if !vo_prefixes.iter().any(|p| slot.path.starts_with(p))
                     || active_mod_files.contains_key(&slot.path)
-                    || !chunk.vanilla_stock_paths.contains_key(&slot.path)
+                    || !bank.has_vanilla_fallback(chunk, &slot.path)
                 {
                     continue;
                 }
@@ -529,6 +556,35 @@ pub fn materialize_compact_fallback(
     })
 }
 
+fn is_file_lock_or_sharing_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(32 | 33))
+}
+
+fn materialize_or_reuse_locked(
+    bank: &VirtualVpkBank,
+    mountpoint: &Path,
+    detail: &str,
+) -> Result<(PathBuf, String)> {
+    match materialize_compact_fallback(bank, mountpoint) {
+        Ok(report) => Ok((
+            report.dir_vpk_path,
+            format!("existing glamour file is locked ({detail}); using direct-file fallback"),
+        )),
+        Err(Error::Io(e))
+            if is_file_lock_or_sharing_error(&e) && mountpoint.join("pak01_dir.vpk").is_file() =>
+        {
+            Ok((
+                mountpoint.join("pak01_dir.vpk"),
+                format!(
+                    "existing glamour file is locked ({detail}); reusing active pak01_dir.vpk ({e})"
+                ),
+            ))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn unique_vpk_temp_path(target_dir: &Path) -> PathBuf {
     let pid = std::process::id();
     let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -550,6 +606,20 @@ pub(crate) fn prepare_mountpoint_for_mount(mountpoint: &Path) -> Result<PrepareO
     };
 
     if is_symlink_or_reparse_point(&meta) {
+        #[cfg(windows)]
+        {
+            if let Ok(target) = std::fs::read_link(mountpoint)
+                && !is_glamour_reparse_target(&target)
+            {
+                return Ok(PrepareOutcome::ExistingUserFiles);
+            }
+            if mountpoint.join("pak01_dir.vpk").is_file() {
+                return Err(Error::Layout(format!(
+                    "mountpoint '{}' is already served by an active Glamour virtual mount",
+                    mountpoint.display()
+                )));
+            }
+        }
         remove_dir_symlink(mountpoint)?;
         return Ok(PrepareOutcome::Clean);
     }
@@ -651,6 +721,16 @@ fn is_glamour_generated_vpk_name(name: &str) -> bool {
     is_glamour_base_vpk_name(core)
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn is_glamour_reparse_target(target: &Path) -> bool {
+    let lower = target.to_string_lossy().to_ascii_lowercase();
+    lower.contains(r"\device\volume{")
+        || lower.contains("volume{")
+        || lower.contains("127.0.0.1@")
+        || lower.contains("localhost@")
+        || lower.contains("winfsp")
+}
+
 fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -734,7 +814,7 @@ pub(crate) fn probe_dir_and_chunk_read(
         if want > 0 {
             let mut f = File::open(&chunk_path).map_err(|e| {
                 format!(
-                    "open({}) failed ({chunk_size} bytes; Windows WebClient FileSizeLimitInBytes cap may reject large virtual chunks): {e}",
+                    "open({}) failed ({chunk_size} bytes; virtual chunk could not be opened): {e}",
                     chunk_path.display()
                 )
             })?;
@@ -743,7 +823,7 @@ pub(crate) fn probe_dir_and_chunk_read(
             while read_total < want {
                 let n = f.read(&mut buf[read_total..]).map_err(|e| {
                     format!(
-                        "read({}) failed after {read_total}/{want} bytes ({chunk_size} bytes; WebClient chunk read failed): {e}",
+                        "read({}) failed after {read_total}/{want} bytes ({chunk_size} bytes; virtual chunk read failed): {e}",
                         chunk_path.display()
                     )
                 })?;

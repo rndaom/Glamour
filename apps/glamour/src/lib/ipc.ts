@@ -1,16 +1,18 @@
 import { invoke } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
-import { openUrl } from '@tauri-apps/plugin-opener';
-import {
-  getMockStore,
-  getPreviewScenario,
-  resetMockStore,
-  setPreviewScenario,
-  type PreviewScenario,
-} from './mockData';
+import type { MockGlamourStore, PreviewScenario } from './mockData';
 
 export type { PreviewScenario };
-export { getPreviewScenario, resetMockStore, setPreviewScenario };
+
+let mockModulePromise: Promise<typeof import('./mockData')> | null = null;
+
+async function loadMockStore(): Promise<MockGlamourStore> {
+  if (!mockModulePromise) {
+    mockModulePromise = import('./mockData');
+  }
+  const mod = await mockModulePromise;
+  return mod.getMockStore();
+}
 
 // ---------------------------------------------------------------------------
 // Core Runtime & App Info Types (schema-locked to src-tauri & glamour-desktop-core)
@@ -181,6 +183,25 @@ export interface GlamourSettings {
   mutedPeers: string[];
   trustedPeers: string[];
   quarantinedHashes: string[];
+}
+
+export interface GlamourSettingsPatch {
+  enabled?: boolean;
+  hideNsfw?: boolean;
+  streamerSfwOnly?: boolean;
+  allowStrangerUploads?: boolean;
+  vanillaWhenPeerUnmodded?: boolean;
+  maxDownloadWaitMs?: number;
+  cacheCapMb?: number;
+  serverUrl?: string;
+  perHeroShare?: Record<string, boolean>;
+  perHeroPreferLocal?: Record<string, boolean>;
+}
+
+export interface PeerOverrideRequest {
+  hidden?: boolean;
+  muted?: boolean;
+  trusted?: boolean;
 }
 
 export interface ModSlotCard {
@@ -368,21 +389,21 @@ export function isTauriRuntime(): boolean {
 
 export async function getAppInfo(): Promise<AppInfo> {
   if (!isTauriRuntime()) {
-    return getMockStore().getAppInfo();
+    return (await loadMockStore()).getAppInfo();
   }
   return invoke<AppInfo>('get_app_info');
 }
 
 export async function getLiveStatus(): Promise<LiveRuntimeStatus> {
   if (!isTauriRuntime()) {
-    return getMockStore().getLiveStatus();
+    return (await loadMockStore()).getLiveStatus();
   }
   return invoke<LiveRuntimeStatus>('get_live_status');
 }
 
 export async function getSteamDiscovery(): Promise<SteamDiscovery> {
   if (!isTauriRuntime()) {
-    return getMockStore().getSteamDiscovery();
+    return (await loadMockStore()).getSteamDiscovery();
   }
   return invoke<SteamDiscovery>('get_steam_discovery');
 }
@@ -391,7 +412,7 @@ export async function setupSteamOneClick(
   req: SetupSteamRequest,
 ): Promise<SetupResult> {
   if (!isTauriRuntime()) {
-    return getMockStore().setupSteamOneClick(req);
+    return (await loadMockStore()).setupSteamOneClick(req);
   }
   return invoke<SetupResult>('setup_steam_one_click', { req });
 }
@@ -400,14 +421,14 @@ export async function uninstallOneClick(
   req: UninstallRequest,
 ): Promise<UninstallResult> {
   if (!isTauriRuntime()) {
-    return getMockStore().uninstallOneClick(req);
+    return (await loadMockStore()).uninstallOneClick(req);
   }
   return invoke<UninstallResult>('uninstall_one_click', { req });
 }
 
 export async function launchDeadlock(): Promise<void> {
   if (!isTauriRuntime()) {
-    return getMockStore().launchDeadlock();
+    return (await loadMockStore()).launchDeadlock();
   }
   return invoke<void>('launch_deadlock');
 }
@@ -416,7 +437,7 @@ export async function getWardrobeOverview(
   forceRescan = false,
 ): Promise<WardrobeOverview> {
   if (!isTauriRuntime()) {
-    return getMockStore().getWardrobeOverview(forceRescan);
+    return (await loadMockStore()).getWardrobeOverview(forceRescan);
   }
   return invoke<WardrobeOverview>('get_wardrobe_overview', { forceRescan });
 }
@@ -435,7 +456,7 @@ export async function getHeroPortraitDataUrl(
         return localUrl;
       }
     }
-    return getMockStore().getHeroPortraitDataUrl(heroSlug);
+    return (await loadMockStore()).getHeroPortraitDataUrl(heroSlug);
   }
   return invoke<string | null>('get_hero_portrait_data_url', { heroSlug });
 }
@@ -446,7 +467,7 @@ export async function selectHeroSlot(
   modId: string | null,
 ): Promise<WardrobeOverview> {
   if (!isTauriRuntime()) {
-    return getMockStore().selectHeroSlot(heroSlug, slot, modId);
+    return (await loadMockStore()).selectHeroSlot(heroSlug, slot, modId);
   }
   return invoke<WardrobeOverview>('select_hero_slot', {
     heroSlug,
@@ -462,7 +483,12 @@ export async function selectGlobalPack(
   overrideCustom = false,
 ): Promise<WardrobeOverview> {
   if (!isTauriRuntime()) {
-    return getMockStore().selectGlobalPack(packId, enabled, slot, overrideCustom);
+    return (await loadMockStore()).selectGlobalPack(
+      packId,
+      enabled,
+      slot,
+      overrideCustom,
+    );
   }
   return invoke<WardrobeOverview>('select_global_pack', {
     packId,
@@ -478,7 +504,11 @@ export async function setHeroSharing(
   seeOthers?: boolean,
 ): Promise<WardrobeOverview> {
   if (!isTauriRuntime()) {
-    return getMockStore().setHeroSharing(heroSlug, shareMine, seeOthers);
+    return (await loadMockStore()).setHeroSharing(
+      heroSlug,
+      shareMine,
+      seeOthers,
+    );
   }
   return invoke<WardrobeOverview>('set_hero_sharing', {
     heroSlug,
@@ -487,11 +517,26 @@ export async function setHeroSharing(
   });
 }
 
-export async function updateSettings(
-  patch: Partial<GlamourSettings>,
+export async function setPeerOverride(
+  peerId: string,
+  override: PeerOverrideRequest,
 ): Promise<GlamourSettings> {
   if (!isTauriRuntime()) {
-    return getMockStore().updateSettings(patch);
+    return (await loadMockStore()).setPeerOverride(peerId, override);
+  }
+  return invoke<GlamourSettings>('set_peer_override', {
+    peerId,
+    hidden: override.hidden,
+    muted: override.muted,
+    trusted: override.trusted,
+  });
+}
+
+export async function updateSettings(
+  patch: GlamourSettingsPatch,
+): Promise<GlamourSettings> {
+  if (!isTauriRuntime()) {
+    return (await loadMockStore()).updateSettings(patch);
   }
   return invoke<GlamourSettings>('update_settings', { patch });
 }
@@ -500,14 +545,14 @@ export async function importVpkFile(
   sourcePath: string,
 ): Promise<ImportVpkResult> {
   if (!isTauriRuntime()) {
-    return getMockStore().importVpkFile(sourcePath);
+    return (await loadMockStore()).importVpkFile(sourcePath);
   }
   return invoke<ImportVpkResult>('import_vpk_file', { sourcePath });
 }
 
 export async function pickAndImportVpk(): Promise<ImportVpkResult | null> {
   if (!isTauriRuntime()) {
-    return getMockStore().importVpkFile(
+    return (await loadMockStore()).importVpkFile(
       '/home/player/Downloads/pak91_lash_gilded_patron.vpk',
     );
   }
@@ -530,14 +575,14 @@ export async function pickAndImportVpk(): Promise<ImportVpkResult | null> {
 
 export async function clearPeerCache(): Promise<ClearPeerCacheResult> {
   if (!isTauriRuntime()) {
-    return getMockStore().clearPeerCache();
+    return (await loadMockStore()).clearPeerCache();
   }
   return invoke<ClearPeerCacheResult>('clear_peer_cache');
 }
 
 export async function unquarantineHash(hash: string): Promise<GlamourSettings> {
   if (!isTauriRuntime()) {
-    return getMockStore().unquarantineHash(hash);
+    return (await loadMockStore()).unquarantineHash(hash);
   }
   return invoke<GlamourSettings>('unquarantine_hash', { hash });
 }
@@ -546,7 +591,7 @@ export async function removeTrustedPeer(
   peerId: string,
 ): Promise<GlamourSettings> {
   if (!isTauriRuntime()) {
-    return getMockStore().removeTrustedPeer(peerId);
+    return (await loadMockStore()).removeTrustedPeer(peerId);
   }
   return invoke<GlamourSettings>('remove_trusted_peer', { peerId });
 }
@@ -555,7 +600,7 @@ export async function runHealthCheck(
   checkNetwork = false,
 ): Promise<HealthCheckReport> {
   if (!isTauriRuntime()) {
-    return getMockStore().runHealthCheck(checkNetwork);
+    return (await loadMockStore()).runHealthCheck(checkNetwork);
   }
   return invoke<HealthCheckReport>('run_health_check', { checkNetwork });
 }
@@ -563,47 +608,53 @@ export async function runHealthCheck(
 export async function runHealthRemediation(
   actionId: string,
   autoRestartSteam = false,
+  checkNetwork = true,
 ): Promise<HealthRemediationResult> {
   if (!isTauriRuntime()) {
-    return getMockStore().runHealthRemediation(actionId, autoRestartSteam);
+    return (await loadMockStore()).runHealthRemediation(
+      actionId,
+      autoRestartSteam,
+      checkNetwork,
+    );
   }
   return invoke<HealthRemediationResult>('run_health_remediation', {
     actionId,
     autoRestartSteam,
+    checkNetwork,
   });
 }
 
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   if (!isTauriRuntime()) {
-    return getMockStore().checkForUpdates();
+    return (await loadMockStore()).checkForUpdates();
   }
   return invoke<UpdateCheckResult>('check_for_updates');
 }
 
 export async function getRecentLogs(maxLines = 200): Promise<string[]> {
   if (!isTauriRuntime()) {
-    return getMockStore().getRecentLogs(maxLines);
+    return (await loadMockStore()).getRecentLogs(maxLines);
   }
   return invoke<string[]>('get_recent_logs', { maxLines });
 }
 
 export async function openFolder(target: OpenFolderTarget): Promise<void> {
   if (!isTauriRuntime()) {
-    return getMockStore().openFolder(target);
+    return (await loadMockStore()).openFolder(target);
   }
   return invoke<void>('open_folder', { target });
 }
 
 export async function openExternalUrl(url: string): Promise<void> {
+  const trimmed = url.trim();
+  if (!/^https:\/\/[^\s]+$/i.test(trimmed)) {
+    throw new Error('Only valid https:// URLs can be opened.');
+  }
   if (!isTauriRuntime()) {
-    window.open(url, '_blank', 'noopener,noreferrer');
+    window.open(trimmed, '_blank', 'noopener,noreferrer');
     return;
   }
-  try {
-    await invoke<void>('open_external_url', { url });
-  } catch {
-    await openUrl(url);
-  }
+  await invoke<void>('open_external_url', { url: trimmed });
 }
 
 export async function getLocalDeadlockFonts(): Promise<LocalDeadlockFont[]> {
@@ -630,8 +681,12 @@ export async function copyText(text: string): Promise<void> {
     }
   }
   if (isTauriRuntime()) {
-    await invoke<void>('copy_text', { text });
-    return;
+    try {
+      await invoke<void>('copy_text', { text });
+      return;
+    } catch {
+      // Fall through to textarea fallback if system clipboard binary is unavailable.
+    }
   }
   if (typeof document !== 'undefined') {
     const textarea = document.createElement('textarea');
@@ -641,7 +696,9 @@ export async function copyText(text: string): Promise<void> {
     textarea.style.opacity = '0';
     document.body.appendChild(textarea);
     textarea.select();
-    document.execCommand('copy');
+    const ok = document.execCommand('copy');
     document.body.removeChild(textarea);
+    if (ok) return;
   }
+  throw new Error('Could not copy to clipboard.');
 }

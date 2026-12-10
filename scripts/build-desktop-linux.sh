@@ -109,14 +109,10 @@ if [[ ! -f "$AGENT_BIN" ]]; then
   exit 1
 fi
 
-# 2. Ensure standalone Panorama UI assets exist (--no-game)
+# 2. Build standalone Panorama UI assets (--no-game) unless --skip-panorama was passed
 PANORAMA_FILES="$REPO_ROOT/panorama/dist/files"
 PANORAMA_MANIFEST="$REPO_ROOT/panorama/dist/manifest.json"
-if [[ ! -f "$PANORAMA_FILES/panorama/scripts/glamour.vjs_c" || ! -f "$PANORAMA_MANIFEST" ]]; then
-  if [[ "$SKIP_PANORAMA" -eq 1 ]]; then
-    echo "Error: missing Panorama dist assets in $REPO_ROOT/panorama/dist" >&2
-    exit 1
-  fi
+if [[ "$SKIP_PANORAMA" -eq 0 ]]; then
   echo "Building standalone Panorama UI assets (--no-game)..."
   (
     cd "$REPO_ROOT/panorama"
@@ -125,6 +121,10 @@ if [[ ! -f "$PANORAMA_FILES/panorama/scripts/glamour.vjs_c" || ! -f "$PANORAMA_M
     fi
     npm run build -- --no-game
   )
+fi
+if [[ ! -f "$PANORAMA_FILES/panorama/scripts/glamour.vjs_c" || ! -f "$PANORAMA_MANIFEST" ]]; then
+  echo "Error: missing Panorama dist assets in $REPO_ROOT/panorama/dist" >&2
+  exit 1
 fi
 
 LAUNCHER_SH="$REPO_ROOT/launcher/glamour-launch.sh"
@@ -139,6 +139,8 @@ rm -rf "$RUNTIME_DIR"
 mkdir -p "$RUNTIME_DIR/panorama/dist/files" "$RUNTIME_DIR/launcher"
 install -m 0755 "$AGENT_BIN" "$RUNTIME_DIR/glamour-agent"
 cp -R "$PANORAMA_FILES"/. "$RUNTIME_DIR/panorama/dist/files/"
+# Never ship Valve's proprietary host layout inside distributable desktop bundles.
+rm -f "$RUNTIME_DIR/panorama/dist/files/panorama/layout/hud_personal_best.vxml_c"
 install -m 0644 "$PANORAMA_MANIFEST" "$RUNTIME_DIR/panorama/dist/manifest.json"
 install -m 0755 "$LAUNCHER_SH" "$RUNTIME_DIR/launcher/glamour-launch.sh"
 
@@ -160,7 +162,7 @@ echo "Building Glamour frontend..."
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
-APP_VERSION="$(node -e "console.log(require('$APP_DIR/package.json').version || '0.0.0')")"
+APP_VERSION="$(node -e 'console.log(require(process.argv[1]).version || "0.0.0")' "$APP_DIR/package.json")"
 
 # 5. Build Tauri bundles (AppImage / deb / rpm) with offline portable fallback
 BUILT_FILES=()
@@ -259,7 +261,10 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$APP_DIR"
-sed "s|^Exec=.*|Exec=\"$HERE/bin/glamour\"|" "$HERE/glamour.desktop" > "$APP_DIR/glamour.desktop"
+EXEC_PATH="$HERE/bin/glamour" awk '
+  /^Exec=/ { printf "Exec=\"%s\"\n", ENVIRON["EXEC_PATH"]; next }
+  { print }
+' "$HERE/glamour.desktop" > "$APP_DIR/glamour.desktop"
 chmod 0644 "$APP_DIR/glamour.desktop"
 echo "Installed desktop launcher: $APP_DIR/glamour.desktop"
 EOF

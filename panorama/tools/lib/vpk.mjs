@@ -20,6 +20,9 @@ export function parseVpkBuffer(buf, dirPath = '<memory>') {
   const base = o + treeSize;
   const readStr = () => {
     const end = buf.indexOf(0, o);
+    if (end < 0) {
+      throw new Error(`${dirPath}: unterminated VPK directory string at offset ${o}`);
+    }
     const str = buf.subarray(o, end).toString('latin1');
     o = end + 1;
     return str;
@@ -60,20 +63,40 @@ export function readVpkFile(index, wantPath) {
   const entry = index.entries.get(wantPath);
   if (!entry) throw new Error(`File not found in VPK: ${wantPath}`);
   if (entry.archiveIndex === 0x7fff) {
-    const body = index.buf.subarray(
-      entry.base + entry.entryOffset,
-      entry.base + entry.entryOffset + entry.entryLength,
-    );
+    const start = entry.base + entry.entryOffset;
+    const end = start + entry.entryLength;
+    if (end > index.buf.length) {
+      throw new Error(`Truncated inline VPK entry ${wantPath}: need ${end} bytes, have ${index.buf.length}`);
+    }
+    const body = index.buf.subarray(start, end);
     return entry.preload.length ? Buffer.concat([entry.preload, body]) : Buffer.from(body);
   }
+  if (!/_dir\.vpk$/i.test(index.dirPath)) {
+    throw new Error(`Cannot resolve archive chunk for non-_dir.vpk path: ${index.dirPath}`);
+  }
   const archPath = index.dirPath.replace(
-    '_dir.vpk',
+    /_dir\.vpk$/i,
     `_${String(entry.archiveIndex).padStart(3, '0')}.vpk`,
   );
   const fd = fs.openSync(archPath, 'r');
   try {
     const body = Buffer.allocUnsafe(entry.entryLength);
-    fs.readSync(fd, body, 0, entry.entryLength, entry.entryOffset);
+    let totalRead = 0;
+    while (totalRead < entry.entryLength) {
+      const n = fs.readSync(
+        fd,
+        body,
+        totalRead,
+        entry.entryLength - totalRead,
+        entry.entryOffset + totalRead,
+      );
+      if (n <= 0) {
+        throw new Error(
+          `Short read from ${archPath} for ${wantPath}: got ${totalRead}/${entry.entryLength} bytes`,
+        );
+      }
+      totalRead += n;
+    }
     return entry.preload.length ? Buffer.concat([entry.preload, body]) : body;
   } finally {
     fs.closeSync(fd);

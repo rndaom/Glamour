@@ -2,6 +2,7 @@ import type {
   AppInfo,
   ClearPeerCacheResult,
   GlamourSettings,
+  GlamourSettingsPatch,
   GlobalPackCard,
   HealthCheckItem,
   HealthCheckReport,
@@ -13,6 +14,7 @@ import type {
   ModSlot,
   ModSlotCard,
   OpenFolderTarget,
+  PeerOverrideRequest,
   SetupResult,
   SetupSteamRequest,
   SteamDiscovery,
@@ -850,7 +852,7 @@ function summarizeReport(
     else fail += 1;
   }
   const ok = fail === 0;
-  const lines = [`Glamour Diagnostics v0.1.3 (${platform})`, ''];
+  const lines = [`Glamour Diagnostics v0.2.4 (${platform})`, ''];
   for (const c of checks) {
     lines.push(`[${c.status.toUpperCase()}] ${c.id.padEnd(20)} ${c.name}`);
     lines.push(`       ${c.summary}`);
@@ -864,7 +866,7 @@ function summarizeReport(
 
   return {
     ok,
-    appVersion: '0.1.3',
+    appVersion: '0.2.4',
     platform,
     generatedAtEpochS: nowEpochS(),
     summary: { pass, warn, fail, total: checks.length },
@@ -901,7 +903,7 @@ export class MockGlamourStore {
 
     this.appInfo = {
       name: 'Glamour',
-      version: '0.1.3',
+      version: '0.2.4',
       platform: 'linux',
       arch: 'x86_64',
       repoUrl: 'https://github.com/rndaom/glamour',
@@ -964,7 +966,7 @@ export class MockGlamourStore {
           : 'ready',
       agentRunning: inMatch,
       agentPid: inMatch ? 41892 : null,
-      agentVersion: inMatch ? '0.1.3' : null,
+      agentVersion: inMatch ? '0.2.4' : null,
       mountMode: inMatch ? 'fuse3' : null,
       bridgePort: inMatch ? 47291 : null,
       steamConfigured,
@@ -1025,7 +1027,7 @@ export class MockGlamourStore {
         fixAction: scenario === 'health-warn' ? 'repair_gameinfo' : null,
       },
       {
-        id: 'vfs_mount',
+        id: 'mount_backend',
         name: 'Virtual VPK mount backend',
         status: 'pass',
         summary: 'FUSE3 (/dev/fuse) available for zero-copy virtual VPK mounting',
@@ -1092,8 +1094,8 @@ export class MockGlamourStore {
         status: scenario === 'health-warn' ? 'warn' : 'pass',
         summary:
           scenario === 'health-warn'
-            ? 'Installed runtime (0.1.2) differs from Glamour (0.1.3)'
-            : 'Installed and up to date (0.1.3)',
+            ? 'Installed runtime (0.2.3) differs from Glamour (0.2.4)'
+            : 'Installed and up to date (0.2.4)',
         detail:
           'prefix=~/.local/share/glamour | agent=present | launcher=present | panorama=present',
         hint:
@@ -1103,7 +1105,7 @@ export class MockGlamourStore {
         fixAction: scenario === 'health-warn' ? 'sync_bundle' : null,
       },
       {
-        id: 'sync_relay',
+        id: 'network_server',
         name: 'Sync relay connectivity',
         status: 'pass',
         summary: 'Reachable at https://glamour.rndaom.com (34 ms)',
@@ -1116,7 +1118,7 @@ export class MockGlamourStore {
 
   private buildInitialLogs(inMatch: boolean): string[] {
     const base = [
-      '2026-12-09T15:39:11Z INFO  glamour_desktop: initialized v0.1.3 (linux/x86_64)',
+      '2026-12-09T15:39:11Z INFO  glamour_desktop: initialized v0.2.4 (linux/x86_64)',
       '2026-12-09T15:39:11Z INFO  steam_discovery: detected Steam root at ~/.local/share/Steam (2 accounts)',
       '2026-12-09T15:39:11Z INFO  library: scanned 13 installed mods across 9 heroes in 42ms (cache hit 100%)',
       '2026-12-09T15:39:12Z INFO  safety_gate: 12/13 slices verified VAC-safe & silhouette-compliant (1 local-only)',
@@ -1432,7 +1434,48 @@ export class MockGlamourStore {
     return this.buildWardrobeOverview();
   }
 
-  updateSettings(patch: Partial<GlamourSettings>): GlamourSettings {
+  setPeerOverride(
+    peerId: string,
+    override: PeerOverrideRequest,
+  ): GlamourSettings {
+    const toggle = (list: string[], val: boolean | undefined) => {
+      if (typeof val !== 'boolean') return list;
+      return val
+        ? [...list.filter((x) => x !== peerId), peerId]
+        : list.filter((x) => x !== peerId);
+    };
+    this.settings.hiddenPeers = toggle(
+      this.settings.hiddenPeers,
+      override.hidden,
+    );
+    this.settings.mutedPeers = toggle(this.settings.mutedPeers, override.muted);
+    this.settings.trustedPeers = toggle(
+      this.settings.trustedPeers,
+      override.trusted,
+    );
+    for (const peer of this.liveStatus.activePeers) {
+      if (peer.peerId === peerId) {
+        if (typeof override.hidden === 'boolean') {
+          peer.hidden = override.hidden;
+          peer.status = override.hidden ? 'Hidden' : 'Loaded';
+        }
+        if (typeof override.muted === 'boolean') {
+          peer.muted = override.muted;
+        }
+        if (typeof override.trusted === 'boolean') {
+          peer.trusted = override.trusted;
+          if (override.trusted && peer.status === 'Blocked: Unverified Upload') {
+            peer.status = 'Loaded';
+          } else if (!override.trusted && peer.status === 'Loaded') {
+            peer.status = 'Blocked: Unverified Upload';
+          }
+        }
+      }
+    }
+    return clone(this.settings);
+  }
+
+  updateSettings(patch: GlamourSettingsPatch): GlamourSettings {
     this.settings = {
       ...this.settings,
       ...patch,
@@ -1533,7 +1576,11 @@ export class MockGlamourStore {
 
   runHealthCheck(checkNetwork: boolean): HealthCheckReport {
     const checks = clone(this.healthChecks).filter(
-      (c) => checkNetwork || c.id !== 'sync_relay',
+      (c) =>
+        checkNetwork ||
+        (c.id !== 'sync_relay' &&
+          c.id !== 'network_server' &&
+          c.id !== 'network_bridge'),
     );
     return summarizeReport(checks);
   }
@@ -1541,6 +1588,7 @@ export class MockGlamourStore {
   runHealthRemediation(
     actionId: string,
     autoRestartSteam = false,
+    checkNetwork = true,
   ): HealthRemediationResult {
     if (actionId === 'repair_gameinfo') {
       const check = this.healthChecks.find((c) => c.id === 'gameinfo_gi');
@@ -1557,7 +1605,7 @@ export class MockGlamourStore {
         ok: true,
         needsSteamRestart: false,
         message: 'Recovered gameinfo.gi from backup cleanly.',
-        report: this.runHealthCheck(true),
+        report: this.runHealthCheck(checkNetwork),
       };
     }
 
@@ -1576,7 +1624,7 @@ export class MockGlamourStore {
         ok: true,
         needsSteamRestart: false,
         message: `Cleared ${cleared} auto-quarantined peer hash(es).`,
-        report: this.runHealthCheck(true),
+        report: this.runHealthCheck(checkNetwork),
       };
     }
 
@@ -1584,7 +1632,7 @@ export class MockGlamourStore {
       const check = this.healthChecks.find((c) => c.id === 'runtime_bundle');
       if (check) {
         check.status = 'pass';
-        check.summary = 'Installed and up to date (0.1.3)';
+        check.summary = 'Installed and up to date (0.2.4)';
         check.hint = null;
         check.fixAction = null;
       }
@@ -1592,8 +1640,25 @@ export class MockGlamourStore {
         actionId,
         ok: true,
         needsSteamRestart: false,
-        message: 'Synced 14 runtime file(s) (v0.1.3) to ~/.local/share/glamour.',
-        report: this.runHealthCheck(true),
+        message: 'Synced 14 runtime file(s) (v0.2.4) to ~/.local/share/glamour.',
+        report: this.runHealthCheck(checkNetwork),
+      };
+    }
+
+    if (actionId === 'install_winfsp') {
+      const check = this.healthChecks.find((c) => c.id === 'mount_backend');
+      if (check) {
+        check.status = 'pass';
+        check.summary = 'WinFsp driver installed and ready.';
+        check.hint = null;
+        check.fixAction = null;
+      }
+      return {
+        actionId,
+        ok: true,
+        needsSteamRestart: false,
+        message: 'WinFsp installed cleanly.',
+        report: this.runHealthCheck(checkNetwork),
       };
     }
 
@@ -1607,7 +1672,7 @@ export class MockGlamourStore {
         ok: res.status === 'installed',
         needsSteamRestart: res.status === 'steam_running',
         message: res.message,
-        report: this.runHealthCheck(true),
+        report: this.runHealthCheck(checkNetwork),
       };
     }
 
@@ -1616,29 +1681,29 @@ export class MockGlamourStore {
       ok: false,
       needsSteamRestart: false,
       message: `Unknown remediation action: ${actionId}`,
-      report: this.runHealthCheck(true),
+      report: this.runHealthCheck(checkNetwork),
     };
   }
 
   checkForUpdates(): UpdateCheckResult {
     const updateAvailable = this.scenario === 'update-available';
     const linuxAsset = {
-      name: 'Glamour_0.2.0_amd64.AppImage',
+      name: 'Glamour_0.2.5_amd64.AppImage',
       downloadUrl:
-        'https://github.com/rndaom/glamour/releases/download/v0.2.0/Glamour_0.2.0_amd64.AppImage',
+        'https://github.com/rndaom/glamour/releases/download/v0.2.5/Glamour_0.2.5_amd64.AppImage',
       sizeBytes: 24_810_496,
       contentType: 'application/octet-stream',
     };
     return {
       currentVersion: this.appInfo.version,
-      latestVersion: updateAvailable ? '0.2.0' : this.appInfo.version,
+      latestVersion: updateAvailable ? '0.2.5' : this.appInfo.version,
       updateAvailable,
-      releaseName: updateAvailable ? 'Glamour v0.2.0' : 'Glamour v0.1.3',
+      releaseName: updateAvailable ? 'Glamour v0.2.5' : 'Glamour v0.2.4',
       releaseUrl: updateAvailable
-        ? 'https://github.com/rndaom/glamour/releases/tag/v0.2.0'
-        : 'https://github.com/rndaom/glamour/releases/tag/v0.1.3',
+        ? 'https://github.com/rndaom/glamour/releases/tag/v0.2.5'
+        : 'https://github.com/rndaom/glamour/releases/tag/v0.2.4',
       releaseNotes: updateAvailable
-        ? 'Glamour v0.2.0 introduces 1-click Steam setup, live match peer status, built-in wardrobe slot switching, and instant diagnostics remediation.'
+        ? 'Glamour v0.2.5 improves live peer sync reliability, Steam setup diagnostics, and multi-match stability.'
         : 'You are running the latest release of Glamour.',
       publishedAt: updateAvailable
         ? '2026-12-09T14:00:00Z'
@@ -1646,7 +1711,7 @@ export class MockGlamourStore {
       recommendedAsset: updateAvailable ? linuxAsset : null,
       allAssets: updateAvailable ? [linuxAsset] : [],
       checksumsUrl: updateAvailable
-        ? 'https://github.com/rndaom/glamour/releases/download/v0.2.0/SHA256SUMS.txt'
+        ? 'https://github.com/rndaom/glamour/releases/download/v0.2.5/SHA256SUMS.txt'
         : null,
       checkedAtEpochS: nowEpochS(),
     };

@@ -1247,6 +1247,7 @@ async fn agt_h7_h8_pan_h3_l6_bridge_security_cors_host_auth_and_ws_errors() {
         .json(&UiCommand::FlagMod {
             slice_sha256: "not-a-sha".into(),
             reason: "spam".into(),
+            gb_mod_id: None,
         })
         .send()
         .await

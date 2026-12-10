@@ -10,6 +10,7 @@ import { syncGameBananaDeadlockMods } from "./gb_sync";
 import {
   buildDescriptorFromIndex,
   deleteMultipartSession,
+  getGbModRecord,
   getModIndexRecord,
   getMultipartSession,
   putMultipartSession,
@@ -190,10 +191,21 @@ function normalizeIpToPrefix(rawIp: string): string {
       if (missing >= 0 && left.length + right.length + missing === 8) {
         const full = [...left, ...Array<string>(missing).fill("0"), ...right];
         if (full.every((h) => /^[0-9a-f]{1,4}$/.test(h))) {
-          const prefix = full
-            .slice(0, 3)
-            .map((h) => h.padStart(4, "0"))
-            .join(":");
+          const padded = full.map((h) => h.padStart(4, "0"));
+          // Normalize hex IPv4-mapped IPv6 (`::ffff:XXXX:YYYY`) identically to IPv4 /24.
+          if (
+            padded[0] === "0000" &&
+            padded[1] === "0000" &&
+            padded[2] === "0000" &&
+            padded[3] === "0000" &&
+            padded[4] === "0000" &&
+            padded[5] === "ffff"
+          ) {
+            const hi = Number.parseInt(padded[6]!, 16);
+            const lo = Number.parseInt(padded[7]!, 16);
+            return `v4:${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.0/24`;
+          }
+          const prefix = padded.slice(0, 3).join(":");
           return `v6:${prefix}::/48`;
         }
       }
@@ -364,8 +376,10 @@ async function readBodyWithLimit(request: Request, maxBytes: number): Promise<Re
 
   const reader = request.body.getReader();
 
-  // Pre-allocate a single buffer when Content-Length is valid and bounded to avoid a 2x RAM spike.
-  if (declaredLength !== null && declaredLength > 0) {
+  // Only pre-allocate when Content-Length is small (<= 1 MiB) so a spoofed Content-Length
+  // header on a tiny/empty body cannot allocate up to 32 MiB and OOM the 128 MiB Worker isolate.
+  const MAX_PREALLOC_BYTES = 1024 * 1024;
+  if (declaredLength !== null && declaredLength > 0 && declaredLength <= MAX_PREALLOC_BYTES) {
     const prealloc = new Uint8Array(declaredLength);
     let offset = 0;
     let overflowChunks: Uint8Array[] | null = null;
@@ -927,16 +941,21 @@ async function handleMultipartInit(
     return errorResponse("Failed to initialize multipart upload", 502);
   }
 
-  await putMultipartSession(env.MOD_INDEX, {
-    uploadId: sessionId,
-    r2UploadId: mpu.uploadId,
-    stagingKey,
-    sha256: expectedSha256,
-    deviceId: auth.deviceId,
-    ...meta,
-    ...(declaredTotalBytes !== undefined ? { totalBytes: declaredTotalBytes } : {}),
-    createdAt: new Date().toISOString(),
-  });
+  try {
+    await putMultipartSession(env.MOD_INDEX, {
+      uploadId: sessionId,
+      r2UploadId: mpu.uploadId,
+      stagingKey,
+      sha256: expectedSha256,
+      deviceId: auth.deviceId,
+      ...meta,
+      ...(declaredTotalBytes !== undefined ? { totalBytes: declaredTotalBytes } : {}),
+      createdAt: new Date().toISOString(),
+    });
+  } catch {
+    await mpu.abort().catch(() => undefined);
+    return errorResponse("Failed to persist multipart upload session", 503);
+  }
 
   return jsonResponse<MultipartInitResponse>(
     {
@@ -1192,10 +1211,16 @@ async function handleMultipartComplete(
     try {
       completedObj = await mpu.complete(parts);
       stagingAssembled = true;
-    } catch {
-      await mpu.abort().catch(() => undefined);
-      await deleteMultipartSession(env.MOD_INDEX, uploadId);
-      return errorResponse("Failed to complete multipart upload", 400);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isPermanentClientError =
+        /InvalidPart|InvalidPartOrder|EntityTooSmall|NoSuchUpload|MalformedXML|etag|part/i.test(msg);
+      if (isPermanentClientError) {
+        await mpu.abort().catch(() => undefined);
+        await deleteMultipartSession(env.MOD_INDEX, uploadId);
+        return errorResponse("Failed to complete multipart upload", 400);
+      }
+      return errorResponse("Temporary storage error completing multipart upload; please retry", 503);
     }
 
     if (completedObj.size < 4 || completedObj.size > MAX_SLICE_BYTES) {
@@ -1361,17 +1386,24 @@ async function handleGetSlice(
 
   const etag = `"${normalizedSha256}"`;
   const ifNoneMatch = request.headers.get("If-None-Match")?.trim();
-  if (ifNoneMatch === etag) {
-    return new Response(null, {
-      status: 304,
-      headers: sliceDownloadHeaders(normalizedSha256, "application/octet-stream"),
-    });
-  }
+  const edgeCache = (
+    globalThis as unknown as { caches?: { default?: Cache } }
+  ).caches?.default;
+  const cacheReq = new Request(`${url.origin}/v1/slices/${normalizedSha256}`, { method: "GET" });
 
   if (request.method === "HEAD") {
     const head = await env.MOD_SLICES.head(r2SliceKey(normalizedSha256));
     if (!head) {
       return errorResponse("Slice not found", 404);
+    }
+    if (ifNoneMatch === etag) {
+      return new Response(null, {
+        status: 304,
+        headers: sliceDownloadHeaders(
+          normalizedSha256,
+          head.httpMetadata?.contentType ?? "application/octet-stream",
+        ),
+      });
     }
     return new Response(null, {
       status: 200,
@@ -1383,15 +1415,31 @@ async function handleGetSlice(
     });
   }
 
-  const edgeCache = (
-    globalThis as unknown as { caches?: { default?: Cache } }
-  ).caches?.default;
-  const cacheReq = new Request(`${url.origin}/v1/slices/${normalizedSha256}`, { method: "GET" });
   if (edgeCache) {
     const cached = await edgeCache.match(cacheReq);
     if (cached) {
+      if (ifNoneMatch === etag) {
+        return new Response(null, {
+          status: 304,
+          headers: sliceDownloadHeaders(normalizedSha256, "application/octet-stream"),
+        });
+      }
       return cached;
     }
+  }
+
+  if (ifNoneMatch === etag) {
+    const head = await env.MOD_SLICES.head(r2SliceKey(normalizedSha256));
+    if (!head) {
+      return errorResponse("Slice not found", 404);
+    }
+    return new Response(null, {
+      status: 304,
+      headers: sliceDownloadHeaders(
+        normalizedSha256,
+        head.httpMetadata?.contentType ?? "application/octet-stream",
+      ),
+    });
   }
 
   const obj = await env.MOD_SLICES.get(r2SliceKey(normalizedSha256));
@@ -1448,23 +1496,37 @@ async function handleFlag(request: Request, env: Env): Promise<Response> {
     return errorResponse("Expected JSON object", 400);
   }
 
-  const { sha256, reason } = parsed as Record<string, unknown>;
+  const { sha256, reason, gbModId } = parsed as Record<string, unknown>;
   if (!isValidSha256(sha256)) {
     return errorResponse("Invalid sha256 hash", 400);
   }
   if (!isValidFlagReason(reason)) {
     return errorResponse("Invalid flag reason: expected 'nsfw', 'broken', or 'cheat'", 400);
   }
+  if (
+    gbModId !== undefined &&
+    (typeof gbModId !== "number" || !Number.isInteger(gbModId) || gbModId <= 0)
+  ) {
+    return errorResponse("Invalid gbModId", 400);
+  }
 
   const normalizedSha256 = sha256.toLowerCase();
   const existingIndex = await getModIndexRecord(env.MOD_INDEX, normalizedSha256);
   let r2FallbackSize: number | undefined;
+  let gbFallbackMod = undefined;
   if (!existingIndex) {
     const r2Head = await env.MOD_SLICES.head(r2SliceKey(normalizedSha256));
-    if (!r2Head) {
+    if (r2Head) {
+      r2FallbackSize = r2Head.size;
+    } else if (typeof gbModId === "number") {
+      const gbMod = await getGbModRecord(env.MOD_INDEX, gbModId);
+      if (!gbMod) {
+        return errorResponse("Slice not found", 404);
+      }
+      gbFallbackMod = gbMod;
+    } else {
       return errorResponse("Slice not found", 404);
     }
-    r2FallbackSize = r2Head.size;
   }
 
   const reporterIpBucket = await deriveReporterIpBucket(request);
@@ -1478,6 +1540,7 @@ async function handleFlag(request: Request, env: Env): Promise<Response> {
     {
       reporterIpBucket,
       ...(r2FallbackSize !== undefined ? { r2FallbackSize } : {}),
+      ...(gbFallbackMod !== undefined ? { gbFallbackMod } : {}),
     },
   );
   if (!result) {
@@ -1531,16 +1594,26 @@ const worker: ExportedHandler<Env> = {
       const { pathname } = url;
 
       if (pathname === "/health") {
+        const serverTimeHeader = {
+          [AUTH_HEADER_SERVER_TIME]: String(Math.floor(Date.now() / 1000)),
+        };
         if (request.method === "HEAD") {
           return new Response(null, {
             status: 200,
-            headers: { "Content-Type": "application/json; charset=utf-8" },
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              ...serverTimeHeader,
+            },
           });
         }
         if (request.method !== "GET") {
           return errorResponse("Method not allowed", 405);
         }
-        return jsonResponse<HealthResponse>({ ok: true, service: SERVICE_NAME }, 200);
+        return jsonResponse<HealthResponse>(
+          { ok: true, service: SERVICE_NAME },
+          200,
+          serverTimeHeader,
+        );
       }
 
       if (pathname === "/bridge.html") {

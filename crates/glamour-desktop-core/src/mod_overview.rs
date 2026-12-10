@@ -26,6 +26,15 @@ use crate::{Error, Result};
 
 static PORTRAIT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const MAX_IMPORT_VPK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+fn is_valid_hero_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 64
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
 
 /// Built-in Deadlock hero roster fallback used when `pak01_dir.vpk` is not installed yet.
 const FALLBACK_HEROES: &[(&str, &str)] = &[
@@ -466,6 +475,13 @@ pub fn import_vpk_to_library(config_dir: &Path, source_path: &Path) -> Result<Im
             source_path.display()
         )));
     }
+    let meta = std::fs::metadata(source_path)?;
+    if meta.len() > MAX_IMPORT_VPK_BYTES {
+        return Err(Error::InvalidInput(format!(
+            "VPK file exceeds maximum import size of {} MiB.",
+            MAX_IMPORT_VPK_BYTES / (1024 * 1024)
+        )));
+    }
     let has_vpk_ext = source_path
         .extension()
         .and_then(|e| e.to_str())
@@ -558,9 +574,43 @@ fn sanitize_vpk_stem(raw: &str) -> String {
     }
     let trimmed = out.trim_matches(|c| c == '.' || c == '_' || c == '-');
     if trimmed.is_empty() {
-        "imported_mod".to_string()
+        return "imported_mod".to_string();
+    }
+    let truncated: String = trimmed.chars().take(96).collect();
+    let base_token = truncated
+        .split('.')
+        .next()
+        .unwrap_or(&truncated)
+        .to_ascii_uppercase();
+    let is_windows_reserved = matches!(
+        base_token.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_windows_reserved {
+        format!("mod_{truncated}")
     } else {
-        trimmed.chars().take(96).collect()
+        truncated
     }
 }
 
@@ -633,8 +683,8 @@ pub async fn select_hero_slot(
     mod_id: Option<String>,
 ) -> Result<SlotSelectResult> {
     let slug = hero_slug.trim().to_ascii_lowercase();
-    if slug.is_empty() {
-        return Err(Error::InvalidInput("hero_slug must not be empty".into()));
+    if !is_valid_hero_slug(&slug) {
+        return Err(Error::InvalidInput("invalid hero_slug".into()));
     }
     let norm_slot = match slot.trim().to_ascii_lowercase().as_str() {
         "skin" => "skin",
@@ -808,8 +858,8 @@ pub async fn set_hero_sharing(
     see_others: Option<bool>,
 ) -> Result<SettingsUpdateResult> {
     let slug = hero_slug.trim().to_ascii_lowercase();
-    if slug.is_empty() {
-        return Err(Error::InvalidInput("hero_slug must not be empty".into()));
+    if !is_valid_hero_slug(&slug) {
+        return Err(Error::InvalidInput("invalid hero_slug".into()));
     }
     let mut patch = SettingsPatch::default();
     if let Some(share) = share_mine {
@@ -823,6 +873,58 @@ pub async fn set_hero_sharing(
         patch.per_hero_prefer_local = Some(map);
     }
     update_settings_and_sync(config_dir, patch).await
+}
+
+/// Persists per-peer Hide / Mute / Trust overrides into `settings.json` and forwards
+/// `SetPeerOverride` live to `glamour-agent` if running.
+pub async fn set_peer_override(
+    config_dir: &Path,
+    peer_id: &str,
+    hidden: Option<bool>,
+    muted: Option<bool>,
+    trusted: Option<bool>,
+) -> Result<SettingsUpdateResult> {
+    let trimmed = peer_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(Error::InvalidInput("peer_id must be 1..=128 characters".into()));
+    }
+    let settings_path = config_dir.join("settings.json");
+    let mut settings = GlamourSettings::load_or_default(&settings_path);
+    if let Some(h) = hidden {
+        if h {
+            settings.hidden_peers.insert(trimmed.to_string());
+        } else {
+            settings.hidden_peers.remove(trimmed);
+        }
+    }
+    if let Some(m) = muted {
+        if m {
+            settings.muted_peers.insert(trimmed.to_string());
+        } else {
+            settings.muted_peers.remove(trimmed);
+        }
+    }
+    if let Some(t) = trusted {
+        if t {
+            settings.trusted_peers.insert(trimmed.to_string());
+        } else {
+            settings.trusted_peers.remove(trimmed);
+        }
+    }
+    settings.sanitize_in_place();
+    settings.save(&settings_path)?;
+
+    let cmd = serde_json::to_value(UiCommand::SetPeerOverride {
+        peer_id: trimmed.to_string(),
+        hidden,
+        muted,
+        trusted,
+    })?;
+    let forwarded_live = forward_live_command(&cmd).await.unwrap_or(false);
+    Ok(SettingsUpdateResult {
+        settings,
+        forwarded_live,
+    })
 }
 
 /// Clears downloaded peer `.vpk` blobs in `<cache_dir>/blobs/` while preserving hero portraits
@@ -934,6 +1036,9 @@ pub(crate) fn extract_hero_portraits_with_vpk(
     }
 
     for (slug, hero) in &catalog.heroes {
+        if !is_valid_hero_slug(slug) {
+            continue;
+        }
         let dest = portraits_dir.join(format!("{slug}.png"));
         if is_valid_cached_png(&dest) {
             out.insert(slug.clone(), dest);
@@ -1125,19 +1230,41 @@ fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&hasher.finalize().to_be_bytes());
 }
 
+fn is_split_vpk_chunk_with_dir(path: &Path, file_name_lower: &str) -> bool {
+    let Some(stem) = file_name_lower.strip_suffix(".vpk") else {
+        return false;
+    };
+    let Some((prefix, suffix)) = stem.rsplit_once('_') else {
+        return false;
+    };
+    if prefix.is_empty() || suffix.len() != 3 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let raw_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(file_name_lower);
+    let raw_prefix = &raw_name[..prefix.len()];
+    parent.join(format!("{raw_prefix}_dir.vpk")).is_file()
+        || parent.join(format!("{prefix}_dir.vpk")).is_file()
+}
+
 fn count_vpk_files(dir: &Path, addons_only: bool) -> usize {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;
     };
     rd.filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file()))
+        .filter(|e| e.path().is_file())
         .filter(|e| {
             e.file_name().to_str().is_some_and(|n| {
                 let low = n.to_ascii_lowercase();
                 if addons_only {
                     low.starts_with("pak") && low.ends_with("_dir.vpk")
                 } else {
-                    low.ends_with(".vpk")
+                    low.ends_with(".vpk") && !is_split_vpk_chunk_with_dir(&e.path(), &low)
                 }
             })
         })
@@ -1163,4 +1290,31 @@ fn dir_total_bytes(dir: &Path) -> u64 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_valid_hero_slug, sanitize_vpk_stem};
+
+    #[test]
+    fn sanitize_vpk_stem_guards_windows_reserved_device_names() {
+        assert_eq!(sanitize_vpk_stem("CON"), "mod_CON");
+        assert_eq!(sanitize_vpk_stem("nul"), "mod_nul");
+        assert_eq!(sanitize_vpk_stem("COM1"), "mod_COM1");
+        assert_eq!(sanitize_vpk_stem("lpt9"), "mod_lpt9");
+        assert_eq!(sanitize_vpk_stem("PRN.backup"), "mod_PRN.backup");
+        assert_eq!(sanitize_vpk_stem("normal_skin"), "normal_skin");
+        assert_eq!(sanitize_vpk_stem("   ...   "), "imported_mod");
+    }
+
+    #[test]
+    fn hero_slug_validation_rejects_traversal_and_invalid_chars() {
+        assert!(is_valid_hero_slug("atlas"));
+        assert!(is_valid_hero_slug("hero_99"));
+        assert!(!is_valid_hero_slug(""));
+        assert!(!is_valid_hero_slug("../atlas"));
+        assert!(!is_valid_hero_slug("atlas/evil"));
+        assert!(!is_valid_hero_slug("Atlas"));
+        assert!(!is_valid_hero_slug(&"a".repeat(65)));
+    }
 }

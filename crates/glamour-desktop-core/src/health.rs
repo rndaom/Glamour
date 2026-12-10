@@ -13,6 +13,8 @@ use crate::branding::{
     APP_NAME, APP_VERSION, agent_binary_filename, canonical_runtime_prefix,
     expected_launcher_path, non_empty_env,
 };
+#[cfg(target_os = "windows")]
+use crate::branding::strip_windows_verbatim_prefix;
 use crate::installer_sync::{
     InstalledBundleMeta, SetupRequest, SetupStatus, discover_bundled_resources,
     setup_steam_one_click, sync_runtime_prefix,
@@ -20,7 +22,7 @@ use crate::installer_sync::{
 use crate::mod_overview::clear_all_quarantined;
 use crate::runtime_status::redact_log_line;
 use crate::steam_vdf::{
-    SteamDiscovery, detect_chained_wrappers, discover_steam_with_root,
+    SteamDiscovery, detect_chained_wrappers, discover_steam_root, discover_steam_with_root,
     launcher_matches_expected, resolve_existing_citadel_dir,
 };
 use crate::{Error, Result};
@@ -396,9 +398,20 @@ fn check_runtime_bundle(prefix: &Path) -> HealthCheckItem {
         };
     }
 
-    if let Some(ref ver) = installed_version
-        && ver != APP_VERSION
-    {
+    let Some(ref ver) = installed_version else {
+        return HealthCheckItem {
+            id: "runtime_bundle".into(),
+            name: "Glamour runtime bundle".into(),
+            status: DoctorStatus::Warn,
+            summary: "Installed runtime metadata (glamour-bundle.json) is missing or unreadable"
+                .into(),
+            detail: Some(detail),
+            hint: Some("Run Sync Runtime Bundle to verify and refresh the installed runtime files.".into()),
+            fix_action: Some("sync_bundle".into()),
+        };
+    };
+
+    if ver != APP_VERSION {
         return HealthCheckItem {
             id: "runtime_bundle".into(),
             name: "Glamour runtime bundle".into(),
@@ -478,13 +491,26 @@ pub fn run_remediation(action_id: &str, opts: RemediationOptions) -> Result<Reme
             let bundle = discover_bundled_resources(opts.resource_dir.as_deref())?;
             let prefix = opts.prefix.unwrap_or_else(canonical_runtime_prefix);
             let config_dir = opts.config_dir.unwrap_or_else(default_config_dir);
-            let citadel = resolve_existing_citadel_dir(opts.citadel_dir.as_deref(), None);
+            let steam_root = opts.steam_root.or_else(discover_steam_root);
+            let citadel =
+                resolve_existing_citadel_dir(opts.citadel_dir.as_deref(), steam_root.as_deref());
+            let persisted_server_url = opts.server_url.or_else(|| {
+                let s = GlamourSettings::load_or_default(&config_dir.join("settings.json"));
+                let trimmed = s.server_url.trim().trim_end_matches('/');
+                if !trimmed.is_empty()
+                    && !trimmed.eq_ignore_ascii_case(glamour_agent::config::DEFAULT_SERVER_URL)
+                {
+                    Some(s.server_url)
+                } else {
+                    None
+                }
+            });
             let sync = sync_runtime_prefix(
                 &bundle,
                 &prefix,
                 citadel.as_deref(),
                 &config_dir,
-                opts.server_url.as_deref(),
+                persisted_server_url.as_deref(),
                 opts.bridge_url.as_deref(),
             )?;
             Ok(RemediationResult {
@@ -500,13 +526,15 @@ pub fn run_remediation(action_id: &str, opts: RemediationOptions) -> Result<Reme
             })
         }
         "repair_gameinfo" => {
-            let citadel = resolve_existing_citadel_dir(opts.citadel_dir.as_deref(), None)
-                .ok_or_else(|| {
-                    Error::InvalidInput(
-                        "Deadlock game/citadel directory not found; cannot repair gameinfo.gi."
-                            .into(),
-                    )
-                })?;
+            let steam_root = opts.steam_root.or_else(discover_steam_root);
+            let citadel =
+                resolve_existing_citadel_dir(opts.citadel_dir.as_deref(), steam_root.as_deref())
+                    .ok_or_else(|| {
+                        Error::InvalidInput(
+                            "Deadlock game/citadel directory not found; cannot repair gameinfo.gi."
+                                .into(),
+                        )
+                    })?;
             let recovered = glamour_vfs::gameinfo::recover_gameinfo_from_backup(&citadel)?;
             let removed = glamour_vfs::gameinfo::remove_glamour_search_path(&citadel)?;
             let msg = match (recovered, removed) {
@@ -525,6 +553,7 @@ pub fn run_remediation(action_id: &str, opts: RemediationOptions) -> Result<Reme
         "clear_quarantine" => {
             let config_dir = opts.config_dir.unwrap_or_else(default_config_dir);
             let cleared = clear_all_quarantined(&config_dir)?;
+            let _ = std::fs::remove_file(default_cache_dir().join("active_peers.json"));
             Ok(RemediationResult {
                 action_id: action_id.to_string(),
                 ok: true,
@@ -566,14 +595,16 @@ fn sha256_file_hex(path: &Path) -> Result<String> {
 fn find_bundled_winfsp_msi(resource_dir: Option<&Path>) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(res) = resource_dir {
-        candidates.push(res.join(WINFSP_MSI_FILENAME));
-        candidates.push(res.join("runtime").join(WINFSP_MSI_FILENAME));
+        let clean = strip_windows_verbatim_prefix(res);
+        candidates.push(clean.join(WINFSP_MSI_FILENAME));
+        candidates.push(clean.join("runtime").join(WINFSP_MSI_FILENAME));
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        candidates.push(dir.join("runtime").join(WINFSP_MSI_FILENAME));
-        candidates.push(dir.join(WINFSP_MSI_FILENAME));
+        let clean = strip_windows_verbatim_prefix(dir);
+        candidates.push(clean.join("runtime").join(WINFSP_MSI_FILENAME));
+        candidates.push(clean.join(WINFSP_MSI_FILENAME));
     }
     candidates.into_iter().find(|cand| {
         cand.is_file()
@@ -582,10 +613,21 @@ fn find_bundled_winfsp_msi(resource_dir: Option<&Path>) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn download_verified_winfsp_msi() -> Result<PathBuf> {
+fn download_verified_winfsp_msi() -> Result<(PathBuf, PathBuf)> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use sha2::{Digest, Sha256};
-    let bytes = {
-        let fetch = async {
+
+    static WINFSP_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    // Run on a dedicated OS thread with its own current-thread Tokio runtime so calling this
+    // from inside `spawn_blocking` OR a Tokio worker thread can never panic with "Cannot start
+    // a runtime from within a runtime".
+    let bytes = std::thread::spawn(|| -> Result<Vec<u8>> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
             let client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(60))
                 .user_agent(format!("Glamour/{APP_VERSION}"))
@@ -611,17 +653,11 @@ fn download_verified_winfsp_msi() -> Result<PathBuf> {
                     body.len()
                 )));
             }
-            Ok::<Vec<u8>, Error>(body.to_vec())
-        };
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.block_on(fetch)?
-        } else {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(fetch)?
-        }
-    };
+            Ok(body.to_vec())
+        })
+    })
+    .join()
+    .map_err(|_| Error::Process("WinFsp download worker panicked".into()))??;
 
     let digest = Sha256::digest(&bytes);
     let mut hex = String::with_capacity(64);
@@ -634,12 +670,28 @@ fn download_verified_winfsp_msi() -> Result<PathBuf> {
         )));
     }
 
-    let tmp_path = std::env::temp_dir().join(format!(
-        "glamour-{}-{WINFSP_MSI_FILENAME}",
+    let seq = WINFSP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nonce = unix_now_secs();
+    let private_dir = strip_windows_verbatim_prefix(&std::env::temp_dir()).join(format!(
+        "glamour-winfsp-{}-{nonce}-{seq}",
         std::process::id()
     ));
-    std::fs::write(&tmp_path, &bytes)?;
-    Ok(tmp_path)
+    std::fs::create_dir(&private_dir)?;
+    let tmp_path = private_dir.join(WINFSP_MSI_FILENAME);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_dir_all(&private_dir);
+        return Err(e.into());
+    }
+    Ok((tmp_path, private_dir))
 }
 
 #[cfg(target_os = "windows")]
@@ -653,20 +705,28 @@ fn install_winfsp_remediation(resource_dir: Option<&Path>) -> Result<Remediation
         });
     }
 
-    let (msi_path, cleanup_temp) = match find_bundled_winfsp_msi(resource_dir) {
-        Some(bundled) => (bundled, false),
-        None => (download_verified_winfsp_msi()?, true),
+    let (msi_path, cleanup_dir) = match find_bundled_winfsp_msi(resource_dir) {
+        Some(bundled) => (strip_windows_verbatim_prefix(&bundled), None),
+        None => {
+            let (msi, dir) = download_verified_winfsp_msi()?;
+            (strip_windows_verbatim_prefix(&msi), Some(dir))
+        }
     };
 
-    let status = std::process::Command::new("msiexec.exe")
+    let msiexec = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32").join("msiexec.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\msiexec.exe"));
+
+    let status = std::process::Command::new(&msiexec)
         .arg("/i")
         .arg(&msi_path)
         .arg("/qb")
         .arg("/norestart")
         .status();
 
-    if cleanup_temp {
-        let _ = std::fs::remove_file(&msi_path);
+    if let Some(dir) = cleanup_dir {
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     let exit = status.map_err(Error::Io)?;
@@ -749,12 +809,44 @@ pub(crate) fn redact_sensitive_paths(input: &str) -> String {
         if let Some(home) = non_empty_env(env_key) {
             let home_trimmed = home.trim_end_matches(['/', '\\']);
             if home_trimmed.len() >= 3 {
-                out = out.replace(home_trimmed, "~");
+                let case_insensitive = cfg!(target_os = "windows") || env_key == "USERPROFILE";
+                out = replace_path_prefix(&out, home_trimmed, "~", case_insensitive);
                 let slash = home_trimmed.replace('\\', "/");
                 if slash != home_trimmed {
-                    out = out.replace(&slash, "~");
+                    out = replace_path_prefix(&out, &slash, "~", case_insensitive);
                 }
             }
+        }
+    }
+    out
+}
+
+fn replace_path_prefix(input: &str, needle: &str, replacement: &str, case_insensitive: bool) -> String {
+    if !case_insensitive {
+        return input.replace(needle, replacement);
+    }
+    let hay_bytes = input.as_bytes();
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() || needle_bytes.len() > hay_bytes.len() {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < hay_bytes.len() {
+        if i + needle_bytes.len() <= hay_bytes.len()
+            && input.is_char_boundary(i)
+            && input.is_char_boundary(i + needle_bytes.len())
+            && hay_bytes[i..i + needle_bytes.len()]
+                .iter()
+                .zip(needle_bytes.iter())
+                .all(|(&a, &b)| a.eq_ignore_ascii_case(&b))
+        {
+            out.push_str(replacement);
+            i += needle_bytes.len();
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
         }
     }
     out

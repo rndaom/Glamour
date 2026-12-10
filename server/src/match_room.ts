@@ -145,6 +145,7 @@ export class MatchRoom implements DurableObject {
   private readonly env: Env;
   private matchId: string | null = null;
   private readonly peersCache = new Map<string, PeerState>();
+  private readonly joinSeqByDevice = new Map<string, number>();
   private readonly socketRateState = new WeakMap<WebSocket, SocketRateWindow>();
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -232,6 +233,9 @@ export class MatchRoom implements DurableObject {
   }
 
   async webSocketMessage(ws: WebSocket, rawMessage: string | ArrayBuffer): Promise<void> {
+    if (!this.checkSocketRateLimit(ws)) {
+      return;
+    }
     const rawLen = typeof rawMessage === "string" ? rawMessage.length : rawMessage.byteLength;
     if (rawLen > MAX_WS_MESSAGE_BYTES) {
       sendJson(ws, { type: "error", message: "Message exceeds 128 KiB limit" });
@@ -267,16 +271,10 @@ export class MatchRoom implements DurableObject {
         return;
       }
       case "join": {
-        if (!this.checkSocketRateLimit(ws)) {
-          return;
-        }
         await this.handleJoin(ws, msg);
         return;
       }
       case "hero_confirmed": {
-        if (!this.checkSocketRateLimit(ws)) {
-          return;
-        }
         await this.handleHeroConfirmed(ws, msg);
         return;
       }
@@ -336,7 +334,7 @@ export class MatchRoom implements DurableObject {
 
     const remaining = this.ctx.getWebSockets().filter((s) => !kicked.has(s));
     if (remaining.length === 0) {
-      await this.wipeEmptyRoomStorage();
+      await this.wipeEmptyRoomStorage(kicked);
       return;
     }
 
@@ -386,9 +384,12 @@ export class MatchRoom implements DurableObject {
     }
   }
 
-  private async wipeEmptyRoomStorage(): Promise<void> {
-    this.matchId = null;
-    this.peersCache.clear();
+  private async wipeEmptyRoomStorage(excluded?: Set<WebSocket>): Promise<void> {
+    const isRoomStillEmpty = () =>
+      this.ctx.getWebSockets().filter((s) => !excluded?.has(s)).length === 0;
+    if (!isRoomStillEmpty()) {
+      return;
+    }
     try {
       if (typeof this.ctx.storage.deleteAlarm === "function") {
         await this.ctx.storage.deleteAlarm();
@@ -396,6 +397,13 @@ export class MatchRoom implements DurableObject {
     } catch {
       // Ignore alarm cleanup errors.
     }
+    // Re-check after awaiting deleteAlarm so a new peer that joined concurrently is never wiped.
+    if (!isRoomStillEmpty()) {
+      return;
+    }
+    this.matchId = null;
+    this.peersCache.clear();
+    this.joinSeqByDevice.clear();
     try {
       if (typeof this.ctx.storage.deleteAll === "function") {
         await this.ctx.storage.deleteAll();
@@ -406,9 +414,10 @@ export class MatchRoom implements DurableObject {
   }
 
   private async cleanupStorageIfRoomEmpty(excludeWs?: WebSocket): Promise<void> {
-    const remaining = this.ctx.getWebSockets().filter((s) => s !== excludeWs);
+    const excluded = excludeWs ? new Set([excludeWs]) : undefined;
+    const remaining = this.ctx.getWebSockets().filter((s) => !excluded?.has(s));
     if (remaining.length === 0) {
-      await this.wipeEmptyRoomStorage();
+      await this.wipeEmptyRoomStorage(excluded);
     }
   }
 
@@ -579,6 +588,9 @@ export class MatchRoom implements DurableObject {
       return;
     }
 
+    const joinSeq = (this.joinSeqByDevice.get(auth.deviceId) ?? 0) + 1;
+    this.joinSeqByDevice.set(auth.deviceId, joinSeq);
+
     const enrichedList = await Promise.all(
       parsedMods.map((descriptor) => enrichHeroModDescriptor(this.env.MOD_INDEX, descriptor)),
     );
@@ -592,6 +604,11 @@ export class MatchRoom implements DurableObject {
     // Load prior peer state (if any) from cache/DO SQLite storage AFTER async KV enrichment
     // so concurrent `hero_confirmed` updates are preserved rather than clobbered.
     const storedPriorPeer = await this.getPeerState(auth.deviceId);
+
+    // Abort if a newer `join` from this same device superseded us while awaiting KV/storage.
+    if (this.joinSeqByDevice.get(auth.deviceId) !== joinSeq) {
+      return;
+    }
 
     // Re-check socket liveness, peer capacity, and duplicate device eviction synchronously
     // after all async awaits to eliminate TOCTOU races.
@@ -681,13 +698,16 @@ export class MatchRoom implements DurableObject {
     }
 
     const existingPeer = await this.getPeerState(attachment.deviceId);
-    if (!existingPeer) {
-      sendJson(ws, { type: "error", message: "Must join room before confirming hero" });
+    if (!existingPeer || !this.isSocketActive(ws)) {
+      if (!existingPeer) {
+        sendJson(ws, { type: "error", message: "Must join room before confirming hero" });
+      }
       return;
     }
 
+    const latestPeer = this.peersCache.get(attachment.deviceId) ?? existingPeer;
     const updatedPeer: PeerState = {
-      ...existingPeer,
+      ...latestPeer,
       confirmedHero: msg.heroSlug.toLowerCase(),
     };
 

@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
+import { displayHeroName } from '../src/heroes';
 import {
   DEFAULT_AGENT_PORT,
   DEFAULT_CACHE_CAP_MB,
   DEFAULT_MAP_LOAD_WAIT_MS,
   DEFAULT_SETTINGS,
   createOfflineSnapshot,
+  normalizeHeroSlug,
   normalizeSettings,
   normalizeStateSnapshot,
   parseAgentMessage,
@@ -477,5 +479,53 @@ describe('protocol snapshot parsing and command serialization', () => {
     expect(snap.globalPacks[0].audioHeroCount).toBe(12);
     expect(snap.globalPacks[1].visualHeroCount).toBeUndefined();
     expect(snap.globalPacks[1].audioHeroCount).toBeUndefined();
+  });
+
+  it('preserves numeric fallback hero_99 slugs and forwards optional gbModId on MatchPeerState and flag_mod', () => {
+    expect(normalizeHeroSlug('hero_atlas')).toBe('atlas');
+    expect(normalizeHeroSlug('hero_99')).toBe('hero_99');
+    expect(displayHeroName('hero_99')).toBe('Hero 99');
+
+    const snap = normalizeStateSnapshot({
+      connected: true,
+      soundGen: 0,
+      settings: {},
+      localHeroes: [],
+      matchState: {
+        inMatch: true,
+        matchId: '888',
+        localHeroSlug: 'hero_99',
+        peers: [
+          {
+            peerId: 'p1',
+            heroSlug: 'hero_99',
+            playerName: 'NewHeroPlayer',
+            modName: 'GB Skin',
+            sliceSha256: 'a'.repeat(64),
+            gbModId: 551234,
+            status: 'Loaded',
+            hidden: false,
+            muted: false,
+            trusted: false,
+            nsfw: false,
+            missedWindow: false,
+          },
+        ],
+      },
+    });
+    expect(snap.matchState.localHeroSlug).toBe('hero_99');
+    expect(snap.matchState.peers[0].heroSlug).toBe('hero_99');
+    expect(snap.matchState.peers[0].gbModId).toBe(551234);
+
+    expect(
+      JSON.parse(
+        serializeCommand({
+          cmd: 'flag_mod',
+          sliceSha256: 'ABCD',
+          reason: 'nsfw',
+          gbModId: 551234,
+        }),
+      ),
+    ).toEqual({ cmd: 'flag_mod', sliceSha256: 'abcd', reason: 'nsfw', gbModId: 551234 });
   });
 });

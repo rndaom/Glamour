@@ -185,6 +185,7 @@ export class SoloTabView {
     rescanLbl.text = 'Rescan';
     rescanLbl.hittest = false;
     rescanBtn.SetPanelEvent('onactivate', () => {
+      hideTextTooltip(this.ctx.api, rescanBtn);
       this.ctx.sendOrWarn({ cmd: 'rescan_library' }, 'Rescanning mods...');
     });
     this.ctx.bindTooltip(
@@ -1291,6 +1292,7 @@ export class SoloTabView {
       }
 
       btn.SetPanelEvent('onactivate', () => {
+        hideTextTooltip(this.ctx.api, btn);
         if (isCorrupt) {
           this.ctx.flashNotice(
             mod.safetyReason

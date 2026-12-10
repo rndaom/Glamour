@@ -68,7 +68,9 @@ export class MatchTabView {
     count.text = `${uniquePeerCount} ${uniquePeerCount === 1 ? 'Player' : 'Players'}`;
     count.hittest = false;
 
-    const missedCount = ms.peers.filter((p) => this.isReloadableLatePeer(p)).length;
+    const missedCount = new Set(
+      ms.peers.filter((p) => this.isReloadableLatePeer(p)).map((p) => p.peerId),
+    ).size;
     if (ms.inMatch) {
       const box = this.ctx.make('Panel', body, 'GlamourReconnectBox', 'GlamourReconnectBox');
       box.style.visibility = missedCount > 0 ? 'visible' : 'collapse';
@@ -126,6 +128,7 @@ export class MatchTabView {
 
   private isReloadableLatePeer(peer: MatchPeerState): boolean {
     if (!peer.missedWindow) return false;
+    if (peer.status === 'Hidden') return false;
     if (peer.status.startsWith('Blocked:')) return false;
     if (
       peer.status === 'No mod' ||
@@ -197,7 +200,9 @@ export class MatchTabView {
       countLbl.text = `${uniquePeerCount} ${uniquePeerCount === 1 ? 'Player' : 'Players'}`;
     }
 
-    const missedCount = ms.peers.filter((p) => this.isReloadableLatePeer(p)).length;
+    const missedCount = new Set(
+      ms.peers.filter((p) => this.isReloadableLatePeer(p)).map((p) => p.peerId),
+    ).size;
     const reconBox = body.FindChildTraverse('GlamourReconnectBox');
     if (isPanelValid(reconBox)) {
       reconBox.style.visibility = ms.inMatch && missedCount > 0 ? 'visible' : 'collapse';
@@ -397,7 +402,11 @@ export class MatchTabView {
         return;
       }
       if (this.flaggedHashes.has(curHash)) return;
-      if (this.ctx.sendOrWarn({ cmd: 'flag_mod', sliceSha256: curHash, reason: 'nsfw' }, 'Reported as NSFW')) {
+      const cmd =
+        typeof cur?.gbModId === 'number' && cur.gbModId > 0
+          ? ({ cmd: 'flag_mod', sliceSha256: curHash, reason: 'nsfw', gbModId: cur.gbModId } as const)
+          : ({ cmd: 'flag_mod', sliceSha256: curHash, reason: 'nsfw' } as const);
+      if (this.ctx.sendOrWarn(cmd, 'Reported as NSFW')) {
         this.flaggedHashes.add(curHash);
         this.render(this.ctx.bridge.getState());
       }

@@ -1,7 +1,7 @@
 //! `glamour-agent doctor` — offline-first environment and installation diagnostics.
 //!
 //! Read-only against Deadlock (`gameinfo.gi`, `pak01_dir.vpk`, `addons/`), never mounts
-//! FUSE/WebDAV, and skips network probes unless `--check-network` is explicitly passed.
+//! FUSE3/WinFsp, and skips network probes unless `--check-network` is explicitly passed.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -339,6 +339,12 @@ pub fn default_citadel_dir() -> PathBuf {
 /// Discovers the compiled `panorama/dist/files` directory if present nearby or in the install prefix.
 pub fn discover_panorama_files_dir() -> Option<PathBuf> {
     discover_panorama_assets(None).files_dir
+}
+
+/// Resolves the compiled Panorama UI `files/` directory from an explicit `--panorama-dir`
+/// (supporting either `panorama/dist/files` or `panorama/dist`), or auto-discovers it when `None`.
+pub fn resolve_panorama_files_dir(explicit_dir: Option<&Path>) -> Option<PathBuf> {
+    discover_panorama_assets(explicit_dir).files_dir
 }
 
 /// Runs the full Glamour diagnostic suite and returns a structured [`DoctorReport`].
@@ -782,6 +788,39 @@ fn check_deadlock_install(
                         detail_parts.push(format!("manifest_client={m_ver} (matches)"));
                     }
                 }
+
+                // 5. Inspect manifest `anchors_verified` / `drift_status` flags when present.
+                let drift_status_str = manifest
+                    .get("drift_status")
+                    .or_else(|| manifest.get("driftStatus"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let is_no_game_build = drift_status_str
+                    .is_some_and(|s| s.eq_ignore_ascii_case("SKIPPED_NO_GAME"));
+                if !is_no_game_build
+                    && manifest.get("anchors_verified").and_then(|v| v.as_bool()) == Some(false)
+                {
+                    status = DoctorStatus::Warn;
+                    warnings.push("Panorama manifest reports unverified Deadlock layout anchors".into());
+                    hints.push(
+                        "Run 'npm run rebase-stock' in panorama/ to verify Deadlock UI anchors."
+                            .into(),
+                    );
+                }
+                if let Some(drift_status) = drift_status_str
+                    && !matches!(
+                        drift_status.to_ascii_lowercase().as_str(),
+                        "match" | "skipped_no_game" | "clean" | "ok" | "none" | "verified" | "no_drift"
+                    )
+                {
+                    status = DoctorStatus::Warn;
+                    warnings.push(format!("Panorama manifest reports drift_status={drift_status}"));
+                    hints.push(
+                        "Run 'npm run rebase-stock' in panorama/ to refresh Panorama UI assets."
+                            .into(),
+                    );
+                }
             }
             None => {
                 status = DoctorStatus::Warn;
@@ -848,12 +887,20 @@ fn check_mount_backend(citadel_dir: &Path) -> DoctorCheck {
         .map(|raw| parse_fuse_conf_user_allow_other(&raw));
 
     let expected_mountpoint = citadel_dir.join("glamour");
+    let legacy_mountpoint = citadel_dir.join("synclock");
     let proc_mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-    let glamour_mounts = find_glamour_mounts(&proc_mounts, &expected_mountpoint);
-    let enotconn = std::fs::metadata(&expected_mountpoint)
-        .err()
-        .and_then(|e| e.raw_os_error())
-        == Some(107); // ENOTCONN
+    let mut glamour_mounts = find_glamour_mounts(&proc_mounts, &expected_mountpoint);
+    for m in find_glamour_mounts(&proc_mounts, &legacy_mountpoint) {
+        if !glamour_mounts.contains(&m) {
+            glamour_mounts.push(m);
+        }
+    }
+    let enotconn = [&expected_mountpoint, &legacy_mountpoint].iter().any(|mp| {
+        std::fs::metadata(mp)
+            .err()
+            .and_then(|e| e.raw_os_error())
+            == Some(107)
+    }); // ENOTCONN
 
     let agent_running = is_glamour_agent_running_for(citadel_dir);
 
@@ -991,16 +1038,37 @@ fn parse_windows_dev_mode_reg_output(stdout: &str) -> Option<bool> {
 
 #[cfg(target_os = "windows")]
 fn check_mount_backend(citadel_dir: &Path) -> DoctorCheck {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
     let winfsp_dll = glamour_vfs::winfsp_fs::find_winfsp_dll_path();
     let mountpoint = citadel_dir.join("glamour");
-    let stale_reparse = std::fs::symlink_metadata(&mountpoint)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false);
+    let agent_running = is_glamour_agent_running_for(citadel_dir);
+    let mp_meta = std::fs::symlink_metadata(&mountpoint).ok();
+    let is_reparse = mp_meta.as_ref().is_some_and(|m| {
+        m.file_type().is_symlink() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    });
+    let stale_reparse = is_reparse && !agent_running;
+    let has_non_glamour_files = !is_reparse
+        && mp_meta.as_ref().is_some_and(|m| m.is_dir())
+        && std::fs::read_dir(&mountpoint)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                let name = e.file_name();
+                let Some(n) = name.to_str() else {
+                    return true;
+                };
+                let low = n.to_ascii_lowercase();
+                !(low == "pak01_dir.vpk"
+                    || low.starts_with("pak01_dir.vpk.tmp")
+                    || (low.starts_with("pak01_") && low.ends_with(".vpk")))
+            });
 
-    let citadel_ready = citadel_dir.is_dir()
-        && std::fs::metadata(citadel_dir)
-            .map(|m| !m.permissions().readonly())
-            .unwrap_or(false);
+    let (citadel_exists, citadel_writable, citadel_write_err) = probe_dir_writable(citadel_dir);
+    let citadel_ready = citadel_exists && citadel_writable;
 
     let mut detail_parts = Vec::new();
     match &winfsp_dll {
@@ -1010,13 +1078,53 @@ fn check_mount_backend(citadel_dir: &Path) -> DoctorCheck {
     detail_parts.push(format!(
         "direct_fallback={}",
         if citadel_ready {
-            "ready"
+            "ready".to_string()
         } else {
-            "citadel dir missing or read-only"
+            format!(
+                "citadel dir not writable ({})",
+                citadel_write_err.as_deref().unwrap_or("missing")
+            )
         }
     ));
     if stale_reparse {
         detail_parts.push(format!("stale_mountpoint={}", mountpoint.display()));
+    }
+    if has_non_glamour_files {
+        detail_parts.push(format!("non_glamour_files={}", mountpoint.display()));
+    }
+
+    if stale_reparse {
+        return DoctorCheck {
+            id: "mount_backend".into(),
+            name: "Mount backend".into(),
+            status: DoctorStatus::Warn,
+            summary: format!(
+                "Stale mountpoint reparse point detected at {} while no agent is running",
+                mountpoint.display()
+            ),
+            detail: Some(detail_parts.join(" | ")),
+            hint: Some(format!(
+                "Run 'glamour-agent --cleanup-gameinfo --citadel-dir \"{}\"' to clear the stale mountpoint.",
+                citadel_dir.display()
+            )),
+        };
+    }
+
+    if has_non_glamour_files {
+        return DoctorCheck {
+            id: "mount_backend".into(),
+            name: "Mount backend".into(),
+            status: DoctorStatus::Warn,
+            summary: format!(
+                "{} contains non-Glamour files; WinFsp live mount will fall back to local-only mode",
+                mountpoint.display()
+            ),
+            detail: Some(detail_parts.join(" | ")),
+            hint: Some(format!(
+                "Move unrelated files out of {} so WinFsp can mount live.",
+                mountpoint.display()
+            )),
+        };
     }
 
     if let Some(_dll) = winfsp_dll {
@@ -2202,16 +2310,35 @@ fn list_matching_vpks(dir: &Path, addons_only: bool) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = rd
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
-            p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
-                let low = n.to_ascii_lowercase();
-                if addons_only {
-                    low.starts_with("pak") && low.ends_with("_dir.vpk")
-                } else {
-                    low.ends_with(".vpk")
-                }
-            })
+            p.is_file()
+                && p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                    let low = n.to_ascii_lowercase();
+                    if addons_only {
+                        low.starts_with("pak") && low.ends_with("_dir.vpk")
+                    } else {
+                        low.ends_with(".vpk")
+                    }
+                })
         })
         .collect();
+    if !addons_only {
+        let all_names_lower: std::collections::HashSet<String> = out
+            .iter()
+            .filter_map(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_ascii_lowercase)
+            })
+            .collect();
+        out.retain(|p| {
+            let low = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            !crate::library::is_split_vpk_chunk_with_dir(&low, &all_names_lower)
+        });
+    }
     out.sort();
     out
 }
@@ -2301,7 +2428,7 @@ fn parse_fuse_conf_user_allow_other(contents: &str) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn unescape_proc_mount_path(raw: &str) -> String {
+pub fn unescape_proc_mount_path(raw: &str) -> String {
     raw.replace("\\040", " ")
         .replace("\\011", "\t")
         .replace("\\012", "\n")
@@ -2311,10 +2438,14 @@ fn unescape_proc_mount_path(raw: &str) -> String {
 #[cfg(any(target_os = "linux", test))]
 fn find_glamour_mounts(proc_mounts: &str, expected_mountpoint: &Path) -> Vec<(String, String)> {
     let expected_raw = expected_mountpoint.to_string_lossy().to_string();
+    let leaf = expected_mountpoint
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("glamour");
     let expected_canon = expected_mountpoint
         .parent()
         .and_then(|p| std::fs::canonicalize(p).ok())
-        .map(|p| p.join("glamour").to_string_lossy().to_string());
+        .map(|p| p.join(leaf).to_string_lossy().to_string());
 
     let mut hits = Vec::new();
     for line in proc_mounts.lines() {
@@ -2325,7 +2456,8 @@ fn find_glamour_mounts(proc_mounts: &str, expected_mountpoint: &Path) -> Vec<(St
             continue;
         };
         let mp = unescape_proc_mount_path(mp_escaped);
-        let matches_fs = fsname.eq_ignore_ascii_case("glamour")
+        let matches_fs = (fsname.eq_ignore_ascii_case("glamour")
+            || fsname.eq_ignore_ascii_case("synclock"))
             && fstype.to_ascii_lowercase().starts_with("fuse");
         let matches_mp = mp == expected_raw || expected_canon.as_deref() == Some(mp.as_str());
         if matches_fs || matches_mp {
@@ -2390,7 +2522,14 @@ fn is_glamour_agent_running_for(citadel_dir: &Path) -> bool {
         let is_oneshot = args.iter().skip(1).any(|a| {
             matches!(
                 a.as_str(),
-                "doctor" | "--cleanup-gameinfo" | "-h" | "--help" | "-V" | "--version"
+                "doctor"
+                    | "--cleanup-gameinfo"
+                    | "--clear-quarantine"
+                    | "--no-mount"
+                    | "-h"
+                    | "--help"
+                    | "-V"
+                    | "--version"
             )
         });
         if is_oneshot {
@@ -2442,7 +2581,54 @@ fn probe_local_bridge_health(addr: SocketAddr) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn is_glamour_agent_running_for(_citadel_dir: &Path) -> bool {
+fn runtime_beacon_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA")
+            && !local.trim().is_empty()
+        {
+            return PathBuf::from(local.trim()).join("Glamour").join("runtime.json");
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg.trim()).join("glamour").join("runtime.json");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home.trim()).join(".local/state/glamour/runtime.json");
+    }
+    std::env::temp_dir().join("glamour-state").join("runtime.json")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_glamour_agent_running_for(citadel_dir: &Path) -> bool {
+    let target_norm = normalize_citadel_dir(citadel_dir.to_path_buf());
+    let target_canon = std::fs::canonicalize(&target_norm).unwrap_or(target_norm);
+
+    if let Ok(raw) = std::fs::read_to_string(runtime_beacon_path())
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(port) = val.get("port").and_then(|p| p.as_u64()).and_then(|p| u16::try_from(p).ok())
+        && port > 0
+    {
+        let citadel_matches = val
+            .get("citadelDir")
+            .and_then(|c| c.as_str())
+            .map(|c| {
+                let b_norm = normalize_citadel_dir(PathBuf::from(c));
+                let b_canon = std::fs::canonicalize(&b_norm).unwrap_or(b_norm);
+                b_canon == target_canon
+            })
+            .unwrap_or(true);
+        if citadel_matches
+            && probe_local_bridge_health(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+        {
+            return true;
+        }
+    }
+
     let port: u16 =
         crate::config::env_var_with_legacy("GLAMOUR_BRIDGE_PORT", "SYNCLOCK_BRIDGE_PORT")
             .and_then(|s| s.parse().ok())

@@ -177,11 +177,11 @@ export function buildConfigScriptSource({
   token = '',
 } = {}) {
   const portExpr =
-    port === DEFAULT_PORT && !token
+    port === DEFAULT_PORT
       ? `Number("__GLAMOUR_PORT__") || ${DEFAULT_PORT}`
       : String(port);
   const tokenExpr =
-    port === DEFAULT_PORT && !token
+    !token
       ? `("__GLAMOUR_TOKEN__" === "__GLAMOUR_" + "TOKEN__" ? "" : "__GLAMOUR_TOKEN__")`
       : JSON.stringify(token);
   return `var GlamourConfig = { bridgeUrl: ${JSON.stringify(bridgeUrl)}, port: ${portExpr}, token: ${tokenExpr} };\n`;
@@ -252,6 +252,16 @@ export async function buildGlamourPanorama(options = {}) {
       );
     }
     validatedPort = parsedPort;
+  }
+
+  const validatedBridgeUrl = options.bridgeUrl ?? DEFAULT_BRIDGE_URL;
+  if (
+    typeof validatedBridgeUrl !== 'string' ||
+    !/^https:\/\/[^/\s#:?@]+(?::\d{1,5})?(?:\/[^\s#]*)?$/i.test(validatedBridgeUrl.trim())
+  ) {
+    throw new Error(
+      `Invalid --bridge-url "${String(options.bridgeUrl)}": must be a valid https:// URL`,
+    );
   }
 
   let clientVersion = 'unknown';
@@ -344,7 +354,7 @@ export async function buildGlamourPanorama(options = {}) {
   const bundleBuf = fs.readFileSync(bundleOut);
 
   const configSource = buildConfigScriptSource({
-    bridgeUrl: options.bridgeUrl ?? DEFAULT_BRIDGE_URL,
+    bridgeUrl: validatedBridgeUrl.trim(),
     port: validatedPort,
     token: options.token ?? '',
   });

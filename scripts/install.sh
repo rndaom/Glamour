@@ -134,8 +134,11 @@ detect_citadel_dir() {
     "$HOME/.local/share/Steam/steamapps/libraryfolders.vdf"
     "$HOME/.local/share/Steam/config/libraryfolders.vdf"
     "$HOME/.steam/steam/steamapps/libraryfolders.vdf"
+    "$HOME/.steam/steam/config/libraryfolders.vdf"
     "$HOME/.steam/root/steamapps/libraryfolders.vdf"
+    "$HOME/.steam/root/config/libraryfolders.vdf"
     "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/libraryfolders.vdf"
+    "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/config/libraryfolders.vdf"
   )
 
   local vdf lib
@@ -245,6 +248,8 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
       if [[ -d "$DETECTED_CITADEL/$mp_sub" ]] && is_mounted "$DETECTED_CITADEL/$mp_sub"; then
         if command -v fusermount3 >/dev/null 2>&1; then
           fusermount3 -uz "$DETECTED_CITADEL/$mp_sub" 2>/dev/null || true
+        elif command -v fusermount >/dev/null 2>&1; then
+          fusermount -uz "$DETECTED_CITADEL/$mp_sub" 2>/dev/null || true
         fi
       fi
     done

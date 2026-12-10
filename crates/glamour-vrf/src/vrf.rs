@@ -70,6 +70,11 @@ impl VrfResource {
         let table_start = 8usize
             .checked_add(block_offset)
             .ok_or_else(|| Error::InvalidVrf("block_offset overflow".into()))?;
+        if block_count > 0 && table_start < 16 {
+            return Err(Error::InvalidVrf(format!(
+                "block table start {table_start} overlaps 16-byte VRF header"
+            )));
+        }
         let table_bytes = block_count
             .checked_mul(12)
             .ok_or_else(|| Error::InvalidVrf("block table size overflow".into()))?;
@@ -201,7 +206,8 @@ impl VrfResource {
                     let norm = normalize_path(&entry.path);
                     if let Some(new_norm) = kv3_map.get(&norm) {
                         entry.path = new_norm.clone();
-                        entry.resource_id = resource_id_hash(new_norm);
+                        let hash_stem = new_norm.strip_suffix("_c").unwrap_or(new_norm);
+                        entry.resource_id = resource_id_hash(hash_stem);
                         changed += 1;
                     }
                 }
@@ -216,19 +222,31 @@ impl VrfResource {
                     blk.data = kv3.serialize()?;
                     total_changes += changed;
                 }
+            } else if crate::kv3_ast::Kv3Document::is_kv3_v4(&blk.data) {
+                let mut doc = crate::kv3_ast::Kv3Document::parse(&blk.data)?;
+                let changed = doc.rewrite_strings(&kv3_map)?;
+                if changed > 0 {
+                    blk.data = doc.serialize(true)?;
+                    total_changes += changed;
+                }
             }
         }
 
         Ok(total_changes)
     }
 
-    /// Collects all string literals from every KV3 v5 block with the given tag (e.g. `b"DATA"`).
+    /// Collects all string literals from every KV3 block (v5 or v4) with the given tag (e.g. `b"DATA"`).
     pub fn kv3_strings_in(&self, tag: &[u8; 4]) -> Result<Vec<String>> {
         let mut out = Vec::new();
         for blk in &self.blocks {
-            if &blk.tag == tag && Kv3V5Block::is_kv3_v5(&blk.data) {
-                let kv3 = Kv3V5Block::parse(&blk.data)?;
-                out.extend(kv3.strings()?);
+            if &blk.tag == tag {
+                if Kv3V5Block::is_kv3_v5(&blk.data) {
+                    let kv3 = Kv3V5Block::parse(&blk.data)?;
+                    out.extend(kv3.strings()?);
+                } else if crate::kv3_ast::Kv3Document::is_kv3_v4(&blk.data) {
+                    let doc = crate::kv3_ast::Kv3Document::parse(&blk.data)?;
+                    out.extend(doc.collect_strings());
+                }
             }
         }
         Ok(out)
@@ -288,6 +306,8 @@ impl VrfResource {
 }
 
 pub fn parse_rerl(data: &[u8]) -> Result<Vec<RerEntry>> {
+    const MAX_RERL_PATH_BYTES: usize = 512;
+    const MAX_RERL_TOTAL_STRING_BYTES: usize = 2 * 1024 * 1024;
     if data.len() < 8 {
         return Err(Error::InvalidVrf("RERL block shorter than 8 bytes".into()));
     }
@@ -296,6 +316,11 @@ pub fn parse_rerl(data: &[u8]) -> Result<Vec<RerEntry>> {
     if count > MAX_RERL_ENTRIES {
         return Err(Error::InvalidVrf(format!(
             "RERL entry count {count} exceeds {MAX_RERL_ENTRIES} cap"
+        )));
+    }
+    if count > 0 && arr_rel < 8 {
+        return Err(Error::InvalidVrf(format!(
+            "RERL array offset {arr_rel} overlaps 8-byte header"
         )));
     }
     let arr_bytes = count
@@ -309,6 +334,7 @@ pub fn parse_rerl(data: &[u8]) -> Result<Vec<RerEntry>> {
     }
 
     let mut out = Vec::with_capacity(count);
+    let mut total_str_bytes = 0usize;
     for i in 0..count {
         let rec_off = arr_rel + i * 16;
         let resource_id = u64::from_le_bytes(data[rec_off..rec_off + 8].try_into().unwrap());
@@ -322,12 +348,25 @@ pub fn parse_rerl(data: &[u8]) -> Result<Vec<RerEntry>> {
         if str_abs >= data.len() {
             return Err(Error::InvalidVrf("RERL string offset out of bounds".into()));
         }
+        let max_end = str_abs.saturating_add(MAX_RERL_PATH_BYTES + 1).min(data.len());
         let mut end = str_abs;
-        while end < data.len() && data[end] != 0 {
+        while end < max_end && data[end] != 0 {
             end += 1;
         }
         if end >= data.len() {
             return Err(Error::InvalidVrf("unterminated RERL string".into()));
+        }
+        if data[end] != 0 {
+            return Err(Error::InvalidVrf(format!(
+                "RERL string exceeds {MAX_RERL_PATH_BYTES}-byte path cap"
+            )));
+        }
+        let str_len = end - str_abs;
+        total_str_bytes = total_str_bytes.saturating_add(str_len);
+        if total_str_bytes > MAX_RERL_TOTAL_STRING_BYTES {
+            return Err(Error::InvalidVrf(format!(
+                "RERL cumulative string bytes exceed {MAX_RERL_TOTAL_STRING_BYTES} cap"
+            )));
         }
         let path = String::from_utf8_lossy(&data[str_abs..end]).into_owned();
         out.push(RerEntry {

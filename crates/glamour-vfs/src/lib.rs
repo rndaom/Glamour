@@ -1899,10 +1899,12 @@ mod tests {
         use std::mem::{offset_of, size_of};
         use std::path::Path;
 
+        use crate::windows_mount::is_glamour_reparse_target;
         use crate::winfsp_fs::{
             FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_DIRECTORY_FILE,
             FILE_NON_DIRECTORY_FILE, FSP_VOLUME_FLAG_CASE_PRESERVED_NAMES,
-            FSP_VOLUME_FLAG_FLUSH_AND_PURGE_ON_CLEANUP, FSP_VOLUME_FLAG_READ_ONLY_VOLUME,
+            FSP_VOLUME_FLAG_FLUSH_AND_PURGE_ON_CLEANUP,
+            FSP_VOLUME_FLAG_POST_CLEANUP_WHEN_MODIFIED_ONLY, FSP_VOLUME_FLAG_READ_ONLY_VOLUME,
             FSP_VOLUME_FLAG_UNICODE_ON_DISK, FspFileSystemHeader, FspFileSystemInterface,
             FspFsctlDirInfoHeader, FspFsctlFileInfo, FspFsctlVolumeInfo, FspFsctlVolumeParams,
             STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_PARAMETER,
@@ -1946,9 +1948,24 @@ mod tests {
             r"C:\Games\Deadlock\game\citadel\glamour"
         );
         assert_eq!(
+            normalize_winfsp_mountpoint(Path::new(r"\\?\UNC\fileserver\share\citadel\glamour\")),
+            r"\\fileserver\share\citadel\glamour"
+        );
+        assert_eq!(
+            normalize_winfsp_mountpoint(Path::new(r"\\.\C:\citadel\glamour///")),
+            r"C:\citadel\glamour"
+        );
+        assert_eq!(
+            normalize_winfsp_mountpoint(Path::new(r"C:\")),
+            r"C:\"
+        );
+        assert_eq!(
             normalize_winfsp_mountpoint(Path::new(r"C:\citadel\glamour")),
             r"C:\citadel\glamour"
         );
+        assert!(is_glamour_reparse_target(Path::new(r"\Device\Volume{1234}\")));
+        assert!(is_glamour_reparse_target(Path::new(r"\\127.0.0.1@42000\glamour")));
+        assert!(!is_glamour_reparse_target(Path::new(r"D:\MyUserMods\glamour")));
 
         // 4. Synthetic 2-hero bank: verify volume params, resolution, dir listing, and direct reads.
         let vanilla_model = b"VANILLA_NANO_MODEL_BYTES_0123456789".to_vec();
@@ -1985,6 +2002,7 @@ mod tests {
         let expected_flags = FSP_VOLUME_FLAG_CASE_PRESERVED_NAMES
             | FSP_VOLUME_FLAG_UNICODE_ON_DISK
             | FSP_VOLUME_FLAG_READ_ONLY_VOLUME
+            | FSP_VOLUME_FLAG_POST_CLEANUP_WHEN_MODIFIED_ONLY
             | FSP_VOLUME_FLAG_FLUSH_AND_PURGE_ON_CLEANUP;
         assert_eq!(params.flags_v0, expected_flags);
         let fs_name_len = params

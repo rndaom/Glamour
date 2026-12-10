@@ -126,10 +126,6 @@ pub fn resolve_existing_citadel_dir(
             return Some(norm);
         }
     }
-    let detected = default_citadel_dir();
-    if detected.join("pak01_dir.vpk").is_file() {
-        return Some(detected);
-    }
     if let Some(root) = steam_root {
         let direct = root
             .join("steamapps")
@@ -142,8 +138,8 @@ pub fn resolve_existing_citadel_dir(
         }
         for rel in ["steamapps/libraryfolders.vdf", "config/libraryfolders.vdf"] {
             let vdf_path = root.join(rel);
-            if let Ok(raw) = std::fs::read_to_string(&vdf_path) {
-                for lib in parse_library_folders(&raw) {
+            if let Ok(raw_bytes) = std::fs::read(&vdf_path) {
+                for lib in parse_library_folders_bytes(&raw_bytes) {
                     let cand = lib
                         .join("steamapps")
                         .join("common")
@@ -157,12 +153,16 @@ pub fn resolve_existing_citadel_dir(
             }
         }
     }
+    let detected = default_citadel_dir();
+    if detected.join("pak01_dir.vpk").is_file() {
+        return Some(detected);
+    }
     None
 }
 
-fn parse_library_folders(raw: &str) -> Vec<PathBuf> {
+fn parse_library_folders_bytes(raw: &[u8]) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let Ok(nodes) = parse_vdf_document(raw) else {
+    let Ok(nodes) = parse_vdf_document_bytes(raw) else {
         return out;
     };
     fn collect_paths(nodes: &[VdfNodeSpan], in_apps: bool, out: &mut Vec<PathBuf>) {
@@ -264,14 +264,17 @@ fn query_windows_reg_sz(key: &str, value_name: &str) -> Option<String> {
 pub(crate) fn parse_reg_query_string_value(stdout: &str, value_name: &str) -> Option<String> {
     for line in stdout.lines() {
         let trimmed = line.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        let target = value_name.to_ascii_lowercase();
-        if !lower.starts_with(&target) {
+        let Some(prefix) = trimmed.get(..value_name.len()) else {
+            continue;
+        };
+        if !prefix.eq_ignore_ascii_case(value_name) {
             continue;
         }
         let rest = trimmed[value_name.len()..].trim_start();
         for kind in ["REG_SZ", "REG_EXPAND_SZ"] {
-            if rest.len() >= kind.len() && rest[..kind.len()].eq_ignore_ascii_case(kind) {
+            if let Some(k) = rest.get(..kind.len())
+                && k.eq_ignore_ascii_case(kind)
+            {
                 let val = rest[kind.len()..].trim();
                 if !val.is_empty() {
                     return Some(val.to_string());
@@ -295,9 +298,9 @@ pub fn discover_steam_accounts_for_launcher(
     steam_root: &Path,
     expected_launcher: &Path,
 ) -> Vec<SteamAccount> {
-    let login_users = std::fs::read_to_string(steam_root.join("config/loginusers.vdf"))
+    let login_users = std::fs::read(steam_root.join("config/loginusers.vdf"))
         .ok()
-        .map(|raw| parse_loginusers_vdf(&raw))
+        .map(|raw| parse_loginusers_vdf_bytes(&raw))
         .unwrap_or_default();
 
     let userdata_dir = steam_root.join("userdata");
@@ -323,9 +326,9 @@ pub fn discover_steam_accounts_for_launcher(
         if !localconfig_path.is_file() {
             continue;
         }
-        let current_launch_options = std::fs::read_to_string(&localconfig_path)
+        let current_launch_options = std::fs::read(&localconfig_path)
             .ok()
-            .and_then(|raw| read_launch_options(&raw, DEADLOCK_APP_ID).ok().flatten())
+            .and_then(|raw| read_launch_options_bytes(&raw, DEADLOCK_APP_ID).ok().flatten())
             .unwrap_or_default();
         let glamour_configured = is_glamour_configured(&current_launch_options);
         let launcher_needs_update = glamour_configured
@@ -381,8 +384,12 @@ pub fn steam_id64_to_account_id32(steam_id64: &str) -> Option<String> {
 
 /// Parses Valve's `config/loginusers.vdf` into a map keyed by 32-bit `account_id`.
 pub fn parse_loginusers_vdf(raw: &str) -> BTreeMap<String, LoginUser> {
+    parse_loginusers_vdf_bytes(raw.as_bytes())
+}
+
+fn parse_loginusers_vdf_bytes(raw: &[u8]) -> BTreeMap<String, LoginUser> {
     let mut out = BTreeMap::new();
-    let Ok(roots) = parse_vdf_document(raw) else {
+    let Ok(roots) = parse_vdf_document_bytes(raw) else {
         return out;
     };
     let Some(users_block) = find_child_block(&roots, "users") else {
@@ -441,7 +448,11 @@ pub fn parse_loginusers_vdf(raw: &str) -> BTreeMap<String, LoginUser> {
 /// Reads `UserLocalConfigStore -> Software -> Valve -> Steam -> apps -> <app_id> -> LaunchOptions`
 /// from a `localconfig.vdf` string.
 pub fn read_launch_options(raw: &str, app_id: &str) -> Result<Option<String>> {
-    let roots = parse_vdf_document(raw)?;
+    read_launch_options_bytes(raw.as_bytes(), app_id)
+}
+
+fn read_launch_options_bytes(raw: &[u8], app_id: &str) -> Result<Option<String>> {
+    let roots = parse_vdf_document_bytes(raw)?;
     let path = [
         "UserLocalConfigStore",
         "Software",
@@ -469,8 +480,25 @@ pub fn patch_launch_options_in_vdf(
     app_id: &str,
     new_launch_options: &str,
 ) -> Result<String> {
-    let roots = parse_vdf_document(raw)?;
-    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let patched = patch_launch_options_in_vdf_bytes(raw.as_bytes(), app_id, new_launch_options)?;
+    String::from_utf8(patched)
+        .map_err(|e| Error::VdfParse(format!("patched VDF is not valid UTF-8: {e}")))
+}
+
+/// Byte-level format-preserving patcher for `localconfig.vdf` that preserves any unrelated
+/// non-UTF-8 legacy Steam nicknames or comments byte-for-byte.
+pub fn patch_launch_options_in_vdf_bytes(
+    raw: &[u8],
+    app_id: &str,
+    new_launch_options: &str,
+) -> Result<Vec<u8>> {
+    let roots = parse_vdf_document_bytes(raw)?;
+    let eol: &[u8] = if raw.windows(2).any(|w| w == b"\r\n") {
+        b"\r\n"
+    } else {
+        b"\n"
+    };
+    let eol_str = std::str::from_utf8(eol).unwrap_or("\n");
     let escaped = escape_vdf_string(new_launch_options);
 
     let chain = [
@@ -504,50 +532,50 @@ pub fn patch_launch_options_in_vdf(
     let patched = if matched_blocks.len() == chain.len() {
         // `<app_id>` block exists! Check if `LaunchOptions` already exists inside it.
         if let Some((_, val_span)) = find_child_value(cur_nodes, "LaunchOptions") {
-            let mut out = String::with_capacity(raw.len() + escaped.len() + 8);
-            out.push_str(&raw[..val_span.start]);
-            out.push('"');
-            out.push_str(&escaped);
-            out.push('"');
-            out.push_str(&raw[val_span.end..]);
+            let mut out = Vec::with_capacity(raw.len() + escaped.len() + 8);
+            out.extend_from_slice(&raw[..val_span.start]);
+            out.push(b'"');
+            out.extend_from_slice(escaped.as_bytes());
+            out.push(b'"');
+            out.extend_from_slice(&raw[val_span.end..]);
             out
         } else {
             // If setting to empty and LaunchOptions wasn't present at all, no edit needed.
             if new_launch_options.is_empty() {
-                return Ok(raw.to_string());
+                return Ok(raw.to_vec());
             }
             let &(_, _, close_brace) = matched_blocks.last().unwrap();
             let entry_snippet = format!("\"LaunchOptions\"\t\t\"{escaped}\"");
-            insert_before_close_brace(raw, close_brace, &entry_snippet, eol)
+            insert_before_close_brace_bytes(raw, close_brace, entry_snippet.as_bytes(), eol)
         }
     } else {
         // `<app_id>` block does not exist yet.
         if new_launch_options.is_empty() {
-            return Ok(raw.to_string());
+            return Ok(raw.to_vec());
         }
         let missing = &chain[matched_blocks.len()..];
         let &(_, _, close_brace) = matched_blocks.last().unwrap();
-        let (line_start, brace_indent, inline_close) = close_brace_indent_info(raw, close_brace);
+        let (line_start, brace_indent, inline_close) = close_brace_indent_info_bytes(raw, close_brace);
         let base_indent = format!("{brace_indent}\t");
-        let snippet = build_nested_vdf_snippet(missing, &escaped, &base_indent, eol);
+        let snippet = build_nested_vdf_snippet(missing, &escaped, &base_indent, eol_str);
 
-        let mut out = String::with_capacity(raw.len() + snippet.len() + 32);
+        let mut out = Vec::with_capacity(raw.len() + snippet.len() + 32);
         if inline_close {
-            out.push_str(&raw[..close_brace]);
-            out.push_str(eol);
-            out.push_str(&snippet);
-            out.push_str(&brace_indent);
-            out.push_str(&raw[close_brace..]);
+            out.extend_from_slice(&raw[..close_brace]);
+            out.extend_from_slice(eol);
+            out.extend_from_slice(snippet.as_bytes());
+            out.extend_from_slice(brace_indent.as_bytes());
+            out.extend_from_slice(&raw[close_brace..]);
         } else {
-            out.push_str(&raw[..line_start]);
-            out.push_str(&snippet);
-            out.push_str(&raw[line_start..]);
+            out.extend_from_slice(&raw[..line_start]);
+            out.extend_from_slice(snippet.as_bytes());
+            out.extend_from_slice(&raw[line_start..]);
         }
         out
     };
 
     // Self-verify round-trip before ever returning the patched document.
-    let verified = read_launch_options(&patched, app_id)?;
+    let verified = read_launch_options_bytes(&patched, app_id)?;
     if verified.as_deref() != Some(new_launch_options) {
         return Err(Error::VdfParse(format!(
             "patched localconfig.vdf failed self-verification (expected {:?}, got {:?})",
@@ -558,15 +586,21 @@ pub fn patch_launch_options_in_vdf(
     Ok(patched)
 }
 
-fn close_brace_indent_info(raw: &str, close_brace: usize) -> (usize, String, bool) {
+fn close_brace_indent_info_bytes(raw: &[u8], close_brace: usize) -> (usize, String, bool) {
     let before = &raw[..close_brace];
-    let line_start = before.rfind('\n').map(|idx| idx + 1).unwrap_or(0);
+    let line_start = before
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
     let prefix = &raw[line_start..close_brace];
-    if prefix.bytes().all(|b| b == b' ' || b == b'\t') {
-        (line_start, prefix.to_string(), false)
+    if prefix.iter().all(|&b| b == b' ' || b == b'\t') {
+        let indent = String::from_utf8_lossy(prefix).into_owned();
+        (line_start, indent, false)
     } else {
         let indent: String = prefix
-            .bytes()
+            .iter()
+            .copied()
             .take_while(|&b| b == b' ' || b == b'\t')
             .map(char::from)
             .collect();
@@ -574,25 +608,30 @@ fn close_brace_indent_info(raw: &str, close_brace: usize) -> (usize, String, boo
     }
 }
 
-fn insert_before_close_brace(raw: &str, close_brace: usize, entry_line: &str, eol: &str) -> String {
-    let (line_start, brace_indent, inline_close) = close_brace_indent_info(raw, close_brace);
-    let mut out = String::with_capacity(raw.len() + entry_line.len() + brace_indent.len() * 2 + 16);
+fn insert_before_close_brace_bytes(
+    raw: &[u8],
+    close_brace: usize,
+    entry_line: &[u8],
+    eol: &[u8],
+) -> Vec<u8> {
+    let (line_start, brace_indent, inline_close) = close_brace_indent_info_bytes(raw, close_brace);
+    let mut out = Vec::with_capacity(raw.len() + entry_line.len() + brace_indent.len() * 2 + 16);
     if inline_close {
-        out.push_str(&raw[..close_brace]);
-        out.push_str(eol);
-        out.push_str(&brace_indent);
-        out.push('\t');
-        out.push_str(entry_line);
-        out.push_str(eol);
-        out.push_str(&brace_indent);
-        out.push_str(&raw[close_brace..]);
+        out.extend_from_slice(&raw[..close_brace]);
+        out.extend_from_slice(eol);
+        out.extend_from_slice(brace_indent.as_bytes());
+        out.push(b'\t');
+        out.extend_from_slice(entry_line);
+        out.extend_from_slice(eol);
+        out.extend_from_slice(brace_indent.as_bytes());
+        out.extend_from_slice(&raw[close_brace..]);
     } else {
-        out.push_str(&raw[..line_start]);
-        out.push_str(&brace_indent);
-        out.push('\t');
-        out.push_str(entry_line);
-        out.push_str(eol);
-        out.push_str(&raw[line_start..]);
+        out.extend_from_slice(&raw[..line_start]);
+        out.extend_from_slice(brace_indent.as_bytes());
+        out.push(b'\t');
+        out.extend_from_slice(entry_line);
+        out.extend_from_slice(eol);
+        out.extend_from_slice(&raw[line_start..]);
     }
     out
 }
@@ -638,8 +677,8 @@ pub fn patch_localconfig_file(
     app_id: &str,
     new_launch_options: &str,
 ) -> Result<PatchLocalConfigResult> {
-    let raw = std::fs::read_to_string(localconfig_path)?;
-    let previous = read_launch_options(&raw, app_id)?.unwrap_or_default();
+    let raw = std::fs::read(localconfig_path)?;
+    let previous = read_launch_options_bytes(&raw, app_id)?.unwrap_or_default();
 
     if previous == new_launch_options {
         return Ok(PatchLocalConfigResult {
@@ -652,7 +691,7 @@ pub fn patch_localconfig_file(
         });
     }
 
-    let patched = patch_launch_options_in_vdf(&raw, app_id, new_launch_options)?;
+    let patched = patch_launch_options_in_vdf_bytes(&raw, app_id, new_launch_options)?;
     if patched == raw {
         return Ok(PatchLocalConfigResult {
             account_id: account_id.to_string(),
@@ -665,7 +704,7 @@ pub fn patch_localconfig_file(
     }
 
     let backup_path = create_timestamped_backup(localconfig_path)?;
-    atomic_write_vdf(localconfig_path, patched.as_bytes())?;
+    atomic_write_vdf(localconfig_path, &patched)?;
 
     Ok(PatchLocalConfigResult {
         account_id: account_id.to_string(),
@@ -762,6 +801,14 @@ fn tokenize_launch_options(input: &str) -> Vec<ShellToken> {
                     if ch == '"' || ch == '\'' {
                         quote = Some(ch);
                         i += 1;
+                    } else if ch == '\\'
+                        && i + 1 < n
+                        && chars[i + 1].1.is_whitespace()
+                        && !unquoted.contains(":\\")
+                    {
+                        // Support POSIX shell backslash-escaped whitespace in unquoted paths.
+                        unquoted.push(chars[i + 1].1);
+                        i += 2;
                     } else {
                         unquoted.push(ch);
                         i += 1;
@@ -769,10 +816,14 @@ fn tokenize_launch_options(input: &str) -> Vec<ShellToken> {
                 }
                 Some('"') => {
                     if ch == '\\' && i + 1 < n {
-                        if chars[i + 1].1 == '"' {
-                            unquoted.push('"');
+                        let next = chars[i + 1].1;
+                        if matches!(next, '"' | '$' | '`') {
+                            unquoted.push(next);
                             i += 2;
-                        } else if chars[i + 1].1 == '\\' && i + 2 < n && chars[i + 2].1 == '"' {
+                        } else if next == '\\'
+                            && i + 2 < n
+                            && matches!(chars[i + 2].1, '"' | '$' | '`' | '\\')
+                        {
                             unquoted.push('\\');
                             i += 2;
                         } else {
@@ -833,13 +884,23 @@ fn is_command_placeholder(unquoted: &str) -> bool {
     unquoted.eq_ignore_ascii_case("%command%")
 }
 
-/// Returns `true` if `launch_options` contains a Glamour (or legacy SyncLock) Steam launcher token
-/// together with `%command%`.
+/// Returns `true` if `launch_options` contains strictly ONE Glamour (or legacy SyncLock)
+/// Steam launcher token positioned strictly before strictly ONE `%command%` token.
 pub fn is_glamour_configured(launch_options: &str) -> bool {
     let tokens = tokenize_launch_options(launch_options);
-    let has_launcher = tokens.iter().any(|t| is_glamour_launcher_token(&t.unquoted));
-    let has_cmd = tokens.iter().any(|t| is_command_placeholder(&t.unquoted));
-    has_launcher && has_cmd
+    let launcher_indices: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, t)| is_glamour_launcher_token(&t.unquoted).then_some(idx))
+        .collect();
+    let cmd_indices: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, t)| is_command_placeholder(&t.unquoted).then_some(idx))
+        .collect();
+    launcher_indices.len() == 1
+        && cmd_indices.len() == 1
+        && launcher_indices[0] < cmd_indices[0]
 }
 
 /// Returns the extracted launcher path from `launch_options`, if a Glamour (or legacy SyncLock) launcher token is present.
@@ -862,12 +923,15 @@ pub(crate) fn normalize_cmp_path(p: &Path) -> String {
     }
 }
 
-/// Returns `true` when `launch_options` references `expected_launcher` cleanly.
+/// Returns `true` when `launch_options` references `expected_launcher` cleanly before `%command%`.
 ///
 /// Intentionally compares the configured launcher token *without* stripping Windows `\\?\`
 /// verbatim prefixes so broken `\\?\C:\...` Launch Options are flagged with
 /// `launcher_needs_update = true` and repaired automatically on setup/update.
 pub fn launcher_matches_expected(launch_options: &str, expected_launcher: &Path) -> bool {
+    if !is_glamour_configured(launch_options) {
+        return false;
+    }
     let expected_clean = strip_windows_verbatim_prefix(expected_launcher);
     let expected_norm = normalize_cmp_path(&expected_clean);
     extract_configured_launcher_path(launch_options)
@@ -905,12 +969,23 @@ fn format_launcher_token(launcher_path: &Path, is_windows: bool) -> String {
             c.is_whitespace()
                 || matches!(
                     c,
-                    '"' | '\'' | '$' | '`' | ';' | '&' | '|' | '(' | ')' | '<' | '>'
+                    '"' | '\'' | '$' | '`' | '\\' | ';' | '&' | '|' | '(' | ')' | '<' | '>'
                 )
         });
     if needs_quotes {
-        let escaped = s.replace('"', "\\\"");
-        format!("\"{escaped}\"")
+        if is_windows {
+            let escaped = s.replace('"', "\\\"");
+            format!("\"{escaped}\"")
+        } else {
+            let mut escaped = String::with_capacity(s.len());
+            for ch in s.chars() {
+                if matches!(ch, '\\' | '"' | '$' | '`') {
+                    escaped.push('\\');
+                }
+                escaped.push(ch);
+            }
+            format!("\"{escaped}\"")
+        }
     } else {
         s.into_owned()
     }
@@ -1061,10 +1136,13 @@ fn escape_vdf_string(raw: &str) -> String {
     out
 }
 
-fn lex_vdf(raw: &str) -> Result<Vec<VdfToken>> {
-    let bytes = raw.as_bytes();
+fn lex_vdf_bytes(bytes: &[u8]) -> Result<Vec<VdfToken>> {
     let len = bytes.len();
-    let mut i = if raw.starts_with('\u{FEFF}') { 3 } else { 0 };
+    let mut i = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
+    } else {
+        0
+    };
     let mut tokens = Vec::new();
 
     while i < len {
@@ -1094,41 +1172,41 @@ fn lex_vdf(raw: &str) -> Result<Vec<VdfToken>> {
         if b == b'"' {
             let start = i;
             i += 1;
-            let mut val = String::new();
+            let mut raw_val: Vec<u8> = Vec::new();
             let mut closed = false;
             while i < len {
                 if bytes[i] == b'\\' && i + 1 < len {
                     let next = bytes[i + 1];
                     match next {
                         b'"' => {
-                            val.push('"');
+                            raw_val.push(b'"');
                             i += 2;
                             continue;
                         }
                         b'\\' => {
-                            val.push('\\');
+                            raw_val.push(b'\\');
                             i += 2;
                             continue;
                         }
                         b'n' => {
-                            val.push('\n');
+                            raw_val.push(b'\n');
                             i += 2;
                             continue;
                         }
                         b'r' => {
-                            val.push('\r');
+                            raw_val.push(b'\r');
                             i += 2;
                             continue;
                         }
                         b't' => {
-                            val.push('\t');
+                            raw_val.push(b'\t');
                             i += 2;
                             continue;
                         }
                         _ => {
                             // Valve VDF occasionally contains unescaped Windows backslashes
                             // like `C:\Program Files`. Preserve unknown `\x` literally.
-                            val.push('\\');
+                            raw_val.push(b'\\');
                             i += 1;
                             continue;
                         }
@@ -1139,9 +1217,8 @@ fn lex_vdf(raw: &str) -> Result<Vec<VdfToken>> {
                     closed = true;
                     break;
                 }
-                let ch = raw[i..].chars().next().unwrap();
-                val.push(ch);
-                i += ch.len_utf8();
+                raw_val.push(bytes[i]);
+                i += 1;
             }
             if !closed {
                 return Err(Error::VdfParse(format!(
@@ -1150,7 +1227,7 @@ fn lex_vdf(raw: &str) -> Result<Vec<VdfToken>> {
             }
             tokens.push(VdfToken::Word {
                 span: start..i,
-                value: val,
+                value: String::from_utf8_lossy(&raw_val).into_owned(),
             });
             continue;
         }
@@ -1165,20 +1242,19 @@ fn lex_vdf(raw: &str) -> Result<Vec<VdfToken>> {
             if c == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
                 break;
             }
-            let ch = raw[i..].chars().next().unwrap();
-            i += ch.len_utf8();
+            i += 1;
         }
         tokens.push(VdfToken::Word {
             span: start..i,
-            value: raw[start..i].to_string(),
+            value: String::from_utf8_lossy(&bytes[start..i]).into_owned(),
         });
     }
 
     Ok(tokens)
 }
 
-fn parse_vdf_document(raw: &str) -> Result<Vec<VdfNodeSpan>> {
-    let tokens = lex_vdf(raw)?;
+fn parse_vdf_document_bytes(raw: &[u8]) -> Result<Vec<VdfNodeSpan>> {
+    let tokens = lex_vdf_bytes(raw)?;
     let mut pos = 0usize;
     let nodes = parse_vdf_entries(&tokens, &mut pos, false)?;
     if pos != tokens.len() {
@@ -1350,6 +1426,9 @@ pub fn is_steam_running() -> bool {
 
     #[cfg(target_os = "windows")]
     {
+        if let Some(found) = windows_process_snapshot_has("steam.exe") {
+            return found;
+        }
         use std::os::windows::process::CommandExt;
         let Ok(out) = Command::new("tasklist")
             .args(["/FI", "IMAGENAME eq steam.exe", "/FO", "CSV", "/NH"])
@@ -1381,6 +1460,100 @@ fn is_linux_zombie(proc_dir: &Path) -> bool {
         return after.starts_with('Z');
     }
     false
+}
+
+#[cfg(target_os = "windows")]
+mod win_proc {
+    use std::ffi::c_void;
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+        fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    fn entry_exe_name(entry: &ProcessEntry32W) -> String {
+        let len = entry
+            .sz_exe_file
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.sz_exe_file.len());
+        String::from_utf16_lossy(&entry.sz_exe_file[..len])
+    }
+
+    fn walk_processes(mut f: impl FnMut(u32, &str) -> bool) -> Option<bool> {
+        // SAFETY: Standard Win32 Toolhelp32 snapshot enumeration; `dw_size` is initialized
+        // to `size_of::<ProcessEntry32W>()` and the handle is closed before returning.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let mut entry: ProcessEntry32W = std::mem::zeroed();
+            entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            let mut matched = false;
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    let exe = entry_exe_name(&entry);
+                    if f(entry.th32_process_id, &exe) {
+                        matched = true;
+                        break;
+                    }
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+            Some(matched)
+        }
+    }
+
+    pub(crate) fn has_exe(exe_name: &str) -> Option<bool> {
+        walk_processes(|_, exe| exe.eq_ignore_ascii_case(exe_name))
+    }
+
+    pub(crate) fn has_pid(pid: u32) -> Option<bool> {
+        walk_processes(|p, _| p == pid)
+    }
+
+    pub(crate) fn pid_matches_exe(pid: u32, exe_name: &str) -> Option<bool> {
+        walk_processes(|p, exe| p == pid && exe.eq_ignore_ascii_case(exe_name))
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_process_snapshot_has(exe_name: &str) -> Option<bool> {
+    win_proc::has_exe(exe_name)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_pid_exists(pid: u32) -> Option<bool> {
+    win_proc::has_pid(pid)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_pid_matches_exe(pid: u32, exe_name: &str) -> Option<bool> {
+    win_proc::pid_matches_exe(pid, exe_name)
 }
 
 #[cfg(any(target_os = "linux", test))]

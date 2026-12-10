@@ -141,6 +141,11 @@ button:disabled {
   overflow: hidden;
   background: var(--ink);
 }
+.app[data-window-hidden="true"] *,
+.app[data-window-hidden="true"] *::before,
+.app[data-window-hidden="true"] *::after {
+  animation-play-state: paused !important;
+}
 
 .stage {
   position: absolute;
@@ -759,8 +764,9 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  height: 32px;
-  padding: 0 14px;
+  min-height: 32px;
+  height: auto;
+  padding: 6px 14px;
   border: 0;
   border-radius: 999px;
   background: rgba(16, 24, 29, 0.6);
@@ -769,6 +775,8 @@ button:disabled {
     var(--rim);
   color: var(--bone-72);
   font-size: var(--t-13);
+  line-height: 1.35;
+  text-align: center;
   transition:
     box-shadow 160ms var(--ease),
     color 160ms var(--ease);
@@ -981,6 +989,8 @@ button:disabled {
 .chip-content .status-dot {
   width: 7px;
   height: 7px;
+}
+.sanctum[data-phase="live"] .chip-content .status-dot {
   animation: dot-pulse 2.4s ease-in-out infinite;
 }
 @keyframes dot-pulse {
@@ -1786,7 +1796,7 @@ input[type="range"].range::-moz-range-thumb {
 }
 
 .dropzone {
-  position: absolute;
+  position: fixed;
   inset: 0;
   z-index: 50;
   display: grid;
@@ -1819,7 +1829,7 @@ input[type="range"].range::-moz-range-thumb {
 
 /* Hero drawer */
 .drawer-scrim {
-  position: absolute;
+  position: fixed;
   inset: 0;
   z-index: 40;
   background: rgba(8, 12, 14, 0.58);
@@ -1832,7 +1842,7 @@ input[type="range"].range::-moz-range-thumb {
   pointer-events: auto;
 }
 .drawer {
-  position: absolute;
+  position: fixed;
   top: 0;
   right: 0;
   bottom: 0;
@@ -2415,26 +2425,30 @@ input[type="range"].range::-moz-range-thumb {
 /* Narrow windows                                                      */
 /* ------------------------------------------------------------------ */
 
-@media (max-width: 1100px) {
-  .live-block {
-    grid-template-columns: 300px minmax(0, 1fr);
-  }
+@media (max-width: 1240px) {
   .peer-row {
     grid-template-columns: 48px minmax(0, 1fr) auto;
   }
   .peer-actions {
     grid-column: 2 / -1;
   }
+}
+@media (max-width: 1100px) {
+  .live-block {
+    grid-template-columns: 300px minmax(0, 1fr);
+  }
   .mods-bar {
     flex-wrap: wrap;
   }
 }
-@media (max-width: 900px) {
+@media (max-width: 1000px) {
   .bento,
   .check-grid,
   .pack-list {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+@media (max-width: 900px) {
   .live-block {
     grid-template-columns: minmax(0, 1fr);
   }

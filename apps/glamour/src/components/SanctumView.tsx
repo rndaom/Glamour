@@ -11,11 +11,12 @@ import { ChevronRight } from 'lucide-react';
 import {
   copyText,
   getSteamDiscovery,
+  setPeerOverride,
   setupSteamOneClick,
-  updateSettings,
   type GlamourSettings,
   type LivePeerEntry,
   type LiveRuntimeStatus,
+  type PeerOverrideRequest,
   type SetupResult,
   type SteamDiscovery,
   type WardrobeOverview,
@@ -176,7 +177,7 @@ export function SanctumView(props: SanctumViewProps) {
     setSetupNote(null);
     try {
       let disc = discovery;
-      if (!disc) {
+      if (!disc || disc.accounts.length === 0) {
         disc = await getSteamDiscovery().catch(() => null);
         if (disc) setDiscovery(disc);
       }
@@ -218,10 +219,9 @@ export function SanctumView(props: SanctumViewProps) {
   };
 
   const onPillClick = () => {
-    if (phase === 'launching' || phase === 'live') return;
+    if (pillBusy) return;
     press();
     if (phase === 'setup') {
-      if (setupStep === 'working' || setupStep === 'restarting') return;
       void runSetup(setupStep === 'steam_running');
       return;
     }
@@ -231,8 +231,12 @@ export function SanctumView(props: SanctumViewProps) {
   const copyLaunchOption = async () => {
     const text = setupResult?.manualLaunchOptions || discovery?.recommendedLaunchOptions;
     if (!text) return;
-    await copyText(text);
-    showNotice('Copied. In Steam, paste it into Deadlock\u2019s launch options.');
+    try {
+      await copyText(text);
+      showNotice('Copied. In Steam, paste it into Deadlock\u2019s launch options.');
+    } catch {
+      showNotice('Could not copy to clipboard.');
+    }
   };
 
   const setupMode = phase === 'setup';
@@ -451,7 +455,7 @@ type PeerTone = 'live' | 'pending' | 'muted' | 'attention';
 function peerTone(peer: LivePeerEntry, hidden: boolean): PeerTone {
   if (hidden || peer.status === 'Hidden') return 'muted';
   if (peer.status === 'Loaded') return 'live';
-  if (peer.status === 'Downloading') return 'pending';
+  if (peer.status === 'Downloading' || peer.status === 'Verifying' || peer.status === 'Waiting') return 'pending';
   if (peer.status.startsWith('Blocked')) return 'attention';
   return 'muted';
 }
@@ -459,6 +463,7 @@ function peerTone(peer: LivePeerEntry, hidden: boolean): PeerTone {
 function LiveBlock(props: SanctumViewProps & { chipRef: RefObject<HTMLDivElement | null> }) {
   const { status, wardrobe, heroName, chipRef } = props;
   const [peersOpen, setPeersOpen] = useState(false);
+  const [pendingPeers, setPendingPeers] = useState<Record<string, PeerOverrideRequest>>({});
   const settings = wardrobe?.settings;
 
   const slug = status?.localHeroSlug ?? null;
@@ -468,12 +473,20 @@ function LiveBlock(props: SanctumViewProps & { chipRef: RefObject<HTMLDivElement
   const audio = hero?.audios.find((m) => m.id === hero.activeAudioId)?.name ?? null;
   const dressedHeroes = (wardrobe?.heroes ?? []).filter((h) => h.activeSkinId || h.activeAudioId);
 
-  const hidden = new Set(settings?.hiddenPeers ?? []);
-  const muted = new Set(settings?.mutedPeers ?? []);
-  const trusted = new Set(settings?.trustedPeers ?? []);
+  const hiddenSet = new Set(settings?.hiddenPeers ?? []);
+  const mutedSet = new Set(settings?.mutedPeers ?? []);
+  const trustedSet = new Set(settings?.trustedPeers ?? []);
   const peers = status?.activePeers ?? [];
-  const synced = peers.filter((p) => p.status === 'Loaded' && !hidden.has(p.peerId)).length;
-  const onWay = peers.filter((p) => p.status === 'Downloading' && !hidden.has(p.peerId)).length;
+  const resolvePeerHidden = (p: LivePeerEntry) =>
+    pendingPeers[p.peerId]?.hidden ?? (p.hidden || hiddenSet.has(p.peerId));
+  const resolvePeerMuted = (p: LivePeerEntry) =>
+    pendingPeers[p.peerId]?.muted ?? (p.muted || mutedSet.has(p.peerId));
+  const resolvePeerTrusted = (p: LivePeerEntry) =>
+    pendingPeers[p.peerId]?.trusted ?? (p.trusted || trustedSet.has(p.peerId));
+  const synced = peers.filter((p) => p.status === 'Loaded' && !resolvePeerHidden(p)).length;
+  const onWay = peers.filter(
+    (p) => (p.status === 'Downloading' || p.status === 'Verifying') && !resolvePeerHidden(p),
+  ).length;
 
   let peerLine: string | null = null;
   if (peers.length > 0) {
@@ -484,15 +497,22 @@ function LiveBlock(props: SanctumViewProps & { chipRef: RefObject<HTMLDivElement
   }
   const shownPeers = peersOpen ? peers : peers.slice(0, PEER_PREVIEW);
 
-  const patch = async (p: Partial<GlamourSettings>) => {
+  const overridePeer = async (peerId: string, override: PeerOverrideRequest) => {
+    setPendingPeers((cur) => ({ ...cur, [peerId]: { ...cur[peerId], ...override } }));
     try {
-      props.onSettingsChange(await updateSettings(p));
+      const next = await setPeerOverride(peerId, override);
+      props.onSettingsChange(next);
+      await props.onStatusRefresh();
     } catch {
-      // The row keeps its previous state; nothing to undo.
+      // The row reverts to its live state when the pending entry is cleared.
+    } finally {
+      setPendingPeers((cur) => {
+        const copy = { ...cur };
+        delete copy[peerId];
+        return copy;
+      });
     }
   };
-  const toggleIn = (list: string[] | undefined, id: string, on: boolean) =>
-    on ? [...(list ?? []).filter((x) => x !== id), id] : (list ?? []).filter((x) => x !== id);
 
   return (
     <div className="live-block" data-live-block="">
@@ -549,19 +569,26 @@ function LiveBlock(props: SanctumViewProps & { chipRef: RefObject<HTMLDivElement
         {peers.length > 0 ? (
           <>
             <ul className="peer-list">
-              {shownPeers.map((peer) => (
-                <PeerRow
-                  key={peer.peerId}
-                  peer={peer}
-                  heroName={heroName(peer.heroSlug)}
-                  hidden={hidden.has(peer.peerId)}
-                  muted={muted.has(peer.peerId)}
-                  trusted={trusted.has(peer.peerId) || peer.trusted}
-                  onHide={(on) => void patch({ hiddenPeers: toggleIn(settings?.hiddenPeers, peer.peerId, on) })}
-                  onMute={(on) => void patch({ mutedPeers: toggleIn(settings?.mutedPeers, peer.peerId, on) })}
-                  onAllow={(on) => void patch({ trustedPeers: toggleIn(settings?.trustedPeers, peer.peerId, on) })}
-                />
-              ))}
+              {shownPeers.map((peer) => {
+                const isHidden = resolvePeerHidden(peer);
+                const isMuted = resolvePeerMuted(peer);
+                const isTrusted = resolvePeerTrusted(peer);
+                const isBusy = Boolean(pendingPeers[peer.peerId]);
+                return (
+                  <PeerRow
+                    key={peer.peerId}
+                    peer={peer}
+                    heroName={peer.heroSlug ? heroName(peer.heroSlug) : 'Picking hero'}
+                    hidden={isHidden}
+                    muted={isMuted}
+                    trusted={isTrusted}
+                    busy={isBusy}
+                    onHide={(on) => void overridePeer(peer.peerId, { hidden: on })}
+                    onMute={(on) => void overridePeer(peer.peerId, { muted: on })}
+                    onAllow={(on) => void overridePeer(peer.peerId, { trusted: on })}
+                  />
+                );
+              })}
             </ul>
             {peers.length > PEER_PREVIEW ? (
               <button
@@ -609,6 +636,7 @@ function PeerRow({
   hidden,
   muted,
   trusted,
+  busy,
   onHide,
   onMute,
   onAllow,
@@ -618,6 +646,7 @@ function PeerRow({
   hidden: boolean;
   muted: boolean;
   trusted: boolean;
+  busy: boolean;
   onHide: (on: boolean) => void;
   onMute: (on: boolean) => void;
   onAllow: (on: boolean) => void;
@@ -640,13 +669,31 @@ function PeerRow({
         {muted ? ', muted' : ''}
       </span>
       <div className="peer-actions">
-        <button type="button" className="btn btn-ghost btn-sm" onClick={() => onHide(!hidden)} aria-pressed={hidden}>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm"
+          disabled={busy}
+          onClick={() => onHide(!hidden)}
+          aria-pressed={hidden}
+        >
           {hidden ? 'Show' : 'Hide'}
         </button>
-        <button type="button" className="btn btn-ghost btn-sm" onClick={() => onMute(!muted)} aria-pressed={muted}>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm"
+          disabled={busy}
+          onClick={() => onMute(!muted)}
+          aria-pressed={muted}
+        >
           {muted ? 'Unmute' : 'Mute'}
         </button>
-        <button type="button" className="btn btn-ghost btn-sm" onClick={() => onAllow(!trusted)} aria-pressed={trusted}>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm"
+          disabled={busy}
+          onClick={() => onAllow(!trusted)}
+          aria-pressed={trusted}
+        >
           {trusted ? 'Allowed' : 'Allow'}
         </button>
       </div>

@@ -6,6 +6,7 @@ import {
   buildStyleResource,
   decodeKv3,
   encodeKv3,
+  lz4DecompressBlock,
   readResourceBlocks,
 } from '../tools/lib/kv3.mjs';
 import { parseVpkBuffer, readVpkFile, vpkWrite } from '../tools/lib/vpk.mjs';
@@ -162,5 +163,29 @@ describe('Source 2 KV3 resource and VPK v2 compiler', () => {
     await expect(
       buildGlamourPanorama({ noGame: true, port: 70000 }),
     ).rejects.toThrow(/Invalid --port/);
+    await expect(
+      buildGlamourPanorama({ noGame: true, bridgeUrl: 'http://127.0.0.1:38471/bridge.html' }),
+    ).rejects.toThrow(/Invalid --bridge-url/);
+
+    // Decoupled port/token placeholders in buildConfigScriptSource
+    const customPortOnly = buildConfigScriptSource({ port: 47821, token: '' });
+    expect(customPortOnly).toContain('port: 47821');
+    expect(customPortOnly).toContain('__GLAMOUR_TOKEN__');
+    const customTokenOnly = buildConfigScriptSource({ token: 'tok99' });
+    expect(customTokenOnly).toContain('__GLAMOUR_PORT__');
+    expect(customTokenOnly).toContain('"tok99"');
+
+    // LZ4 bounds check rejects zero/OOB back-reference offset
+    expect(() => lz4DecompressBlock(Buffer.from([0x10, 0x41, 0x00, 0x00]), 8)).toThrow(
+      /Invalid LZ4 back-reference offset/,
+    );
+
+    // parseVpkBuffer rejects truncated/unterminated directory strings instead of infinite looping
+    const truncatedVpk = Buffer.alloc(32);
+    truncatedVpk.writeUInt32LE(0x55aa1234, 0);
+    truncatedVpk.writeUInt32LE(2, 4);
+    truncatedVpk.writeUInt32LE(4, 8);
+    truncatedVpk.fill(0x61, 28, 32); // no NUL terminator
+    expect(() => parseVpkBuffer(truncatedVpk, 'truncated.vpk')).toThrow(/unterminated/);
   });
 });

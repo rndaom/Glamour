@@ -89,10 +89,26 @@ fn rejects_untrusted_vpk_external_chunks_and_path_traversal() {
         "must reject external chunk reference on untrusted peer VPK"
     );
 
-    // 2. VPK containing `../` traversal path.
-    let trav_vpk_bytes = build_vpk_v2_dir(
+    // 2. VPK containing `../` traversal path: writer refuses to emit traversal paths, and reader
+    //    rejects externally crafted traversal VPKs as well.
+    assert!(
+        build_vpk_v2_dir(
+            &[VpkDirSpec {
+                path: "../../etc/passwd.txt".into(),
+                crc32: 0,
+                archive_index: VPK_INLINE_ARCHIVE,
+                entry_offset: 0,
+                entry_length: 4,
+            }],
+            b"abcd",
+        )
+        .is_err(),
+        "VPK writer must refuse to emit ../ path traversal entries"
+    );
+
+    let mut trav_vpk_bytes = build_vpk_v2_dir(
         &[VpkDirSpec {
-            path: "../../etc/passwd.txt".into(),
+            path: "aa/bb/etc/passwd.txt".into(),
             crc32: 0,
             archive_index: VPK_INLINE_ARCHIVE,
             entry_offset: 0,
@@ -101,6 +117,12 @@ fn rejects_untrusted_vpk_external_chunks_and_path_traversal() {
         b"abcd",
     )
     .unwrap();
+    let needle = b"aa/bb/etc";
+    let pos = trav_vpk_bytes
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("expected directory path in synthetic VPK tree");
+    trav_vpk_bytes[pos..pos + needle.len()].copy_from_slice(b"../../etc");
     let trav_path = base.join("traversal.vpk");
     std::fs::write(&trav_path, &trav_vpk_bytes).unwrap();
     assert!(

@@ -593,7 +593,7 @@ impl GlamourEngine {
                 if !p.verified {
                     return None;
                 }
-                let trusted_src = p.descriptor.source == "gamebanana"
+                let trusted_src = super::peer_sync::is_trusted_gamebanana_descriptor(&p.descriptor)
                     || st.settings.allow_stranger_uploads
                     || st.settings.trusted_peers.contains(&p.peer_id);
                 let unquarantined = !st
@@ -602,6 +602,7 @@ impl GlamourEngine {
                     .contains(&p.descriptor.slice_sha256);
                 let allow_aud = unquarantined
                     && trusted_src
+                    && p.descriptor.has_audio
                     && !st.settings.muted_peers.contains(&p.peer_id)
                     && !(st.settings.hide_nsfw && p.descriptor.nsfw)
                     && !(st.settings.streamer_sfw_only && !p.descriptor.verified_sfw)
@@ -722,7 +723,7 @@ impl GlamourEngine {
                 if !p.verified {
                     return None;
                 }
-                let trusted_src = p.descriptor.source == "gamebanana"
+                let trusted_src = super::peer_sync::is_trusted_gamebanana_descriptor(&p.descriptor)
                     || st.settings.allow_stranger_uploads
                     || st.settings.trusted_peers.contains(&p.peer_id);
                 let unquarantined = !st
@@ -737,8 +738,12 @@ impl GlamourEngine {
                 Some((
                     p.cached_vpk_path.clone(),
                     p.descriptor.display_name.clone(),
-                    policy_ok && !st.settings.hidden_peers.contains(&p.peer_id),
-                    policy_ok && !st.settings.muted_peers.contains(&p.peer_id),
+                    policy_ok
+                        && p.descriptor.has_visuals
+                        && !st.settings.hidden_peers.contains(&p.peer_id),
+                    policy_ok
+                        && p.descriptor.has_audio
+                        && !st.settings.muted_peers.contains(&p.peer_id),
                 ))
             });
 
@@ -797,9 +802,12 @@ impl GlamourEngine {
                 sound_gen,
                 true,
             ) {
-                Ok(()) => {
+                Ok(true) => {
                     self.set_peer_mounted_flag(hero_slug, true);
                     return Ok(());
+                }
+                Ok(false) => {
+                    // Peer VPK yielded no effective files for allowed slots; fall through to local/vanilla.
                 }
                 Err(e) => {
                     eprintln!(
@@ -810,7 +818,7 @@ impl GlamourEngine {
         }
 
         self.set_peer_mounted_flag(hero_slug, false);
-        self.apply_hero_vpks(
+        let _ = self.apply_hero_vpks(
             hero_slug,
             local_skin_vpk.as_deref(),
             local_audio_vpk.as_deref(),
@@ -818,7 +826,8 @@ impl GlamourEngine {
             model_gen,
             sound_gen,
             false,
-        )
+        )?;
+        Ok(())
     }
 
     fn set_peer_mounted_flag(&self, hero_slug: &str, mounted: bool) {
@@ -860,15 +869,15 @@ impl GlamourEngine {
         model_gen: u8,
         sound_gen: u8,
         disarm_audio_for_peer: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(hero_info) = self.catalog.get(hero_slug) else {
-            return Ok(());
+            return Ok(false);
         };
         if skin_vpk.is_none() && audio_vpk.is_none() {
             self.bank
                 .set_hero_state(hero_slug, HeroActiveState::vanilla())?;
             self.notify_bank_mutated();
-            return Ok(());
+            return Ok(false);
         }
 
         let mut files = BTreeMap::new();
@@ -892,9 +901,14 @@ impl GlamourEngine {
         }
 
         if files.is_empty() {
-            self.bank
-                .set_hero_state(hero_slug, HeroActiveState::vanilla())?;
-        } else if let Err(e) = self.bank.set_hero_state(
+            if !disarm_audio_for_peer {
+                self.bank
+                    .set_hero_state(hero_slug, HeroActiveState::vanilla())?;
+                self.notify_bank_mutated();
+            }
+            return Ok(false);
+        }
+        if let Err(e) = self.bank.set_hero_state(
             hero_slug,
             HeroActiveState::from_files(format!("{label}@r{sound_gen}"), sound_gen, files),
         ) {
@@ -902,7 +916,7 @@ impl GlamourEngine {
             return Err(e.into());
         }
         self.notify_bank_mutated();
-        Ok(())
+        Ok(true)
     }
 }
 

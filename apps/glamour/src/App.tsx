@@ -72,6 +72,10 @@ export default function App() {
   const [launchSlow, setLaunchSlow] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
   const launchedByAppRef = useRef(false);
+  const statusSeqRef = useRef(0);
+  const stepAsideTimerRef = useRef<number | undefined>(undefined);
+  const prevLiveRef = useRef(false);
+  const prevLocalHeroRef = useRef<string | null>(null);
   const [settingsAnchor, setSettingsAnchor] = useState<string | null>(null);
   const [documentHidden, setDocumentHidden] = useState(() => document.hidden);
   const [nativeVisible, setNativeVisible] = useState(true);
@@ -79,9 +83,12 @@ export default function App() {
   const windowHidden = documentHidden || !nativeVisible;
 
   const refreshStatus = useCallback(async () => {
+    const seq = ++statusSeqRef.current;
     try {
       const next = await getLiveStatus();
-      setStatus(next);
+      if (seq === statusSeqRef.current) {
+        setStatus(next);
+      }
       return next;
     } catch {
       return null;
@@ -105,16 +112,23 @@ export default function App() {
   // Boot: the shell waits for the runtime state so `live` can render directly, without beats.
   useEffect(() => {
     let alive = true;
-    void Promise.all([getAppInfo(), getLiveStatus()])
-      .then(([info, live]) => {
+    void Promise.allSettled([getAppInfo(), getLiveStatus()])
+      .then(([infoRes, liveRes]) => {
         if (!alive) return;
-        setAppInfo(info);
-        if (typeof info.softwareRenderer === 'boolean') {
-          setSoftwareRenderer(info.softwareRenderer);
+        if (infoRes.status === 'fulfilled') {
+          const info = infoRes.value;
+          setAppInfo(info);
+          if (typeof info.softwareRenderer === 'boolean') {
+            setSoftwareRenderer(info.softwareRenderer);
+          }
         }
-        setStatus(live);
+        if (liveRes.status === 'fulfilled') {
+          const seq = ++statusSeqRef.current;
+          if (seq === statusSeqRef.current) {
+            setStatus(liveRes.value);
+          }
+        }
       })
-      .catch(() => undefined)
       .finally(() => {
         if (alive) setBooted(true);
       });
@@ -129,6 +143,7 @@ export default function App() {
       .catch(() => undefined);
     return () => {
       alive = false;
+      window.clearTimeout(stepAsideTimerRef.current);
     };
   }, []);
 
@@ -165,6 +180,7 @@ export default function App() {
       setNativeVisible(visible);
       if (visible) {
         void refreshStatus();
+        void refreshWardrobe(false).catch(() => undefined);
       }
     })
       .then((fn) => {
@@ -179,7 +195,7 @@ export default function App() {
       alive = false;
       unlisten?.();
     };
-  }, [tauri, refreshStatus]);
+  }, [tauri, refreshStatus, refreshWardrobe]);
 
   // Live status polling (desktop only; the preview store is static).
   useEffect(() => {
@@ -192,16 +208,37 @@ export default function App() {
   const live = isLive(effective);
 
   useEffect(() => {
+    if (live) {
+      setLaunchError(null);
+    } else {
+      window.clearTimeout(stepAsideTimerRef.current);
+      stepAsideTimerRef.current = undefined;
+    }
     if (launching && live) {
       setLaunching(false);
       setLaunchSlow(false);
       if (tauri && launchedByAppRef.current) {
         launchedByAppRef.current = false;
-        const id = window.setTimeout(() => void stepAsideForGame(), 1200);
-        return () => window.clearTimeout(id);
+        window.clearTimeout(stepAsideTimerRef.current);
+        stepAsideTimerRef.current = window.setTimeout(() => {
+          stepAsideTimerRef.current = undefined;
+          void stepAsideForGame();
+        }, 1200);
       }
     }
   }, [launching, live, tauri]);
+
+  // Keep wardrobe synced with in-game changes when live session or hero changes.
+  useEffect(() => {
+    const heroSlug = effective?.localHeroSlug ?? null;
+    if (prevLiveRef.current !== live || prevLocalHeroRef.current !== heroSlug) {
+      prevLiveRef.current = live;
+      prevLocalHeroRef.current = heroSlug;
+      if (booted) {
+        void refreshWardrobe(false).catch(() => undefined);
+      }
+    }
+  }, [booted, live, effective?.localHeroSlug, refreshWardrobe]);
 
   useEffect(() => {
     if (!launching) return;
@@ -213,6 +250,7 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === '[' && !isTypingTarget(e.target)) {
+        if (document.querySelector('[data-hero-drawer][data-open]')) return;
         e.preventDefault();
         setSidebarOpen((o) => !o);
       } else if (e.key === 'Escape') {
@@ -307,7 +345,13 @@ export default function App() {
     screen !== 'play' ? 'subtle' : phase === 'live' ? 'live' : phase === 'launching' ? 'launching' : 'idle';
 
   return (
-    <div className="app" data-screen={screen} data-runtime-state={effective?.state ?? 'loading'} data-phase={phase}>
+    <div
+      className="app"
+      data-screen={screen}
+      data-runtime-state={effective?.state ?? 'loading'}
+      data-phase={phase}
+      data-window-hidden={windowHidden ? 'true' : undefined}
+    >
       <GhostlyAtmosphere variant={variant} paused={windowHidden} staticMode={softwareRenderer} />
 
       {booted ? (
@@ -349,6 +393,7 @@ export default function App() {
                 report={health}
                 onReport={setHealth}
                 onStatusRefresh={refreshStatus}
+                onWardrobeRefresh={() => void refreshWardrobe(false).catch(() => undefined)}
               />
             ) : null}
             {screen === 'settings' ? (
@@ -361,6 +406,7 @@ export default function App() {
                 onUpdate={setUpdate}
                 onSettingsChange={applySettings}
                 onWardrobe={setWardrobe}
+                onWardrobeRefresh={() => void refreshWardrobe(false).catch(() => undefined)}
                 onStatusRefresh={refreshAfterSetup}
               />
             ) : null}

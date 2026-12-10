@@ -137,6 +137,7 @@ export interface MatchPeerState {
   playerName: string;
   modName: string | null;
   sliceSha256?: string | null;
+  gbModId?: number | null;
   status: PeerModStatus;
   hidden: boolean;
   muted: boolean;
@@ -194,7 +195,7 @@ export type AgentCommand =
       overrideCustom?: boolean;
     }
   | { cmd: 'set_peer_override'; peerId: string; hidden?: boolean; muted?: boolean; trusted?: boolean }
-  | { cmd: 'flag_mod'; sliceSha256: string; reason: FlagReason }
+  | { cmd: 'flag_mod'; sliceSha256: string; reason: FlagReason; gbModId?: number }
   | { cmd: 'update_settings'; patch: Partial<GlamourSettings> }
   | { cmd: 'report_roster'; localHeroSlug: string | null; players: RosterPlayerReport[] }
   | { cmd: 'rescan_library' }
@@ -233,7 +234,7 @@ function clampInt(value: unknown, min: number, max: number, fallback: number): n
 
 export function normalizeHeroSlug(raw: unknown): string {
   if (typeof raw !== 'string') return '';
-  return raw.trim().toLowerCase().replace(/^hero_/, '');
+  return raw.trim().toLowerCase().replace(/^hero_(?!\d+$)/, '');
 }
 
 function normalizeBoolMap(raw: unknown): Record<string, boolean> {
@@ -497,6 +498,12 @@ function normalizeMatchPeer(raw: unknown): MatchPeerState | null {
   } else if (raw.sliceSha256 === null) {
     peer.sliceSha256 = null;
   }
+  const rawGbId = raw.gbModId ?? raw.gb_mod_id;
+  if (typeof rawGbId === 'number' && Number.isInteger(rawGbId) && rawGbId > 0) {
+    peer.gbModId = rawGbId;
+  } else if (rawGbId === null) {
+    peer.gbModId = null;
+  }
   return peer;
 }
 
@@ -747,7 +754,15 @@ export function validateCommand(cmd: AgentCommand): AgentCommand {
       if (!VALID_FLAG_REASONS.has(cmd.reason)) {
         throw new Error(`Invalid flag_mod reason: ${String(cmd.reason)}`);
       }
-      return { cmd: 'flag_mod', sliceSha256, reason: cmd.reason };
+      const out: { cmd: 'flag_mod'; sliceSha256: string; reason: FlagReason; gbModId?: number } = {
+        cmd: 'flag_mod',
+        sliceSha256,
+        reason: cmd.reason,
+      };
+      if (typeof cmd.gbModId === 'number' && Number.isInteger(cmd.gbModId) && cmd.gbModId > 0) {
+        out.gbModId = cmd.gbModId;
+      }
+      return out;
     }
     case 'update_settings': {
       return { cmd: 'update_settings', patch: sanitizeSettingsPatch(cmd.patch || {}) };

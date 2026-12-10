@@ -6,8 +6,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use glamour_vrf::hash::resource_id_hash;
 use glamour_vrf::kv3_ast::{Kv3Document, Kv3Node, Kv3Value};
-use glamour_vrf::vpk::{VpkArchive, crc32, normalize_path};
+use glamour_vrf::vpk::{MAX_UNTRUSTED_VPK_BYTES, VpkArchive, crc32, normalize_path};
 use glamour_vrf::vrf::VrfResource;
 
 use crate::audio_cdr::{decode_and_verify_mp3, pcm16_windowed_peak_rms_dbfs};
@@ -46,7 +47,7 @@ pub struct SafetyPolicy {
 impl Default for SafetyPolicy {
     fn default() -> Self {
         Self {
-            max_bundle_bytes: 160 * 1024 * 1024, // 160 MiB uncompressed hero slice (supports 4K skins)
+            max_bundle_bytes: MAX_UNTRUSTED_VPK_BYTES, // 160 MiB uncompressed hero slice (supports 4K skins)
             min_model_height_ratio: 0.55,
             max_model_height_ratio: 1.85,
             max_model_horiz_ratio: 2.50,
@@ -211,7 +212,9 @@ pub fn validate_hero_files(
 ) -> SafetyReport {
     let mut report = SafetyReport::default();
 
-    let total_bytes: usize = files.values().map(Vec::len).sum();
+    let total_bytes: usize = files
+        .values()
+        .fold(0usize, |acc, b| acc.saturating_add(b.len()));
     report.total_bytes = total_bytes;
     if total_bytes > policy.max_bundle_bytes {
         report.push(
@@ -222,22 +225,101 @@ pub fn validate_hero_files(
                 total_bytes, policy.max_bundle_bytes
             ),
         );
+        report.passed = false;
+        return report;
+    }
+
+    // Validate key hygiene, detect case-insensitive duplicates, and infer target hero slug.
+    let mut normalized_keys: HashSet<String> = HashSet::with_capacity(files.len());
+    let mut target_hero_slug: Option<String> = None;
+    for path in files.keys() {
+        let norm = normalize_path(path);
+        let bad_key = path.trim() != path
+            || path.is_empty()
+            || path.len() > 260
+            || path.starts_with('/')
+            || path.ends_with('/')
+            || path.contains('\\')
+            || path.contains('\0')
+            || path.contains(':')
+            || path.chars().any(char::is_control)
+            || norm
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..");
+        if bad_key {
+            report.push(
+                ViolationKind::UnsafeRerlReference,
+                path,
+                format!("bundle contains unsafe path key '{path}'"),
+            );
+        }
+        if !normalized_keys.insert(norm.clone()) {
+            report.push(
+                ViolationKind::CorruptResource,
+                path,
+                format!("bundle contains duplicate normalized path '{norm}'"),
+            );
+        }
+        if let Some(slug) = glamour_slot_hero_slug(&norm) {
+            if let Some(existing) = &target_hero_slug {
+                if existing != slug {
+                    report.push(
+                        ViolationKind::UnsafeRerlReference,
+                        path,
+                        format!(
+                            "bundle mixes multiple Glamour hero slot namespaces ('{existing}' and '{slug}')"
+                        ),
+                    );
+                }
+            } else {
+                target_hero_slug = Some(slug.to_string());
+            }
+        }
     }
 
     let stock_bounds = stock_model_bytes.and_then(|b| extract_model_bounds(b).ok());
     let mut total_vram_bytes: u64 = 0;
+    let mut checked_stock_mats: HashSet<String> = HashSet::new();
 
     for (path, bytes) in files {
         let path_lower = normalize_path(path);
         if path_lower.ends_with(".vmdl_c") {
             report.checked_models += 1;
-            validate_model(policy, path, bytes, stock_bounds, stock_vpk, &mut report);
+            validate_model(
+                policy,
+                path,
+                bytes,
+                stock_bounds,
+                stock_vpk,
+                target_hero_slug.as_deref(),
+                &normalized_keys,
+                &mut checked_stock_mats,
+                &mut report,
+            );
         } else if path_lower.ends_with(".vmesh_c") {
             report.checked_models += 1;
-            validate_mesh(policy, path, bytes, stock_vpk, &mut report);
+            validate_mesh(
+                policy,
+                path,
+                bytes,
+                stock_bounds,
+                stock_vpk,
+                target_hero_slug.as_deref(),
+                &normalized_keys,
+                &mut checked_stock_mats,
+                &mut report,
+            );
         } else if path_lower.ends_with(".vmat_c") {
             report.checked_materials += 1;
-            validate_material(policy, path, bytes, stock_vpk, &mut report);
+            validate_material(
+                policy,
+                path,
+                bytes,
+                stock_vpk,
+                target_hero_slug.as_deref(),
+                &normalized_keys,
+                &mut report,
+            );
         } else if path_lower.ends_with(".vtex_c") {
             report.checked_textures += 1;
             total_vram_bytes = total_vram_bytes.saturating_add(validate_texture(
@@ -257,10 +339,19 @@ pub fn validate_hero_files(
                 bytes,
                 stock_sound_bytes.as_deref(),
                 stock_vpk,
+                target_hero_slug.as_deref(),
+                &normalized_keys,
                 &mut report,
             );
         } else if path_lower.ends_with(".vsndevts_c") {
-            validate_soundevents(path, bytes, stock_vpk, &mut report);
+            validate_soundevents(
+                path,
+                bytes,
+                stock_vpk,
+                target_hero_slug.as_deref(),
+                &normalized_keys,
+                &mut report,
+            );
         } else {
             report.push(
                 ViolationKind::DisallowedAssetType,
@@ -313,10 +404,23 @@ fn validate_vrf_tags(path: &str, vrf: &VrfResource, allowed: &[[u8; 4]], report:
     }
 }
 
+fn glamour_slot_hero_slug(norm: &str) -> Option<&str> {
+    let rest = norm
+        .strip_prefix("models/glamour/")
+        .or_else(|| norm.strip_prefix("sounds/glamour/"))?;
+    let slug = rest.split('/').next()?;
+    if slug.is_empty() { None } else { Some(slug) }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_rerl(
+    policy: &SafetyPolicy,
     path: &str,
     vrf: &VrfResource,
     stock_vpk: Option<&VpkArchive>,
+    target_hero_slug: Option<&str>,
+    bundle_keys: &HashSet<String>,
+    mut checked_stock_mats: Option<&mut HashSet<String>>,
     report: &mut SafetyReport,
 ) {
     let entries = match vrf.rerl_entries() {
@@ -326,8 +430,12 @@ fn validate_rerl(
             return;
         }
     };
+    let is_model_or_mesh = {
+        let lower = normalize_path(path);
+        lower.ends_with(".vmdl_c") || lower.ends_with(".vmesh_c")
+    };
     for entry in entries {
-        let raw = entry.path.trim();
+        let raw = entry.path.as_str();
         let norm = normalize_path(raw);
         let stem = norm.strip_suffix("_c").unwrap_or(&norm);
         let is_stock_tagged_sound = norm.starts_with("scripts/tagged_sounds/")
@@ -337,6 +445,8 @@ fn validate_rerl(
                 .unwrap_or(false);
 
         let unsafe_raw = raw.is_empty()
+            || raw.trim() != raw
+            || raw.chars().any(char::is_control)
             || raw.starts_with('/')
             || raw.ends_with('/')
             || raw.contains('\\')
@@ -372,7 +482,60 @@ fn validate_rerl(
             );
             continue;
         }
+
+        // Verify Source 2 CResourceSystem 64-bit resource ID matches the referenced path stem
+        // so an attacker cannot display a benign path while aliasing a forbidden resource hash.
+        let expected_id = resource_id_hash(stem);
+        if entry.resource_id != expected_id {
+            report.push(
+                ViolationKind::UnsafeRerlReference,
+                path,
+                format!(
+                    "RERL entry '{}' has forged resource_id 0x{:016x} (expected 0x{:016x})",
+                    entry.path, entry.resource_id, expected_id
+                ),
+            );
+            continue;
+        }
+
         if norm.starts_with("models/glamour/") || norm.starts_with("sounds/glamour/") {
+            let valid_glamour_ext = if norm.starts_with("models/glamour/") {
+                stem.ends_with(".vmat") || stem.ends_with(".vmesh") || stem.ends_with(".vtex")
+            } else {
+                stem.ends_with(".vsnd")
+            };
+            if !valid_glamour_ext {
+                report.push(
+                    ViolationKind::UnsafeRerlReference,
+                    path,
+                    format!("disallowed Glamour slot RERL asset type '{}'", entry.path),
+                );
+                continue;
+            }
+            if let Some(expected_slug) = target_hero_slug
+                && glamour_slot_hero_slug(&norm) != Some(expected_slug)
+            {
+                report.push(
+                    ViolationKind::UnsafeRerlReference,
+                    path,
+                    format!(
+                        "cross-hero Glamour slot RERL reference '{}' (expected hero '{expected_slug}')",
+                        entry.path
+                    ),
+                );
+                continue;
+            }
+            let compiled = format!("{stem}_c");
+            if !bundle_keys.is_empty() && !bundle_keys.contains(&compiled) {
+                report.push(
+                    ViolationKind::UnsafeRerlReference,
+                    path,
+                    format!(
+                        "Glamour slot RERL reference '{}' missing from hero bundle",
+                        entry.path
+                    ),
+                );
+            }
             continue;
         }
         // When stock VPK is provided, every non-glamour external reference must exist in Valve's stock game.
@@ -391,6 +554,37 @@ fn validate_rerl(
                         entry.path
                     ),
                 );
+                continue;
+            }
+            // Prevent material-validator bypass where an untrusted `.vmdl_c`/`.vmesh_c` references
+            // a stock invisible/nodraw/wallhack `.vmat_c` (e.g., `materials/tools/toolsinvisible.vmat`).
+            if is_model_or_mesh
+                && stem.ends_with(".vmat")
+                && !bundle_keys.contains(&compiled)
+                && let Some(seen) = checked_stock_mats.as_deref_mut()
+                && seen.insert(compiled.clone())
+            {
+                if compiled.starts_with("materials/tools/") {
+                    report.push(
+                        ViolationKind::MaterialDisallowedShader,
+                        path,
+                        format!(
+                            "model references disallowed stock tools material '{compiled}'"
+                        ),
+                    );
+                } else if let Ok(mat_bytes) = stock.read_entry(&compiled) {
+                    let mut stock_mat_policy = policy.clone();
+                    stock_mat_policy.min_material_opacity = policy.min_material_opacity.min(0.20);
+                    validate_material(
+                        &stock_mat_policy,
+                        &compiled,
+                        &mat_bytes,
+                        Some(stock),
+                        target_hero_slug,
+                        bundle_keys,
+                        report,
+                    );
+                }
             }
         }
     }
@@ -399,7 +593,9 @@ fn validate_rerl(
 fn validate_soundevents(
     path: &str,
     bytes: &[u8],
-    _stock_vpk: Option<&VpkArchive>,
+    stock_vpk: Option<&VpkArchive>,
+    target_hero_slug: Option<&str>,
+    bundle_keys: &HashSet<String>,
     report: &mut SafetyReport,
 ) {
     let vrf = match VrfResource::parse(bytes) {
@@ -411,7 +607,16 @@ fn validate_soundevents(
     };
     const SE_BLOCKS: &[[u8; 4]] = &[*b"CTRL", *b"DATA", *b"RED2", *b"RERL"];
     validate_vrf_tags(path, &vrf, SE_BLOCKS, report);
-    validate_rerl(path, &vrf, _stock_vpk, report);
+    validate_rerl(
+        &SafetyPolicy::default(),
+        path,
+        &vrf,
+        stock_vpk,
+        target_hero_slug,
+        bundle_keys,
+        None,
+        report,
+    );
 
     let Some(data_blk) = vrf.blocks.iter().find(|b| &b.tag == b"DATA") else {
         report.push(
@@ -453,12 +658,19 @@ fn validate_soundevents(
         };
         for (field_name, field_val) in fields {
             let fl = field_name.to_ascii_lowercase();
-            // Validate referenced `.vsnd` paths stay strictly under `sounds/glamour/<hero>/` or `sounds/`.
-            if fl.contains("vsnd_files") {
-                validate_soundevent_vsnd_field(path, ev_name, field_name, field_val, report);
+            // Exclude soundstack track field-name selectors like `vsnd_files_field_name_track_1`.
+            if fl.contains("vsnd_files") && !fl.contains("field_name") {
+                validate_soundevent_vsnd_field(
+                    path,
+                    ev_name,
+                    field_name,
+                    field_val,
+                    target_hero_slug,
+                    report,
+                );
             }
-            // Validate numeric volume/pitch/gain bounds and reject non-finite floats.
-            validate_soundevent_numeric_param(path, ev_name, &fl, field_val, report);
+            // Validate numeric volume/pitch/gain bounds (including nested curves/objects) and reject non-finite floats.
+            validate_soundevent_numeric_param(path, ev_name, &fl, field_val, 0, report);
         }
     }
 }
@@ -468,23 +680,24 @@ fn validate_soundevent_vsnd_field(
     ev_name: &str,
     field_name: &str,
     node: &Kv3Node,
+    target_hero_slug: Option<&str>,
     report: &mut SafetyReport,
 ) {
-    let mut check_str = |raw: &str| {
-        let trimmed = raw.trim();
-        let norm = normalize_path(trimmed);
+    let check_str = |raw: &str, report: &mut SafetyReport| {
+        let norm = normalize_path(raw);
         let stem = norm.strip_suffix("_c").unwrap_or(&norm);
-        let bad_chars = trimmed.is_empty()
-            || trimmed.starts_with('/')
-            || trimmed.ends_with('/')
-            || trimmed.contains('\\')
-            || trimmed.contains('\0')
-            || trimmed.contains(':')
+        let bad_chars = raw.is_empty()
+            || raw.trim() != raw
+            || raw.chars().any(char::is_control)
+            || raw.starts_with('/')
+            || raw.ends_with('/')
+            || raw.contains('\\')
+            || raw.contains('\0')
+            || raw.contains(':')
             || norm
                 .split('/')
                 .any(|seg| seg.is_empty() || seg == ".." || seg == ".");
-        let valid_sound_path = (norm.starts_with("sounds/glamour/") || norm.starts_with("sounds/"))
-            && stem.ends_with(".vsnd");
+        let valid_sound_path = norm.starts_with("sounds/") && stem.ends_with(".vsnd");
         if bad_chars || !valid_sound_path {
             report.push(
                 ViolationKind::UnsafeRerlReference,
@@ -493,18 +706,44 @@ fn validate_soundevent_vsnd_field(
                     "soundevent '{ev_name}.{field_name}' references disallowed sound path '{raw}'"
                 ),
             );
+            return;
+        }
+        if norm.starts_with("sounds/glamour/")
+            && let Some(expected_slug) = target_hero_slug
+            && glamour_slot_hero_slug(&norm) != Some(expected_slug)
+        {
+            report.push(
+                ViolationKind::UnsafeRerlReference,
+                path,
+                format!(
+                    "soundevent '{ev_name}.{field_name}' references cross-hero slot '{raw}'"
+                ),
+            );
         }
     };
     match &node.value {
-        Kv3Value::String(s) => check_str(s),
+        Kv3Value::String(s) => check_str(s, report),
         Kv3Value::Array(items) => {
             for item in items {
                 if let Some(s) = item.as_str() {
-                    check_str(s);
+                    check_str(s, report);
+                } else {
+                    report.push(
+                        ViolationKind::CorruptResource,
+                        path,
+                        format!("soundevent '{ev_name}.{field_name}' array contains non-string element"),
+                    );
                 }
             }
         }
-        _ => {}
+        Kv3Value::Null => {}
+        _ => {
+            report.push(
+                ViolationKind::CorruptResource,
+                path,
+                format!("soundevent '{ev_name}.{field_name}' has unexpected non-string value type"),
+            );
+        }
     }
 }
 
@@ -513,33 +752,74 @@ fn validate_soundevent_numeric_param(
     ev_name: &str,
     field_lower: &str,
     node: &Kv3Node,
+    depth: usize,
     report: &mut SafetyReport,
 ) {
+    if depth > 8 {
+        return;
+    }
+    if let Some(fv) = kv3_as_f64(node) {
+        check_soundevent_scalar(path, ev_name, field_lower, fv, report);
+        return;
+    }
     match &node.value {
-        Kv3Value::Float(v) => {
-            let fv = *v as f64;
-            check_soundevent_scalar(path, ev_name, field_lower, fv, report);
-        }
-        Kv3Value::Double(fv) => {
-            check_soundevent_scalar(path, ev_name, field_lower, *fv, report);
-        }
-        Kv3Value::Int32(v) => {
-            check_soundevent_scalar(path, ev_name, field_lower, *v as f64, report);
-        }
-        Kv3Value::Int64(v) => {
-            check_soundevent_scalar(path, ev_name, field_lower, *v as f64, report);
-        }
-        Kv3Value::UInt32(v) => {
-            check_soundevent_scalar(path, ev_name, field_lower, *v as f64, report);
-        }
-        Kv3Value::UInt64(v) => {
-            check_soundevent_scalar(path, ev_name, field_lower, *v as f64, report);
-        }
         Kv3Value::Array(items) => {
+            // 2D curve arrays (e.g. `volume_falloff_curve_db: [[dist, dB], ...]`) store pairs
+            // `[x, y]` where `x` is distance/input and `y` is the output gain/dB.
             for item in items {
-                if let Some(fv) = kv3_as_f64(item) {
-                    check_soundevent_scalar(path, ev_name, field_lower, fv, report);
+                if let Kv3Value::Array(pair) = &item.value
+                    && pair.len() == 2
+                    && field_lower.contains("curve")
+                {
+                    if let Some(x) = kv3_as_f64(&pair[0])
+                        && !x.is_finite()
+                    {
+                        report.push(
+                            ViolationKind::CorruptResource,
+                            path,
+                            format!("soundevent '{ev_name}.{field_lower}' contains non-finite curve x"),
+                        );
+                    }
+                    if let Some(y) = kv3_as_f64(&pair[1]) {
+                        if !y.is_finite() {
+                            report.push(
+                                ViolationKind::CorruptResource,
+                                path,
+                                format!("soundevent '{ev_name}.{field_lower}' contains non-finite curve y"),
+                            );
+                        } else if (field_lower.contains("volume") || field_lower.contains("gain"))
+                            && (y > 12.0 || y < -120.0)
+                        {
+                            report.push(
+                                ViolationKind::AudioTooLoud,
+                                path,
+                                format!(
+                                    "soundevent '{ev_name}.{field_lower}' curve value {y:.2} dB outside safe [-120.0, 12.0] range"
+                                ),
+                            );
+                        }
+                    }
+                } else {
+                    validate_soundevent_numeric_param(
+                        path,
+                        ev_name,
+                        field_lower,
+                        item,
+                        depth + 1,
+                        report,
+                    );
                 }
+            }
+        }
+        Kv3Value::Object(entries) => {
+            for (k, v) in entries {
+                let kl = k.to_ascii_lowercase();
+                let next_field = if kl == "value" || kl == "default" {
+                    field_lower.to_string()
+                } else {
+                    kl
+                };
+                validate_soundevent_numeric_param(path, ev_name, &next_field, v, depth + 1, report);
             }
         }
         _ => {}
@@ -564,7 +844,7 @@ fn check_soundevent_scalar(
     if (field_lower.contains("volume") || field_lower.contains("gain"))
         && !field_lower.contains("falloff")
         && !field_lower.contains("fade")
-        && !field_lower.contains("floor")
+        && !field_lower.contains("curve")
     {
         if val > 12.0 || val < -120.0 {
             report.push(
@@ -575,7 +855,17 @@ fn check_soundevent_scalar(
                 ),
             );
         }
-    } else if field_lower.contains("volume_falloff") && (val < 0.0 || val > 20_000.0) {
+    } else if (field_lower.contains("volume") || field_lower.contains("gain"))
+        && field_lower.contains("fade")
+    {
+        if val < -120.0 || val > 120.0 {
+            report.push(
+                ViolationKind::AudioTooLoud,
+                path,
+                format!("soundevent '{ev_name}.{field_lower}'={val:.2} outside safe [-120.0, 120.0] range"),
+            );
+        }
+    } else if field_lower.contains("volume_falloff") && !field_lower.contains("curve") && (val < 0.0 || val > 20_000.0) {
         report.push(
             ViolationKind::AudioTooLoud,
             path,
@@ -601,6 +891,13 @@ struct ExtractedModelMetrics {
 }
 
 fn extract_model_metrics(vrf: &VrfResource) -> Result<ExtractedModelMetrics, String> {
+    extract_model_metrics_inner(vrf, false)
+}
+
+fn extract_model_metrics_inner(
+    vrf: &VrfResource,
+    include_data_block: bool,
+) -> Result<ExtractedModelMetrics, String> {
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
     let mut total_vertices = 0u64;
@@ -609,12 +906,16 @@ fn extract_model_metrics(vrf: &VrfResource) -> Result<ExtractedModelMetrics, Str
     let mut found_bounds = false;
 
     for blk in &vrf.blocks {
-        if &blk.tag != b"MDAT" {
+        let is_scene_blk = &blk.tag == b"MDAT" || (include_data_block && &blk.tag == b"DATA");
+        if !is_scene_blk {
             continue;
         }
         let doc = Kv3Document::parse(&blk.data).map_err(|e| e.to_string())?;
         if doc.has_duplicate_keys() {
-            return Err("MDAT KV3 block contains duplicate object keys".into());
+            return Err(format!(
+                "{} KV3 block contains duplicate object keys",
+                String::from_utf8_lossy(&blk.tag)
+            ));
         }
         let Some(Kv3Value::Array(scenes)) = doc.root.get("m_sceneObjects").map(|n| &n.value) else {
             continue;
@@ -625,7 +926,7 @@ fn extract_model_metrics(vrf: &VrfResource) -> Result<ExtractedModelMetrics, Str
                 scene.get("m_vMaxBounds").and_then(kv3_as_vec3),
             ) {
                 if !lo.iter().all(|v| v.is_finite()) || !hi.iter().all(|v| v.is_finite()) {
-                    return Err("MDAT contains non-finite NaN/Inf bounds".into());
+                    return Err("mesh scene block contains non-finite NaN/Inf bounds".into());
                 }
                 for i in 0..3 {
                     min[i] = min[i].min(lo[i]);
@@ -648,7 +949,7 @@ fn extract_model_metrics(vrf: &VrfResource) -> Result<ExtractedModelMetrics, Str
     }
 
     if !found_bounds {
-        return Err("no MDAT m_sceneObjects bounds found".into());
+        return Err("no m_sceneObjects bounds found".into());
     }
     Ok(ExtractedModelMetrics {
         bounds: ModelBounds {
@@ -666,11 +967,16 @@ pub fn extract_model_bounds(raw: &[u8]) -> Result<ModelBounds, String> {
     Ok(extract_model_metrics(&vrf)?.bounds)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_mesh(
     policy: &SafetyPolicy,
     path: &str,
     bytes: &[u8],
+    stock_bounds: Option<ModelBounds>,
     stock_vpk: Option<&VpkArchive>,
+    target_hero_slug: Option<&str>,
+    bundle_keys: &HashSet<String>,
+    checked_stock_mats: &mut HashSet<String>,
     report: &mut SafetyReport,
 ) {
     let vrf = match VrfResource::parse(bytes) {
@@ -685,74 +991,114 @@ fn validate_mesh(
         *b"VBIB",
     ];
     validate_vrf_tags(path, &vrf, MESH_BLOCKS, report);
-    validate_rerl(path, &vrf, stock_vpk, report);
-    validate_model_buffers(policy, path, &vrf, report);
+    validate_rerl(
+        policy,
+        path,
+        &vrf,
+        stock_vpk,
+        target_hero_slug,
+        bundle_keys,
+        Some(checked_stock_mats),
+        report,
+    );
+    validate_model_buffers_inner(policy, path, &vrf, true, report);
 
-    if let Some(data_blk) = vrf.blocks.iter().find(|b| &b.tag == b"DATA")
-        && glamour_vrf::kv3::Kv3V5Block::is_kv3_v5(&data_blk.data)
-    {
-        match Kv3Document::parse(&data_blk.data) {
-            Ok(doc) => {
-                if doc.has_duplicate_keys() {
+    // Standalone `.vmesh_c` files store `m_sceneObjects` / `m_drawCalls` / bounds in `DATA`
+    // (or `MDAT`), so require a valid scene block and enforce complexity + spatial bounds.
+    match extract_model_metrics_inner(&vrf, true) {
+        Ok(metrics) => {
+            let bounds = metrics.bounds;
+            if bounds.total_drawcalls == 0
+                || bounds.total_vertices < policy.min_model_vertices
+                || metrics.total_indices == 0
+            {
+                report.push(
+                    ViolationKind::ModelEmptyMesh,
+                    path,
+                    format!(
+                        "mesh has {} drawcalls / {} vertices / {} indices",
+                        bounds.total_drawcalls, bounds.total_vertices, metrics.total_indices
+                    ),
+                );
+            }
+            if bounds.total_vertices > policy.max_model_vertices
+                || bounds.total_drawcalls > policy.max_model_drawcalls
+            {
+                report.push(
+                    ViolationKind::ModelTooComplex,
+                    path,
+                    format!(
+                        "mesh has {} drawcalls / {} vertices (max {} / {})",
+                        bounds.total_drawcalls,
+                        bounds.total_vertices,
+                        policy.max_model_drawcalls,
+                        policy.max_model_vertices
+                    ),
+                );
+            }
+            let max_extent = bounds.height().max(bounds.horiz_span());
+            if !max_extent.is_finite() || max_extent < 0.5 {
+                report.push(
+                    ViolationKind::ModelTooSmall,
+                    path,
+                    format!("standalone mesh max extent {max_extent:.3} is microscopic (< 0.5)"),
+                );
+            }
+            if let Some(stock) = stock_bounds {
+                let stock_h = stock.height().max(1.0);
+                let h_ratio = bounds.height() / stock_h;
+                if !h_ratio.is_finite() || h_ratio > policy.max_model_height_ratio {
                     report.push(
-                        ViolationKind::CorruptResource,
+                        ViolationKind::ModelTooLarge,
                         path,
-                        "vmesh_c DATA KV3 contains duplicate object keys",
+                        format!(
+                            "standalone mesh height {:.1} is {:.2}x stock {:.1} (max {:.2}x)",
+                            bounds.height(),
+                            h_ratio,
+                            stock_h,
+                            policy.max_model_height_ratio
+                        ),
                     );
                 }
-            }
-            Err(e) => {
-                report.push(ViolationKind::CorruptResource, path, e.to_string());
+                let stock_horiz = stock.horiz_span().max(1.0);
+                let horiz_ratio = bounds.horiz_span() / stock_horiz;
+                if !horiz_ratio.is_finite() || horiz_ratio > policy.max_model_horiz_ratio {
+                    report.push(
+                        ViolationKind::ModelTooLarge,
+                        path,
+                        format!(
+                            "standalone mesh horizontal span {:.1} is {:.2}x stock {:.1} (max {:.2}x)",
+                            bounds.horiz_span(),
+                            horiz_ratio,
+                            stock_horiz,
+                            policy.max_model_horiz_ratio
+                        ),
+                    );
+                }
+            } else if max_extent > 1000.0 {
+                report.push(
+                    ViolationKind::ModelTooLarge,
+                    path,
+                    format!("standalone mesh max extent {max_extent:.1} exceeds 1000.0 ceiling"),
+                );
             }
         }
-    }
-
-    if vrf.blocks.iter().any(|b| &b.tag == b"MDAT") {
-        match extract_model_metrics(&vrf) {
-            Ok(metrics) => {
-                let bounds = metrics.bounds;
-                if bounds.total_drawcalls == 0
-                    || bounds.total_vertices < policy.min_model_vertices
-                    || metrics.total_indices == 0
-                {
-                    report.push(
-                        ViolationKind::ModelEmptyMesh,
-                        path,
-                        format!(
-                            "mesh has {} drawcalls / {} vertices / {} indices",
-                            bounds.total_drawcalls, bounds.total_vertices, metrics.total_indices
-                        ),
-                    );
-                }
-                if bounds.total_vertices > policy.max_model_vertices
-                    || bounds.total_drawcalls > policy.max_model_drawcalls
-                {
-                    report.push(
-                        ViolationKind::ModelTooComplex,
-                        path,
-                        format!(
-                            "mesh has {} drawcalls / {} vertices (max {} / {})",
-                            bounds.total_drawcalls,
-                            bounds.total_vertices,
-                            policy.max_model_drawcalls,
-                            policy.max_model_vertices
-                        ),
-                    );
-                }
-            }
-            Err(e) => {
-                report.push(ViolationKind::CorruptResource, path, e);
-            }
+        Err(e) => {
+            report.push(ViolationKind::CorruptResource, path, e);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_model(
     policy: &SafetyPolicy,
     path: &str,
     bytes: &[u8],
     stock_bounds: Option<ModelBounds>,
     stock_vpk: Option<&VpkArchive>,
+    target_hero_slug: Option<&str>,
+    bundle_keys: &HashSet<String>,
+    checked_stock_mats: &mut HashSet<String>,
     report: &mut SafetyReport,
 ) {
     let vrf = match VrfResource::parse(bytes) {
@@ -767,8 +1113,17 @@ fn validate_model(
         *b"MRPH", *b"MVTX", *b"PHYS", *b"RED2", *b"RERL", *b"VBIB",
     ];
     validate_vrf_tags(path, &vrf, MODEL_BLOCKS, report);
-    validate_rerl(path, &vrf, stock_vpk, report);
-    validate_model_buffers(policy, path, &vrf, report);
+    validate_rerl(
+        policy,
+        path,
+        &vrf,
+        stock_vpk,
+        target_hero_slug,
+        bundle_keys,
+        Some(checked_stock_mats),
+        report,
+    );
+    validate_model_buffers_inner(policy, path, &vrf, false, report);
     validate_model_data_block(path, &vrf, report);
 
     let metrics = match extract_model_metrics(&vrf) {
@@ -885,46 +1240,147 @@ fn validate_model_data_block(path: &str, vrf: &VrfResource, report: &mut SafetyR
             "vmdl_c DATA KV3 contains duplicate object keys",
         );
     }
-    if let Some(mask_node) = doc.root.get("m_nDefaultMeshGroupMask")
-        && let Some(mask) = kv3_as_i64(mask_node)
-        && mask == 0
-    {
-        report.push(
-            ViolationKind::ModelEmptyMesh,
-            path,
-            "vmdl_c sets m_nDefaultMeshGroupMask == 0 (hides all mesh groups)",
-        );
+    if let Some(mask_node) = doc.root.get("m_nDefaultMeshGroupMask") {
+        let Some(mask) = kv3_as_u64(mask_node) else {
+            report.push(
+                ViolationKind::CorruptResource,
+                path,
+                "vmdl_c m_nDefaultMeshGroupMask has invalid KV3 type",
+            );
+            return;
+        };
+        if mask == 0 {
+            report.push(
+                ViolationKind::ModelEmptyMesh,
+                path,
+                "vmdl_c sets m_nDefaultMeshGroupMask == 0 (hides all mesh groups)",
+            );
+        } else if let Some(Kv3Value::Array(ref_masks)) =
+            doc.root.get("m_refMeshGroupMasks").map(|n| &n.value)
+            && !ref_masks.is_empty()
+        {
+            let mut parsed_any = false;
+            let mut any_visible = false;
+            for rm in ref_masks {
+                if let Some(rv) = kv3_as_u64(rm) {
+                    parsed_any = true;
+                    if (mask & rv) != 0 {
+                        any_visible = true;
+                        break;
+                    }
+                }
+            }
+            if parsed_any && !any_visible {
+                report.push(
+                    ViolationKind::ModelEmptyMesh,
+                    path,
+                    "vmdl_c m_nDefaultMeshGroupMask does not match any m_refMeshGroupMasks entry",
+                );
+            }
+        }
     }
-    if let Some(skel) = doc.root.get("m_modelSkeleton")
-        && let Some(Kv3Value::Array(scales)) = skel.get("m_boneScaleParent").map(|n| &n.value)
-    {
-        for (idx, s_node) in scales.iter().enumerate() {
-            let Some(scale) = kv3_as_f64(s_node) else {
-                continue;
-            };
-            if !scale.is_finite() {
-                report.push(
-                    ViolationKind::CorruptResource,
-                    path,
-                    format!("vmdl_c skeleton bone[{idx}] scale is non-finite"),
-                );
-                break;
+    if let Some(skel) = doc.root.get("m_modelSkeleton") {
+        let parents: Vec<i64> = match skel.get("m_nParent").map(|n| &n.value) {
+            Some(Kv3Value::Array(arr)) => arr
+                .iter()
+                .map(|n| kv3_as_i64(n).unwrap_or(-1))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if let Some(Kv3Value::Array(scales)) = skel.get("m_boneScaleParent").map(|n| &n.value) {
+            let mut local_scales: Vec<f64> = Vec::with_capacity(scales.len());
+            for (idx, s_node) in scales.iter().enumerate() {
+                let Some(scale) = kv3_as_f64(s_node) else {
+                    report.push(
+                        ViolationKind::CorruptResource,
+                        path,
+                        format!("vmdl_c skeleton bone[{idx}] scale has unexpected KV3 type"),
+                    );
+                    return;
+                };
+                if !scale.is_finite() {
+                    report.push(
+                        ViolationKind::CorruptResource,
+                        path,
+                        format!("vmdl_c skeleton bone[{idx}] scale is non-finite"),
+                    );
+                    return;
+                }
+                if scale < 0.25 {
+                    report.push(
+                        ViolationKind::ModelTooSmall,
+                        path,
+                        format!("vmdl_c skeleton bone[{idx}] scale {scale:.3} below 0.25 minimum"),
+                    );
+                    break;
+                }
+                if scale > 3.0 {
+                    report.push(
+                        ViolationKind::ModelTooLarge,
+                        path,
+                        format!("vmdl_c skeleton bone[{idx}] scale {scale:.3} exceeds 3.0 maximum"),
+                    );
+                    break;
+                }
+                local_scales.push(scale);
             }
-            if scale < 0.25 {
-                report.push(
-                    ViolationKind::ModelTooSmall,
-                    path,
-                    format!("vmdl_c skeleton bone[{idx}] scale {scale:.3} below 0.25 minimum"),
-                );
-                break;
+            // Also verify cumulative parent-chain scale so chained 0.25^4 or 3.0^4 bone hierarchies
+            // cannot bypass individual-bone scale bounds.
+            if local_scales.len() == scales.len() && !parents.is_empty() {
+                for idx in 0..local_scales.len() {
+                    let mut cum = local_scales[idx];
+                    let mut cur = idx;
+                    let mut hops = 0usize;
+                    while cur < parents.len() && hops < 64 {
+                        let p = parents[cur];
+                        if p < 0 || (p as usize) >= local_scales.len() || (p as usize) == cur {
+                            break;
+                        }
+                        cur = p as usize;
+                        cum *= local_scales[cur];
+                        hops += 1;
+                    }
+                    if cum < 0.15 {
+                        report.push(
+                            ViolationKind::ModelTooSmall,
+                            path,
+                            format!("vmdl_c skeleton bone[{idx}] cumulative scale {cum:.3} below 0.15 minimum"),
+                        );
+                        break;
+                    }
+                    if cum > 4.0 {
+                        report.push(
+                            ViolationKind::ModelTooLarge,
+                            path,
+                            format!("vmdl_c skeleton bone[{idx}] cumulative scale {cum:.3} exceeds 4.0 maximum"),
+                        );
+                        break;
+                    }
+                }
             }
-            if scale > 3.0 {
-                report.push(
-                    ViolationKind::ModelTooLarge,
-                    path,
-                    format!("vmdl_c skeleton bone[{idx}] scale {scale:.3} exceeds 3.0 maximum"),
-                );
-                break;
+        }
+        if let Some(Kv3Value::Array(positions)) = skel.get("m_bonePosParent").map(|n| &n.value) {
+            for (idx, pos_node) in positions.iter().enumerate() {
+                if let Some(v) = kv3_as_vec3(pos_node) {
+                    if !v.iter().all(|c| c.is_finite()) {
+                        report.push(
+                            ViolationKind::CorruptResource,
+                            path,
+                            format!("vmdl_c skeleton bone[{idx}] position is non-finite"),
+                        );
+                        break;
+                    }
+                    if v[0].abs() > 500.0 || v[1].abs() > 500.0 || v[2].abs() > 500.0 {
+                        report.push(
+                            ViolationKind::ModelTooLarge,
+                            path,
+                            format!(
+                                "vmdl_c skeleton bone[{idx}] translation {v:?} exceeds 500-unit safety bound"
+                            ),
+                        );
+                        break;
+                    }
+                }
             }
         }
     }
@@ -932,10 +1388,11 @@ fn validate_model_data_block(path: &str, vrf: &VrfResource, report: &mut SafetyR
 
 /// Validates Source 2 `VBIB`/`MBUF` binary buffer tables, uncompressed vertex POSITION sanity,
 /// `MVTX`/`MIDX` meshoptimizer stream pairing, and per-drawcall vertex/index buffer bounds.
-fn validate_model_buffers(
+fn validate_model_buffers_inner(
     policy: &SafetyPolicy,
     path: &str,
     vrf: &VrfResource,
+    include_data_block: bool,
     report: &mut SafetyReport,
 ) {
     const MAX_BUFFER_DESCS: usize = 256;
@@ -948,8 +1405,10 @@ fn validate_model_buffers(
 
     let max_indices = policy.max_model_vertices.saturating_mul(12);
     let mut vb_elem_caps: Vec<u64> = Vec::new();
+    let mut vb_byte_caps: Vec<u64> = Vec::new();
     let mut vb_pos_bounds: Vec<Option<([f32; 3], [f32; 3])>> = Vec::new();
     let mut ib_elem_caps: Vec<u64> = Vec::new();
+    let mut ib_byte_caps: Vec<u64> = Vec::new();
 
     let mut mvtx_count = 0usize;
     let mut midx_count = 0usize;
@@ -1079,12 +1538,10 @@ fn validate_model_buffers(
                         let vdata = &b[data_start.unwrap()..data_end.unwrap()];
                         let stride = elem_sz as usize;
                         let count = elem_cnt as usize;
-                        let step = (count / 4096).max(1);
                         let mut vmin = [f32::INFINITY; 3];
                         let mut vmax = [f32::NEG_INFINITY; 3];
                         let mut bad_coord = false;
-                        let mut idx = 0usize;
-                        while idx < count {
+                        for idx in 0..count {
                             let off = idx * stride + p_off;
                             let x = f32::from_le_bytes(vdata[off..off + 4].try_into().unwrap());
                             let y = f32::from_le_bytes(vdata[off + 4..off + 8].try_into().unwrap());
@@ -1098,7 +1555,6 @@ fn validate_model_buffers(
                                 vmin[k] = vmin[k].min(p[k]);
                                 vmax[k] = vmax[k].max(p[k]);
                             }
-                            idx += step;
                         }
                         if bad_coord {
                             report.push(
@@ -1112,6 +1568,7 @@ fn validate_model_buffers(
                     }
 
                     vb_elem_caps.push(elem_cnt);
+                    vb_byte_caps.push(elem_cnt.saturating_mul(elem_sz as u64));
                     vb_pos_bounds.push(computed_pos_bounds);
                 }
 
@@ -1167,6 +1624,7 @@ fn validate_model_buffers(
                         continue;
                     }
                     ib_elem_caps.push(elem_cnt);
+                    ib_byte_caps.push(elem_cnt.saturating_mul(elem_sz as u64));
                 }
             }
             b"MVTX" => {
@@ -1213,13 +1671,14 @@ fn validate_model_buffers(
         );
     }
 
-    // Validate drawcall vertex/index ranges and buffer handles inside MDAT blocks.
+    // Validate drawcall vertex/index ranges and buffer handles inside MDAT (and DATA for `.vmesh_c`).
     let has_vbib = !vb_elem_caps.is_empty() || !ib_elem_caps.is_empty();
     let max_vb_cap = vb_elem_caps.iter().copied().max();
     let max_ib_cap = ib_elem_caps.iter().copied().max();
 
     for blk in &vrf.blocks {
-        if &blk.tag != b"MDAT" {
+        let is_scene_blk = &blk.tag == b"MDAT" || (include_data_block && &blk.tag == b"DATA");
+        if !is_scene_blk {
             continue;
         }
         let Ok(doc) = Kv3Document::parse(&blk.data) else {
@@ -1250,18 +1709,27 @@ fn validate_model_buffers(
                 let start_i = dc.get("m_nStartIndex").and_then(kv3_as_u64).unwrap_or(0);
                 let base_v = dc.get("m_nBaseVertex").and_then(kv3_as_i64).unwrap_or(0);
 
-                if let Some(alpha_node) = dc.get("m_flAlpha")
-                    && let Some(alpha) = kv3_as_f64(alpha_node)
-                    && (!alpha.is_finite() || alpha < policy.min_material_opacity)
-                {
-                    report.push(
-                        ViolationKind::MaterialTooTransparent,
-                        path,
-                        format!(
-                            "MDAT drawcall m_flAlpha={alpha:.3} below {:.2} visibility floor",
-                            policy.min_material_opacity
-                        ),
-                    );
+                if let Some(alpha_node) = dc.get("m_flAlpha") {
+                    match kv3_as_f64(alpha_node) {
+                        Some(alpha) if !alpha.is_finite() || alpha < policy.min_material_opacity => {
+                            report.push(
+                                ViolationKind::MaterialTooTransparent,
+                                path,
+                                format!(
+                                    "MDAT drawcall m_flAlpha={alpha:.3} below {:.2} visibility floor",
+                                    policy.min_material_opacity
+                                ),
+                            );
+                        }
+                        None => {
+                            report.push(
+                                ViolationKind::CorruptResource,
+                                path,
+                                "MDAT drawcall m_flAlpha has unexpected KV3 type",
+                            );
+                        }
+                        _ => {}
+                    }
                 }
 
                 if base_v < 0 {
@@ -1314,7 +1782,8 @@ fn validate_model_buffers(
                         let Some(h) = vb_ref.get("m_hBuffer").and_then(kv3_as_i64) else {
                             continue;
                         };
-                        if let Some(bind_off) = vb_ref.get("m_nBindOffsetBytes").and_then(kv3_as_i64)
+                        let bind_off_opt = vb_ref.get("m_nBindOffsetBytes").and_then(kv3_as_i64);
+                        if let Some(bind_off) = bind_off_opt
                             && bind_off < 0
                         {
                             report.push(
@@ -1345,6 +1814,19 @@ fn validate_model_buffers(
                                 );
                                 continue;
                             };
+                            if let (Some(bind_off), Some(&byte_cap)) =
+                                (bind_off_opt, vb_byte_caps.get(vb_idx))
+                                && bind_off > 0
+                                && (bind_off as u64) >= byte_cap
+                            {
+                                report.push(
+                                    ViolationKind::ModelInvalidBuffer,
+                                    path,
+                                    format!(
+                                        "MDAT drawcall VB[{vb_idx}] bind offset {bind_off} exceeds buffer byte length {byte_cap}"
+                                    ),
+                                );
+                            }
                             if v_end > cap {
                                 report.push(
                                     ViolationKind::ModelInvalidBuffer,
@@ -1354,16 +1836,15 @@ fn validate_model_buffers(
                                     ),
                                 );
                             }
-                            // Spot-check uncompressed VB POSITION bounds against declared MDAT scene bounds.
+                            // Check uncompressed VB POSITION bounds against declared MDAT scene bounds.
                             if let (Some((lo, hi)), Some(Some((vlo, vhi)))) =
                                 (scene_bounds, vb_pos_bounds.get(vb_idx))
                             {
                                 let declared_h = (hi[2] - lo[2]).max(0.0);
                                 let actual_h = (vhi[2] - vlo[2]).max(0.0);
-                                let declared_span = (hi[0] - lo[0])
-                                    .max(hi[1] - lo[1])
-                                    .max(declared_h)
-                                    .max(1.0);
+                                let declared_horiz = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(0.0);
+                                let actual_horiz = (vhi[0] - vlo[0]).max(vhi[1] - vlo[1]).max(0.0);
+                                let declared_span = declared_horiz.max(declared_h).max(1.0);
                                 let tol = declared_span * 0.5 + 16.0;
                                 let outside = vlo[0] < lo[0] - tol
                                     || vhi[0] > hi[0] + tol
@@ -1371,7 +1852,8 @@ fn validate_model_buffers(
                                     || vhi[1] > hi[1] + tol
                                     || vlo[2] < lo[2] - tol
                                     || vhi[2] > hi[2] + tol;
-                                let spoofed_tiny = declared_h > 4.0 && actual_h < declared_h * 0.25;
+                                let spoofed_tiny = (declared_h > 4.0 && actual_h < declared_h * 0.25)
+                                    || (declared_horiz > 4.0 && actual_horiz < declared_horiz * 0.15);
                                 if outside || spoofed_tiny {
                                     report.push(
                                         ViolationKind::ModelInvalidBuffer,
@@ -1411,7 +1893,8 @@ fn validate_model_buffers(
                 if let Some(ib_ref) = dc.get("m_indexBuffer")
                     && let Some(h) = ib_ref.get("m_hBuffer").and_then(kv3_as_i64)
                 {
-                    if let Some(bind_off) = ib_ref.get("m_nBindOffsetBytes").and_then(kv3_as_i64)
+                    let ib_bind_off_opt = ib_ref.get("m_nBindOffsetBytes").and_then(kv3_as_i64);
+                    if let Some(bind_off) = ib_bind_off_opt
                         && bind_off < 0
                     {
                         report.push(
@@ -1441,6 +1924,19 @@ fn validate_model_buffers(
                                 );
                                 continue;
                             };
+                            if let (Some(bind_off), Some(&byte_cap)) =
+                                (ib_bind_off_opt, ib_byte_caps.get(ib_idx))
+                                && bind_off > 0
+                                && (bind_off as u64) >= byte_cap
+                            {
+                                report.push(
+                                    ViolationKind::ModelInvalidBuffer,
+                                    path,
+                                    format!(
+                                        "MDAT drawcall IB[{ib_idx}] bind offset {bind_off} exceeds buffer byte length {byte_cap}"
+                                    ),
+                                );
+                            }
                             if i_end > cap {
                                 report.push(
                                     ViolationKind::ModelInvalidBuffer,
@@ -1483,6 +1979,8 @@ fn validate_material(
     path: &str,
     bytes: &[u8],
     stock_vpk: Option<&VpkArchive>,
+    target_hero_slug: Option<&str>,
+    bundle_keys: &HashSet<String>,
     report: &mut SafetyReport,
 ) {
     let vrf = match VrfResource::parse(bytes) {
@@ -1494,7 +1992,16 @@ fn validate_material(
     };
     const MAT_BLOCKS: &[[u8; 4]] = &[*b"CTRL", *b"DATA", *b"INSG", *b"RED2", *b"RERL"];
     validate_vrf_tags(path, &vrf, MAT_BLOCKS, report);
-    validate_rerl(path, &vrf, stock_vpk, report);
+    validate_rerl(
+        policy,
+        path,
+        &vrf,
+        stock_vpk,
+        target_hero_slug,
+        bundle_keys,
+        None,
+        report,
+    );
 
     let Some(data_blk) = vrf.blocks.iter().find(|b| &b.tag == b"DATA") else {
         report.push(
@@ -1555,10 +2062,27 @@ fn validate_material(
         for param in ints {
             let name = param.get("m_name").and_then(Kv3Node::as_str).unwrap_or("");
             let name_lower = name.to_ascii_lowercase();
-            let val = param.get("m_nValue").and_then(kv3_as_i64).unwrap_or(0);
+            let val = match param.get("m_nValue") {
+                Some(v_node) => match kv3_as_i64(v_node) {
+                    Some(v) => v,
+                    None => {
+                        report.push(
+                            ViolationKind::CorruptResource,
+                            path,
+                            format!("material int param {name} has unexpected/overflowing KV3 type"),
+                        );
+                        continue;
+                    }
+                },
+                None => 0,
+            };
             if matches!(
                 name_lower.as_str(),
-                "f_disable_z_buffering" | "f_ignorez" | "f_disable_z_write"
+                "f_disable_z_buffering"
+                    | "f_ignorez"
+                    | "f_disable_z_write"
+                    | "f_disable_z_test"
+                    | "f_no_z_test"
             ) && val != 0
             {
                 report.push(
@@ -1567,7 +2091,7 @@ fn validate_material(
                     format!("material sets {name} != 0 (wallhack/X-ray/no-zwrite disallowed)"),
                 );
             }
-            if name_lower == "f_translucent" && val != 0 {
+            if matches!(name_lower.as_str(), "f_translucent" | "f_additive_blend") && val != 0 {
                 is_translucent = true;
             }
             if name_lower == "f_alpha_test" && val != 0 {
@@ -1581,7 +2105,20 @@ fn validate_material(
         for param in floats {
             let name = param.get("m_name").and_then(Kv3Node::as_str).unwrap_or("");
             let name_lower = name.to_ascii_lowercase();
-            let val = param.get("m_flValue").and_then(kv3_as_f64).unwrap_or(1.0);
+            let val = match param.get("m_flValue") {
+                Some(v_node) => match kv3_as_f64(v_node) {
+                    Some(v) => v,
+                    None => {
+                        report.push(
+                            ViolationKind::CorruptResource,
+                            path,
+                            format!("material float param {name} has unexpected KV3 type"),
+                        );
+                        continue;
+                    }
+                },
+                None => 1.0,
+            };
             if !val.is_finite() {
                 report.push(
                     ViolationKind::CorruptResource,
@@ -1590,7 +2127,7 @@ fn validate_material(
                 );
                 continue;
             }
-            let is_opacity_param = matches!(
+            let is_exact_opacity = matches!(
                 name_lower.as_str(),
                 "g_flopacityscale"
                     | "g_flopacityscale1"
@@ -1598,24 +2135,27 @@ fn validate_material(
                     | "g_flopacityscale3"
                     | "g_flopacity"
                     | "g_flalpha"
-            ) || (is_translucent
-                && (name_lower.contains("opacity") || name_lower.contains("translucency"))
-                && !name_lower.contains("scroll")
-                && !name_lower.contains("offset")
-                && !name_lower.contains("texcoord")
-                && !name_lower.contains("rotation"));
-            if is_opacity_param {
+                    | "g_fltranslucency"
+            );
+            let is_opacity_param = is_exact_opacity
+                || (is_translucent
+                    && (name_lower.contains("opacity") || name_lower.contains("translucency"))
+                    && !name_lower.contains("scroll")
+                    && !name_lower.contains("offset")
+                    && !name_lower.contains("texcoord")
+                    && !name_lower.contains("rotation"));
+            if is_exact_opacity {
                 saw_opacity_param = true;
-                if val < policy.min_material_opacity {
-                    report.push(
-                        ViolationKind::MaterialTooTransparent,
-                        path,
-                        format!(
-                            "material {name}={val:.3} is below {:.2} visibility floor (translucent={is_translucent})",
-                            policy.min_material_opacity
-                        ),
-                    );
-                }
+            }
+            if is_opacity_param && val < policy.min_material_opacity {
+                report.push(
+                    ViolationKind::MaterialTooTransparent,
+                    path,
+                    format!(
+                        "material {name}={val:.3} is below {:.2} visibility floor (translucent={is_translucent})",
+                        policy.min_material_opacity
+                    ),
+                );
             }
             if is_alpha_test && name_lower == "g_flalphatestreference" && val >= 0.90 {
                 report.push(
@@ -1657,34 +2197,35 @@ fn validate_material(
                 continue;
             };
             let mut vals = Vec::with_capacity(arr.len());
-            let mut has_non_finite = false;
+            let mut has_bad_elem = false;
             for elem in arr {
-                if let Some(v) = kv3_as_f64(elem) {
-                    if !v.is_finite() {
-                        has_non_finite = true;
+                match kv3_as_f64(elem) {
+                    Some(v) if v.is_finite() => vals.push(v),
+                    _ => {
+                        has_bad_elem = true;
                         break;
                     }
-                    vals.push(v);
                 }
             }
-            if has_non_finite {
+            if has_bad_elem {
                 report.push(
                     ViolationKind::CorruptResource,
                     path,
-                    format!("material vector param {name} contains non-finite float"),
+                    format!("material vector param {name} contains non-finite or non-numeric element"),
                 );
                 continue;
             }
-            let is_color_param = (name_lower.contains("color")
-                || name_lower.contains("tint")
-                || name_lower.contains("illum")
+            let is_emissive_vec = name_lower.contains("illum")
                 || name_lower.contains("emissive")
                 || name_lower.contains("glow")
-                || name_lower.contains("bloom")
+                || name_lower.contains("bloom");
+            let is_color_param = (is_emissive_vec
+                || name_lower.contains("color")
+                || name_lower.contains("tint")
                 || name_lower.contains("albedo"))
                 && !name_lower.contains("position")
                 && !name_lower.contains("offset")
-                && !name_lower.contains("scale")
+                && (is_emissive_vec || !name_lower.contains("scale"))
                 && !name_lower.contains("speed")
                 && !name_lower.contains("sphere")
                 && !name_lower.contains("jitter")
@@ -1692,21 +2233,24 @@ fn validate_material(
                 && !name_lower.contains("texcoord");
             if is_color_param && vals.len() >= 3 {
                 let max_rgb = vals[0].max(vals[1]).max(vals[2]);
-                if max_rgb > 20.0 {
+                let min_rgb = vals[0].min(vals[1]).min(vals[2]);
+                if max_rgb > 20.0 || min_rgb < -1.0 {
                     report.push(
                         ViolationKind::MaterialDisallowedShader,
                         path,
                         format!(
-                            "material vector param {name} RGB peak {max_rgb:.2} exceeds 20.0 HDR bloom cap"
+                            "material vector param {name} RGB range [{min_rgb:.2}, {max_rgb:.2}] outside [-1.0, 20.0] HDR cap"
                         ),
                     );
                 }
-                // Note: Source 2 `pbr.vfx` serializes Vector3 tints with unused w=0.0; catch explicit
-                // low-alpha tints (0 < w < min_opacity) and any zero-alpha RGBA color param.
+                // Note: Source 2 `pbr.vfx` serializes Vector3 tints with unused w=0.0 (even when
+                // F_TRANSLUCENT=1); catch negative alpha, explicit low-alpha tints (0 < w < min_opacity),
+                // and any zero-alpha RGBA/alpha color param.
                 if vals.len() >= 4 {
                     let alpha = vals[3];
                     let explicit_rgba = name_lower.contains("rgba") || name_lower.contains("alpha");
-                    if (alpha > 0.0 && alpha < policy.min_material_opacity)
+                    if alpha < 0.0
+                        || (alpha > 0.0 && alpha < policy.min_material_opacity)
                         || (explicit_rgba && alpha < policy.min_material_opacity)
                     {
                         report.push(
@@ -1733,7 +2277,9 @@ fn validate_material(
                 || nl.contains("translucency")
                 || nl.contains("disable_z")
                 || nl.contains("ignorez")
-                || nl.contains("z_write");
+                || nl.contains("z_write")
+                || nl.contains("z_test")
+                || nl.contains("displacement");
             if blocks_visibility {
                 report.push(
                     ViolationKind::MaterialTooTransparent,
@@ -1836,6 +2382,7 @@ fn validate_texture(
             path,
             format!("unsupported vtex_c header version {version} (expected 1)"),
         );
+        return 0;
     }
     if width == 0
         || height == 0
@@ -1852,6 +2399,7 @@ fn validate_texture(
                 policy.max_texture_dim
             ),
         );
+        return 0;
     }
 
     let max_dim = width.max(height).max(depth).max(1);
@@ -1862,10 +2410,12 @@ fn validate_texture(
             path,
             format!("invalid vtex_c mip_count={mip_count} for {width}x{height}x{depth}"),
         );
+        return 0;
     }
 
     // Validate all VTEX extra-data descriptors strictly inside `data_blk.data`.
     let mut compressed_mips_total: Option<u64> = None;
+    let mut saw_compressed_mips_entry = false;
     if extra_cnt > 32 {
         report.push(
             ViolationKind::TextureCorruptPayload,
@@ -1903,6 +2453,15 @@ fn validate_texture(
                 }
                 // ExtraDataType 5 = COMPRESSED_MIP_SIZE
                 if etype == 5 {
+                    if saw_compressed_mips_entry {
+                        report.push(
+                            ViolationKind::TextureCorruptPayload,
+                            path,
+                            "vtex_c contains duplicate COMPRESSED_MIP_SIZE extra_data entries",
+                        );
+                        continue;
+                    }
+                    saw_compressed_mips_entry = true;
                     let slice = &d[payload_start.unwrap()..payload_end.unwrap()];
                     if slice.len() < 12 {
                         report.push(
@@ -1914,11 +2473,16 @@ fn validate_texture(
                     }
                     let compressed_flag = u32::from_le_bytes(slice[0..4].try_into().unwrap());
                     let num_mips = u32::from_le_bytes(slice[8..12].try_into().unwrap()) as usize;
-                    if num_mips > 16 || 12 + num_mips * 4 > slice.len() {
+                    if num_mips > 16
+                        || 12 + num_mips * 4 > slice.len()
+                        || (compressed_flag != 0 && num_mips != mip_count as usize)
+                    {
                         report.push(
                             ViolationKind::TextureCorruptPayload,
                             path,
-                            format!("vtex_c COMPRESSED_MIP_SIZE invalid num_mips={num_mips}"),
+                            format!(
+                                "vtex_c COMPRESSED_MIP_SIZE invalid num_mips={num_mips} (expected {mip_count})"
+                            ),
                         );
                         continue;
                     }
@@ -1948,6 +2512,7 @@ fn validate_texture(
         if let Some(comp_total) = compressed_mips_total {
             if comp_total == 0
                 || comp_total > actual_tail
+                || actual_tail > comp_total.saturating_add(4096)
                 || comp_total > expected_uncomp.saturating_add(65536)
             {
                 report.push(
@@ -2013,12 +2578,15 @@ fn expected_vtex_payload_bytes(
         14 => Layout::Pixel(16),                   // RGBA32323232F
         _ => return None,
     };
+    if mips == 0 || mips > 16 {
+        return None;
+    }
     let faces = if (flags & 0x10) != 0 { 6u64 } else { 1u64 };
     let mut total = 0u64;
     for m in 0..mips {
-        let mw = ((width as u64) >> m).max(1);
-        let mh = ((height as u64) >> m).max(1);
-        let md = ((depth as u64) >> m).max(1);
+        let mw = (width as u64).checked_shr(m as u32)?.max(1);
+        let mh = (height as u64).checked_shr(m as u32)?.max(1);
+        let md = (depth as u64).checked_shr(m as u32)?.max(1);
         let slice_bytes = match layout {
             Layout::Block4x4(bpb) => mw.div_ceil(4).checked_mul(mh.div_ceil(4))?.checked_mul(bpb)?,
             Layout::Pixel(bpp) => mw.checked_mul(mh)?.checked_mul(bpp)?,
@@ -2074,8 +2642,28 @@ fn validate_vtex_png_payload(
             "vtex_c PNG IHDR CRC32 mismatch",
         );
     }
+    let bit_depth = tail[24];
+    let color_type = tail[25];
+    let compression = tail[26];
+    let filter_method = tail[27];
+    let interlace = tail[28];
+    let valid_depth_color = match color_type {
+        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+        2 | 4 | 6 => matches!(bit_depth, 8 | 16),
+        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        _ => false,
+    };
+    if !valid_depth_color || compression != 0 || filter_method != 0 || interlace > 1 {
+        report.push(
+            ViolationKind::TextureCorruptPayload,
+            path,
+            format!(
+                "vtex_c PNG IHDR has invalid encoding fields (depth={bit_depth}, color={color_type}, comp={compression}, filter={filter_method}, interlace={interlace})"
+            ),
+        );
+    }
 
-    // Walk chunk boundaries to confirm structurally valid IDAT + IEND without OOB chunk lengths.
+    // Walk chunk boundaries to confirm structurally valid IDAT + IEND, CRC32 on every chunk, and exact EOF.
     let mut pos = 8usize;
     let mut saw_idat = false;
     let mut saw_iend = false;
@@ -2108,19 +2696,41 @@ fn validate_vtex_png_payload(
             );
             return;
         }
+        let chunk_crc_actual = u32::from_be_bytes(tail[next - 4..next].try_into().unwrap());
+        let chunk_crc_expected = crc32(&tail[pos + 4..next - 4]);
+        if chunk_crc_actual != chunk_crc_expected {
+            report.push(
+                ViolationKind::TextureCorruptPayload,
+                path,
+                format!(
+                    "vtex_c PNG chunk '{}' CRC32 mismatch",
+                    String::from_utf8_lossy(ctype)
+                ),
+            );
+            return;
+        }
         if ctype == b"IDAT" {
             saw_idat = true;
         } else if ctype == b"IEND" {
+            if clen != 0 {
+                report.push(
+                    ViolationKind::TextureCorruptPayload,
+                    path,
+                    format!("vtex_c PNG IEND chunk has non-zero length {clen}"),
+                );
+                return;
+            }
             saw_iend = true;
+            pos = next;
             break;
         }
         pos = next;
     }
-    if !saw_idat || !saw_iend {
+    if !saw_idat || !saw_iend || pos != tail.len() {
         report.push(
             ViolationKind::TextureCorruptPayload,
             path,
-            "vtex_c PNG missing required IDAT or IEND chunk",
+            "vtex_c PNG missing required IDAT/IEND chunk or has trailing bytes after IEND",
         );
     }
 }
@@ -2129,6 +2739,7 @@ fn validate_vtex_png_payload(
 struct SoundMeta {
     class_name: String,
     fmt: String,
+    bits: Option<u32>,
     rate: u32,
     channels: u32,
     loop_start: i32,
@@ -2136,10 +2747,10 @@ struct SoundMeta {
     sample_count: u64,
     streaming_size: usize,
     has_duplicate_keys: bool,
+    invalid_numeric_field: Option<String>,
 }
 
-fn parse_sound_meta(raw: &[u8]) -> Result<(SoundMeta, Vec<u8>), String> {
-    let vrf = VrfResource::parse(raw).map_err(|e| e.to_string())?;
+fn parse_sound_meta_from_vrf(vrf: &VrfResource) -> Result<SoundMeta, String> {
     let Some(ctrl) = vrf.blocks.iter().find(|b| &b.tag == b"CTRL") else {
         return Err("vsnd_c missing CTRL block".into());
     };
@@ -2152,48 +2763,131 @@ fn parse_sound_meta(raw: &[u8]) -> Result<(SoundMeta, Vec<u8>), String> {
         .unwrap_or("")
         .to_string();
     let Some(vs) = doc.root.get("m_vSound") else {
-        return Ok((
-            SoundMeta {
-                class_name,
-                fmt: String::new(),
-                rate: 0,
-                channels: 0,
-                loop_start: -1,
-                duration: 0.0,
-                sample_count: 0,
-                streaming_size: 0,
-                has_duplicate_keys,
-            },
-            vrf.trailing_data,
-        ));
+        return Ok(SoundMeta {
+            class_name,
+            fmt: String::new(),
+            bits: None,
+            rate: 0,
+            channels: 0,
+            loop_start: -1,
+            duration: 0.0,
+            sample_count: 0,
+            streaming_size: 0,
+            has_duplicate_keys,
+            invalid_numeric_field: None,
+        });
     };
-    let meta = SoundMeta {
+    let mut invalid_numeric_field: Option<String> = None;
+    let parse_u32 = |field: &str, invalid: &mut Option<String>| -> u32 {
+        match vs.get(field) {
+            None => 0,
+            Some(n) => match kv3_as_u64(n).and_then(|v| u32::try_from(v).ok()) {
+                Some(v) => v,
+                None => {
+                    if invalid.is_none() {
+                        *invalid = Some(format!("vsnd_c {field} has invalid/overflowing KV3 value"));
+                    }
+                    0
+                }
+            },
+        }
+    };
+    let bits = match vs.get("m_nBits") {
+        None => None,
+        Some(n) => match kv3_as_u64(n).and_then(|v| u32::try_from(v).ok()) {
+            Some(v) => Some(v),
+            None => {
+                invalid_numeric_field = Some("vsnd_c m_nBits has invalid/overflowing KV3 value".into());
+                None
+            }
+        },
+    };
+    let rate = parse_u32("m_nRate", &mut invalid_numeric_field);
+    let channels = parse_u32("m_nChannels", &mut invalid_numeric_field);
+    let loop_start = match vs.get("m_nLoopStart") {
+        None => -1,
+        Some(n) => match kv3_as_i64(n).and_then(|v| i32::try_from(v).ok()) {
+            Some(v) => v,
+            None => {
+                if invalid_numeric_field.is_none() {
+                    invalid_numeric_field =
+                        Some("vsnd_c m_nLoopStart has invalid/overflowing KV3 value".into());
+                }
+                -1
+            }
+        },
+    };
+    let duration = match vs.get("m_flDuration") {
+        None => 0.0,
+        Some(n) => match kv3_as_f64(n) {
+            Some(v) => v,
+            None => {
+                if invalid_numeric_field.is_none() {
+                    invalid_numeric_field = Some("vsnd_c m_flDuration has invalid KV3 type".into());
+                }
+                0.0
+            }
+        },
+    };
+    let sample_count = match vs.get("m_nSampleCount") {
+        None => 0,
+        Some(n) => match kv3_as_u64(n) {
+            Some(v) => v,
+            None => {
+                if invalid_numeric_field.is_none() {
+                    invalid_numeric_field =
+                        Some("vsnd_c m_nSampleCount has invalid/negative KV3 value".into());
+                }
+                0
+            }
+        },
+    };
+    let streaming_size = match vs.get("m_nStreamingSize") {
+        None => 0,
+        Some(n) => match kv3_as_u64(n).and_then(|v| usize::try_from(v).ok()) {
+            Some(v) => v,
+            None => {
+                if invalid_numeric_field.is_none() {
+                    invalid_numeric_field =
+                        Some("vsnd_c m_nStreamingSize has invalid/overflowing KV3 value".into());
+                }
+                0
+            }
+        },
+    };
+    Ok(SoundMeta {
         class_name,
         fmt: vs
             .get("m_nFormat")
             .and_then(Kv3Node::as_str)
             .unwrap_or("")
             .to_string(),
-        rate: vs.get("m_nRate").and_then(kv3_as_u64).unwrap_or(0) as u32,
-        channels: vs.get("m_nChannels").and_then(kv3_as_u64).unwrap_or(0) as u32,
-        loop_start: vs.get("m_nLoopStart").and_then(kv3_as_i64).unwrap_or(-1) as i32,
-        duration: vs.get("m_flDuration").and_then(kv3_as_f64).unwrap_or(0.0),
-        sample_count: vs.get("m_nSampleCount").and_then(kv3_as_u64).unwrap_or(0),
-        streaming_size: vs
-            .get("m_nStreamingSize")
-            .and_then(kv3_as_u64)
-            .unwrap_or(0) as usize,
+        bits,
+        rate,
+        channels,
+        loop_start,
+        duration,
+        sample_count,
+        streaming_size,
         has_duplicate_keys,
-    };
-    Ok((meta, vrf.trailing_data))
+        invalid_numeric_field,
+    })
 }
 
+fn parse_sound_meta(raw: &[u8]) -> Result<SoundMeta, String> {
+    let vrf = VrfResource::parse(raw).map_err(|e| e.to_string())?;
+    parse_sound_meta_from_vrf(&vrf)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_sound(
     policy: &SafetyPolicy,
     path: &str,
     bytes: &[u8],
     stock_bytes: Option<&[u8]>,
     stock_vpk: Option<&VpkArchive>,
+    target_hero_slug: Option<&str>,
+    bundle_keys: &HashSet<String>,
     report: &mut SafetyReport,
 ) {
     let vrf = match VrfResource::parse(bytes) {
@@ -2205,15 +2899,25 @@ fn validate_sound(
     };
     const SND_BLOCKS: &[[u8; 4]] = &[*b"CTRL", *b"DATA", *b"RED2", *b"RERL"];
     validate_vrf_tags(path, &vrf, SND_BLOCKS, report);
-    validate_rerl(path, &vrf, stock_vpk, report);
+    validate_rerl(
+        policy,
+        path,
+        &vrf,
+        stock_vpk,
+        target_hero_slug,
+        bundle_keys,
+        None,
+        report,
+    );
 
-    let (meta, tail) = match parse_sound_meta(bytes) {
+    let meta = match parse_sound_meta_from_vrf(&vrf) {
         Ok(m) => m,
         Err(e) => {
             report.push(ViolationKind::CorruptResource, path, e);
             return;
         }
     };
+    let tail = &vrf.trailing_data;
 
     if meta.has_duplicate_keys {
         report.push(
@@ -2221,6 +2925,9 @@ fn validate_sound(
             path,
             "vsnd_c CTRL KV3 contains duplicate object keys",
         );
+    }
+    if let Some(ref err) = meta.invalid_numeric_field {
+        report.push(ViolationKind::AudioCorruptStream, path, err.clone());
     }
 
     if meta.class_name != "CVoiceContainerDefault" {
@@ -2242,6 +2949,20 @@ fn validate_sound(
             format!("invalid audio rate={} ch={}", meta.rate, meta.channels),
         );
     }
+    if meta.loop_start < -1
+        || (meta.loop_start >= 0
+            && meta.sample_count > 0
+            && (meta.loop_start as u64) >= meta.sample_count)
+    {
+        report.push(
+            ViolationKind::AudioCorruptStream,
+            path,
+            format!(
+                "invalid m_nLoopStart={} for sample_count={}",
+                meta.loop_start, meta.sample_count
+            ),
+        );
+    }
 
     if meta.streaming_size == 0 || meta.streaming_size > tail.len() {
         report.push(
@@ -2259,11 +2980,11 @@ fn validate_sound(
     // Never grant unmatched/VO cues infinite-loop status when `stock_bytes` is absent!
     let stock_loops = parsed_stock_meta
         .as_ref()
-        .map(|(m, _)| m.loop_start >= 0)
+        .map(|m| m.loop_start >= 0)
         .unwrap_or(false);
     let stock_dur = parsed_stock_meta
         .as_ref()
-        .map(|(m, _)| {
+        .map(|m| {
             if m.duration.is_finite() {
                 m.duration.max(0.0)
             } else {
@@ -2291,7 +3012,7 @@ fn validate_sound(
     }
 
     let mod_loops = meta.loop_start >= 0;
-    let allowed_dur = if let Some((stock_meta, _)) = parsed_stock_meta.as_ref() {
+    let allowed_dur = if let Some(stock_meta) = parsed_stock_meta.as_ref() {
         if stock_meta.class_name != "CVoiceContainerDefault" {
             report.push(
                 ViolationKind::AudioInvalidContainer,
@@ -2365,13 +3086,34 @@ fn validate_sound(
 
     match meta.fmt.as_str() {
         "PCM16" => {
-            if !payload.len().is_multiple_of(2) || payload.is_empty() {
+            if let Some(bits) = meta.bits
+                && bits != 16
+            {
                 report.push(
                     ViolationKind::AudioCorruptStream,
                     path,
-                    "PCM16 payload has invalid byte length",
+                    format!("PCM16 m_nBits={bits} must be 16"),
+                );
+            }
+            let frame_align = 2usize.saturating_mul(meta.channels.max(1) as usize);
+            if !payload.len().is_multiple_of(frame_align) || payload.is_empty() {
+                report.push(
+                    ViolationKind::AudioCorruptStream,
+                    path,
+                    format!("PCM16 payload byte length {} is not aligned to {frame_align}-byte frames", payload.len()),
                 );
             } else {
+                let actual_frames = (payload.len() / frame_align) as u64;
+                if meta.sample_count > actual_frames {
+                    report.push(
+                        ViolationKind::AudioCorruptStream,
+                        path,
+                        format!(
+                            "PCM16 m_nSampleCount ({}) exceeds actual payload frames ({actual_frames})",
+                            meta.sample_count
+                        ),
+                    );
+                }
                 if meta.rate > 0 && meta.channels > 0 {
                     let bytes_per_sec = 2.0 * (meta.rate as f64) * (meta.channels as f64);
                     let real_pcm_dur = (payload.len() as f64) / bytes_per_sec;
@@ -2424,6 +3166,28 @@ fn validate_sound(
         }
         "MP3" => match decode_and_verify_mp3(payload, allowed_dur.min(effective_max_dur)) {
             Ok(decoded) => {
+                if decoded.sample_rate != meta.rate || decoded.channels != meta.channels {
+                    report.push(
+                        ViolationKind::AudioCorruptStream,
+                        path,
+                        format!(
+                            "MP3 header rate/channels ({}/{}) mismatch decoded bitstream ({}/{})",
+                            meta.rate, meta.channels, decoded.sample_rate, decoded.channels
+                        ),
+                    );
+                }
+                let decoded_frames =
+                    (decoded.pcm16_le.len() / (2 * decoded.channels.max(1) as usize)) as u64;
+                if meta.sample_count > decoded_frames.saturating_add(4096) {
+                    report.push(
+                        ViolationKind::AudioCorruptStream,
+                        path,
+                        format!(
+                            "MP3 m_nSampleCount ({}) exceeds decoded frames ({decoded_frames})",
+                            meta.sample_count
+                        ),
+                    );
+                }
                 if !decoded.duration_secs.is_finite()
                     || decoded.duration_secs > effective_max_dur
                     || decoded.duration_secs > allowed_dur
@@ -2516,6 +3280,10 @@ fn kv3_as_f64(node: &Kv3Node) -> Option<f64> {
     match node.value {
         Kv3Value::Float(v) => Some(v as f64),
         Kv3Value::Double(v) => Some(v),
+        Kv3Value::Int8(v) => Some(v as f64),
+        Kv3Value::UInt8(v) => Some(v as f64),
+        Kv3Value::Int16(v) => Some(v as f64),
+        Kv3Value::UInt16(v) => Some(v as f64),
         Kv3Value::Int32(v) => Some(v as f64),
         Kv3Value::UInt32(v) => Some(v as f64),
         Kv3Value::Int64(v) => Some(v as f64),
@@ -2540,7 +3308,9 @@ fn kv3_as_i64(node: &Kv3Node) -> Option<i64> {
 
 fn kv3_as_u64(node: &Kv3Node) -> Option<u64> {
     match node.value {
+        Kv3Value::Int8(v) if v >= 0 => Some(v as u64),
         Kv3Value::UInt8(v) => Some(v as u64),
+        Kv3Value::Int16(v) if v >= 0 => Some(v as u64),
         Kv3Value::UInt16(v) => Some(v as u64),
         Kv3Value::Int32(v) if v >= 0 => Some(v as u64),
         Kv3Value::UInt32(v) => Some(v as u64),

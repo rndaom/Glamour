@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Plus, RotateCw, Search } from 'lucide-react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import {
@@ -47,17 +48,23 @@ export function WardrobeView({ wardrobe, onWardrobe, onRescan, active }: Wardrob
   const [openSlug, setOpenSlug] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [importing, setImporting] = useState(false);
   const [notice, showNotice] = useNotice(5000);
+  const closeDrawer = useCallback(() => setOpenSlug(null), []);
 
   const afterImport = useCallback(
-    (results: ImportVpkResult[]) => {
+    (results: ImportVpkResult[], failedCount = 0) => {
       const last = results[results.length - 1];
       if (!last) return;
       onWardrobe(last.overview);
-      showNotice(
+      const addedMsg =
         results.length === 1
-          ? `Added ${prettyFileName(last.fileName)}.`
-          : `Added ${results.length} mods.`,
+          ? `Added ${prettyFileName(last.fileName)}`
+          : `Added ${results.length} mods`;
+      showNotice(
+        failedCount > 0
+          ? `${addedMsg} (${plural(failedCount, 'file')} could not be added).`
+          : `${addedMsg}.`,
       );
     },
     [onWardrobe, showNotice],
@@ -70,15 +77,27 @@ export function WardrobeView({ wardrobe, onWardrobe, onRescan, active }: Wardrob
         showNotice('Only .vpk files can be added.');
         return;
       }
-      const results: ImportVpkResult[] = [];
-      for (const p of vpks) {
-        try {
-          results.push(await importVpkFile(p));
-        } catch {
-          showNotice(`${prettyFileName(p.split(/[/\\]/).pop() ?? p)} could not be added.`);
+      setImporting(true);
+      try {
+        const results: ImportVpkResult[] = [];
+        const failedNames: string[] = [];
+        for (const p of vpks) {
+          try {
+            results.push(await importVpkFile(p));
+          } catch {
+            failedNames.push(prettyFileName(p.split(/[/\\]/).pop() ?? p));
+          }
         }
+        if (results.length > 0) {
+          afterImport(results, failedNames.length);
+        } else if (failedNames.length === 1) {
+          showNotice(`${failedNames[0]} could not be added.`);
+        } else if (failedNames.length > 1) {
+          showNotice(`${failedNames.length} files could not be added.`);
+        }
+      } finally {
+        setImporting(false);
       }
-      afterImport(results);
     },
     [afterImport, showNotice],
   );
@@ -147,11 +166,15 @@ export function WardrobeView({ wardrobe, onWardrobe, onRescan, active }: Wardrob
   }, [active, importPaths]);
 
   const addMod = async () => {
+    if (importing) return;
+    setImporting(true);
     try {
       const res = await pickAndImportVpk();
       if (res) afterImport([res]);
     } catch {
       showNotice('That file could not be added.');
+    } finally {
+      setImporting(false);
     }
   };
 
@@ -198,9 +221,15 @@ export function WardrobeView({ wardrobe, onWardrobe, onRescan, active }: Wardrob
           </label>
           <Segmented value={filter} options={FILTERS} onChange={setFilter} label="Show" />
           <div className="mods-actions">
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => void addMod()} data-add-mod="">
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => void addMod()}
+              disabled={importing}
+              data-add-mod=""
+            >
               <Plus strokeWidth={1.75} />
-              Add mod
+              {importing ? 'Adding' : 'Add mod'}
             </button>
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => void rescan()} disabled={busy}>
               <RotateCw strokeWidth={1.75} />
@@ -234,19 +263,22 @@ export function WardrobeView({ wardrobe, onWardrobe, onRescan, active }: Wardrob
         )}
       </div>
 
-      <HeroDrawer hero={openHero} onClose={() => setOpenSlug(null)} onWardrobe={onWardrobe} />
+      <HeroDrawer hero={openHero} onClose={closeDrawer} onWardrobe={onWardrobe} />
 
-      {dragging ? (
-        <div className="dropzone" aria-hidden="true">
-          <div className="dropzone-inner">
-            <img src="/glamour-mark-128.png" alt="" width={48} height={48} />
-            <div className="dropzone-title">Drop to add to your mods</div>
-            <div className="muted" style={{ marginTop: 8 }}>
-              Glamour sorts each .vpk to its hero.
-            </div>
-          </div>
-        </div>
-      ) : null}
+      {dragging
+        ? createPortal(
+            <div className="dropzone" aria-hidden="true">
+              <div className="dropzone-inner">
+                <img src="/glamour-mark-128.png" alt="" width={48} height={48} />
+                <div className="dropzone-title">Drop to add to your mods</div>
+                <div className="muted" style={{ marginTop: 8 }}>
+                  Glamour sorts each .vpk to its hero.
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   );
 }
@@ -289,6 +321,7 @@ function PackList({
   onWardrobe: (overview: WardrobeOverview) => void;
   searching: boolean;
 }) {
+  const [busyPackId, setBusyPackId] = useState<string | null>(null);
   if (packs.length === 0) {
     return (
       <p className="empty-note">
@@ -299,10 +332,14 @@ function PackList({
     );
   }
   const toggle = async (pack: GlobalPackCard, on: boolean) => {
+    if (busyPackId !== null) return;
+    setBusyPackId(pack.packId);
     try {
       onWardrobe(await selectGlobalPack(pack.packId, on));
     } catch {
       // Switch stays as it was.
+    } finally {
+      setBusyPackId(null);
     }
   };
   return (
@@ -327,7 +364,12 @@ function PackList({
                 {p.safetyOk ? '' : ` ${plural(p.unsafeHeroCount, 'hero', 'heroes')} stay local only.`}
               </div>
             </div>
-            <Switch checked={on} onChange={(v) => void toggle(p, v)} label={p.name} />
+            <Switch
+              checked={on}
+              disabled={busyPackId !== null}
+              onChange={(v) => void toggle(p, v)}
+              label={p.name}
+            />
           </li>
         );
       })}

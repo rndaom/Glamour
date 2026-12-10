@@ -42,42 +42,44 @@ impl DeviceIdentity {
     }
 
     pub fn load_or_create(path: &Path) -> Result<Self> {
-        if path.exists() {
-            match std::fs::read_to_string(path) {
-                Ok(raw) => {
-                    let trimmed = raw.trim();
-                    if let Ok(bytes) = from_hex(trimmed)
-                        && bytes.len() == 32
+        match std::fs::read(path) {
+            Ok(raw_bytes) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(meta) = std::fs::metadata(path)
+                        && (meta.permissions().mode() & 0o077) != 0
                     {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(&bytes);
-                        return Ok(Self::from_signing_key(SigningKey::from_bytes(&arr)));
+                        let _ = std::fs::set_permissions(
+                            path,
+                            std::fs::Permissions::from_mode(0o600),
+                        );
                     }
-                    let fname = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("device.key");
-                    let bak = path.with_file_name(format!("{fname}.corrupt.bak"));
-                    let _ = std::fs::rename(path, &bak);
-                    eprintln!(
-                        "[glamour-identity] warning: corrupt key at {}; backed up to {} and generated new identity",
-                        path.display(),
-                        bak.display()
-                    );
                 }
-                Err(e) => {
-                    let fname = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("device.key");
-                    let bak = path.with_file_name(format!("{fname}.corrupt.bak"));
-                    let _ = std::fs::rename(path, &bak);
-                    eprintln!(
-                        "[glamour-identity] warning: unreadable key at {} ({e}); backed up to {} and generated new identity",
-                        path.display(),
-                        bak.display()
-                    );
+                if let Ok(raw) = std::str::from_utf8(&raw_bytes)
+                    && let Ok(bytes) = from_hex(raw.trim())
+                    && bytes.len() == 32
+                {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&bytes);
+                    return Ok(Self::from_signing_key(SigningKey::from_bytes(&arr)));
                 }
+                let fname = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("device.key");
+                let bak = path.with_file_name(format!("{fname}.corrupt.bak"));
+                let _ = std::fs::rename(path, &bak);
+                eprintln!(
+                    "[glamour-identity] warning: corrupt key at {}; backed up to {} and generated new identity",
+                    path.display(),
+                    bak.display()
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                // Propagate transient or permission I/O errors instead of rotating the identity.
+                return Err(e.into());
             }
         }
         let id = Self::generate();

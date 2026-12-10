@@ -52,6 +52,7 @@ impl GlamourEngine {
                 player_name: p.player_name.clone(),
                 mod_name: p.descriptor.display_name.clone(),
                 slice_sha256: p.descriptor.slice_sha256.clone(),
+                gb_mod_id: p.descriptor.gb_mod_id,
                 status: p.status.clone(),
                 hidden: st.settings.hidden_peers.contains(&p.peer_id),
                 muted: st.settings.muted_peers.contains(&p.peer_id),
@@ -93,6 +94,7 @@ impl GlamourEngine {
                     player_name,
                     mod_name: String::new(),
                     slice_sha256: String::new(),
+                    gb_mod_id: None,
                     status: status.into(),
                     hidden,
                     muted: st.settings.muted_peers.contains(&rp.device_id),
@@ -160,13 +162,18 @@ impl GlamourEngine {
                 Some("dl_hideout" | "new_player_basics" | "hero_testing")
             );
 
+        let mut settings_snap = st.settings.clone();
+        if let Some(ref ovr) = st.server_url_override {
+            settings_snap.server_url = ovr.clone();
+        }
+
         BridgeStateSnapshot {
             connected: true,
             device_id: self.identity.device_id.clone(),
             sound_gen: st.sound_gen,
             mount_mode: st.mount_mode.clone(),
             sync_progress: st.sync_progress.clone(),
-            settings: st.settings.clone(),
+            settings: settings_snap,
             local_heroes,
             global_packs,
             match_state: UiMatchState {
@@ -243,6 +250,7 @@ impl GlamourEngine {
             UiCommand::FlagMod {
                 slice_sha256,
                 reason,
+                gb_mod_id,
             } => {
                 let norm_sha = slice_sha256.trim().to_ascii_lowercase();
                 if norm_sha.len() != 64 || !norm_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -256,9 +264,18 @@ impl GlamourEngine {
                         "Invalid flag reason '{reason}' (expected 'nsfw', 'broken', or 'cheat')"
                     )));
                 }
+                let resolved_gb_mod_id = gb_mod_id.filter(|&id| id > 0).or_else(|| {
+                    let st = self.state.read().unwrap();
+                    st.peers_by_hero
+                        .values()
+                        .find(|p| p.descriptor.slice_sha256.eq_ignore_ascii_case(&norm_sha))
+                        .and_then(|p| p.descriptor.gb_mod_id)
+                        .filter(|&id| id > 0)
+                });
                 Ok(UiCommandEffect::FlagMod {
                     slice_sha256: norm_sha,
                     reason: norm_reason,
+                    gb_mod_id: resolved_gb_mod_id,
                 })
             }
             UiCommand::UpdateSettings { patch } => {
@@ -393,12 +410,17 @@ impl GlamourEngine {
                 }
                 if vanilla_unmodded_changed {
                     let local_slug = st.local_hero_slug.clone();
-                    let peer_heroes: HashSet<String> = st.peers_by_hero.keys().cloned().collect();
+                    let mounted_peer_heroes: HashSet<String> = st
+                        .peers_by_hero
+                        .iter()
+                        .filter(|(_, p)| p.mounted_in_bank)
+                        .map(|(k, _)| k.clone())
+                        .collect();
                     advance_sound_gen(&mut st);
                     bump_all_audio = true;
                     for slug in self.catalog.heroes.keys() {
                         if local_slug.as_deref() != Some(slug.as_str())
-                            && !peer_heroes.contains(slug)
+                            && !mounted_peer_heroes.contains(slug)
                         {
                             reapply_full.push(slug.clone());
                         }

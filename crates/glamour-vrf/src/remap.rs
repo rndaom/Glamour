@@ -118,17 +118,19 @@ pub fn hero_generation_slots(slug: &str, gen_idx: u8) -> Vec<(String, u32)> {
             ));
         }
     }
-    for i in 0..SLOT_SFX_SM_COUNT {
-        out.push((
-            format!("sounds/glamour/{slug}/r{gen_idx}/sfx_sm_{i:03}.vsnd_c"),
-            SLOT_SFX_SM_SIZE,
-        ));
-    }
-    for i in 0..SLOT_SFX_LG_COUNT {
-        out.push((
-            format!("sounds/glamour/{slug}/r{gen_idx}/sfx_lg_{i:02}.vsnd_c"),
-            SLOT_SFX_LG_SIZE,
-        ));
+    if gen_idx < NUM_SFX_ROTATING_GENS {
+        for i in 0..SLOT_SFX_SM_COUNT {
+            out.push((
+                format!("sounds/glamour/{slug}/r{gen_idx}/sfx_sm_{i:03}.vsnd_c"),
+                SLOT_SFX_SM_SIZE,
+            ));
+        }
+        for i in 0..SLOT_SFX_LG_COUNT {
+            out.push((
+                format!("sounds/glamour/{slug}/r{gen_idx}/sfx_lg_{i:02}.vsnd_c"),
+                SLOT_SFX_LG_SIZE,
+            ));
+        }
     }
     if gen_idx < NUM_VO_ROTATING_GENS {
         for i in 0..SLOT_VO_SM_COUNT {
@@ -321,7 +323,8 @@ impl<'a> VisualSlotAlloc<'a> {
 
         let mut this_mat_tex_map: HashMap<String, String> = HashMap::new();
         for tr in &mat_refs {
-            let tex_logical = normalize_path(&tr.path);
+            let raw_norm = normalize_path(&tr.path);
+            let tex_logical = raw_norm.strip_suffix("_c").unwrap_or(&raw_norm).to_string();
             if !tex_logical.ends_with(".vtex") {
                 continue;
             }
@@ -410,7 +413,8 @@ impl<'a> VisualSlotAlloc<'a> {
         let mut child_map: HashMap<String, String> = HashMap::new();
 
         for r in &mesh_refs {
-            let ref_logical = normalize_path(&r.path);
+            let raw_norm = normalize_path(&r.path);
+            let ref_logical = raw_norm.strip_suffix("_c").unwrap_or(&raw_norm).to_string();
             if ref_logical.ends_with(".vmat") {
                 if let Some(slot) = self.remap_material(stock, mod_vpk, &ref_logical, bundle)? {
                     child_map.insert(ref_logical, slot);
@@ -496,7 +500,8 @@ fn remap_hero_model_tree(
 
     let mut model_rewrite_map: HashMap<String, String> = HashMap::new();
     for r in &model_refs {
-        let ref_logical = normalize_path(&r.path);
+        let raw_norm = normalize_path(&r.path);
+        let ref_logical = raw_norm.strip_suffix("_c").unwrap_or(&raw_norm).to_string();
         if ref_logical.ends_with(".vmat") {
             if let Some(slot) = alloc.remap_material(stock, mod_vpk, &ref_logical, bundle)? {
                 model_rewrite_map.insert(ref_logical, slot);
@@ -563,9 +568,14 @@ fn remap_hero_soundevents(
     let mut next_sm = 0usize;
     let mut next_lg = 0usize;
 
+    // Collect unique modded cues first and sort largest-first so large cues (> small slot cap)
+    // claim large slots before small-slot overflow can starve them.
+    let mut seen_norms: HashSet<String> = HashSet::new();
+    let mut candidate_cues: Vec<(String, String, Vec<u8>)> = Vec::new();
     for s in data_strings {
-        let norm = normalize_path(&s);
-        if !norm.ends_with(".vsnd") || sound_map.contains_key(&norm) {
+        let raw_norm = normalize_path(&s);
+        let norm = raw_norm.strip_suffix("_c").unwrap_or(&raw_norm).to_string();
+        if !norm.ends_with(".vsnd") || !seen_norms.insert(norm.clone()) {
             continue;
         }
         let vsnd_c = format!("{norm}_c");
@@ -573,6 +583,19 @@ fn remap_hero_soundevents(
             continue;
         }
         let vsnd_bytes = mod_vpk.read_entry(&vsnd_c)?;
+        candidate_cues.push((norm, vsnd_c, vsnd_bytes));
+    }
+    let sm_cap = if is_vo {
+        SLOT_VO_SM_SIZE as usize
+    } else {
+        SLOT_SFX_SM_SIZE as usize
+    };
+    let (mut must_large, small_cues): (Vec<_>, Vec<_>) = candidate_cues
+        .into_iter()
+        .partition(|(_, _, bytes)| bytes.len() > sm_cap);
+    must_large.sort_by(|a, b| b.2.len().cmp(&a.2.len()).then_with(|| a.0.cmp(&b.0)));
+
+    for (norm, vsnd_c, vsnd_bytes) in must_large.into_iter().chain(small_cues) {
         let Some(slot_logical) = allocate_sfx_slot(
             slug,
             gen_idx,

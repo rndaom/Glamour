@@ -479,6 +479,8 @@ export interface RecordModFlagOptions {
   reporterIpBucket?: string | null;
   /** Size of an existing R2 object when MOD_INDEX has no entry yet. If omitted and KV misses, returns null. */
   r2FallbackSize?: number;
+  /** Verified GameBanana mod record when flagging a GB mod hash not yet indexed under sha256:<hash>. */
+  gbFallbackMod?: GbModMetaRecord;
 }
 
 export async function recordModFlag(
@@ -498,26 +500,43 @@ export async function recordModFlag(
   const normalizedDevice = deviceId.toLowerCase();
   const existing = await getModIndexRecord(kv, normalizedHash);
 
-  if (!existing && options.r2FallbackSize === undefined) {
+  if (!existing && options.r2FallbackSize === undefined && !options.gbFallbackMod) {
     // Reject flagging unknown/unbacked hashes so attackers cannot create phantom KV records.
     return null;
   }
 
-  const record: StoredModIndexRecord = existing ?? {
-    sha256: normalizedHash,
-    source: "r2",
-    r2Stored: true,
-    downloadUrl: sliceDownloadRoute(normalizedHash),
-    byteSize: options.r2FallbackSize,
-    sourceNsfw: false,
-    nsfw: false,
-    verifiedSfw: false,
-    blocked: false,
-    flagCounts: { nsfw: 0, broken: 0, cheat: 0 },
-    flagReporters: emptyFlagReporters(),
-    flagReporterIps: emptyFlagReporters(),
-    updatedAt: nowIso,
-  };
+  const record: StoredModIndexRecord = existing
+    ? existing
+    : options.gbFallbackMod
+      ? {
+          sha256: normalizedHash,
+          source: "gamebanana",
+          gbModId: options.gbFallbackMod.gbModId,
+          displayName: options.gbFallbackMod.displayName,
+          sourceNsfw: options.gbFallbackMod.nsfw,
+          nsfw: options.gbFallbackMod.nsfw,
+          verifiedSfw: !options.gbFallbackMod.nsfw && !options.gbFallbackMod.blocked,
+          blocked: Boolean(options.gbFallbackMod.blocked),
+          flagCounts: { nsfw: 0, broken: 0, cheat: 0 },
+          flagReporters: emptyFlagReporters(),
+          flagReporterIps: emptyFlagReporters(),
+          updatedAt: nowIso,
+        }
+      : {
+          sha256: normalizedHash,
+          source: "r2",
+          r2Stored: true,
+          downloadUrl: sliceDownloadRoute(normalizedHash),
+          byteSize: options.r2FallbackSize,
+          sourceNsfw: false,
+          nsfw: false,
+          verifiedSfw: false,
+          blocked: false,
+          flagCounts: { nsfw: 0, broken: 0, cheat: 0 },
+          flagReporters: emptyFlagReporters(),
+          flagReporterIps: emptyFlagReporters(),
+          updatedAt: nowIso,
+        };
 
   if (!record.flagReporterIps) {
     record.flagReporterIps = emptyFlagReporters();
@@ -572,10 +591,15 @@ export async function enrichHeroModDescriptor(
   descriptor: HeroModDescriptor,
 ): Promise<HeroModDescriptor | null> {
   const sha256 = descriptor.sliceSha256.toLowerCase();
-  const [hashRecord, gbRecord] = await Promise.all([
+  const [hashRecord, initialGbRecord] = await Promise.all([
     getModIndexRecord(kv, sha256),
     descriptor.gbModId !== undefined ? getGbModRecord(kv, descriptor.gbModId) : Promise.resolve(null),
   ]);
+  const gbRecord =
+    initialGbRecord ??
+    (hashRecord?.gbModId !== undefined && hashRecord.gbModId !== descriptor.gbModId
+      ? await getGbModRecord(kv, hashRecord.gbModId)
+      : null);
 
   if (hashRecord?.blocked || gbRecord?.blocked) {
     return null;
@@ -593,6 +617,7 @@ export async function enrichHeroModDescriptor(
             f.gbFileId === effectiveGbFileId &&
             !f.avPending &&
             !f.unsafe &&
+            (!f.sha256 || f.sha256 === sha256) &&
             isAllowedGameBananaUrl(f.downloadUrl),
         )
       : undefined;
@@ -626,14 +651,15 @@ export async function enrichHeroModDescriptor(
       verifiedSfw = false;
     }
   } else if (descriptor.source === "gamebanana") {
-    // Only preserve source="gamebanana" when gbRecord is verified SFW/clean AND gbFileId
-    // matches an explicit clean file in gbRecord.files. Always emit canonical downloadUrl.
-    if (gbRecord && !gbRecord.nsfw && !gbRecord.blocked && matchedCleanGbFile) {
+    // Preserve source="gamebanana" with canonical downloadUrl whenever gbRecord is not blocked
+    // and gbFileId matches an explicit clean file in gbRecord.files (even for NSFW GB mods,
+    // which remain nsfw=true & verifiedSfw=false so players with hideNsfw=false can still sync them).
+    if (gbRecord && !gbRecord.blocked && matchedCleanGbFile) {
       source = "gamebanana";
       gbModId = gbRecord.gbModId;
       gbFileId = matchedCleanGbFile.gbFileId;
       downloadUrl = matchedCleanGbFile.downloadUrl;
-      verifiedSfw = !nsfw;
+      verifiedSfw = !nsfw && !gbRecord.nsfw;
     } else {
       // Downgrade unverified GameBanana claims to R2, deny verifiedSfw, and drop untrusted downloadUrl.
       source = "r2";

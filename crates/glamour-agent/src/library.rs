@@ -32,6 +32,25 @@ use crate::{Error, Result};
 #[path = "scan_cache.rs"]
 mod scan_cache;
 
+pub(crate) fn is_split_vpk_chunk_with_dir(
+    file_name_lower: &str,
+    all_names_lower: &HashSet<String>,
+) -> bool {
+    let Some(stem) = file_name_lower.strip_suffix(".vpk") else {
+        return false;
+    };
+    let Some((prefix, idx_str)) = stem.rsplit_once('_') else {
+        return false;
+    };
+    if prefix.is_empty()
+        || idx_str.len() != 3
+        || !idx_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    all_names_lower.contains(&format!("{prefix}_dir.vpk"))
+}
+
 pub(crate) use scan_cache::validate_vpk_dir_header;
 use scan_cache::{
     CachedHeroOutcome, CachedHeroSliceSummary, CachedVpkEntry, ScanCacheFile,
@@ -351,12 +370,32 @@ impl LocalModLibrary {
 
         if library_dir.exists() {
             dir_prefixes.push(normalize_dir_prefix(library_dir));
-            let mut lib_paths: Vec<PathBuf> = std::fs::read_dir(library_dir)?
+            let all_lib_vpks: Vec<PathBuf> = std::fs::read_dir(library_dir)?
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .filter(|p| {
+                    p.is_file()
+                        && p.file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".vpk"))
+                })
+                .collect();
+            let all_names_lower: HashSet<String> = all_lib_vpks
+                .iter()
+                .filter_map(|p| {
                     p.file_name()
                         .and_then(|s| s.to_str())
-                        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".vpk"))
+                        .map(str::to_ascii_lowercase)
+                })
+                .collect();
+            let mut lib_paths: Vec<PathBuf> = all_lib_vpks
+                .into_iter()
+                .filter(|p| {
+                    let lower = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_ascii_lowercase)
+                        .unwrap_or_default();
+                    !is_split_vpk_chunk_with_dir(&lower, &all_names_lower)
                 })
                 .collect();
             lib_paths.sort_by(|a, b| compare_case_insensitive_paths(a, b));
@@ -397,12 +436,16 @@ impl LocalModLibrary {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let base_name = vpk_path
+            let stem = vpk_path
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .unwrap_or("mod")
-                .trim_end_matches("_dir")
-                .to_string();
+                .unwrap_or("mod");
+            let base_name =
+                if stem.len() > 4 && stem[stem.len() - 4..].eq_ignore_ascii_case("_dir") {
+                    stem[..stem.len() - 4].to_string()
+                } else {
+                    stem.to_string()
+                };
             let mtime = probe.mtime;
 
             let hit_entry = cache_opt.as_ref().and_then(|cache| {

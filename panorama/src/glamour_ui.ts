@@ -59,9 +59,11 @@ export class GlamourEscapeUi {
   private directMountBanner: PanoramaPanel | null = null;
 
   private shown = false;
+  private sawEscapeOpen = false;
   private activeTab: GlamourTabId = 'solo';
   private transientNotice = '';
   private pendingUserWrites = 0;
+  private pendingUserWriteSeqs = new Set<number>();
 
   private watchTimer: PanoramaScheduleHandle | number | null = null;
   private attachTimer: PanoramaScheduleHandle | number | null = null;
@@ -114,22 +116,41 @@ export class GlamourEscapeUi {
     this.unsubStatus = this.bridge.onStatus((status) => {
       if (!status.connected || status.transport === 'offline') {
         this.pendingUserWrites = 0;
+        this.pendingUserWriteSeqs.clear();
       }
       this.syncMenuBadge();
       if (this.shown) this.renderFooterAndOffline();
     });
     this.unsubAck = this.bridge.onAck((ack) => {
+      const hasSeq = typeof ack.seq === 'number' && ack.seq > 0;
       if (!ack.ok) {
-        this.pendingUserWrites = Math.max(0, this.pendingUserWrites - 1);
+        if (hasSeq) {
+          if (this.pendingUserWriteSeqs.delete(ack.seq!)) {
+            this.pendingUserWrites = Math.max(0, this.pendingUserWrites - 1);
+          }
+        } else {
+          this.pendingUserWrites = Math.max(0, this.pendingUserWrites - 1);
+          const first = this.pendingUserWriteSeqs.values().next().value;
+          if (first !== undefined) this.pendingUserWriteSeqs.delete(first);
+        }
         if (ack.error) {
           this.flashNotice(ack.error);
         }
         return;
       }
-      if (this.pendingUserWrites <= 0) {
-        return;
+      if (hasSeq) {
+        if (!this.pendingUserWriteSeqs.delete(ack.seq!)) {
+          return;
+        }
+        this.pendingUserWrites = Math.max(0, this.pendingUserWrites - 1);
+      } else {
+        if (this.pendingUserWrites <= 0) {
+          return;
+        }
+        this.pendingUserWrites -= 1;
+        const first = this.pendingUserWriteSeqs.values().next().value;
+        if (first !== undefined) this.pendingUserWriteSeqs.delete(first);
       }
-      this.pendingUserWrites -= 1;
       if (
         !this.isSyncProgressActive() &&
         (!this.transientNotice || this.transientNotice === 'Saving...')
@@ -143,6 +164,16 @@ export class GlamourEscapeUi {
         if (this.disposed) return;
         if (name === 'ShowEscapeMenu') {
           this.injectButton();
+          if (this.shown) {
+            if (this.isEscapeOpen()) {
+              this.sawEscapeOpen = true;
+              if (this.watchTimer === null) {
+                this.watchTimer = this.api.Schedule(0.12, () => this.watchEsc());
+              }
+            } else if (this.sawEscapeOpen) {
+              this.close();
+            }
+          }
         }
       });
       if (typeof handle === 'number') {
@@ -159,6 +190,7 @@ export class GlamourEscapeUi {
     this.disposed = true;
     this.close();
     this.pendingUserWrites = 0;
+    this.pendingUserWriteSeqs.clear();
     this.attachTimer = this.cancelTimer(this.attachTimer);
     this.fitTimer = this.cancelTimer(this.fitTimer);
     this.noticeTimer = this.cancelTimer(this.noticeTimer);
@@ -209,6 +241,7 @@ export class GlamourEscapeUi {
         return;
       }
       this.shown = true;
+      this.sawEscapeOpen = escOpenAtClick;
       this.matchTab.resetReconnectArm();
       this.bridge.sendCommand({ cmd: 'request_state' });
       this.renderActiveState();
@@ -228,7 +261,9 @@ export class GlamourEscapeUi {
   close(): void {
     const wasShown = this.shown;
     this.shown = false;
+    this.sawEscapeOpen = false;
     this.pendingUserWrites = 0;
+    this.pendingUserWriteSeqs.clear();
     this.matchTab.resetReconnectArm();
     this.watchTimer = this.cancelTimer(this.watchTimer);
     if (wasShown) {
@@ -614,6 +649,8 @@ export class GlamourEscapeUi {
     const ok = this.bridge.sendCommand(cmd);
     if (isUserWrite) {
       this.pendingUserWrites += 1;
+      const seq = this.bridge.getLastCommandSeq();
+      if (seq > 0) this.pendingUserWriteSeqs.add(seq);
     }
     this.flashNotice(ok ? pendingText : 'Queued for agent');
     return ok;
@@ -649,6 +686,7 @@ export class GlamourEscapeUi {
       this.noticeTimer = null;
       this.transientNotice = '';
       this.pendingUserWrites = 0;
+      this.pendingUserWriteSeqs.clear();
       this.renderFooterAndOffline();
     });
   }

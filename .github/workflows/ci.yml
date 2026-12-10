@@ -58,9 +58,9 @@ jobs:
       - run: npm test
       - run: npm run build -- --no-game
 
-      - name: Verify bridge.html parity with docs/bridge.html
+      - name: Verify bridge.html parity across server, docs, and panorama dist
         working-directory: .
-        run: diff -u panorama/bridge-page/bridge.html docs/bridge.html
+        run: node server/scripts/sync_bridge.mjs --check
 
   server:
     name: Sync Server (Cloudflare Worker)
@@ -129,6 +129,9 @@ jobs:
       - name: Lint Glamour Tauri backend with clippy
         run: cargo clippy --manifest-path apps/glamour/src-tauri/Cargo.toml --all-targets -- -D warnings
 
+      - name: Test Glamour Tauri backend
+        run: cargo test --manifest-path apps/glamour/src-tauri/Cargo.toml
+
   shell:
     name: Shell Syntax
     runs-on: ubuntu-latest
@@ -178,6 +181,22 @@ jobs:
 
       - name: Run workspace tests (Windows)
         run: cargo test --workspace
+
+      - name: Lint and test Glamour Tauri backend (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "apps/glamour/dist", "apps/glamour/src-tauri/resources/runtime" | Out-Null
+          if (-not (Test-Path "apps/glamour/dist/index.html")) {
+            Set-Content -Path "apps/glamour/dist/index.html" -Value "<!doctype html><html></html>"
+          }
+          if (-not (Get-ChildItem "apps/glamour/src-tauri/resources/runtime" -Force -ErrorAction SilentlyContinue)) {
+            New-Item -ItemType File -Path "apps/glamour/src-tauri/resources/runtime/.ci-placeholder" -Force | Out-Null
+          }
+          cargo clippy --manifest-path apps/glamour/src-tauri/Cargo.toml --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "Tauri Windows clippy failed with $LASTEXITCODE" }
+          cargo test --manifest-path apps/glamour/src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "Tauri Windows cargo test failed with $LASTEXITCODE" }
 
       - name: Build glamour-agent.exe (Windows)
         run: cargo build --release -p glamour-agent --bin glamour-agent

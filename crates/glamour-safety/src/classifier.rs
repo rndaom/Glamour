@@ -161,15 +161,31 @@ pub fn scan_addons_dir(
     let mut vpk_paths: Vec<PathBuf> = std::fs::read_dir(addons_dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
-            p.file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| {
-                    let lower = n.to_ascii_lowercase();
-                    lower.ends_with("_dir.vpk") && lower.starts_with("pak")
-                })
+            p.is_file()
+                && p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| {
+                        let lower = n.to_ascii_lowercase();
+                        lower.ends_with("_dir.vpk") && lower.starts_with("pak")
+                    })
         })
         .collect();
-    vpk_paths.sort();
+    vpk_paths.sort_by(|a, b| {
+        fn pak_sort_key(p: &Path) -> (u32, String) {
+            let lower = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let num = lower
+                .strip_prefix("pak")
+                .and_then(|rest| rest.strip_suffix("_dir.vpk"))
+                .and_then(|digits| digits.parse::<u32>().ok())
+                .unwrap_or(u32::MAX);
+            (num, lower)
+        }
+        pak_sort_key(a).cmp(&pak_sort_key(b))
+    });
 
     let mut out = Vec::new();
     for path in vpk_paths {
@@ -277,21 +293,20 @@ fn vpk_archive_sha256(vpk: &VpkArchive) -> Result<String> {
 
     let mut hasher = Sha256::new();
     stream_file_into_hasher(&vpk.dir_path, &mut hasher)?;
-    if let Some(fname) = vpk.dir_path.file_name().and_then(|s| s.to_str())
-        && fname.len() > "_dir.vpk".len()
-        && fname.to_ascii_lowercase().ends_with("_dir.vpk")
-    {
-        let prefix = &fname[..fname.len() - "_dir.vpk".len()];
-        for chunk_idx in ext_chunks {
-            let chunk_path = vpk
-                .dir_path
-                .with_file_name(format!("{prefix}_{chunk_idx:03}.vpk"));
-            if chunk_path.is_file() {
-                hasher.update(b"\0chunk:");
-                hasher.update(chunk_idx.to_le_bytes());
-                stream_file_into_hasher(&chunk_path, &mut hasher)?;
-            }
+    for chunk_idx in ext_chunks {
+        let chunk_path = glamour_vrf::vpk::resolve_chunk_file_path(&vpk.dir_path, chunk_idx)?;
+        if !chunk_path.is_file() {
+            return Err(glamour_vrf::Error::InvalidVpk(format!(
+                "missing external VPK chunk file '{}'",
+                chunk_path.display()
+            ))
+            .into());
         }
+        let chunk_len = std::fs::metadata(&chunk_path)?.len();
+        hasher.update(b"\0chunk:");
+        hasher.update(chunk_idx.to_le_bytes());
+        hasher.update(chunk_len.to_le_bytes());
+        stream_file_into_hasher(&chunk_path, &mut hasher)?;
     }
     Ok(format_digest(hasher.finalize()))
 }

@@ -22,8 +22,8 @@ pub const MAX_KV3_STRINGS: usize = 262_144;
 pub(crate) const KV3_ZSTD_WINDOW_LOG_MAX: u32 = 24;
 /// Cap upfront Vec allocation when streaming compressed KV3 buffers.
 const KV3_INITIAL_DECODE_CAP: usize = 256 * 1024;
-/// Max LZ4 expansion ratio allowed for blocks larger than 256 KiB (real stock max is ~10x).
-const MAX_LZ4_LARGE_RATIO: usize = 1024;
+/// Max LZ4 expansion ratio allowed for blocks larger than 256 KiB (LZ4 block theoretical max is ~255x).
+const MAX_LZ4_LARGE_RATIO: usize = 260;
 
 pub(crate) fn decompress_kv3_buffer(
     comp_method: u32,
@@ -75,8 +75,9 @@ pub(crate) fn decompress_kv3_buffer(
             if expected_uncomp == 0 && stored.is_empty() {
                 return Ok(Vec::new());
             }
-            let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(stored))
-                .map_err(|e| Error::InvalidKv3(format!("Zstd decoder init {label} failed: {e}")))?;
+            let mut decoder = zstd::stream::read::Decoder::with_buffer(Cursor::new(stored))
+                .map_err(|e| Error::InvalidKv3(format!("Zstd decoder init {label} failed: {e}")))?
+                .single_frame();
             decoder
                 .window_log_max(KV3_ZSTD_WINDOW_LOG_MAX)
                 .map_err(|e| Error::InvalidKv3(format!("Zstd window_log_max {label} failed: {e}")))?;
@@ -96,6 +97,13 @@ pub(crate) fn decompress_kv3_buffer(
                     )));
                 }
                 out.extend_from_slice(&chunk[..n]);
+            }
+            let cursor = limited.into_inner().finish();
+            if cursor.position() != stored.len() as u64 {
+                return Err(Error::InvalidKv3(format!(
+                    "Zstd {label} has {} trailing bytes after single frame",
+                    (stored.len() as u64).saturating_sub(cursor.position())
+                )));
             }
             out
         }
@@ -201,7 +209,11 @@ impl Kv3V5Block {
         } else {
             str_bytes_len
         };
-        let ints_start = align_up(shorts_end, 4);
+        let ints_start = if count_ints_b1 > 0 {
+            align_up(shorts_end, 4)
+        } else {
+            shorts_end
+        };
         let ints_bytes = count_ints_b1
             .checked_mul(4)
             .ok_or_else(|| Error::InvalidKv3("count_ints_b1 overflow".into()))?;
@@ -256,13 +268,30 @@ impl Kv3V5Block {
         } else {
             self.str_bytes_len
         };
-        align_up(shorts_end, 4)
+        if self.count_ints_b1 > 0 {
+            align_up(shorts_end, 4)
+        } else {
+            shorts_end
+        }
     }
 
     /// Splits `b1[0..str_bytes_len]` into `(strings, trailing_aux_bytes)` using `b1_ints[0]`
     /// as the exact string count when `count_ints_b1 >= 1`.
     pub fn split_strings_and_aux(&self) -> Result<(Vec<String>, &[u8])> {
         if self.str_bytes_len == 0 {
+            if self.count_ints_b1 >= 1 {
+                let ints_start = self.b1_ints_start();
+                let num_strings = u32::from_le_bytes(
+                    self.b1_uncomp[ints_start..ints_start + 4]
+                        .try_into()
+                        .unwrap(),
+                ) as usize;
+                if num_strings != 0 {
+                    return Err(Error::InvalidKv3(format!(
+                        "KV3 string count {num_strings} non-zero for empty string table"
+                    )));
+                }
+            }
             return Ok((Vec::new(), &[]));
         }
         let region = &self.b1_uncomp[..self.str_bytes_len];
@@ -365,8 +394,10 @@ impl Kv3V5Block {
             pad_to(&mut new_b1, 2);
             new_b1.extend_from_slice(&shorts_bytes);
         }
-        pad_to(&mut new_b1, 4);
-        new_b1.extend_from_slice(&ints_bytes);
+        if self.count_ints_b1 > 0 {
+            pad_to(&mut new_b1, 4);
+            new_b1.extend_from_slice(&ints_bytes);
+        }
         if self.count_doubles_b1 > 0 {
             pad_to(&mut new_b1, 8);
             new_b1.extend_from_slice(&doubles_bytes);
@@ -416,9 +447,8 @@ impl Kv3V5Block {
             .checked_add(b2_u_u32)
             .ok_or_else(|| Error::InvalidKv3("uncompressed total overflow".into()))?;
         let count_blobs = read_u32(&self.header, 56);
-        let blobs_bytes = read_u32(&self.header, 60);
         let zstd_blobs_comp =
-            if self.comp_method == 2 && count_blobs > 0 && blobs_bytes > 0 && self.tail_raw.len() >= 4 {
+            if self.comp_method == 2 && count_blobs > 0 && self.tail_raw.len() > 4 {
                 u32::try_from(self.tail_raw.len() - 4)
                     .map_err(|_| Error::InvalidKv3("compressed blobs exceed 4 GiB".into()))?
             } else {

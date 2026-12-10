@@ -160,8 +160,9 @@ cleanup() {
       ready_port="$(printf '%s' "$ready_json" | sed -nE 's/.*"port"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p')"
       ready_token="$(printf '%s' "$ready_json" | sed -nE 's/.*"token"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p')"
       if [[ -n "$ready_port" && -n "$ready_token" ]]; then
-        if LD_PRELOAD= env -u LD_LIBRARY_PATH -u LD_PRELOAD curl -fsS --max-time 2 -X POST \
-          "http://127.0.0.1:${ready_port}/api/shutdown?token=${ready_token}&clean=${clean_flag}" \
+        if printf 'header = "X-Glamour-Token: %s"\n' "$ready_token" | \
+          LD_PRELOAD= env -u LD_LIBRARY_PATH -u LD_PRELOAD curl -fsS --max-time 2 -X POST -K - \
+          "http://127.0.0.1:${ready_port}/api/shutdown?clean=${clean_flag}" \
           >/dev/null 2>&1; then
           shutdown_sent=1
         fi
@@ -205,6 +206,15 @@ cleanup() {
 trap cleanup EXIT
 trap 'GAME_EXIT=130; exit 130' INT
 trap 'GAME_EXIT=143; exit 143' TERM
+
+# Shield glamour-agent, the desktop companion, and Proton's Python runtime if Steam was ever
+# launched from a Linux AppImage that leaked PYTHONHOME/PYTHONPATH pointing into /tmp/.mount_*.
+if [[ "${PYTHONHOME:-}" == /tmp/.mount_* ]]; then
+  unset PYTHONHOME
+fi
+if [[ "${PYTHONPATH:-}" == *"/tmp/.mount_"* ]]; then
+  unset PYTHONPATH
+fi
 
 if [[ -n "$CITADEL_DIR" && -x "$AGENT_BIN" ]]; then
   AGENT_ARGS=(
@@ -256,15 +266,6 @@ if [[ -n "$CITADEL_DIR" && -x "$AGENT_BIN" ]]; then
       LD_PRELOAD= env -u LD_LIBRARY_PATH -u LD_PRELOAD "$DESKTOP_BIN" --steam-session --minimized --agent-pid "$AGENT_PID" >/dev/null 2>&1 &
     fi
   fi
-fi
-
-# Shield Proton's Python runtime if Steam was ever launched from a Linux AppImage that leaked
-# PYTHONHOME/PYTHONPATH pointing into a temporary /tmp/.mount_* FUSE directory.
-if [[ "${PYTHONHOME:-}" == /tmp/.mount_* ]]; then
-  unset PYTHONHOME
-fi
-if [[ "${PYTHONPATH:-}" == *"/tmp/.mount_"* ]]; then
-  unset PYTHONPATH
 fi
 
 # Ensure -condebug is present so glamour-agent detects Match Found before map load.

@@ -30,7 +30,7 @@ Glamour is engineered to operate strictly outside *Deadlock*'s process and anti-
 
 - **Zero DLL injection:** No DLLs or shared libraries are injected into `deadlock.exe` or Steam.
 - **Zero process memory access:** `ReadProcessMemory`, `WriteProcessMemory`, `ptrace`, and memory scanning are never used.
-- **Zero third-party kernel drivers:** Linux mounts via userspace FUSE3 (`FOPEN_DIRECT_IO`); Windows mounts via userspace loopback WebDAV (Windows built-in `WebClient`) with automatic fallback to disk-backed `DirectMaterialized` VPKs.
+- **Zero custom kernel drivers:** Linux mounts via userspace FUSE3 (`FOPEN_DIRECT_IO`); Windows mounts via signed open-source [WinFsp](https://winfsp.dev) (no Administrator privileges or Developer Mode needed at runtime) with automatic zero-driver fallback to disk-backed `DirectMaterialized` VPKs when WinFsp is absent.
 - **Non-destructive VPK overlay:** Glamour mounts a read-only virtual overlay directory at `game/citadel/glamour/` placed above `game/citadel/addons/` in `gameinfo.gi`, preserves Valve's `PGIVersion` token, restores `gameinfo.gi` cleanly on exit, and never modifies or deletes user `.vpk` mods in `addons/`.
 - **No proprietary Valve files redistributed:** Public builds compile standalone Panorama assets with `--no-game`. At launch, `glamour-agent` patches the player's local `pak01_dir.vpk` host layout in memory only.
 

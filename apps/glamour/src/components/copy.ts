@@ -19,7 +19,11 @@ export function isLive(status: LiveRuntimeStatus | null): boolean {
 }
 
 export function heroNameFromSlug(slug: string): string {
-  return slug.charAt(0).toUpperCase() + slug.slice(1);
+  const trimmed = slug.trim();
+  if (!trimmed) return 'Picking hero';
+  const numeric = /^hero_(\d+)$/i.exec(trimmed);
+  if (numeric) return `Hero ${numeric[1]}`;
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
 }
 
 export function plural(n: number, one: string, many = `${one}s`): string {
@@ -44,12 +48,32 @@ export function peerStatusText(peer: LivePeerEntry, hiddenByYou: boolean): strin
       return 'Synced';
     case 'Downloading':
       return 'On the way';
+    case 'Verifying':
+      return 'Checking';
+    case 'Waiting':
+      return 'Waiting';
     case 'Vanilla fallback':
       return 'No mod';
+    case 'Prefer Local':
+      return 'Using yours';
     case 'Blocked: NSFW':
       return 'Hidden, marked adult';
+    case 'Blocked: Streamer SFW':
+      return 'Hidden, streamer mode';
     case 'Blocked: Safety':
       return 'Hidden, failed a safety check';
+    case 'Blocked: Crash Quarantine':
+      return 'Hidden, quarantined';
+    case 'Blocked: Corrupt VPK':
+      return 'Hidden, damaged mod';
+    case 'Blocked: Hash Mismatch':
+      return 'Hidden, failed verification';
+    case 'Blocked: Oversized':
+      return 'Hidden, too large';
+    case 'Blocked: Unsafe URL':
+      return 'Hidden, untrusted source';
+    case 'Blocked: Unsafe Archive':
+      return 'Hidden, unsafe archive';
     case 'Blocked: Unverified Upload':
       return 'Hidden, uploaded by a stranger';
     case 'Hidden':
@@ -88,9 +112,12 @@ const CHECK_COPY: Readonly<Record<string, CheckCopy>> = {
   vfs_mount: { name: 'Mod loading', ok: 'Ready to load mods while you play.' },
   panorama_ui: { name: 'In-game menu', ok: 'Installed.' },
   local_mods: { name: 'Your mods', ok: 'Checked and safe to share.' },
+  cache_storage: { name: 'Mod cache', ok: 'Writable with plenty of room.' },
   steam_install: { name: 'Steam', ok: 'Found.' },
   steam_launch_options: { name: 'Steam launch option', ok: 'Glamour starts with Deadlock.' },
   runtime_bundle: { name: 'Glamour game files', ok: 'Up to date.' },
+  network_bridge: { name: 'Local bridge', ok: 'Reachable on this computer.' },
+  network_server: { name: 'Sync server', ok: 'Reachable.' },
   sync_relay: { name: 'Sync server', ok: 'Reachable.' },
 };
 
@@ -132,10 +159,17 @@ export function checkSentence(check: HealthCheckItem): string {
   if (check.status === 'pass') {
     return CHECK_COPY[check.id]?.ok ?? check.summary;
   }
+  const lowerSummary = check.summary.toLowerCase();
   if (isSteamLauncherUpdate(check)) {
     return 'Deadlock\u2019s Steam launch option points to an older path. Update puts the current one in place.';
   }
   if (check.fixAction && FIX_COPY[check.fixAction]) {
+    if (check.fixAction === 'clear_quarantine' && !lowerSummary.includes('quarantin')) {
+      return check.hint ?? check.summary;
+    }
+    if (check.fixAction === 'setup_steam' && lowerSummary.includes('no steam')) {
+      return check.hint ?? check.summary;
+    }
     return FIX_COPY[check.fixAction];
   }
   return check.hint ?? check.summary;

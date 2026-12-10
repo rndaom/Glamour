@@ -112,6 +112,14 @@ pub fn encode_sync_zstd_level(raw: &[u8], level: i32) -> Result<Vec<u8>> {
     out.extend_from_slice(&(raw.len() as u64).to_le_bytes());
 
     let mut encoder = zstd::stream::write::Encoder::new(out, level)?;
+    if level >= 19 {
+        let needed_wlog = raw
+            .len()
+            .next_power_of_two()
+            .trailing_zeros()
+            .clamp(10, MAX_SYNC_ZSTD_WINDOW_LOG);
+        encoder.window_log(needed_wlog)?;
+    }
     encoder.set_pledged_src_size(Some(raw.len() as u64))?;
     encoder.include_checksum(false)?;
     encoder.write_all(raw)?;

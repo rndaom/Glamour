@@ -28,6 +28,9 @@ export const u32 = (value) => new Kv3U32(value);
 
 /** Pure JS LZ4 raw block decompressor (KV3 v5 comp == 1). */
 export function lz4DecompressBlock(src, expectedSize) {
+  if (!Number.isInteger(expectedSize) || expectedSize < 0) {
+    throw new Error(`Invalid LZ4 expectedSize: ${expectedSize}`);
+  }
   const out = Buffer.allocUnsafe(expectedSize);
   let i = 0;
   let o = 0;
@@ -38,25 +41,36 @@ export function lz4DecompressBlock(src, expectedSize) {
     if (litLen === 15) {
       let b;
       do {
+        if (i >= n) throw new Error('Truncated LZ4 literal length');
         b = src[i++];
         litLen += b;
       } while (b === 255);
     }
     if (litLen > 0) {
+      if (i + litLen > n) throw new Error('LZ4 literal extends past source buffer');
+      if (o + litLen > expectedSize) throw new Error('LZ4 literal exceeds expected output size');
       src.copy(out, o, i, i + litLen);
       i += litLen;
       o += litLen;
     }
     if (i >= n) break;
+    if (i + 2 > n) throw new Error('Truncated LZ4 match offset');
     const offset = src[i] | (src[i + 1] << 8);
     i += 2;
+    if (offset === 0 || offset > o) {
+      throw new Error(`Invalid LZ4 back-reference offset ${offset} at output position ${o}`);
+    }
     let matchLen = (token & 15) + 4;
     if ((token & 15) === 15) {
       let b;
       do {
+        if (i >= n) throw new Error('Truncated LZ4 match length');
         b = src[i++];
         matchLen += b;
       } while (b === 255);
+    }
+    if (o + matchLen > expectedSize) {
+      throw new Error('LZ4 match extends past expected output size');
     }
     let pos = o - offset;
     for (let k = 0; k < matchLen; k++) out[o++] = out[pos++];
@@ -145,7 +159,7 @@ export function decodeKv3(buf) {
   /* frame */ rU16();
   const nb1 = rI32();
   const nb4 = rI32();
-  /* nb8 */ rI32();
+  const nb8 = rI32();
   const ntypes = rI32();
   /* nobj16 */ rU16();
   /* narr16 */ rU16();
@@ -153,7 +167,7 @@ export function decodeKv3(buf) {
   /* csize */ rI32();
   const nblobs = rI32();
   /* blobbytes */ rI32();
-  /* nb2 */ rI32();
+  const nb2 = rI32();
   /* szblk */ rI32();
   const u1 = rI32();
   const c1 = rI32();
@@ -190,28 +204,38 @@ export function decodeKv3(buf) {
   const buf2 = take(u2, c2);
   if (nblobs !== 0) throw new Error('KV3 binary blobs are not supported');
 
+  const shortsStart = nb2 > 0 ? (nb1 + 1) & ~1 : nb1;
+  const A2 = nb2 > 0 ? buf1.subarray(shortsStart, shortsStart + nb2 * 2) : Buffer.alloc(0);
+  const shortsEnd = shortsStart + nb2 * 2;
+  const so = nb4 > 0 ? (shortsEnd + 3) & ~3 : shortsEnd;
+  const A4 = nb4 > 0 ? buf1.subarray(so, so + nb4 * 4) : Buffer.alloc(0);
+  const nstr = nb4 > 0 ? A4.readInt32LE(0) : 0;
+  // Trailing bytes in buf1[0..nb1] after the nstr null-terminated strings are aux_b1 bytes.
   const strs = [];
   let sStart = 0;
-  for (let i = 0; i < nb1; i++) {
+  for (let i = 0; i < nb1 && strs.length < nstr; i++) {
     if (buf1[i] === 0) {
       strs.push(buf1.subarray(sStart, i).toString('utf8'));
       sStart = i + 1;
     }
   }
-  const so = (nb1 + 3) & ~3;
-  const nstr = buf1.readInt32LE(so);
   if (nstr !== strs.length) {
     throw new Error(`KV3 string table mismatch: ${nstr} vs ${strs.length}`);
   }
-  const A4 = buf1.subarray(so, so + nb4 * 4);
+  const A1 = buf1.subarray(sStart, nb1);
+  const intsEnd = so + nb4 * 4;
+  const a8Start = nb8 > 0 ? (intsEnd + 7) & ~7 : intsEnd;
+  const A8 = nb8 > 0 ? buf1.subarray(a8Start, a8Start + nb8 * 8) : Buffer.alloc(0);
 
   let p = nobj * 4;
   const objLens = new Int32Array(nobj);
   for (let i = 0; i < nobj; i++) objLens[i] = buf2.readInt32LE(i * 4);
   const L1 = buf2.subarray(p, p + b1);
   p += b1;
+  let L2 = Buffer.alloc(0);
   if (b2) {
     p = (p + 1) & ~1;
+    L2 = buf2.subarray(p, p + b2 * 2);
     p += b2 * 2;
   }
   if (b4) p = (p + 3) & ~3;
@@ -229,17 +253,67 @@ export function decodeKv3(buf) {
 
   let tPos = 0;
   let i4Pos = 0;
+  let i2Pos = 0;
   let oPos = 0;
   let i1Pos = 0;
-  let a4Pos = 4;
+  let a1Pos = 0;
+  let a2Pos = 0;
+  let a4Pos = nb4 > 0 ? 4 : 0;
+  let a8Pos = 0;
   let i8Pos = 0;
+  const nextA1 = () => A1[a1Pos++];
+  const nextA2 = () => {
+    const v = A2.readInt16LE(a2Pos);
+    a2Pos += 2;
+    return v;
+  };
+  const nextAU2 = () => {
+    const v = A2.readUInt16LE(a2Pos);
+    a2Pos += 2;
+    return v;
+  };
   const nextA4 = () => {
     const v = A4.readInt32LE(a4Pos);
     a4Pos += 4;
     return v;
   };
+  const nextAF4 = () => {
+    const v = A4.readFloatLE(a4Pos);
+    a4Pos += 4;
+    return v;
+  };
+  const nextAI8 = () => {
+    const v = A8.readBigInt64LE(a8Pos);
+    a8Pos += 8;
+    return v;
+  };
+  const nextAU8 = () => {
+    const v = A8.readBigUInt64LE(a8Pos);
+    a8Pos += 8;
+    return v;
+  };
+  const nextAF8 = () => {
+    const v = A8.readDoubleLE(a8Pos);
+    a8Pos += 8;
+    return v;
+  };
+  const nextI2 = () => {
+    const v = L2.readInt16LE(i2Pos);
+    i2Pos += 2;
+    return v;
+  };
+  const nextU2 = () => {
+    const v = L2.readUInt16LE(i2Pos);
+    i2Pos += 2;
+    return v;
+  };
   const nextI4 = () => {
     const v = L4.readInt32LE(i4Pos);
+    i4Pos += 4;
+    return v;
+  };
+  const nextF4 = () => {
+    const v = L4.readFloatLE(i4Pos);
     i4Pos += 4;
     return v;
   };
@@ -261,7 +335,7 @@ export function decodeKv3(buf) {
   const nextType = () => {
     const raw = types[tPos++];
     const flag = raw & 0x80 ? types[tPos++] : 0;
-    return [raw & 0x3f, flag];
+    return [raw & 0x7f, flag];
   };
   const strAt = (idx) => (idx >= 0 && idx < strs.length ? strs[idx] : '');
 
@@ -277,6 +351,22 @@ export function decodeKv3(buf) {
         return 0;
       case 16:
         return 1;
+      case 17:
+        return ['f64', 0];
+      case 18:
+        return ['f64', 1];
+      case 19:
+        return ['f64', aux ? nextAF4() : nextF4()];
+      case 20:
+        return aux ? nextA2() : nextI2();
+      case 21:
+        return aux ? nextAU2() : nextU2();
+      case 22: {
+        const b = aux ? nextA1() : L1[i1Pos++];
+        return b >= 128 ? b - 256 : b;
+      }
+      case 23:
+        return aux ? nextA1() : L1[i1Pos++];
       case 6: {
         const v = strAt(nextI4());
         return f ? new Kv3String(v, f) : v;
@@ -284,17 +374,17 @@ export function decodeKv3(buf) {
       case 11:
         return aux ? nextA4() : nextI4();
       case 12:
-        return new Kv3U32(nextI4() >>> 0);
+        return new Kv3U32((aux ? nextA4() : nextI4()) >>> 0);
       case 26:
         return new Kv3U32(0);
       case 27:
         return new Kv3U32(1);
       case 3:
-        return ['i64', nextI8()];
+        return ['i64', aux ? nextAI8() : nextI8()];
       case 4:
-        return ['u64', nextU8()];
+        return ['u64', aux ? nextAU8() : nextU8()];
       case 5:
-        return ['f64', nextF8()];
+        return ['f64', aux ? nextAF8() : nextF8()];
       case 2:
         return Boolean(L1[i1Pos++]);
       case 8: {
@@ -334,11 +424,15 @@ export function decodeKv3(buf) {
   const root = readVal(rt, rf);
   if (
     tPos !== types.length ||
+    i2Pos !== L2.length ||
     i4Pos !== L4.length ||
     i8Pos !== L8.length ||
     oPos !== nobj ||
     i1Pos !== L1.length ||
-    a4Pos !== A4.length
+    a1Pos !== A1.length ||
+    a2Pos !== A2.length ||
+    a4Pos !== A4.length ||
+    a8Pos !== A8.length
   ) {
     throw new Error('KV3 decode did not consume all buffer bytes');
   }

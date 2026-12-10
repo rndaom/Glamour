@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -25,8 +26,8 @@ use glamour_desktop_core::steam_vdf::{self, SteamDiscovery};
 use glamour_desktop_core::updater::{self, UpdateCheckResult};
 use serde::{Deserialize, Serialize};
 use glamour_agent::config::{
-    BridgeStateSnapshot, SettingsPatch, GlamourSettings, UiCommand, UiPeerEntry, UiSyncProgress,
-    default_cache_dir, default_config_dir,
+    BridgeStateSnapshot, GlamourSettings, SettingsPatch, UiCommand, UiPeerEntry, UiSyncProgress,
+    default_cache_dir, default_config_dir, is_valid_server_url,
 };
 use tauri::image::Image as TauriImage;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
@@ -42,7 +43,79 @@ const MENU_QUIT_ID: &str = "tray_quit";
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const MAX_PORTRAIT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_LOCAL_FONT_BYTES: u64 = 4 * 1024 * 1024;
-const ALLOWED_EXTERNAL_SCHEMES: &[&str] = &["https://", "http://", "steam://"];
+
+static GLAMOUR_SET_DMABUF_DISABLE: AtomicBool = AtomicBool::new(false);
+static PORTRAIT_EXTRACT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Records that Glamour itself injected `WEBKIT_DISABLE_DMABUF_RENDERER=1` at startup so spawned
+/// child tools (e.g. `xdg-open` launching a browser) do not inherit our WebKitGTK workaround.
+pub fn mark_dmabuf_disabled_by_glamour() {
+    GLAMOUR_SET_DMABUF_DISABLE.store(true, Ordering::Relaxed);
+}
+
+#[cfg(target_os = "linux")]
+fn scrub_glamour_child_env(cmd: &mut Command) {
+    steam_vdf::sanitize_linux_appimage_env(cmd);
+    if GLAMOUR_SET_DMABUF_DISABLE.load(Ordering::Relaxed) {
+        cmd.env_remove("WEBKIT_DISABLE_DMABUF_RENDERER");
+    }
+}
+
+/// Runs headless uninstall cleanup (used by the Windows NSIS `PREUNINSTALL` hook via
+/// `Glamour.exe --uninstall-cleanup`). Strips Steam launch options (when Steam is closed),
+/// restores `gameinfo.gi`, and unmounts/removes any virtual mountpoint while preserving the
+/// user's local mod library and settings.
+pub fn run_headless_uninstall_cleanup() {
+    let prefix = branding::canonical_runtime_prefix();
+    let config_dir = default_config_dir();
+    let cache_dir = default_cache_dir();
+    let _ = installer_sync::uninstall_one_click(CoreUninstallRequest {
+        steam_root: None,
+        prefix: Some(prefix),
+        citadel_dir: None,
+        config_dir: Some(config_dir),
+        cache_dir: Some(cache_dir),
+        account_ids: Vec::new(),
+        auto_restart_steam: false,
+        relaunch_steam_after_patch: false,
+        remove_runtime_prefix: true,
+        purge_user_data: false,
+    });
+}
+
+fn is_valid_external_https_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    if rest.is_empty()
+        || trimmed.len() > 2048
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return false;
+        }
+        ipv6
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+}
 
 const LOCAL_DEADLOCK_FONTS: &[(&str, &str, &str, &str, &str)] = &[
     (
@@ -242,7 +315,7 @@ fn unix_now_secs() -> u64 {
 }
 
 fn bundled_runtime_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
-    let res_dir = app.path().resource_dir().ok()?;
+    let res_dir = branding::strip_windows_verbatim_prefix(&app.path().resource_dir().ok()?);
     let runtime = res_dir.join("runtime");
     if runtime.is_dir() {
         Some(runtime)
@@ -254,7 +327,8 @@ fn bundled_runtime_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
 }
 
 fn resolve_citadel_dir() -> Option<PathBuf> {
-    steam_vdf::discover_steam(None, None).deadlock_citadel_dir
+    let steam_root = steam_vdf::discover_steam_root();
+    steam_vdf::resolve_existing_citadel_dir(None, steam_root.as_deref())
 }
 
 fn load_wardrobe_sync() -> Result<WardrobeOverview, String> {
@@ -350,7 +424,28 @@ async fn get_app_info() -> Result<AppInfo, String> {
 
 #[tauri::command]
 async fn get_live_status() -> Result<LiveRuntimeStatus, String> {
-    let core = runtime_status::get_live_runtime_status(None, None, None).await;
+    let (steam_configured, deadlock_found, default_server_url) =
+        tokio::task::spawn_blocking(|| {
+            let steam = steam_vdf::discover_steam(None, None);
+            let configured = steam
+                .accounts
+                .iter()
+                .any(|a| a.glamour_configured && !a.launcher_needs_update);
+            let found = steam.deadlock_citadel_dir.is_some();
+            let settings = GlamourSettings::load_or_default(&default_config_dir().join("settings.json"));
+            (configured, found, settings.server_url)
+        })
+        .await
+        .map_err(|e| format!("get_live_status discovery task failed: {e}"))?;
+
+    let beacon_path = branding::runtime_beacon_path();
+    let core = runtime_status::get_live_runtime_status_with_beacon(
+        &beacon_path,
+        steam_configured,
+        deadlock_found,
+        default_server_url,
+    )
+    .await;
     let parsed_snap = core
         .live_snapshot
         .as_ref()
@@ -406,8 +501,16 @@ async fn setup_steam_one_click(
             resource_dir,
             steam_root: None,
             prefix: None,
-            citadel_dir: req.citadel_dir.map(PathBuf::from),
-            config_dir: req.config_dir.map(PathBuf::from),
+            citadel_dir: req
+                .citadel_dir
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+            config_dir: req
+                .config_dir
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
             server_url: None,
             bridge_url: None,
             account_ids: req.account_ids,
@@ -496,14 +599,11 @@ async fn uninstall_one_click(req: UninstallRequest) -> Result<UninstallResult, S
                     .filter(|p| p.changed)
                     .map(|p| p.account_id.clone())
                     .collect();
-                let mut removed_paths = Vec::new();
-                if res.prefix_removed {
-                    removed_paths.push(prefix.to_string_lossy().into_owned());
-                }
-                if res.user_data_purged {
-                    removed_paths.push(config_dir.to_string_lossy().into_owned());
-                    removed_paths.push(cache_dir.to_string_lossy().into_owned());
-                }
+                let removed_paths: Vec<String> = res
+                    .removed_paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
                 UninstallResult {
                     status: status.to_string(),
                     message: res.message,
@@ -562,6 +662,15 @@ async fn get_hero_portrait_data_url(hero_slug: String) -> Result<Option<String>,
     tokio::task::spawn_blocking(move || {
         let cache_dir = default_cache_dir();
         let cached_png = cache_dir.join("portraits").join(format!("{slug}.png"));
+        if let Some(url) = read_png_as_data_url(&cached_png) {
+            return Ok(Some(url));
+        }
+
+        // Serialize cold-cache extraction so 46 concurrent portrait cards don't open pak01_dir.vpk
+        // simultaneously on first render.
+        let _guard = PORTRAIT_EXTRACT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(url) = read_png_as_data_url(&cached_png) {
             return Ok(Some(url));
         }
@@ -638,9 +747,35 @@ async fn set_hero_sharing(
 }
 
 #[tauri::command]
+async fn set_peer_override(
+    peer_id: String,
+    hidden: Option<bool>,
+    muted: Option<bool>,
+    trusted: Option<bool>,
+) -> Result<GlamourSettings, String> {
+    let config_dir = default_config_dir();
+    mod_overview::set_peer_override(&config_dir, &peer_id, hidden, muted, trusted)
+        .await
+        .map(|res| res.settings)
+        .map_err(|e| format!("failed to update peer override: {e}"))
+}
+
+#[tauri::command]
 async fn update_settings(patch: GlamourSettingsPatch) -> Result<GlamourSettings, String> {
     let config_dir = default_config_dir();
-    let server_url = patch.server_url;
+    let validated_server_url = if let Some(raw_url) = patch.server_url {
+        let trimmed = raw_url.trim().trim_end_matches('/').to_string();
+        if !is_valid_server_url(&trimmed) {
+            return Err(
+                "invalid server URL (expected https://... or http://127.0.0.1 / localhost)"
+                    .to_string(),
+            );
+        }
+        Some(trimmed)
+    } else {
+        None
+    };
+
     let core_patch = SettingsPatch {
         enabled: patch.enabled,
         hide_nsfw: patch.hide_nsfw,
@@ -653,18 +788,57 @@ async fn update_settings(patch: GlamourSettingsPatch) -> Result<GlamourSettings,
         per_hero_prefer_local: patch.per_hero_prefer_local,
     };
 
-    let mut updated = mod_overview::update_settings_and_sync(&config_dir, core_patch)
-        .await
-        .map_err(|e| format!("failed to update settings: {e}"))?
-        .settings;
-
-    if let Some(url) = server_url {
+    let patch_for_disk = core_patch.clone();
+    let updated = tokio::task::spawn_blocking(move || -> Result<GlamourSettings, String> {
         let settings_path = config_dir.join("settings.json");
-        updated.server_url = url;
-        updated.sanitize_in_place();
-        updated
+        let mut settings = GlamourSettings::load_or_default(&settings_path);
+        if let Some(v) = patch_for_disk.enabled {
+            settings.enabled = v;
+        }
+        if let Some(v) = patch_for_disk.hide_nsfw {
+            settings.hide_nsfw = v;
+        }
+        if let Some(v) = patch_for_disk.streamer_sfw_only {
+            settings.streamer_sfw_only = v;
+        }
+        if let Some(v) = patch_for_disk.allow_stranger_uploads {
+            settings.allow_stranger_uploads = v;
+        }
+        if let Some(v) = patch_for_disk.vanilla_when_peer_unmodded {
+            settings.vanilla_when_peer_unmodded = v;
+        }
+        if let Some(v) = patch_for_disk.max_download_wait_ms {
+            settings.max_download_wait_ms = v;
+        }
+        if let Some(v) = patch_for_disk.cache_cap_mb {
+            settings.cache_cap_mb = v;
+        }
+        if let Some(ref map) = patch_for_disk.per_hero_share {
+            for (k, &v) in map {
+                settings.per_hero_share.insert(k.to_ascii_lowercase(), v);
+            }
+        }
+        if let Some(ref map) = patch_for_disk.per_hero_prefer_local {
+            for (k, &v) in map {
+                settings
+                    .per_hero_prefer_local
+                    .insert(k.to_ascii_lowercase(), v);
+            }
+        }
+        if let Some(url) = validated_server_url {
+            settings.server_url = url;
+        }
+        settings.sanitize_in_place();
+        settings
             .save(&settings_path)
-            .map_err(|e| format!("failed to persist serverUrl: {e}"))?;
+            .map_err(|e| format!("failed to persist settings: {e}"))?;
+        Ok(settings)
+    })
+    .await
+    .map_err(|e| format!("update_settings task failed: {e}"))??;
+
+    if let Ok(cmd) = serde_json::to_value(UiCommand::UpdateSettings { patch: core_patch }) {
+        let _ = runtime_status::forward_live_command(&cmd).await;
     }
 
     Ok(updated)
@@ -752,10 +926,12 @@ async fn run_health_remediation(
     app: tauri::AppHandle,
     action_id: String,
     auto_restart_steam: Option<bool>,
+    check_network: Option<bool>,
 ) -> Result<HealthRemediationResponse, String> {
     let resource_dir = bundled_runtime_dir(&app);
     let action_for_task = action_id.clone();
     let restart = auto_restart_steam.unwrap_or(false);
+    let net_check = check_network.unwrap_or(true);
 
     let outcome = tokio::task::spawn_blocking(move || {
         health::run_remediation(
@@ -772,7 +948,7 @@ async fn run_health_remediation(
     .map_err(|e| e.to_string())?;
 
     let report = health::run_health_check(HealthCheckOptions {
-        check_network: true,
+        check_network: net_check,
         ..HealthCheckOptions::default()
     })
     .await;
@@ -837,15 +1013,21 @@ async fn open_folder(app: tauri::AppHandle, target: String) -> Result<(), String
     .map_err(|e| format!("open_folder task failed: {e}"))??;
 
     #[cfg(target_os = "linux")]
-    if std::env::var_os("APPDIR").is_some() {
+    if std::env::var_os("APPDIR").is_some()
+        || GLAMOUR_SET_DMABUF_DISABLE.load(Ordering::Relaxed)
+    {
         let mut cmd = Command::new("xdg-open");
-        steam_vdf::sanitize_linux_appimage_env(&mut cmd);
-        cmd.arg(&path)
+        scrub_glamour_child_env(&mut cmd);
+        let mut child = cmd
+            .arg(&path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("failed to open folder: {e}"))?;
+        let _ = std::thread::spawn(move || {
+            let _ = child.wait();
+        });
         return Ok(());
     }
 
@@ -857,22 +1039,25 @@ async fn open_folder(app: tauri::AppHandle, target: String) -> Result<(), String
 #[tauri::command]
 async fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
     let trimmed = url.trim();
-    let allowed = ALLOWED_EXTERNAL_SCHEMES
-        .iter()
-        .any(|scheme| trimmed.starts_with(scheme));
-    if !allowed {
-        return Err("refused to open unsupported URL scheme".to_string());
+    if !is_valid_external_https_url(trimmed) {
+        return Err("refused to open unsupported URL (only valid https:// URLs are allowed)".to_string());
     }
     #[cfg(target_os = "linux")]
-    if std::env::var_os("APPDIR").is_some() {
+    if std::env::var_os("APPDIR").is_some()
+        || GLAMOUR_SET_DMABUF_DISABLE.load(Ordering::Relaxed)
+    {
         let mut cmd = Command::new("xdg-open");
-        steam_vdf::sanitize_linux_appimage_env(&mut cmd);
-        cmd.arg(trimmed)
+        scrub_glamour_child_env(&mut cmd);
+        let mut child = cmd
+            .arg(trimmed)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("failed to open URL: {e}"))?;
+        let _ = std::thread::spawn(move || {
+            let _ = child.wait();
+        });
         return Ok(());
     }
     app.opener()
@@ -933,18 +1118,39 @@ async fn copy_text(text: String) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
         #[cfg(target_os = "windows")]
-        let candidates: &[(&str, &[&str])] = &[("clip", &[])];
+        let candidates: &[(&str, &[&str])] = &[("clip.exe", &[])];
 
         for &(bin, args) in candidates {
-            if let Ok(mut child) = Command::new(bin)
-                .args(args)
+            let mut cmd = Command::new(bin);
+            cmd.args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
+                .stderr(Stdio::null());
+            #[cfg(target_os = "linux")]
+            scrub_glamour_child_env(&mut cmd);
+            #[cfg(target_os = "windows")]
             {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            if let Ok(mut child) = cmd.spawn() {
                 if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(text.as_bytes());
+                    #[cfg(target_os = "windows")]
+                    {
+                        // Write UTF-16LE with BOM so clip.exe preserves non-ASCII characters
+                        // regardless of the active Windows OEM codepage.
+                        let mut wide = Vec::with_capacity(2 + text.len() * 2);
+                        wide.extend_from_slice(&[0xFF, 0xFE]);
+                        for unit in text.encode_utf16() {
+                            wide.extend_from_slice(&unit.to_le_bytes());
+                        }
+                        let _ = stdin.write_all(&wide);
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        let _ = stdin.write_all(text.as_bytes());
+                    }
                 }
                 if child.wait().is_ok_and(|s| s.success()) {
                     return Ok(());
@@ -970,8 +1176,9 @@ fn is_window_visible(window: tauri::WebviewWindow) -> bool {
 
 #[tauri::command]
 async fn step_aside_for_game(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.minimize();
+    if let Some(window) = app.get_webview_window("main")
+        && window.minimize().is_ok()
+    {
         emit_window_visible(&window, false);
     }
     Ok(())
@@ -1024,7 +1231,7 @@ impl LaunchMode {
 }
 
 struct LifecycleState {
-    steam_session: bool,
+    steam_session: AtomicBool,
     tray_available: AtomicBool,
     exiting: AtomicBool,
 }
@@ -1120,7 +1327,8 @@ fn spawn_steam_session_watcher(app: tauri::AppHandle, agent_pid: Option<u32>) {
 
         loop {
             if let Some(state) = app.try_state::<LifecycleState>()
-                && state.exiting.load(Ordering::Relaxed)
+                && (state.exiting.load(Ordering::Relaxed)
+                    || !state.steam_session.load(Ordering::Relaxed))
             {
                 return;
             }
@@ -1165,6 +1373,9 @@ fn spawn_steam_session_watcher(app: tauri::AppHandle, agent_pid: Option<u32>) {
 
                 if still_dead {
                     if let Some(state) = app.try_state::<LifecycleState>() {
+                        if !state.steam_session.load(Ordering::Relaxed) {
+                            return;
+                        }
                         state.exiting.store(true, Ordering::Relaxed);
                     }
                     app.exit(0);
@@ -1206,13 +1417,17 @@ pub fn run() {
             let incoming = LaunchMode::from_args(argv);
             // If Steam launches Glamour while it's already running, never steal focus over Deadlock.
             if !incoming.steam_session && !incoming.start_minimized {
+                // User manually launched Glamour: promote out of auto-closing Steam session mode.
+                if let Some(state) = app.try_state::<LifecycleState>() {
+                    state.steam_session.store(false, Ordering::Relaxed);
+                }
                 show_and_focus_main(app);
             }
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(LifecycleState {
-            steam_session: launch_mode.steam_session,
+            steam_session: AtomicBool::new(launch_mode.steam_session),
             tray_available: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
         })
@@ -1248,9 +1463,14 @@ pub fn run() {
             tauri::WindowEvent::Focused(true) => {
                 let _ = window.emit(WINDOW_VISIBLE_EVENT, true);
             }
+            tauri::WindowEvent::Resized(_) => {
+                if window.is_minimized().unwrap_or(false) {
+                    let _ = window.emit(WINDOW_VISIBLE_EVENT, false);
+                }
+            }
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 if let Some(state) = window.app_handle().try_state::<LifecycleState>()
-                    && state.steam_session
+                    && state.steam_session.load(Ordering::Relaxed)
                     && state.tray_available.load(Ordering::Relaxed)
                     && !state.exiting.load(Ordering::Relaxed)
                 {
@@ -1275,6 +1495,7 @@ pub fn run() {
             select_hero_slot,
             select_global_pack,
             set_hero_sharing,
+            set_peer_override,
             update_settings,
             import_vpk_file,
             clear_peer_cache,
@@ -1297,7 +1518,19 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{LaunchMode, env_flag_enabled_value};
+    use super::{LaunchMode, env_flag_enabled_value, is_valid_external_https_url};
+
+    #[test]
+    fn validates_external_https_urls_strictly() {
+        assert!(is_valid_external_https_url("https://github.com/rndaom/glamour"));
+        assert!(is_valid_external_https_url("https://winfsp.dev/rel/"));
+        assert!(!is_valid_external_https_url("http://github.com/rndaom/glamour"));
+        assert!(!is_valid_external_https_url("file:///etc/passwd"));
+        assert!(!is_valid_external_https_url("javascript:alert(1)"));
+        assert!(!is_valid_external_https_url("https://"));
+        assert!(!is_valid_external_https_url("https://example.com/a b"));
+        assert!(!is_valid_external_https_url("https://example.com/\nfoo"));
+    }
 
     #[test]
     fn parses_software_renderer_env_flags() {

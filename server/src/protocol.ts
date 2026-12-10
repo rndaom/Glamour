@@ -241,6 +241,7 @@ export interface MultipartAbortResponse {
 export interface FlagRequest {
   sha256: string;
   reason: FlagReason;
+  gbModId?: number;
 }
 
 export interface FlagResponse {

@@ -52,7 +52,7 @@ const MULTIPART_COMPLETE_MIN_TIMEOUT_SECS: u64 = 90;
 const MULTIPART_COMPLETE_MAX_TIMEOUT_SECS: u64 = 180;
 const MULTIPART_ABORT_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const WS_LEAVE_TIMEOUT: Duration = Duration::from_secs(1);
+const WS_LEAVE_TIMEOUT: Duration = Duration::from_millis(350);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
 const WS_PONG_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_JOIN_URGENT_MIN_INTERVAL: Duration = Duration::from_millis(400);
@@ -245,6 +245,16 @@ fn same_origin(a: &Url, b: &Url) -> bool {
 
 fn matches_loopback_gb_mirror(url: &Url, mirrors: &[Url]) -> bool {
     mirrors.iter().any(|mirror| same_origin(url, mirror))
+}
+
+fn is_gamebanana_origin(url: &Url, mirrors: &[Url]) -> bool {
+    if matches_loopback_gb_mirror(url, mirrors) {
+        return true;
+    }
+    matches!(
+        url.host_str().map(str::to_ascii_lowercase).as_deref(),
+        Some("files.gamebanana.com" | "gamebanana.com")
+    )
 }
 
 /// Validates that an untrusted peer mod download URL (or any redirect target) strictly
@@ -636,6 +646,9 @@ impl Drop for SyncProgressGuard {
     }
 }
 
+type InFlightDownloadKey = (u64, String, String, Option<String>);
+type ActiveMatchCancelState = Option<(u64, watch::Receiver<bool>)>;
+
 #[derive(Clone)]
 pub struct SyncClient {
     http: reqwest::Client,
@@ -654,8 +667,9 @@ pub struct SyncClient {
     hero_uploads: Arc<Mutex<HashMap<String, InFlightHeroUpload>>>,
     upload_sem: Arc<Semaphore>,
     heavy_upload_sem: Arc<Semaphore>,
-    in_flight_downloads: Arc<Mutex<HashSet<(u64, String, String)>>>,
+    in_flight_downloads: Arc<Mutex<HashSet<InFlightDownloadKey>>>,
     download_sem: Arc<Semaphore>,
+    active_match_cancel: Arc<Mutex<ActiveMatchCancelState>>,
 }
 
 impl SyncClient {
@@ -756,13 +770,25 @@ impl SyncClient {
             if attempt.previous().len() >= MAX_DOWNLOAD_REDIRECTS {
                 return attempt.error("blocked redirect: too many redirects");
             }
-            let server_url = engine.settings().server_url;
+            let server_url = engine.effective_server_url();
+            let started_on_gb = attempt
+                .previous()
+                .first()
+                .is_some_and(|first| is_gamebanana_origin(first, &mirrors));
             match validate_download_url_with_mirrors(
                 attempt.url().as_str(),
                 &server_url,
                 &mirrors,
             ) {
-                Ok(_) => attempt.follow(),
+                Ok(validated) => {
+                    if started_on_gb && !is_gamebanana_origin(&validated, &mirrors) {
+                        attempt.error(
+                            "blocked redirect: GameBanana download cannot redirect to non-GameBanana origin",
+                        )
+                    } else {
+                        attempt.follow()
+                    }
+                }
                 Err(reason) => attempt.error(format!("blocked redirect: {reason}")),
             }
         })
@@ -773,10 +799,7 @@ impl SyncClient {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
-            .redirect(Self::build_redirect_policy(
-                Arc::clone(&engine),
-                Arc::clone(&mirrors_arc),
-            ))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent("Glamour/0.1")
             .build()
             .expect("reqwest rpc client");
@@ -799,10 +822,7 @@ impl SyncClient {
         let upload_http = reqwest::Client::builder()
             .connect_timeout(TRANSFER_CONNECT_TIMEOUT)
             .tcp_keepalive(UPLOAD_TCP_KEEPALIVE)
-            .redirect(Self::build_redirect_policy(
-                Arc::clone(&engine),
-                Arc::clone(&mirrors_arc),
-            ))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent("Glamour/0.1")
             .build()
             .expect("reqwest upload client");
@@ -826,17 +846,12 @@ impl SyncClient {
             heavy_upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_HEAVY_UPLOADS)),
             in_flight_downloads: Arc::new(Mutex::new(HashSet::new())),
             download_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PEER_DOWNLOADS)),
+            active_match_cancel: Arc::new(Mutex::new(None)),
         }
     }
 
     fn is_gamebanana_url(&self, url: &Url) -> bool {
-        if matches_loopback_gb_mirror(url, &self.loopback_gb_mirrors) {
-            return true;
-        }
-        matches!(
-            url.host_str().map(str::to_ascii_lowercase).as_deref(),
-            Some("files.gamebanana.com" | "gamebanana.com")
-        )
+        is_gamebanana_origin(url, &self.loopback_gb_mirrors)
     }
 
     fn register_hero_upload(
@@ -2211,13 +2226,27 @@ impl SyncClient {
     }
 
     pub async fn flag_mod(&self, slice_sha256: &str, reason: &str) -> bool {
+        self.flag_mod_with_gb(slice_sha256, reason, None).await
+    }
+
+    pub async fn flag_mod_with_gb(
+        &self,
+        slice_sha256: &str,
+        reason: &str,
+        gb_mod_id: Option<u64>,
+    ) -> bool {
         let base_url = self
             .engine
-            .settings()
-            .server_url
+            .effective_server_url()
             .trim_end_matches('/')
             .to_string();
-        let body = serde_json::json!({ "sha256": slice_sha256, "reason": reason }).to_string();
+        let mut payload = serde_json::json!({ "sha256": slice_sha256, "reason": reason });
+        if let Some(id) = gb_mod_id
+            && id > 0
+        {
+            payload["gbModId"] = serde_json::json!(id);
+        }
+        let body = payload.to_string();
         let payload_sha = sha256_hex(body.as_bytes());
         let mut clock_retried = false;
         let mut attempt = 0usize;
@@ -2292,6 +2321,13 @@ impl SyncClient {
     ) {
         let match_epoch = self.engine.match_epoch();
         let (dl_cancel_tx, dl_cancel_rx) = watch::channel(false);
+        {
+            let mut g = self
+                .active_match_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *g = Some((match_epoch, dl_cancel_rx.clone()));
+        }
         let _dl_cancel_guard = MatchCancelOnDrop(dl_cancel_tx);
 
         let base_url = self
@@ -2410,6 +2446,7 @@ impl SyncClient {
             loop {
                 let mut check_join_flush = false;
                 tokio::select! {
+                    biased;
                     _ = cancel_rx.recv() => {
                         let _ = tokio::time::timeout(WS_LEAVE_TIMEOUT, async {
                             let _ = write.send(Message::Text(r#"{"type":"leave"}"#.into())).await;
@@ -2508,7 +2545,11 @@ impl SyncClient {
                                         return;
                                     }
                                     4001 => {
-                                        self.sync_clock_from_server_health(&base_url).await;
+                                        tokio::select! {
+                                            biased;
+                                            _ = cancel_rx.recv() => return,
+                                            _ = self.sync_clock_from_server_health(&base_url) => {}
+                                        }
                                         backoff_secs = backoff_secs.max(5);
                                         break;
                                     }
@@ -2553,8 +2594,13 @@ impl SyncClient {
                                                 last_sent_hero = Some(slug);
                                             }
                                             let deadline = Instant::now() + wait_budget;
-                                            let needed =
-                                                self.engine.process_room_state(&peers, deadline);
+                                            let needed = self
+                                                .engine
+                                                .process_room_state_for_epoch(
+                                                    match_epoch,
+                                                    &peers,
+                                                    deadline,
+                                                );
                                             for (slug, peer_id, desc) in needed {
                                                 let client = self.clone();
                                                 let base = base_url.clone();
@@ -2576,8 +2622,10 @@ impl SyncClient {
                                         ServerRoomMsg::Pong => {}
                                         ServerRoomMsg::Error { message } => {
                                             if message.contains("Must join room") {
-                                                joined_ack = false;
-                                                last_sent_hero = None;
+                                                eprintln!(
+                                                    "[glamour-sync] match={match_id} server rejected frame ('Must join room'); reconnecting"
+                                                );
+                                                break;
                                             } else {
                                                 eprintln!("[glamour-sync] room error: {message}");
                                             }
@@ -2896,17 +2944,43 @@ impl SyncClient {
     ) {
         let base_url = self
             .engine
-            .settings()
-            .server_url
+            .effective_server_url()
             .trim_end_matches('/')
             .to_string();
         let req_epoch = self.engine.match_epoch();
         let peer_id = self
             .engine
             .peer_id_for_hero_hash(hero_slug, &desc.slice_sha256);
-        let _ = self
-            .fetch_and_apply_peer_mod_scoped(&base_url, req_epoch, peer_id.as_deref(), hero_slug, desc)
+        let cancel_watch = {
+            let g = self
+                .active_match_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.as_ref()
+                .filter(|(ep, _)| *ep == req_epoch)
+                .map(|(_, rx)| rx.clone())
+        };
+        if let Some(rx) = cancel_watch {
+            self.fetch_and_apply_peer_mod_cancellable(
+                &base_url,
+                req_epoch,
+                peer_id,
+                hero_slug,
+                desc,
+                rx,
+            )
             .await;
+        } else {
+            let _ = self
+                .fetch_and_apply_peer_mod_scoped(
+                    &base_url,
+                    req_epoch,
+                    peer_id.as_deref(),
+                    hero_slug,
+                    desc,
+                )
+                .await;
+        }
     }
 
     async fn fetch_and_apply_peer_mod_cancellable(
@@ -2980,8 +3054,13 @@ impl SyncClient {
             return Err(PeerDownloadError::InvalidHash(desc.slice_sha256.clone()));
         };
 
-        // Deduplicate concurrent downloads for the exact same (match_epoch, hero_slug, sha256) (AGT-C2).
-        let dedup_key = (req_epoch, hero_slug.to_string(), expected_sha.clone());
+        // Deduplicate concurrent downloads for the exact same (match_epoch, hero_slug, sha256, peer_id) (AGT-C2).
+        let dedup_key = (
+            req_epoch,
+            hero_slug.to_string(),
+            expected_sha.clone(),
+            peer_id.map(str::to_string),
+        );
         let _dl_guard = {
             let mut g = self
                 .in_flight_downloads
@@ -3053,6 +3132,21 @@ impl SyncClient {
 
         let primary_is_gb = self.is_gamebanana_url(&validated_primary);
         if !primary_is_gb {
+            if !self.engine.is_r2_fallback_allowed_for_peer(peer_id) {
+                let status = if self.engine.settings().streamer_sfw_only {
+                    "Blocked: Streamer SFW"
+                } else {
+                    "Blocked: Unverified Upload"
+                };
+                self.engine.mark_peer_download_failed_for_epoch(
+                    req_epoch,
+                    peer_id,
+                    Some(&expected_sha),
+                    hero_slug,
+                    status,
+                );
+                return Err(PeerDownloadError::Unavailable(status.into()));
+            }
             return self
                 .fetch_direct_r2_slice(
                     &primary_url,

@@ -45,8 +45,8 @@ interface ChunkAssembly {
 }
 
 type OutboundEntry =
-  | { kind: 'cmd'; cmdJson: string }
-  | { kind: 'reconnect' };
+  | { kind: 'cmd'; seq: number; cmdJson: string }
+  | { kind: 'reconnect'; seq: number };
 
 const CONFIG_ATTR = 'GlamourBridgeConfig';
 const DEFAULT_BOOT_TIMEOUT_S = 6.0;
@@ -178,6 +178,7 @@ export class GlamourBridge {
   private transport: BridgeTransport = 'offline';
   private lastError = '';
   private cmdSeq = 1;
+  private lastCmdSeq = 0;
   private pendingOutbound: OutboundEntry[] = [];
   private chunks = new Map<number, ChunkAssembly>();
 
@@ -185,7 +186,7 @@ export class GlamourBridge {
   private stateListeners: Array<(state: StateSnapshot) => void> = [];
   private statusListeners: Array<(status: BridgeStatus) => void> = [];
   private soundGenListeners: Array<(soundGen: number) => void> = [];
-  private ackListeners: Array<(ack: { ok: boolean; error?: string; soundGen?: number }) => void> = [];
+  private ackListeners: Array<(ack: { ok: boolean; seq?: number; error?: string; soundGen?: number }) => void> = [];
 
   constructor(options: GlamourBridgeOptions = {}) {
     this.api = options.api ?? $;
@@ -239,7 +240,7 @@ export class GlamourBridge {
       if (last && last.kind === 'reconnect') {
         return;
       }
-      if (this.enqueueOutbound({ kind: 'reconnect' })) {
+      if (this.enqueueOutbound({ kind: 'reconnect', seq: this.cmdSeq++ })) {
         return;
       }
     }
@@ -254,7 +255,13 @@ export class GlamourBridge {
       return false;
     }
 
-    return this.enqueueOutbound({ kind: 'cmd', cmdJson: serialized });
+    const seq = this.cmdSeq++;
+    this.lastCmdSeq = seq;
+    return this.enqueueOutbound({ kind: 'cmd', seq, cmdJson: serialized });
+  }
+
+  getLastCommandSeq(): number {
+    return this.lastCmdSeq;
   }
 
   getState(): StateSnapshot {
@@ -293,7 +300,9 @@ export class GlamourBridge {
     };
   }
 
-  onAck(listener: (ack: { ok: boolean; error?: string; soundGen?: number }) => void): () => void {
+  onAck(
+    listener: (ack: { ok: boolean; seq?: number; error?: string; soundGen?: number }) => void,
+  ): () => void {
     this.ackListeners.push(listener);
     return () => {
       this.ackListeners = this.ackListeners.filter((l) => l !== listener);
@@ -333,6 +342,7 @@ export class GlamourBridge {
         this.transport = transport;
         this.lastError = typeof parsed.error === 'string' ? parsed.error : '';
         if (transport === 'offline') {
+          this.chunks.clear();
           if (this.state.connected) {
             this.state = { ...this.state, connected: false };
             this.notifyState();
@@ -459,7 +469,7 @@ export class GlamourBridge {
       }
       for (const listener of this.ackListeners) {
         try {
-          listener({ ok: msg.ok, error: msg.error, soundGen: msg.soundGen });
+          listener({ ok: msg.ok, seq: msg.seq, error: msg.error, soundGen: msg.soundGen });
         } catch {
           // isolate listener errors
         }
@@ -566,7 +576,7 @@ export class GlamourBridge {
     if (!isPanelValid(this.htmlPanel) || typeof this.htmlPanel.SetURL !== 'function') {
       return false;
     }
-    const seq = this.cmdSeq++;
+    const seq = entry.seq;
     try {
       const url =
         entry.kind === 'reconnect'

@@ -81,6 +81,24 @@ impl Default for GlamourSettings {
     }
 }
 
+pub fn is_valid_server_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => !host.is_empty(),
+        "http" => matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1"),
+        _ => false,
+    }
+}
+
 impl GlamourSettings {
     pub fn load_or_default(path: &Path) -> Self {
         let mut settings = match std::fs::read_to_string(path) {
@@ -115,9 +133,18 @@ impl GlamourSettings {
             .max_download_wait_ms
             .clamp(MIN_DOWNLOAD_WAIT_MS, MAX_DOWNLOAD_WAIT_MS);
         self.cache_cap_mb = self.cache_cap_mb.clamp(MIN_CACHE_CAP_MB, MAX_CACHE_CAP_MB);
-        if self.server_url.trim().is_empty() {
+        let trimmed_url = self.server_url.trim().to_string();
+        if is_valid_server_url(&trimmed_url) {
+            self.server_url = trimmed_url;
+        } else {
             self.server_url = DEFAULT_SERVER_URL.into();
         }
+        self.quarantined_hashes = self
+            .quarantined_hashes
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -334,6 +361,8 @@ pub struct UiPeerEntry {
     pub player_name: String,
     pub mod_name: String,
     pub slice_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gb_mod_id: Option<u64>,
     pub status: String, // "Loaded" | "Downloading" | "Vanilla fallback" | "Blocked: NSFW" | "Blocked: Safety" | "Blocked: Unverified Upload" | "Hidden"
     pub hidden: bool,
     pub muted: bool,
@@ -381,6 +410,8 @@ pub enum UiCommand {
         #[serde(rename = "sliceSha256")]
         slice_sha256: String,
         reason: String,
+        #[serde(default, rename = "gbModId")]
+        gb_mod_id: Option<u64>,
     },
     UpdateSettings {
         patch: SettingsPatch,
@@ -513,11 +544,30 @@ pub fn migrate_legacy_synclock_config_from(
     if legacy_key.is_file() {
         let dest_key = target_dir.join("device.key");
         if !dest_key.exists() {
-            std::fs::copy(&legacy_key, &dest_key)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&dest_key, std::fs::Permissions::from_mode(0o600));
+            let key_bytes = std::fs::read(&legacy_key)?;
+            let seq = SETTINGS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_key =
+                target_dir.join(format!(".device.key.tmp.{}.{seq}", std::process::id()));
+            let write_res = (|| -> std::io::Result<()> {
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let mut f = opts.open(&tmp_key)?;
+                f.write_all(&key_bytes)?;
+                f.sync_all()?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                let _ = std::fs::remove_file(&tmp_key);
+                return Err(e);
+            }
+            if let Err(e) = std::fs::rename(&tmp_key, &dest_key) {
+                let _ = std::fs::remove_file(&tmp_key);
+                return Err(e);
             }
             migrated_any = true;
         }
@@ -533,11 +583,27 @@ pub fn migrate_legacy_synclock_config_from(
                     parsed.server_url = DEFAULT_SERVER_URL.into();
                 }
                 parsed.sanitize_in_place();
-                let serialized = serde_json::to_string_pretty(&parsed)
+                parsed
+                    .save(&dest_settings)
                     .map_err(std::io::Error::other)?;
-                std::fs::write(&dest_settings, serialized.as_bytes())?;
             } else {
-                std::fs::copy(&legacy_settings, &dest_settings)?;
+                let seq = SETTINGS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp_settings =
+                    target_dir.join(format!("settings.json.tmp.{}.{seq}", std::process::id()));
+                let write_res = (|| -> std::io::Result<()> {
+                    let mut f = File::create(&tmp_settings)?;
+                    f.write_all(raw.as_bytes())?;
+                    f.sync_all()?;
+                    Ok(())
+                })();
+                if let Err(e) = write_res {
+                    let _ = std::fs::remove_file(&tmp_settings);
+                    return Err(e);
+                }
+                if let Err(e) = std::fs::rename(&tmp_settings, &dest_settings) {
+                    let _ = std::fs::remove_file(&tmp_settings);
+                    return Err(e);
+                }
             }
             migrated_any = true;
         }

@@ -142,11 +142,24 @@ $PanoramaDir = Remove-WinVerbatimPrefix $PanoramaDir
 
 $BridgePort = if ($env:GLAMOUR_BRIDGE_PORT) { $env:GLAMOUR_BRIDGE_PORT } elseif ($env:SYNCLOCK_BRIDGE_PORT) { $env:SYNCLOCK_BRIDGE_PORT } else { "38471" }
 
-$CitadelDir = Remove-WinVerbatimPrefix $env:DEADLOCK_CITADEL_DIR
+function Normalize-CitadelDir {
+    param([string]$PathValue)
+    $clean = Remove-WinVerbatimPrefix $PathValue
+    if ([string]::IsNullOrWhiteSpace($clean)) { return $null }
+    $trimmed = $clean.TrimEnd('\', '/')
+    $nested = Join-Path $trimmed "game\citadel"
+    if (Test-Path -LiteralPath (Join-Path $nested "pak01_dir.vpk")) {
+        return $nested
+    }
+    return $trimmed
+}
+
+$CitadelDir = Normalize-CitadelDir $env:DEADLOCK_CITADEL_DIR
 if (-not $CitadelDir -or -not (Test-Path -LiteralPath (Join-Path $CitadelDir "pak01_dir.vpk"))) {
     $CitadelDir = $null
-    if ($InstalledCitadelDir -and (Test-Path -LiteralPath (Join-Path $InstalledCitadelDir "pak01_dir.vpk"))) {
-        $CitadelDir = $InstalledCitadelDir
+    $NormInstalledCitadel = Normalize-CitadelDir $InstalledCitadelDir
+    if ($NormInstalledCitadel -and (Test-Path -LiteralPath (Join-Path $NormInstalledCitadel "pak01_dir.vpk"))) {
+        $CitadelDir = $NormInstalledCitadel
     }
     if (-not $CitadelDir) {
         foreach ($cand in (Find-SteamCitadelCandidates)) {
@@ -285,8 +298,8 @@ try {
             try {
                 $readyInfo = Get-Content -Raw -LiteralPath $ReadyFile | ConvertFrom-Json
                 if ($readyInfo -and $readyInfo.port -and $readyInfo.token) {
-                    $shutdownUrl = "http://127.0.0.1:$($readyInfo.port)/api/shutdown?token=$($readyInfo.token)&clean=$cleanFlag"
-                    Invoke-WebRequest -UseBasicParsing -Method Post -Uri $shutdownUrl -TimeoutSec 2 | Out-Null
+                    $shutdownUrl = "http://127.0.0.1:$($readyInfo.port)/api/shutdown?clean=$cleanFlag"
+                    Invoke-WebRequest -UseBasicParsing -Method Post -Uri $shutdownUrl -Headers @{ "X-Glamour-Token" = [string]$readyInfo.token } -TimeoutSec 2 | Out-Null
                     $null = $AgentProc.WaitForExit(3000)
                 }
             } catch {}

@@ -42,21 +42,28 @@ if ((Test-Path (Join-Path $ScriptDir "glamour-agent.exe")) -or (Test-Path (Join-
     $BundleRoot = Split-Path -Parent $ScriptDir
 }
 
+function Normalize-CitadelDir {
+    param([string]$RawPath)
+    if ([string]::IsNullOrWhiteSpace($RawPath)) { return $null }
+    $trimmed = $RawPath.TrimEnd('\', '/')
+    $nested = Join-Path $trimmed "game\citadel"
+    if (Test-Path (Join-Path $nested "pak01_dir.vpk")) {
+        return $nested
+    }
+    return $trimmed
+}
+
 function Resolve-CitadelDir {
     param([string]$ExplicitPath)
 
     if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
-        $trimmed = $ExplicitPath.TrimEnd('\', '/')
-        $nested = Join-Path $trimmed "game\citadel"
-        if (Test-Path (Join-Path $nested "pak01_dir.vpk")) {
-            return $nested
-        }
-        return $trimmed
+        return Normalize-CitadelDir $ExplicitPath
     }
 
     $candidates = New-Object System.Collections.Generic.List[string]
     if (-not [string]::IsNullOrWhiteSpace($env:DEADLOCK_CITADEL_DIR)) {
-        $candidates.Add($env:DEADLOCK_CITADEL_DIR)
+        $normEnv = Normalize-CitadelDir $env:DEADLOCK_CITADEL_DIR
+        if ($normEnv) { $candidates.Add($normEnv) }
     }
 
     $steamRoots = New-Object System.Collections.Generic.List[string]

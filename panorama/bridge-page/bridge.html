@@ -17,7 +17,9 @@
   var TITLE_PACE_MS = 16;
   var MAX_QUEUED_MSGS = 16;
   var HTTP_POLL_MS = 2500;
+  var HTTP_POLL_MAX_MS = 10000;
   var HTTP_TIMEOUT_MS = 3500;
+  var HTTP_CMD_TIMEOUT_MS = 15000;
   var WS_BACKOFF_MIN_MS = 1000;
   var WS_BACKOFF_MAX_MS = 8000;
 
@@ -28,10 +30,13 @@
   var wsBackoffMs = WS_BACKOFF_MIN_MS;
   var wsRetryTimer = null;
   var httpPollTimer = null;
+  var httpPollActive = false;
+  var httpPollDelayMs = HTTP_POLL_MS;
   var httpConnected = false;
   var pollInFlight = false;
   var pollEpoch = 0;
   var lastCmdSeq = 0;
+  var lastStatusKey = "";
   var outSeq = 1;
   // Message-level queue so multi-chunk snapshots are NEVER truncated mid-message.
   // Each item: { kind: "snapshot"|"ack"|"status"|"ready"|"other", frames: string[] }
@@ -116,12 +121,27 @@
     return "other";
   }
 
+  function dropQueuedSnapshots() {
+    for (var i = msgQueue.length - 1; i >= 0; i--) {
+      if (msgQueue[i].kind === "snapshot") {
+        msgQueue.splice(i, 1);
+      }
+    }
+  }
+
   function sendStatus(transport, errorMsg) {
+    var errText = errorMsg ? String(errorMsg).slice(0, 120) : "";
+    if (transport === "offline") {
+      dropQueuedSnapshots();
+    }
+    var statusKey = (wsConnected ? "1" : "0") + "|" + transport + "|" + errText;
+    if (statusKey === lastStatusKey) return;
+    lastStatusKey = statusKey;
     var seq = outSeq++;
     var payload = {
       wsConnected: wsConnected,
       transport: transport,
-      error: errorMsg ? String(errorMsg).slice(0, 120) : ""
+      error: errText
     };
     pushTitle("GLAMOUR_STATUS:" + seq + ":" + JSON.stringify(payload), "status");
   }
@@ -149,13 +169,21 @@
   }
 
   function httpUrl(path) {
-    var base = "http://127.0.0.1:" + port + path;
-    return token ? base + "?token=" + encodeURIComponent(token) : base;
+    return "http://127.0.0.1:" + port + path;
   }
 
-  function fetchWithTimeout(url, init) {
+  function httpHeaders(extra) {
+    var hdrs = Object.assign({}, extra || {});
+    if (token) {
+      hdrs["X-Glamour-Token"] = token;
+    }
+    return hdrs;
+  }
+
+  function fetchWithTimeout(url, init, timeoutMs) {
+    var limit = typeof timeoutMs === "number" && timeoutMs > 0 ? timeoutMs : HTTP_TIMEOUT_MS;
     var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-    var timer = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, HTTP_TIMEOUT_MS) : null;
+    var timer = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, limit) : null;
     var opts = Object.assign({ cache: "no-store" }, init || {});
     if (ctrl) opts.signal = ctrl.signal;
     return fetch(url, opts).finally(function () {
@@ -163,9 +191,20 @@
     });
   }
 
+  function isIdempotentCommand(cmdJson) {
+    try {
+      var parsed = JSON.parse(cmdJson);
+      var cmd = parsed && typeof parsed.cmd === "string" ? parsed.cmd : "";
+      return cmd === "request_state" || cmd === "rescan_library" || cmd === "report_roster";
+    } catch (e) {
+      return false;
+    }
+  }
+
   function stopHttpPoll() {
+    httpPollActive = false;
     if (httpPollTimer) {
-      clearInterval(httpPollTimer);
+      clearTimeout(httpPollTimer);
       httpPollTimer = null;
     }
     pollEpoch++;
@@ -173,11 +212,23 @@
     httpConnected = false;
   }
 
+  function scheduleNextHttpPoll() {
+    if (!httpPollActive || wsConnected || !port || httpPollTimer) return;
+    httpPollTimer = setTimeout(function () {
+      httpPollTimer = null;
+      pollHttpState();
+    }, httpPollDelayMs);
+  }
+
   function pollHttpState() {
     if (wsConnected || !port || pollInFlight) return;
     pollInFlight = true;
     var epoch = pollEpoch;
-    fetchWithTimeout(httpUrl("/api/state"), { method: "GET" })
+    fetchWithTimeout(
+      httpUrl("/api/state"),
+      { method: "GET", headers: httpHeaders() },
+      HTTP_TIMEOUT_MS
+    )
       .then(function (res) {
         if (!res.ok) throw new Error("HTTP " + res.status);
         return res.text();
@@ -185,6 +236,7 @@
       .then(function (text) {
         if (epoch !== pollEpoch) return;
         pollInFlight = false;
+        httpPollDelayMs = HTTP_POLL_MS;
         if (!wsConnected) {
           if (!httpConnected) {
             httpConnected = true;
@@ -192,30 +244,52 @@
           }
           relayAgentPayload(text);
         }
+        scheduleNextHttpPoll();
       })
       .catch(function (err) {
         if (epoch !== pollEpoch) return;
         pollInFlight = false;
+        httpPollDelayMs = Math.min(HTTP_POLL_MAX_MS, httpPollDelayMs * 2);
         if (!wsConnected) {
           httpConnected = false;
           sendStatus("offline", err && err.message ? err.message : "Agent unreachable");
         }
+        scheduleNextHttpPoll();
       });
   }
 
   function startHttpPoll() {
-    if (wsConnected || httpPollTimer || !port) return;
+    if (wsConnected || httpPollActive || !port) return;
+    httpPollActive = true;
+    httpPollDelayMs = HTTP_POLL_MS;
     pollHttpState();
-    httpPollTimer = setInterval(pollHttpState, HTTP_POLL_MS);
   }
 
-  function postHttpCommand(cmdJson, queueOnTransportError) {
+  function makeSyntheticAck(ok, cmdSeq, errorMsg, soundGen) {
+    var ack = { type: "cmd_ack", ok: ok };
+    if (typeof cmdSeq === "number" && isFinite(cmdSeq) && cmdSeq > 0) {
+      ack.seq = cmdSeq;
+    }
+    if (typeof soundGen === "number" && isFinite(soundGen) && soundGen >= 0) {
+      ack.soundGen = soundGen;
+    }
+    if (errorMsg) {
+      ack.error = errorMsg;
+    }
+    return JSON.stringify(ack);
+  }
+
+  function postHttpCommand(cmdJson, queueOnTransportError, cmdSeq) {
     if (!port) return;
-    fetchWithTimeout(httpUrl("/api/cmd"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: cmdJson
-    })
+    fetchWithTimeout(
+      httpUrl("/api/cmd"),
+      {
+        method: "POST",
+        headers: httpHeaders({ "Content-Type": "application/json" }),
+        body: cmdJson
+      },
+      HTTP_CMD_TIMEOUT_MS
+    )
       .then(function (res) {
         return res.text().then(function (text) {
           return { ok: res.ok, status: res.status, text: text };
@@ -223,12 +297,32 @@
       })
       .then(function (resp) {
         if (resp.ok) {
+          // Invalidate any older in-flight GET /api/state poll so it cannot revert this command's snapshot.
+          pollEpoch++;
+          pollInFlight = false;
+          httpPollDelayMs = HTTP_POLL_MS;
           if (!wsConnected && !httpConnected) {
             httpConnected = true;
             sendStatus("http", "");
           }
-          if (resp.text && resp.text.trim()) relayAgentPayload(resp.text);
-          else pollHttpState();
+          var ackSoundGen;
+          if (resp.text && resp.text.trim()) {
+            try {
+              var snapObj = JSON.parse(resp.text);
+              var snapData = snapObj && snapObj.data && typeof snapObj.data === "object" ? snapObj.data : snapObj;
+              if (snapData && typeof snapData.soundGen === "number") {
+                ackSoundGen = snapData.soundGen;
+              }
+            } catch (e) {}
+            relayAgentPayload(resp.text);
+            relayAgentPayload(makeSyntheticAck(true, cmdSeq, "", ackSoundGen));
+          } else {
+            relayAgentPayload(makeSyntheticAck(true, cmdSeq, "", undefined));
+            pollHttpState();
+          }
+          if (httpPollActive && !wsConnected) {
+            scheduleNextHttpPoll();
+          }
           return;
         }
         if (resp.status >= 400 && resp.status < 500) {
@@ -239,24 +333,24 @@
               errMsg = parsed.error;
             }
           } catch (e) {}
-          relayAgentPayload(JSON.stringify({
-            type: "cmd_ack",
-            ok: false,
-            error: errMsg
-          }));
+          relayAgentPayload(makeSyntheticAck(false, cmdSeq, errMsg, undefined));
           return;
         }
         throw new Error("HTTP " + resp.status);
       })
       .catch(function (err) {
-        if (queueOnTransportError && !wsConnected) {
-          if (pendingCommands.length < 16) pendingCommands.push(cmdJson);
+        var queuedForReplay = false;
+        if (queueOnTransportError && !wsConnected && isIdempotentCommand(cmdJson)) {
+          if (pendingCommands.length < 16) {
+            pendingCommands.push(cmdJson);
+            queuedForReplay = true;
+          }
         }
-        relayAgentPayload(JSON.stringify({
-          type: "cmd_ack",
-          ok: false,
-          error: err && err.message ? err.message : "Agent unreachable"
-        }));
+        if (!queuedForReplay) {
+          relayAgentPayload(
+            makeSyntheticAck(false, cmdSeq, err && err.message ? err.message : "Agent unreachable", undefined)
+          );
+        }
         if (!wsConnected) {
           httpConnected = false;
           sendStatus("offline", "Agent unreachable");
@@ -346,7 +440,7 @@
     };
   }
 
-  function dispatchCommand(cmdJson) {
+  function dispatchCommand(cmdJson, cmdSeq) {
     if (!cmdJson) return;
     if (ws && ws.readyState === 1) {
       try {
@@ -355,12 +449,12 @@
       } catch (e) {}
     }
     if (httpConnected) {
-      postHttpCommand(cmdJson, false);
+      postHttpCommand(cmdJson, false, cmdSeq);
       return;
     }
     // Attempt HTTP command immediately even while offline/connecting;
-    // only queue for WS replay if the HTTP transport fails.
-    postHttpCommand(cmdJson, true);
+    // only queue idempotent commands for WS replay if the HTTP transport fails.
+    postHttpCommand(cmdJson, true, cmdSeq);
   }
 
   function handleHash() {
@@ -372,25 +466,28 @@
     if (endpointChanged) {
       port = nextPort;
       token = nextToken;
+      lastCmdSeq = 0;
+      lastStatusKey = "";
       wsBackoffMs = WS_BACKOFF_MIN_MS;
+      httpPollDelayMs = HTTP_POLL_MS;
       stopHttpPoll();
       connectWs();
     } else if (!port && !nextPort) {
       sendStatus("offline", "Missing valid agent port");
       return;
-    }
-
-    if (params.op === "reconnect") {
+    } else if (params.op === "reconnect") {
+      lastStatusKey = "";
       wsBackoffMs = WS_BACKOFF_MIN_MS;
+      httpPollDelayMs = HTTP_POLL_MS;
       stopHttpPoll();
       connectWs();
     }
 
     if (params.cmd) {
       var seq = parseInt(String(params.seq || "0"), 10);
-      if (!isFinite(seq) || seq <= 0 || seq !== lastCmdSeq) {
+      if (!isFinite(seq) || seq <= 0 || seq > lastCmdSeq) {
         if (isFinite(seq) && seq > 0) lastCmdSeq = seq;
-        dispatchCommand(params.cmd);
+        dispatchCommand(params.cmd, isFinite(seq) && seq > 0 ? seq : 0);
       }
     }
   }

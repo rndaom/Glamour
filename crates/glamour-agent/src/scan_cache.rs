@@ -197,7 +197,8 @@ impl ScanCacheFile {
         let write_result = (|| -> std::io::Result<()> {
             let mut file = File::create(&tmp_path)?;
             file.write_all(&bytes)?;
-            file.flush()?;
+            file.sync_all()?;
+            drop(file);
             std::fs::rename(&tmp_path, &final_path)?;
             Ok(())
         })();
@@ -249,10 +250,19 @@ impl VpkFileProbe {
     /// bytes without re-reading the file from disk.
     pub(crate) fn into_archive(self) -> glamour_vrf::Result<VpkArchive> {
         let entries = parse_vpk_tree(&self.header_and_tree[self.hdr_size..])?;
+        let data_limit = if self.version == 2 && self.header_and_tree.len() >= 16 {
+            let data_size = u32::from_le_bytes(
+                self.header_and_tree[12..16].try_into().unwrap(),
+            ) as u64;
+            self.tree_end.checked_add(data_size)
+        } else {
+            None
+        };
         Ok(VpkArchive {
             dir_path: self.dir_path,
             version: self.version,
             tree_end: self.tree_end,
+            data_limit,
             entries,
         })
     }
@@ -738,9 +748,7 @@ fn format_vpk_path(dir: &str, name: &str, ext: &str) -> String {
 }
 
 fn chunk_file_path(dir_path: &Path, archive_index: u16) -> Option<PathBuf> {
-    let fname = dir_path.file_name()?.to_str()?;
-    let prefix = fname.strip_suffix("_dir.vpk")?;
-    Some(dir_path.with_file_name(format!("{prefix}_{archive_index:03}.vpk")))
+    glamour_vrf::vpk::resolve_chunk_file_path(dir_path, archive_index).ok()
 }
 
 fn system_time_to_epoch(t: SystemTime) -> (i64, u32) {

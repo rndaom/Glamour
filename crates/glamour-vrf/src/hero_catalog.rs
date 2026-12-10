@@ -166,102 +166,6 @@ impl HeroCatalog {
                 continue;
             }
 
-            let mut prefixes = BTreeSet::new();
-            let mut register_asset = |path_c: &str, slug_name: &str| {
-                if is_shared_global_asset(path_c) {
-                    return;
-                }
-                asset_owners
-                    .entry(path_c.to_string())
-                    .or_default()
-                    .insert(slug_name.to_string());
-            };
-
-            // Walk root model -> materials -> textures
-            if let Some(m_path) = &model_vmdl_c {
-                register_asset(m_path, &slug);
-                if let Some(hero_dir) = hero_root_dir(m_path) {
-                    prefixes.insert(hero_dir);
-                }
-                if let Ok(m_raw) = stock.read_entry(m_path)
-                    && let Ok(m_vrf) = VrfResource::parse(&m_raw)
-                    && let Ok(m_refs) = m_vrf.rerl_entries()
-                {
-                    for r in m_refs {
-                        let mat_c = ensure_compiled_suffix(&normalize_path(&r.path));
-                        if !mat_c.ends_with(".vmat_c") {
-                            continue;
-                        }
-                        register_asset(&mat_c, &slug);
-                        if let Ok(mat_raw) = stock.read_entry(&mat_c)
-                            && let Ok(mat_vrf) = VrfResource::parse(&mat_raw)
-                            && let Ok(mat_refs) = mat_vrf.rerl_entries()
-                        {
-                            for tr in mat_refs {
-                                let tex_c = ensure_compiled_suffix(&normalize_path(&tr.path));
-                                if tex_c.ends_with(".vtex_c") {
-                                    register_asset(&tex_c, &slug);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Walk hero soundevents -> `.vsnd_c`
-            for se_path in [&hero_soundevents_c, &vo_soundevents_c].into_iter().flatten() {
-                register_asset(se_path, &slug);
-                if let Ok(se_raw) = stock.read_entry(se_path)
-                    && let Ok(se_vrf) = VrfResource::parse(&se_raw)
-                    && let Ok(strings) = se_vrf.kv3_strings_in(b"DATA")
-                {
-                    for s in strings {
-                        let norm = normalize_path(&s);
-                        if norm.ends_with(".vsnd") {
-                            let vsnd_c = format!("{norm}_c");
-                            register_asset(&vsnd_c, &slug);
-                        }
-                    }
-                }
-            }
-
-            // Add canonical alias prefixes for ability/weapon/vo/particle folders,
-            // never stealing another active hero's canonical slug.
-            let mut aliases = BTreeSet::new();
-            aliases.insert(slug.clone());
-            if let Some(se_path) = &hero_soundevents_c
-                && let Some(stem) = se_path
-                    .strip_prefix("soundevents/hero/")
-                    .and_then(|s| s.strip_suffix(".vsndevts_c"))
-                && (stem == slug || !active_slugs.contains(stem))
-            {
-                aliases.insert(stem.to_string());
-            }
-            if let Some(m_path) = &model_vmdl_c {
-                let parts: Vec<&str> = m_path.split('/').collect();
-                if parts.len() >= 3
-                    && (parts[1] == "heroes"
-                        || parts[1] == "heroes_wip"
-                        || parts[1] == "heroes_staging")
-                    && (parts[2] == slug || !active_slugs.contains(parts[2]))
-                {
-                    aliases.insert(parts[2].to_string());
-                }
-            }
-            for alias in aliases {
-                prefixes.insert(format!("models/heroes/{alias}/"));
-                prefixes.insert(format!("models/heroes_wip/{alias}/"));
-                prefixes.insert(format!("models/heroes_staging/{alias}/"));
-                prefixes.insert(format!("sounds/abilities/{alias}/"));
-                prefixes.insert(format!("sounds/weapons/{alias}/"));
-                prefixes.insert(format!("sounds/vo/{alias}/"));
-                prefixes.insert(format!("sounds/player/footsteps/{alias}/"));
-                prefixes.insert(format!("sounds/player/movement/{alias}/"));
-                prefixes.insert(format!("particles/abilities/{alias}/"));
-                prefixes.insert(format!("particles/weapon_fx/{alias}/"));
-                prefixes.insert(format!("materials/particle/abilities/{alias}/"));
-            }
-
             let display_name = localized_names
                 .get(&slug)
                 .cloned()
@@ -281,39 +185,16 @@ impl HeroCatalog {
                     hero_soundevents_c,
                     vo_soundevents_c,
                 },
-                dir_prefixes: prefixes.into_iter().collect(),
+                dir_prefixes: Vec::new(),
             };
             by_id.insert(hero_id, slug.clone());
             heroes.insert(slug, info);
         }
 
-        // Prevent cross-hero ownership bleed when hero B's stock soundevent or model happens to
-        // reuse a file living inside hero A's dedicated hero folder (e.g. `sounds/abilities/abrams/...`
-        // reused by `ratking`). Keeping only primary directory owners ensures single-hero mods are
-        // never misclassified as multi-hero global packs.
-        for (asset_path, owners) in &mut asset_owners {
-            if owners.len() <= 1 {
-                continue;
-            }
-            let primary_dir_owners: BTreeSet<String> = owners
-                .iter()
-                .filter(|slug| {
-                    heroes.get(*slug).is_some_and(|info| {
-                        info.dir_prefixes
-                            .iter()
-                            .any(|prefix| asset_path.starts_with(prefix))
-                    })
-                })
-                .cloned()
-                .collect();
-            if !primary_dir_owners.is_empty() && primary_dir_owners.len() < owners.len() {
-                *owners = primary_dir_owners;
-            }
-        }
-
         // Ensure no two heroes claim the exact same root VPK path (e.g. `genericperson` and
-        // `targetdummy` both pointing at `models/heroes_wip/gen_man/gen_man.vmdl_c`), which would
-        // otherwise emit duplicate entries in a virtual VPK directory.
+        // `targetdummy` both pointing at `models/heroes_wip/gen_man/gen_man.vmdl_c`) BEFORE
+        // walking model/soundevent assets or building `dir_prefixes`, so losing duplicates
+        // never pollute `dir_prefixes` or `asset_owners`.
         deduplicate_root_field(&mut heroes, |r| &r.model_vmdl_c, |r| &mut r.model_vmdl_c);
         deduplicate_root_field(
             &mut heroes,
@@ -325,6 +206,200 @@ impl HeroCatalog {
             |r| &r.vo_soundevents_c,
             |r| &mut r.vo_soundevents_c,
         );
+
+        fn walk_model_or_mesh_refs(
+            stock: &VpkArchive,
+            path_c: &str,
+            slug: &str,
+            depth: u8,
+            visited_meshes: &mut BTreeSet<String>,
+            asset_owners: &mut HashMap<String, BTreeSet<String>>,
+        ) {
+            if depth > 3 {
+                return;
+            }
+            let Ok(raw) = stock.read_entry(path_c) else {
+                return;
+            };
+            let Ok(vrf) = VrfResource::parse(&raw) else {
+                return;
+            };
+            let Ok(refs) = vrf.rerl_entries() else {
+                return;
+            };
+            for r in refs {
+                let ref_c = ensure_compiled_suffix(&normalize_path(&r.path));
+                if ref_c.ends_with(".vmesh_c") {
+                    if !is_shared_global_asset(&ref_c) {
+                        asset_owners
+                            .entry(ref_c.clone())
+                            .or_default()
+                            .insert(slug.to_string());
+                    }
+                    if visited_meshes.insert(ref_c.clone()) {
+                        walk_model_or_mesh_refs(
+                            stock,
+                            &ref_c,
+                            slug,
+                            depth + 1,
+                            visited_meshes,
+                            asset_owners,
+                        );
+                    }
+                } else if ref_c.ends_with(".vmat_c") {
+                    if !is_shared_global_asset(&ref_c) {
+                        asset_owners
+                            .entry(ref_c.clone())
+                            .or_default()
+                            .insert(slug.to_string());
+                    }
+                    if let Ok(mat_raw) = stock.read_entry(&ref_c)
+                        && let Ok(mat_vrf) = VrfResource::parse(&mat_raw)
+                        && let Ok(mat_refs) = mat_vrf.rerl_entries()
+                    {
+                        for tr in mat_refs {
+                            let tex_c = ensure_compiled_suffix(&normalize_path(&tr.path));
+                            if tex_c.ends_with(".vtex_c") && !is_shared_global_asset(&tex_c) {
+                                asset_owners
+                                    .entry(tex_c)
+                                    .or_default()
+                                    .insert(slug.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (slug, info) in &mut heroes {
+            let mut prefixes = BTreeSet::new();
+
+            // Walk deduplicated root model -> external meshes / materials -> textures.
+            if let Some(m_path) = info.roots.model_vmdl_c.clone() {
+                if !is_shared_global_asset(&m_path) {
+                    asset_owners
+                        .entry(m_path.clone())
+                        .or_default()
+                        .insert(slug.clone());
+                }
+                if let Some(hero_dir) = hero_root_dir(&m_path) {
+                    let parts: Vec<&str> = m_path.split('/').collect();
+                    if parts.len() >= 3 && (parts[2] == slug.as_str() || !active_slugs.contains(parts[2])) {
+                        prefixes.insert(hero_dir);
+                    }
+                }
+                let mut visited_meshes = BTreeSet::new();
+                walk_model_or_mesh_refs(
+                    stock,
+                    &m_path,
+                    slug,
+                    0,
+                    &mut visited_meshes,
+                    &mut asset_owners,
+                );
+            }
+
+            // Walk deduplicated hero soundevents -> `.vsnd_c`.
+            for se_path in [&info.roots.hero_soundevents_c, &info.roots.vo_soundevents_c]
+                .into_iter()
+                .flatten()
+            {
+                if !is_shared_global_asset(se_path) {
+                    asset_owners
+                        .entry(se_path.clone())
+                        .or_default()
+                        .insert(slug.clone());
+                }
+                if let Ok(se_raw) = stock.read_entry(se_path)
+                    && let Ok(se_vrf) = VrfResource::parse(&se_raw)
+                    && let Ok(strings) = se_vrf.kv3_strings_in(b"DATA")
+                {
+                    for s in strings {
+                        let norm = normalize_path(&s);
+                        let logical = norm.strip_suffix("_c").unwrap_or(&norm);
+                        if logical.ends_with(".vsnd") {
+                            let vsnd_c = format!("{logical}_c");
+                            if !is_shared_global_asset(&vsnd_c) {
+                                asset_owners
+                                    .entry(vsnd_c)
+                                    .or_default()
+                                    .insert(slug.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Add canonical alias prefixes for ability/weapon/vo/particle folders,
+            // never stealing another active hero's canonical slug.
+            let mut aliases = BTreeSet::new();
+            aliases.insert(slug.clone());
+            if let Some(se_path) = &info.roots.hero_soundevents_c
+                && let Some(stem) = se_path
+                    .strip_prefix("soundevents/hero/")
+                    .and_then(|s| s.strip_suffix(".vsndevts_c"))
+                && (stem == slug.as_str() || !active_slugs.contains(stem))
+            {
+                aliases.insert(stem.to_string());
+            }
+            if let Some(vo_path) = &info.roots.vo_soundevents_c
+                && let Some(stem) = vo_path
+                    .strip_prefix("soundevents/vo/generated_vo_hero_")
+                    .and_then(|s| s.strip_suffix(".vsndevts_c"))
+                && (stem == slug.as_str() || !active_slugs.contains(stem))
+            {
+                aliases.insert(stem.to_string());
+            }
+            if let Some(m_path) = &info.roots.model_vmdl_c {
+                let parts: Vec<&str> = m_path.split('/').collect();
+                if parts.len() >= 3
+                    && (parts[1] == "heroes"
+                        || parts[1] == "heroes_wip"
+                        || parts[1] == "heroes_staging")
+                    && (parts[2] == slug.as_str() || !active_slugs.contains(parts[2]))
+                {
+                    aliases.insert(parts[2].to_string());
+                }
+            }
+            for alias in aliases {
+                prefixes.insert(format!("models/heroes/{alias}/"));
+                prefixes.insert(format!("models/heroes_wip/{alias}/"));
+                prefixes.insert(format!("models/heroes_staging/{alias}/"));
+                prefixes.insert(format!("sounds/abilities/{alias}/"));
+                prefixes.insert(format!("sounds/weapons/{alias}/"));
+                prefixes.insert(format!("sounds/vo/{alias}/"));
+                prefixes.insert(format!("sounds/player/footsteps/{alias}/"));
+                prefixes.insert(format!("sounds/player/movement/{alias}/"));
+                prefixes.insert(format!("particles/abilities/{alias}/"));
+                prefixes.insert(format!("particles/weapon_fx/{alias}/"));
+                prefixes.insert(format!("materials/particle/abilities/{alias}/"));
+            }
+
+            info.dir_prefixes = prefixes.into_iter().collect();
+        }
+
+        // Prevent cross-hero ownership bleed when hero B's stock soundevent or model happens to
+        // reuse a file living inside hero A's dedicated hero folder (even if hero A did not
+        // reference that specific file in its own root, so `owners.len() == 1`).
+        for (asset_path, owners) in &mut asset_owners {
+            let dir_owners: BTreeSet<String> = heroes
+                .iter()
+                .filter(|(_, info)| {
+                    info.dir_prefixes
+                        .iter()
+                        .any(|prefix| asset_path.starts_with(prefix))
+                })
+                .map(|(slug, _)| slug.clone())
+                .collect();
+            if !dir_owners.is_empty() {
+                let overlap: BTreeSet<String> = owners.intersection(&dir_owners).cloned().collect();
+                if !overlap.is_empty() && overlap.len() < owners.len() {
+                    *owners = overlap;
+                } else if overlap.is_empty() {
+                    *owners = dir_owners;
+                }
+            }
+        }
 
         Ok(Self {
             heroes,
@@ -524,10 +599,7 @@ fn resolve_hero_portrait(stock: &VpkArchive, node: &Kv3Node, slug: &str) -> Opti
     let mut candidates: Vec<(u8, usize, String)> = Vec::new();
     for raw in raw_strings {
         let norm = normalize_path(&raw);
-        let stripped = norm
-            .strip_prefix("s2r://")
-            .or_else(|| norm.strip_prefix("file://{images}/").map(|_| ""))
-            .unwrap_or(&norm);
+        let stripped = norm.strip_prefix("s2r://").unwrap_or(&norm);
         let path_no_c = if let Some(rest) = norm.strip_prefix("file://{images}/") {
             let clean = rest.trim_start_matches('/').strip_suffix("_c").unwrap_or(rest.trim_start_matches('/'));
             if let Some(stem) = clean.strip_suffix(".psd") {
@@ -643,7 +715,13 @@ pub fn is_shared_global_asset(norm: &str) -> bool {
         || norm.starts_with("maps/")
         || norm.starts_with("postprocessing/")
         || norm.starts_with("resource/")
+        || norm.starts_with("scripts/")
+        || norm.starts_with("cfg/")
+        || norm.starts_with("shaders/")
         || norm.starts_with("soundstacks/")
+        || norm.starts_with("soundevents/music/")
+        || norm.starts_with("soundevents/npc/")
+        || norm.starts_with("soundevents/items/")
         || norm.starts_with("materials/default/")
         || norm.starts_with("materials/abstract/")
         || norm.starts_with("materials/dev/")
@@ -657,6 +735,8 @@ pub fn is_shared_global_asset(norm: &str) -> bool {
         || norm.starts_with("materials/marble/")
         || norm.starts_with("materials/megascans/")
         || norm.starts_with("materials/metal/")
+        || norm.starts_with("materials/models/npc/")
+        || norm.starts_with("materials/models/props/")
         || norm.starts_with("materials/overlays/")
         || norm.starts_with("materials/signage/")
         || norm.starts_with("materials/simple/")
@@ -666,6 +746,10 @@ pub fn is_shared_global_asset(norm: &str) -> bool {
         || norm.starts_with("materials/window/")
         || norm.starts_with("materials/wood/")
         || norm.starts_with("materials/particle/shield/")
+        || norm.starts_with("sounds/common/")
+        || norm.starts_with("sounds/items/")
+        || norm.starts_with("sounds/upgrades/")
+        || norm.starts_with("sounds/ambient/")
         || norm.starts_with("sounds/ui/")
         || norm.starts_with("sounds/npc/")
         || norm.starts_with("sounds/mods/")
@@ -691,4 +775,7 @@ pub fn is_shared_global_asset(norm: &str) -> bool {
         || norm.starts_with("particles/upgrades/")
         || norm.starts_with("particles/items/")
         || norm.starts_with("particles/npc/")
+        || norm.starts_with("particles/environment/")
+        || norm.starts_with("particles/gameplay/")
+        || norm.starts_with("particles/ui/")
 }

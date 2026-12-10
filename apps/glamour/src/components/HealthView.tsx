@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Copy, RefreshCw, ShieldCheck, TriangleAlert } from 'lucide-react';
 import {
   copyText,
@@ -16,11 +16,12 @@ interface HealthViewProps {
   report: HealthCheckReport | null;
   onReport: (report: HealthCheckReport) => void;
   onStatusRefresh: () => Promise<LiveRuntimeStatus | null>;
+  onWardrobeRefresh: () => void;
 }
 
 const ORDER: Record<string, number> = { fail: 0, warn: 1, pass: 2 };
 
-export function HealthView({ report, onReport, onStatusRefresh }: HealthViewProps) {
+export function HealthView({ report, onReport, onStatusRefresh, onWardrobeRefresh }: HealthViewProps) {
   const [running, setRunning] = useState(false);
   const [includeServer, setIncludeServer] = useState(false);
   const [fixing, setFixing] = useState<string | null>(null);
@@ -28,16 +29,25 @@ export function HealthView({ report, onReport, onStatusRefresh }: HealthViewProp
   const [rowNote, setRowNote] = useState<{ id: string; text: string } | null>(null);
   const [logs, setLogs] = useState<string[] | null>(null);
   const [notice, showNotice] = useNotice();
+  const reqIdRef = useRef(0);
 
   const run = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     setRunning(true);
     try {
-      onReport(await runHealthCheck(includeServer));
-      setRowNote(null);
+      const next = await runHealthCheck(includeServer);
+      if (reqId === reqIdRef.current) {
+        onReport(next);
+        setRowNote(null);
+      }
     } catch {
-      showNotice('The health check did not finish. Try again.');
+      if (reqId === reqIdRef.current) {
+        showNotice('The health check did not finish. Try again.');
+      }
     } finally {
-      setRunning(false);
+      if (reqId === reqIdRef.current) {
+        setRunning(false);
+      }
     }
   }, [includeServer, onReport, showNotice]);
 
@@ -55,11 +65,14 @@ export function HealthView({ report, onReport, onStatusRefresh }: HealthViewProp
   }, []);
 
   const fix = async (check: HealthCheckItem, autoRestartSteam = false) => {
-    if (!check.fixAction) return;
+    if (!check.fixAction || running || fixing !== null) return;
+    const reqId = ++reqIdRef.current;
     setFixing(check.id);
     try {
-      const res = await runHealthRemediation(check.fixAction, autoRestartSteam);
-      onReport(res.report);
+      const res = await runHealthRemediation(check.fixAction, autoRestartSteam, includeServer);
+      if (reqId === reqIdRef.current) {
+        onReport(res.report);
+      }
       if (res.needsSteamRestart) {
         setSteamPrompt(check.id);
       } else {
@@ -70,7 +83,17 @@ export function HealthView({ report, onReport, onStatusRefresh }: HealthViewProp
             ? 'Fixed.'
             : (res.message || 'That did not work. Technical details below say why.'),
         });
-        if (check.fixAction === 'setup_steam' || check.fixAction === 'install_winfsp') await onStatusRefresh();
+        if (check.fixAction === 'clear_quarantine') {
+          onWardrobeRefresh();
+        }
+        if (
+          check.fixAction === 'setup_steam' ||
+          check.fixAction === 'install_winfsp' ||
+          check.fixAction === 'sync_bundle' ||
+          check.fixAction === 'repair_gameinfo'
+        ) {
+          await onStatusRefresh();
+        }
       }
     } catch (err) {
       const detail = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
@@ -98,23 +121,42 @@ export function HealthView({ report, onReport, onStatusRefresh }: HealthViewProp
       <div className="page">
         <section className="card verdict" data-tone={!report ? 'pending' : problems === 0 ? 'ready' : 'attention'}>
           <span className="verdict-emblem" aria-hidden="true">
-            {problems === 0 ? <ShieldCheck strokeWidth={1.75} /> : <TriangleAlert strokeWidth={1.75} />}
+            {!report ? (
+              <RefreshCw strokeWidth={1.75} />
+            ) : problems === 0 ? (
+              <ShieldCheck strokeWidth={1.75} />
+            ) : (
+              <TriangleAlert strokeWidth={1.75} />
+            )}
           </span>
           <div className="verdict-text">
             <h1 className="screen-title">{verdict}</h1>
             <p className="muted">
-              {problems === 0
-                ? 'Deadlock, Steam and your mods are set up the way Glamour needs.'
-                : 'Each one below says what is wrong and how to fix it.'}
+              {!report
+                ? 'Checking Deadlock, Steam, and your mod setup\u2026'
+                : problems === 0
+                  ? 'Deadlock, Steam and your mods are set up the way Glamour needs.'
+                  : 'Each one below says what is wrong and how to fix it.'}
             </p>
           </div>
           <div className="verdict-actions">
-            <button type="button" className="btn btn-primary" onClick={() => void run()} disabled={running} data-run-health="">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void run()}
+              disabled={running || fixing !== null}
+              data-run-health=""
+            >
               <RefreshCw strokeWidth={1.75} />
               {running ? 'Checking' : 'Run health check'}
             </button>
             <span className="toggle-inline">
-              <Switch checked={includeServer} onChange={setIncludeServer} label="Include server check" />
+              <Switch
+                checked={includeServer}
+                disabled={running || fixing !== null}
+                onChange={setIncludeServer}
+                label="Include server check"
+              />
               Include server check
             </span>
           </div>
@@ -141,7 +183,7 @@ export function HealthView({ report, onReport, onStatusRefresh }: HealthViewProp
                     type="button"
                     className="btn btn-secondary btn-sm"
                     onClick={() => void fix(c)}
-                    disabled={fixing !== null}
+                    disabled={running || fixing !== null}
                   >
                     {fixing === c.id ? (c.fixAction === 'install_winfsp' ? 'Installing' : 'Fixing') : fixLabel(c)}
                   </button>
@@ -155,7 +197,7 @@ export function HealthView({ report, onReport, onStatusRefresh }: HealthViewProp
                       type="button"
                       className="btn btn-secondary btn-sm"
                       onClick={() => void fix(c, true)}
-                      disabled={fixing !== null}
+                      disabled={running || fixing !== null}
                     >
                       Restart Steam &amp; finish
                     </button>
@@ -183,8 +225,12 @@ export function HealthView({ report, onReport, onStatusRefresh }: HealthViewProp
                 disabled={!report}
                 onClick={async () => {
                   if (!report) return;
-                  await copyText(report.redactedText);
-                  showNotice('Diagnostic report copied.');
+                  try {
+                    await copyText(report.redactedText);
+                    showNotice('Diagnostic report copied.');
+                  } catch {
+                    showNotice('Could not copy diagnostic report.');
+                  }
                 }}
               >
                 <Copy strokeWidth={1.75} />

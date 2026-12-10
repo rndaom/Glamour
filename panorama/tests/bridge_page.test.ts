@@ -127,28 +127,36 @@ describe('bridge-page/bridge.html runtime relay', () => {
       for (const fn of hashListeners) fn();
       expect(wsSent).toContain('{"cmd":"select_local_mod","heroSlug":"atlas","modId":null}');
 
-      // Drop WS -> triggers HTTP GET /api/state fallback
+      // Drop WS -> triggers HTTP GET /api/state fallback with X-Glamour-Token header (never ?token= in URL)
       lastWs!.readyState = 3;
       lastWs!.onclose?.();
       await vi.advanceTimersByTimeAsync(100);
-      expect(fetchCalls.some((c) => c.url === 'http://127.0.0.1:38471/api/state?token=secret99')).toBe(
-        true,
+      const stateCall = fetchCalls.find((c) => c.url === 'http://127.0.0.1:38471/api/state');
+      expect(stateCall).toBeDefined();
+      expect((stateCall?.init?.headers as Record<string, string>)['X-Glamour-Token']).toBe(
+        'secret99',
       );
+      expect(fetchCalls.every((c) => !c.url.includes('?token='))).toBe(true);
 
-      // Command while on HTTP fallback -> POST /api/cmd with application/json
+      // Command while on HTTP fallback -> POST /api/cmd with application/json + X-Glamour-Token
       location.hash =
         '#port=38471&token=secret99&seq=3&cmd=' +
         encodeURIComponent(JSON.stringify({ cmd: 'update_settings', patch: { hideNsfw: false } }));
       for (const fn of hashListeners) fn();
       await vi.advanceTimersByTimeAsync(100);
-      const postCall = fetchCalls.find(
-        (c) => c.url === 'http://127.0.0.1:38471/api/cmd?token=secret99',
-      );
+      const postCall = fetchCalls.find((c) => c.url === 'http://127.0.0.1:38471/api/cmd');
       expect(postCall).toBeDefined();
       expect(postCall?.init?.method).toBe('POST');
       expect((postCall?.init?.headers as Record<string, string>)['Content-Type']).toBe(
         'application/json',
       );
+      expect((postCall?.init?.headers as Record<string, string>)['X-Glamour-Token']).toBe(
+        'secret99',
+      );
+      // HTTP 200 emits synthetic cmd_ack carrying seq + soundGen for UI Saved feedback parity with WS
+      expect(
+        titles.some((t) => t.includes('"type":"cmd_ack"') && t.includes('"ok":true') && t.includes('"seq":3')),
+      ).toBe(true);
     } finally {
       vi.useRealTimers();
     }
@@ -436,9 +444,21 @@ describe('bridge-page/bridge.html runtime relay', () => {
         '#port=38471&token=tok2&seq=3&cmd=' + encodeURIComponent('{"cmd":"select_local_mod","heroSlug":"atlas","modId":null}');
       for (const fn of hashListeners) fn();
       await vi.advanceTimersByTimeAsync(64);
-      // Now httpConnected is false -> next command while offline fails transport and queues
+      // Now httpConnected is false -> mutating command while offline emits cmd_ack error and is NOT queued,
+      // while idempotent rescan_library queues cleanly for WS replay without contradicting cmd_ack.
+      const titlesBeforeMutOffline = titleEvents.length;
       location.hash =
-        '#port=38471&token=tok2&seq=4&cmd=' + encodeURIComponent('{"cmd":"rescan_library"}');
+        '#port=38471&token=tok2&seq=4&cmd=' +
+        encodeURIComponent('{"cmd":"update_settings","patch":{"hideNsfw":false}}');
+      for (const fn of hashListeners) fn();
+      await vi.advanceTimersByTimeAsync(64);
+      const afterMutOffline = titleEvents.slice(titlesBeforeMutOffline).map((e) => e.value);
+      expect(
+        afterMutOffline.some((t) => t.includes('"type":"cmd_ack"') && t.includes('"ok":false') && t.includes('"seq":4')),
+      ).toBe(true);
+
+      location.hash =
+        '#port=38471&token=tok2&seq=5&cmd=' + encodeURIComponent('{"cmd":"rescan_library"}');
       for (const fn of hashListeners) fn();
       await vi.advanceTimersByTimeAsync(64);
 

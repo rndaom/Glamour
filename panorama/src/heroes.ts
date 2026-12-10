@@ -148,6 +148,8 @@ export function displayHeroName(slug: string, localHeroes?: readonly LocalHeroSt
     }
   }
   if (HERO_SLUG_TO_DISPLAY_NAME[norm]) return HERO_SLUG_TO_DISPLAY_NAME[norm];
+  const fallbackMatch = /^hero_(\d+)$/.exec(norm);
+  if (fallbackMatch) return `Hero ${fallbackMatch[1]}`;
   return norm.charAt(0).toUpperCase() + norm.slice(1);
 }
 

@@ -585,6 +585,7 @@ export function checkDrift({
 
   let allWatchedOk = true;
   let allWatchedMatch = true;
+  let anyWatchedNoBaseline = false;
 
   if (watchedBuffers && typeof watchedBuffers === 'object') {
     const baselineWatched = baseline?.watched_layouts ?? {};
@@ -633,6 +634,8 @@ export function checkDrift({
           missingAnchors.push(`${layoutPath} -> ${anchor}`);
         }
       } else if (!baseline || !watchExpectedSha) {
+        allWatchedMatch = false;
+        anyWatchedNoBaseline = true;
         layoutStatus = 'NO_BASELINE';
       } else if (actualSha === watchExpectedSha) {
         layoutStatus = 'MATCH';
@@ -657,7 +660,7 @@ export function checkDrift({
   let status;
   if (!anchorsVerified) {
     status = 'DRIFT_BREAKING';
-  } else if (!baseline || !expectedSha256) {
+  } else if (!baseline || !expectedSha256 || anyWatchedNoBaseline) {
     status = 'NO_BASELINE';
   } else if (hostStatus === 'MATCH' && allWatchedMatch) {
     status = 'MATCH';

@@ -14,6 +14,7 @@ import {
   updateSettings,
   type AppInfo,
   type GlamourSettings,
+  type GlamourSettingsPatch,
   type LiveRuntimeStatus,
   type OpenFolderTarget,
   type SteamDiscovery,
@@ -31,10 +32,31 @@ interface SettingsViewProps {
   onUpdate: (update: UpdateCheckResult) => void;
   onSettingsChange: (settings: GlamourSettings) => void;
   onWardrobe: (overview: WardrobeOverview) => void;
+  onWardrobeRefresh: () => void;
   onStatusRefresh: () => Promise<LiveRuntimeStatus | null>;
 }
 
 const CACHE_STEPS = [256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
+
+function isValidSyncServerUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:') return Boolean(parsed.hostname);
+    if (parsed.protocol === 'http:') {
+      return (
+        parsed.hostname === '127.0.0.1' ||
+        parsed.hostname === 'localhost' ||
+        parsed.hostname === '[::1]' ||
+        parsed.hostname === '::1'
+      );
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 function nearestCacheStep(mb: number): number {
   let best = 0;
@@ -52,18 +74,38 @@ function summarizeNotes(notes: string): string {
 export function SettingsView(props: SettingsViewProps) {
   const { appInfo, wardrobe, update, anchor } = props;
   const settings = wardrobe?.settings ?? null;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const patchQueueRef = useRef<Promise<void>>(Promise.resolve());
   const updatesRef = useRef<HTMLElement>(null);
   const [notice, showNotice] = useNotice();
 
-  const patch = async (p: Partial<GlamourSettings>) => {
-    if (!settings) return;
-    props.onSettingsChange({ ...settings, ...p });
-    try {
-      props.onSettingsChange(await updateSettings(p));
-    } catch {
-      props.onSettingsChange(settings);
-      showNotice('That setting did not save. Try again.');
-    }
+  const patch = (p: GlamourSettingsPatch): Promise<boolean> => {
+    const run = async (): Promise<boolean> => {
+      const base = settingsRef.current;
+      if (!base) return false;
+      const optimistic = { ...base, ...p };
+      settingsRef.current = optimistic;
+      props.onSettingsChange(optimistic);
+      try {
+        const saved = await updateSettings(p);
+        settingsRef.current = saved;
+        props.onSettingsChange(saved);
+        return true;
+      } catch (err) {
+        settingsRef.current = base;
+        props.onSettingsChange(base);
+        const detail = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+        showNotice(detail || 'That setting did not save. Try again.');
+        return false;
+      }
+    };
+    const next = patchQueueRef.current.then(run, run);
+    patchQueueRef.current = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   };
 
   useEffect(() => {
@@ -134,11 +176,20 @@ export function SettingsView(props: SettingsViewProps) {
               update={update}
               autoCheck={anchor === 'updates'}
               onUpdate={props.onUpdate}
+              onNotice={showNotice}
             />
 
             <section className="card settings-card">
               <h2 className="card-title">Trust and Steam</h2>
-              {settings ? <PeopleSection settings={settings} onSettingsChange={props.onSettingsChange} /> : null}
+              {settings ? (
+                <PeopleSection
+                  settings={settings}
+                  onSettingsChange={props.onSettingsChange}
+                  onWardrobeRefresh={props.onWardrobeRefresh}
+                  onStatusRefresh={props.onStatusRefresh}
+                  onNotice={showNotice}
+                />
+              ) : null}
               <div className="card-divider" />
               <Disclosure label="Advanced and uninstall" dataAttr="advanced">
                 <AdvancedSection
@@ -146,6 +197,7 @@ export function SettingsView(props: SettingsViewProps) {
                   settings={settings}
                   onPatch={patch}
                   onNotice={showNotice}
+                  onWardrobeRefresh={props.onWardrobeRefresh}
                   onStatusRefresh={props.onStatusRefresh}
                 />
               </Disclosure>
@@ -168,30 +220,55 @@ function MatchSection({
 }: {
   settings: GlamourSettings;
   wardrobe: WardrobeOverview | null;
-  onPatch: (p: Partial<GlamourSettings>) => Promise<void>;
+  onPatch: (p: GlamourSettingsPatch) => Promise<boolean>;
   onWardrobe: (overview: WardrobeOverview) => void;
   onNotice: (text: string) => void;
 }) {
   const [wait, setWait] = useState(settings.maxDownloadWaitMs);
   const [cacheIdx, setCacheIdx] = useState(nearestCacheStep(settings.cacheCapMb));
+  const [clearing, setClearing] = useState(false);
   const commitTimer = useRef<number | undefined>(undefined);
+  const pendingPatchRef = useRef<GlamourSettingsPatch>({});
+  const onPatchRef = useRef(onPatch);
+  onPatchRef.current = onPatch;
 
   useEffect(() => setWait(settings.maxDownloadWaitMs), [settings.maxDownloadWaitMs]);
   useEffect(() => setCacheIdx(nearestCacheStep(settings.cacheCapMb)), [settings.cacheCapMb]);
-  useEffect(() => () => window.clearTimeout(commitTimer.current), []);
+  useEffect(
+    () => () => {
+      window.clearTimeout(commitTimer.current);
+      const pending = pendingPatchRef.current;
+      if (Object.keys(pending).length > 0) {
+        pendingPatchRef.current = {};
+        void onPatchRef.current(pending);
+      }
+    },
+    [],
+  );
 
-  const commitSoon = (p: Partial<GlamourSettings>) => {
+  const commitSoon = (p: GlamourSettingsPatch) => {
+    pendingPatchRef.current = { ...pendingPatchRef.current, ...p };
     window.clearTimeout(commitTimer.current);
-    commitTimer.current = window.setTimeout(() => void onPatch(p), 350);
+    commitTimer.current = window.setTimeout(() => {
+      const pending = pendingPatchRef.current;
+      pendingPatchRef.current = {};
+      if (Object.keys(pending).length > 0) {
+        void onPatchRef.current(pending);
+      }
+    }, 350);
   };
 
   const clear = async () => {
+    if (clearing) return;
+    setClearing(true);
     try {
       const res = await clearPeerCache();
       if (wardrobe) onWardrobe({ ...wardrobe, stats: res.stats });
       onNotice(res.freedBytes > 0 ? `Cleared ${formatBytes(res.freedBytes)}.` : 'The cache was already empty.');
     } catch {
       onNotice('The cache could not be cleared. Close Deadlock and try again.');
+    } finally {
+      setClearing(false);
     }
   };
 
@@ -254,8 +331,13 @@ function MatchSection({
               Space kept for other players&rsquo; mods. Using {formatBytes(used)}.
             </div>
           </div>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={() => void clear()} disabled={used === 0}>
-            Clear cache
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => void clear()}
+            disabled={used === 0 || clearing}
+          >
+            {clearing ? 'Clearing' : 'Clear cache'}
           </button>
         </div>
         <div className="range-row">
@@ -293,12 +375,47 @@ function MatchSection({
 function PeopleSection({
   settings,
   onSettingsChange,
+  onWardrobeRefresh,
+  onStatusRefresh,
+  onNotice,
 }: {
   settings: GlamourSettings;
   onSettingsChange: (s: GlamourSettings) => void;
+  onWardrobeRefresh: () => void;
+  onStatusRefresh: () => Promise<LiveRuntimeStatus | null>;
+  onNotice: (text: string) => void;
 }) {
+  const [busyKey, setBusyKey] = useState<string | null>(null);
   const trusted = settings.trustedPeers;
   const blocked = settings.quarantinedHashes;
+
+  const removePeer = async (id: string) => {
+    if (busyKey !== null) return;
+    setBusyKey(`peer:${id}`);
+    try {
+      onSettingsChange(await removeTrustedPeer(id));
+      onWardrobeRefresh();
+      await onStatusRefresh();
+    } catch {
+      onNotice('Could not remove trusted player. Try again.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const unblockHash = async (hash: string) => {
+    if (busyKey !== null) return;
+    setBusyKey(`hash:${hash}`);
+    try {
+      onSettingsChange(await unquarantineHash(hash));
+      onWardrobeRefresh();
+      await onStatusRefresh();
+    } catch {
+      onNotice('Could not unblock mod. Try again.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
 
   return (
     <div className="trust">
@@ -325,7 +442,8 @@ function PeopleSection({
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
-                    onClick={async () => onSettingsChange(await removeTrustedPeer(id))}
+                    disabled={busyKey !== null}
+                    onClick={() => void removePeer(id)}
                   >
                     Remove
                   </button>
@@ -348,7 +466,8 @@ function PeopleSection({
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
-                    onClick={async () => onSettingsChange(await unquarantineHash(hash))}
+                    disabled={busyKey !== null}
+                    onClick={() => void unblockHash(hash)}
                   >
                     Unblock
                   </button>
@@ -370,12 +489,14 @@ function UpdatesSection({
   update,
   autoCheck,
   onUpdate,
+  onNotice,
 }: {
   sectionRef: RefObject<HTMLElement | null>;
   appInfo: AppInfo | null;
   update: UpdateCheckResult | null;
   autoCheck: boolean;
   onUpdate: (u: UpdateCheckResult) => void;
+  onNotice: (text: string) => void;
 }) {
   const [checking, setChecking] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -432,13 +553,23 @@ function UpdatesSection({
             <button
               type="button"
               className="btn btn-primary"
-              onClick={() => void openExternalUrl(update.recommendedAsset?.downloadUrl ?? update.releaseUrl)}
+              onClick={() =>
+                void openExternalUrl(update.recommendedAsset?.downloadUrl ?? update.releaseUrl).catch(() =>
+                  onNotice('Could not open download link.'),
+                )
+              }
             >
               <Download strokeWidth={1.75} />
               Download update
             </button>
             {update.checksumsUrl ? (
-              <button type="button" className="btn btn-ghost" onClick={() => void openExternalUrl(update.checksumsUrl!)}>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() =>
+                  void openExternalUrl(update.checksumsUrl!).catch(() => onNotice('Could not open checksums link.'))
+                }
+              >
                 Verify checksums
               </button>
             ) : null}
@@ -462,12 +593,14 @@ function AdvancedSection({
   settings,
   onPatch,
   onNotice,
+  onWardrobeRefresh,
   onStatusRefresh,
 }: {
   appInfo: AppInfo | null;
   settings: GlamourSettings | null;
-  onPatch: (p: Partial<GlamourSettings>) => Promise<void>;
+  onPatch: (p: GlamourSettingsPatch) => Promise<boolean>;
   onNotice: (text: string) => void;
+  onWardrobeRefresh: () => void;
   onStatusRefresh: () => Promise<LiveRuntimeStatus | null>;
 }) {
   const [discovery, setDiscovery] = useState<SteamDiscovery | null>(null);
@@ -477,6 +610,10 @@ function AdvancedSection({
   const [confirmUninstall, setConfirmUninstall] = useState(false);
   const [uninstallSteamOpen, setUninstallSteamOpen] = useState(false);
   const [working, setWorking] = useState(false);
+
+  useEffect(() => {
+    setServer(settings?.serverUrl ?? '');
+  }, [settings?.serverUrl]);
 
   useEffect(() => {
     void getSteamDiscovery()
@@ -528,6 +665,7 @@ function AdvancedSection({
             : (res.message || 'Uninstall did not finish. Health shows why.'),
         );
         setDiscovery(await getSteamDiscovery().catch(() => null));
+        onWardrobeRefresh();
         await onStatusRefresh();
       }
     } catch (err) {
@@ -538,7 +676,7 @@ function AdvancedSection({
     }
   };
 
-  const serverValid = /^https?:\/\/[^\s]+$/i.test(server.trim());
+  const serverValid = isValidSyncServerUrl(server);
   const serverChanged = settings ? server.trim() !== settings.serverUrl : false;
 
   return (
@@ -590,8 +728,12 @@ function AdvancedSection({
             className="btn btn-ghost btn-sm"
             style={{ marginTop: 4 }}
             onClick={async () => {
-              await copyText(discovery.recommendedLaunchOptions);
-              onNotice('Copied. In Steam, paste it into Deadlock\u2019s launch options.');
+              try {
+                await copyText(discovery.recommendedLaunchOptions);
+                onNotice('Copied. In Steam, paste it into Deadlock\u2019s launch options.');
+              } catch {
+                onNotice('Could not copy to clipboard.');
+              }
             }}
           >
             <Copy strokeWidth={1.75} />
@@ -625,7 +767,9 @@ function AdvancedSection({
           onSubmit={(e) => {
             e.preventDefault();
             if (!serverValid) return;
-            void onPatch({ serverUrl: server.trim() }).then(() => onNotice('Server saved.'));
+            void onPatch({ serverUrl: server.trim() }).then((ok) => {
+              if (ok) onNotice('Server saved.');
+            });
           }}
         >
           <label className="field">
@@ -648,7 +792,15 @@ function AdvancedSection({
         <div className="setting-caption">
           Read how Glamour releases are signed.{' '}
           {appInfo?.signpathPolicyUrl ? (
-            <button type="button" className="link" onClick={() => void openExternalUrl(appInfo.signpathPolicyUrl)}>
+            <button
+              type="button"
+              className="link"
+              onClick={() =>
+                void openExternalUrl(appInfo.signpathPolicyUrl).catch(() =>
+                  onNotice('Could not open code signing policy.'),
+                )
+              }
+            >
               Code signing policy
             </button>
           ) : null}
@@ -659,7 +811,7 @@ function AdvancedSection({
         <div className="setting-label">Uninstall</div>
         <div className="setting-caption">Removes Glamour from Deadlock&rsquo;s launch options and puts the game back the way it was.</div>
         <div style={{ marginTop: 14 }}>
-          <Checkbox checked={keepLibrary} onChange={setKeepLibrary}>
+          <Checkbox checked={keepLibrary} disabled={working} onChange={setKeepLibrary}>
             Keep my mod library
           </Checkbox>
         </div>
@@ -670,6 +822,17 @@ function AdvancedSection({
               <button type="button" className="btn btn-secondary btn-sm" disabled={working} onClick={() => void uninstall(true)}>
                 Restart Steam &amp; finish
               </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={working}
+                onClick={() => {
+                  setUninstallSteamOpen(false);
+                  setConfirmUninstall(false);
+                }}
+              >
+                Cancel
+              </button>
             </>
           ) : confirmUninstall ? (
             <>
@@ -679,12 +842,12 @@ function AdvancedSection({
               <button type="button" className="btn btn-secondary btn-sm" disabled={working} onClick={() => void uninstall(false)}>
                 Uninstall
               </button>
-              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirmUninstall(false)}>
+              <button type="button" className="btn btn-ghost btn-sm" disabled={working} onClick={() => setConfirmUninstall(false)}>
                 Cancel
               </button>
             </>
           ) : (
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => setConfirmUninstall(true)}>
+            <button type="button" className="btn btn-secondary btn-sm" disabled={working} onClick={() => setConfirmUninstall(true)}>
               Uninstall from Steam
             </button>
           )}

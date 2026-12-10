@@ -67,6 +67,9 @@ pub fn discover_deadlock_citadel_dir() -> Option<std::path::PathBuf> {
     vdf_files.push(std::path::PathBuf::from(
         "C:/Program Files (x86)/Steam/steamapps/libraryfolders.vdf",
     ));
+    vdf_files.push(std::path::PathBuf::from(
+        "C:/Program Files (x86)/Steam/config/libraryfolders.vdf",
+    ));
 
     for vdf in vdf_files {
         if let Ok(raw) = std::fs::read_to_string(vdf) {
