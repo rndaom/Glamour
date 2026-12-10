@@ -165,12 +165,14 @@ jobs:
             fi
             shopt -s nullglob
             for deb in "$bundle_root"/deb/*.deb; do
-              dpkg-deb -c "$deb" | grep -q 'runtime/launcher/glamour-launch\.sh$' || { echo "Error: $deb missing runtime/launcher/glamour-launch.sh" >&2; exit 1; }
-              dpkg-deb -c "$deb" | grep -q 'runtime/panorama/dist/files/panorama/scripts/glamour\.vjs_c$' || { echo "Error: $deb missing nested glamour.vjs_c" >&2; exit 1; }
+              deb_list="$(dpkg-deb -c "$deb")"
+              grep -q 'runtime/launcher/glamour-launch\.sh$' <<< "$deb_list" || { echo "Error: $deb missing runtime/launcher/glamour-launch.sh" >&2; exit 1; }
+              grep -q 'runtime/panorama/dist/files/panorama/scripts/glamour\.vjs_c$' <<< "$deb_list" || { echo "Error: $deb missing nested glamour.vjs_c" >&2; exit 1; }
             done
             for rpm_pkg in "$bundle_root"/rpm/*.rpm; do
-              rpm -qlp "$rpm_pkg" | grep -q 'runtime/launcher/glamour-launch\.sh$' || { echo "Error: $rpm_pkg missing runtime/launcher/glamour-launch.sh" >&2; exit 1; }
-              rpm -qlp "$rpm_pkg" | grep -q 'runtime/panorama/dist/files/panorama/scripts/glamour\.vjs_c$' || { echo "Error: $rpm_pkg missing nested glamour.vjs_c" >&2; exit 1; }
+              rpm_list="$(rpm -qlp "$rpm_pkg")"
+              grep -q 'runtime/launcher/glamour-launch\.sh$' <<< "$rpm_list" || { echo "Error: $rpm_pkg missing runtime/launcher/glamour-launch.sh" >&2; exit 1; }
+              grep -q 'runtime/panorama/dist/files/panorama/scripts/glamour\.vjs_c$' <<< "$rpm_list" || { echo "Error: $rpm_pkg missing nested glamour.vjs_c" >&2; exit 1; }
             done
             shopt -u nullglob
           done
