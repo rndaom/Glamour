@@ -914,6 +914,7 @@ export class MockGlamourStore {
       agentLogPath: '/home/player/.local/state/glamour/glamour-agent.log',
       citadelDir:
         '/mnt/fast/SteamLibrary/steamapps/common/Deadlock/game/citadel',
+      softwareRenderer: false,
     };
 
     this.settings = buildInitialSettings();

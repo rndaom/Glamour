@@ -19,6 +19,8 @@ export interface GhostlyAtmosphereProps {
   variant?: GhostlyAtmosphereVariant;
   /** Freeze the drift, e.g. while the window is hidden or minimized. */
   paused?: boolean;
+  /** Render the composed mist backdrop without continuous CSS animations (for CPU software WebViews). */
+  staticMode?: boolean;
   className?: string;
   style?: CSSProperties;
 }
@@ -303,6 +305,29 @@ const CSS = `
 
 .ga-root[data-paused] * { animation-play-state: paused !important; }
 
+.ga-root[data-static] *,
+.ga-root[data-static] *::before,
+.ga-root[data-static] *::after {
+  animation: none !important;
+  will-change: auto !important;
+}
+.ga-root[data-static] .ga-layer,
+.ga-root[data-static] .ga-aura-anchor {
+  transition: opacity 200ms linear;
+}
+.ga-root[data-static] .ga-track {
+  width: 100%;
+  background-size: 100% 100%;
+}
+.ga-root[data-static] .ga-mote,
+.ga-root[data-static] .ga-ring {
+  display: none;
+}
+.ga-root[data-static] .ga-plume {
+  opacity: 0.65;
+  transform: translate3d(0, -22%, 0);
+}
+
 @keyframes ga-drift {
   from { transform: translate3d(0, 0, 0); }
   to { transform: translate3d(-50%, 0, 0); }
@@ -362,6 +387,7 @@ function moteStyle(m: Mote): CSSProperties {
 export function GhostlyAtmosphere({
   variant = 'idle',
   paused = false,
+  staticMode = false,
   className,
   style,
 }: GhostlyAtmosphereProps) {
@@ -371,6 +397,7 @@ export function GhostlyAtmosphere({
       className={className ? `ga-root ${className}` : 'ga-root'}
       data-variant={variant}
       data-paused={paused ? '' : undefined}
+      data-static={staticMode ? '' : undefined}
       style={style}
     >
       <style href="glamour-ghostly-atmosphere" precedence="default">

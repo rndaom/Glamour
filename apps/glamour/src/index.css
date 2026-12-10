@@ -2441,6 +2441,44 @@ input[type="range"].range::-moz-range-thumb {
 }
 
 /* ------------------------------------------------------------------ */
+/* Software WebView fast path (Linux WebKitGTK without DMABUF):        */
+/* avoid continuous CPU blur/compositing repaints so the UI stays      */
+/* responsive at <1% idle CPU on high-refresh Wayland displays.        */
+/* ------------------------------------------------------------------ */
+
+:root[data-software-renderer] .rail {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: linear-gradient(180deg, rgba(14, 21, 26, 0.94), rgba(10, 15, 18, 0.94));
+}
+:root[data-software-renderer] .side-panel {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: linear-gradient(180deg, rgba(16, 24, 30, 0.97), rgba(10, 15, 18, 0.98));
+}
+:root[data-software-renderer] .drawer {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: linear-gradient(180deg, rgba(16, 24, 30, 0.97), rgba(10, 15, 18, 0.98));
+}
+:root[data-software-renderer] .live-chip {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: rgba(10, 16, 20, 0.88);
+}
+:root[data-software-renderer] .drawer-backdrop img {
+  filter: none;
+  opacity: 0.24;
+}
+:root[data-software-renderer] .pill-magnet {
+  will-change: auto;
+}
+:root[data-software-renderer] .chip-content .status-dot,
+:root[data-software-renderer] .state-pill[data-tone="pending"] .status-dot {
+  animation: none;
+}
+
+/* ------------------------------------------------------------------ */
 /* Reduced motion: every beat becomes a 200ms crossfade.               */
 /* ------------------------------------------------------------------ */
 

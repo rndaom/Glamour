@@ -101,6 +101,7 @@ pub struct AppInfo {
     pub runtime_state_dir: String,
     pub agent_log_path: String,
     pub citadel_dir: Option<String>,
+    pub software_renderer: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -289,6 +290,36 @@ fn read_png_as_data_url(path: &Path) -> Option<String> {
 // Tauri IPC Commands (23 Commands)
 // ---------------------------------------------------------------------------
 
+#[cfg(any(target_os = "linux", test))]
+fn env_flag_enabled_value(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        let trimmed = v.trim();
+        !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+    })
+}
+
+/// Returns `true` when the desktop WebView is running without GPU compositing
+/// (e.g. Linux WebKitGTK with `WEBKIT_DISABLE_DMABUF_RENDERER=1`), so the UI
+/// can disable continuous full-screen radial animations and `backdrop-filter`
+/// blur that otherwise saturate WebKitWebProcess's main thread on CPU.
+pub fn is_software_renderer() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        const SOFTWARE_ENV_VARS: &[&str] = &[
+            "WEBKIT_DISABLE_DMABUF_RENDERER",
+            "WEBKIT_DISABLE_COMPOSITING_MODE",
+            "WEBKIT_SKIA_ENABLE_CPU_RENDERING",
+        ];
+        SOFTWARE_ENV_VARS
+            .iter()
+            .any(|key| env_flag_enabled_value(std::env::var(key).ok().as_deref()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 #[tauri::command]
 async fn get_app_info() -> Result<AppInfo, String> {
     tokio::task::spawn_blocking(|| {
@@ -310,6 +341,7 @@ async fn get_app_info() -> Result<AppInfo, String> {
             runtime_state_dir: info.runtime_state_dir,
             agent_log_path: info.agent_log_path,
             citadel_dir,
+            software_renderer: is_software_renderer(),
         }
     })
     .await
@@ -1265,7 +1297,17 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::LaunchMode;
+    use super::{LaunchMode, env_flag_enabled_value};
+
+    #[test]
+    fn parses_software_renderer_env_flags() {
+        assert!(!env_flag_enabled_value(None));
+        assert!(!env_flag_enabled_value(Some("")));
+        assert!(!env_flag_enabled_value(Some("0")));
+        assert!(!env_flag_enabled_value(Some(" false ")));
+        assert!(env_flag_enabled_value(Some("1")));
+        assert!(env_flag_enabled_value(Some("true")));
+    }
 
     #[test]
     fn parses_manual_and_steam_session_cli_flags() {

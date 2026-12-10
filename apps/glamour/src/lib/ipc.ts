@@ -29,6 +29,7 @@ export interface AppInfo {
   runtimeStateDir: string;
   agentLogPath: string;
   citadelDir: string | null;
+  softwareRenderer?: boolean;
 }
 
 export type RuntimeState =

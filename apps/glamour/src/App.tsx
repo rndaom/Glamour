@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { GhostlyAtmosphere, type GhostlyAtmosphereVariant } from './components/GhostlyAtmosphere';
@@ -38,6 +38,12 @@ function isTypingTarget(el: EventTarget | null): boolean {
   return el.isContentEditable || el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT';
 }
 
+function detectInitialSoftwareRenderer(tauri: boolean): boolean {
+  if (!tauri || typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent;
+  return /Linux/i.test(ua) && /AppleWebKit/i.test(ua) && !/Chrome|Chromium|Edg/i.test(ua);
+}
+
 /** In browser preview, Deadlock "opens" into the hideout so the whole flow can be tried. */
 function buildPreviewSession(base: LiveRuntimeStatus): LiveRuntimeStatus {
   return {
@@ -69,6 +75,7 @@ export default function App() {
   const [settingsAnchor, setSettingsAnchor] = useState<string | null>(null);
   const [documentHidden, setDocumentHidden] = useState(() => document.hidden);
   const [nativeVisible, setNativeVisible] = useState(true);
+  const [softwareRenderer, setSoftwareRenderer] = useState(() => detectInitialSoftwareRenderer(tauri));
   const windowHidden = documentHidden || !nativeVisible;
 
   const refreshStatus = useCallback(async () => {
@@ -102,6 +109,9 @@ export default function App() {
       .then(([info, live]) => {
         if (!alive) return;
         setAppInfo(info);
+        if (typeof info.softwareRenderer === 'boolean') {
+          setSoftwareRenderer(info.softwareRenderer);
+        }
         setStatus(live);
       })
       .catch(() => undefined)
@@ -121,6 +131,17 @@ export default function App() {
       alive = false;
     };
   }, []);
+
+  useLayoutEffect(() => {
+    if (softwareRenderer) {
+      document.documentElement.dataset.softwareRenderer = '1';
+    } else {
+      delete document.documentElement.dataset.softwareRenderer;
+    }
+    return () => {
+      delete document.documentElement.dataset.softwareRenderer;
+    };
+  }, [softwareRenderer]);
 
   useEffect(() => {
     const onVisibility = () => setDocumentHidden(document.hidden);
@@ -287,7 +308,7 @@ export default function App() {
 
   return (
     <div className="app" data-screen={screen} data-runtime-state={effective?.state ?? 'loading'} data-phase={phase}>
-      <GhostlyAtmosphere variant={variant} paused={windowHidden} />
+      <GhostlyAtmosphere variant={variant} paused={windowHidden} staticMode={softwareRenderer} />
 
       {booted ? (
         <>
