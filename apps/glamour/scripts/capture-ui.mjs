@@ -75,7 +75,7 @@ const DEFAULT_SHOTS = [
     actions: [{ click: '[data-peers-toggle]' }, { wait: 450 }],
   },
   { name: 'mods', preview: 'ready', screen: 'mods' },
-  { name: 'mods-all', preview: 'ready', screen: 'mods', actions: [{ clickText: 'All' }, { wait: 400 }] },
+  { name: 'mods-all', preview: 'ready', screen: 'mods', actions: [{ clickText: 'All' }, { wait: 950 }] },
   { name: 'mods-global', preview: 'ready', screen: 'mods', actions: [{ clickText: 'Global' }, { wait: 400 }] },
   {
     name: 'mods-drawer',
@@ -750,7 +750,7 @@ async function main() {
 
       for (const shot of shots) {
         currentShotTag = `${sizeLabel}/${shot.name}`;
-        const url = `${baseUrl}/?preview=${encodeURIComponent(shot.preview)}`;
+        const url = `${baseUrl}/?preview=${encodeURIComponent(shot.preview)}&_shot=${encodeURIComponent(shot.name)}`;
 
         const loaded = cdp.waitForEvent('Page.loadEventFired', 15_000);
         await cdp.send('Page.navigate', { url });

@@ -23,9 +23,9 @@ jobs:
       run:
         working-directory: panorama
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -44,7 +44,7 @@ jobs:
       - name: Build standalone Panorama assets
         run: npm run build -- --no-game
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: panorama-dist
           path: |
@@ -57,7 +57,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-panorama
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install FUSE3 development libraries
         run: |
@@ -71,7 +71,7 @@ jobs:
       - name: Build glamour-agent (Linux)
         run: cargo build --release -p glamour-agent --bin glamour-agent
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: panorama-dist
           path: panorama/dist
@@ -82,7 +82,7 @@ jobs:
           bash scripts/package-release.sh --skip-build --out-dir dist-release
           tar -tzf dist-release/glamour-linux-x86_64.tar.gz | grep -q 'panorama/dist/manifest\.json$'
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-linux
           path: dist-release/glamour-linux-x86_64.tar.gz
@@ -93,7 +93,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-panorama
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Tauri v2 Linux & packaging dependencies
         run: |
@@ -115,7 +115,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -124,7 +124,7 @@ jobs:
       - name: Build glamour-agent (Linux)
         run: cargo build --release -p glamour-agent --bin glamour-agent
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: panorama-dist
           path: panorama/dist
@@ -212,7 +212,7 @@ jobs:
           [[ ${#debs[@]} -ge 1 ]] || { echo "Error: missing Glamour_*.deb" >&2; exit 1; }
           [[ ${#rpms[@]} -ge 1 ]] || { echo "Error: missing Glamour_*.rpm" >&2; exit 1; }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-desktop-linux
           path: dist-release/desktop-linux/*
@@ -225,7 +225,7 @@ jobs:
     outputs:
       artifact-id: ${{ steps.upload-cli-windows.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -260,7 +260,7 @@ jobs:
       - name: Build glamour-agent.exe (Windows)
         run: cargo build --release -p glamour-agent --bin glamour-agent
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: panorama-dist
           path: panorama/dist
@@ -346,7 +346,7 @@ jobs:
 
       - name: Upload unsigned Windows CLI archive
         id: upload-cli-windows
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-windows
           path: dist-release/glamour-windows-x86_64.zip
@@ -359,13 +359,13 @@ jobs:
     outputs:
       artifact-id: ${{ steps.upload-desktop-windows.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -374,7 +374,7 @@ jobs:
       - name: Build glamour-agent.exe (Windows)
         run: cargo build --release -p glamour-agent --bin glamour-agent
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: panorama-dist
           path: panorama/dist
@@ -481,7 +481,7 @@ jobs:
 
       - name: Upload unsigned Windows desktop installers
         id: upload-desktop-windows
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-desktop-unsigned
           path: dist-release/desktop-windows/*
@@ -495,13 +495,13 @@ jobs:
       signed: ${{ steps.signing-mode.outputs.signed }}
     steps:
       - name: Download unsigned Windows desktop installers
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: windows-desktop-unsigned
           path: unsigned-windows
 
       - name: Download unsigned Windows CLI archive
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-windows
           path: unsigned-windows
@@ -528,7 +528,7 @@ jobs:
       - name: Upload combined unsigned Windows release artifact for SignPath
         id: upload-windows-unsigned
         if: steps.signing-mode.outputs.signed == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-release-unsigned
           path: unsigned-windows/*
@@ -588,7 +588,7 @@ jobs:
 
       - name: Upload signed Windows release artifacts
         if: steps.signing-mode.outputs.signed == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-windows-final
           path: signed-windows/*
@@ -596,7 +596,7 @@ jobs:
 
       - name: Pass through unsigned Windows release artifacts
         if: steps.signing-mode.outputs.signed != 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-windows-final
           path: unsigned-windows/*
@@ -607,19 +607,19 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build-linux, build-desktop-linux, sign-windows]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-desktop-linux
           path: release-assets
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-windows-final
           path: release-assets
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-linux
           path: release-assets
@@ -634,7 +634,7 @@ jobs:
           sha256sum "${files[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-bundle
           path: release-assets/*

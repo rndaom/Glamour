@@ -17,7 +17,7 @@ jobs:
     name: Rust (clippy & test)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install FUSE3 development libraries
         run: |
@@ -45,9 +45,9 @@ jobs:
       run:
         working-directory: panorama
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -69,9 +69,9 @@ jobs:
       run:
         working-directory: server
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -86,7 +86,7 @@ jobs:
     name: Glamour Desktop (Tauri & UI)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Tauri v2 & FUSE3 Linux dependencies
         run: |
@@ -100,7 +100,7 @@ jobs:
             libfuse3-dev \
             pkg-config
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -136,7 +136,7 @@ jobs:
     name: Shell Syntax
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check bash syntax
         run: bash -n launcher/glamour-launch.sh scripts/install.sh scripts/package-release.sh scripts/build-desktop-linux.sh
@@ -145,7 +145,7 @@ jobs:
     name: Windows (clippy, test & PowerShell 5.1 launcher)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
