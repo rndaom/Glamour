@@ -44,6 +44,52 @@ function detectInitialSoftwareRenderer(tauri: boolean): boolean {
   return /Linux/i.test(ua) && /AppleWebKit/i.test(ua) && !/Chrome|Chromium|Edg/i.test(ua);
 }
 
+/** Frame budget for looping animations when WebKitGTK composites in software. */
+const STEPPED_FRAME_MS = 50;
+
+/**
+ * Software-composited WebKitGTK repaints on every display refresh while any animation runs, which
+ * pins a core on 240 Hz and 480 Hz monitors. Looping CSS animations are held and advanced on a
+ * fixed budget here instead, so the page still moves but only repaints a few times a second.
+ * One-shot animations and transitions are left to run natively.
+ */
+function useSteppedLoopingAnimations(enabled: boolean, suspended: boolean) {
+  const steppedRef = useRef(new WeakSet<Animation>());
+
+  useEffect(() => {
+    if (!enabled || suspended) return;
+    let last = performance.now();
+    const timer = window.setInterval(() => {
+      const now = performance.now();
+      const dt = Math.min(now - last, 250);
+      last = now;
+      for (const anim of document.getAnimations()) {
+        if (anim.effect?.getTiming().iterations !== Infinity) continue;
+        if (anim.playState === 'running') {
+          anim.pause();
+          steppedRef.current.add(anim);
+        }
+        if (!steppedRef.current.has(anim)) continue;
+        // A stylesheet pause (hidden mist layers) no longer reaches an animation the ticker has paused.
+        const effect = anim.effect as KeyframeEffect;
+        if (effect.target && getComputedStyle(effect.target, effect.pseudoElement).animationPlayState.includes('paused')) continue;
+        anim.currentTime = Number(anim.currentTime ?? 0) + dt * anim.playbackRate;
+      }
+    }, STEPPED_FRAME_MS);
+    return () => window.clearInterval(timer);
+  }, [enabled, suspended]);
+
+  useEffect(() => {
+    if (!enabled) return;
+    const stepped = steppedRef.current;
+    return () => {
+      for (const anim of document.getAnimations()) {
+        if (stepped.has(anim)) anim.play();
+      }
+    };
+  }, [enabled]);
+}
+
 /** In browser preview, Deadlock "opens" into the hideout so the whole flow can be tried. */
 function buildPreviewSession(base: LiveRuntimeStatus): LiveRuntimeStatus {
   return {
@@ -81,6 +127,7 @@ export default function App() {
   const [nativeVisible, setNativeVisible] = useState(true);
   const [softwareRenderer, setSoftwareRenderer] = useState(() => detectInitialSoftwareRenderer(tauri));
   const windowHidden = documentHidden || !nativeVisible;
+  useSteppedLoopingAnimations(softwareRenderer, windowHidden);
 
   const refreshStatus = useCallback(async () => {
     const seq = ++statusSeqRef.current;
@@ -352,7 +399,7 @@ export default function App() {
       data-phase={phase}
       data-window-hidden={windowHidden ? 'true' : undefined}
     >
-      <GhostlyAtmosphere variant={variant} paused={windowHidden} staticMode={softwareRenderer} />
+      <GhostlyAtmosphere variant={variant} paused={windowHidden} />
 
       {booted ? (
         <>

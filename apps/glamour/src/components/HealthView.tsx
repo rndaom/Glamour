@@ -168,9 +168,9 @@ export function HealthView({ report, onReport, onStatusRefresh, onWardrobeRefres
         ) : null}
 
         {report ? (
-          <ul className="check-grid">
+          <ul className="card check-list">
             {checks.map((c) => (
-              <li key={c.id} className="card check-card" data-status={c.status}>
+              <li key={c.id} className="check-row" data-status={c.status}>
                 <span className="check-emblem" aria-hidden="true">
                   {c.status === 'pass' ? <Check strokeWidth={2.5} /> : <TriangleAlert strokeWidth={2} />}
                 </span>

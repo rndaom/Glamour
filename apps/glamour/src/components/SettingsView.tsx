@@ -419,19 +419,14 @@ function PeopleSection({
 
   return (
     <div className="trust">
-      <div className="stat-grid">
-        <div className="stat">
-          <span className="stat-value">{trusted.length}</span>
-          <span className="stat-label">{trusted.length === 1 ? 'Trusted player' : 'Trusted players'}</span>
-        </div>
-        <div className="stat" data-tone={blocked.length > 0 ? 'attention' : undefined}>
-          <span className="stat-value">{blocked.length}</span>
-          <span className="stat-label">{blocked.length === 1 ? 'Blocked mod' : 'Blocked mods'}</span>
-        </div>
-      </div>
+      {trusted.length === 0 && blocked.length === 0 ? (
+        <p className="setting-caption" style={{ marginTop: 0 }}>
+          No trusted players or blocked mods.
+        </p>
+      ) : null}
       {trusted.length > 0 ? (
         <div className="settings-block">
-          <Disclosure label="Manage trusted players">
+          <Disclosure label="Trusted players" count={trusted.length}>
             <div className="setting-caption" style={{ marginTop: 0 }}>
               Their custom uploads always load for you.
             </div>
@@ -455,7 +450,7 @@ function PeopleSection({
       ) : null}
       {blocked.length > 0 ? (
         <div className="settings-block">
-          <Disclosure label="Review blocked mods">
+          <Disclosure label="Blocked mods" count={blocked.length} countTone="attention">
             <div className="setting-caption" style={{ marginTop: 0 }}>
               Glamour stopped these from loading because they failed a safety check.
             </div>

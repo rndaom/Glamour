@@ -110,14 +110,14 @@ Type rules:
 
 ## The mark and the app icon
 
-The mark is a single flat flame stroke that curls into a G. Its body is two offset circles, so the stroke swells smoothly from a thin right side to a heavy lower left. A tongue curls into the counter to make the G, and the top flicks up into a hooked flame tip. A pale core (spirit-core) lines the inside of the heaviest part, like the hottest part of a flame. The construction follows Deadlock's flat spirit art: emerald ribbons with sharp hooked tips and pale centers, with no shading or outlines.
+The mark is the spirit-ribbon `G` with an open eye. Layered ribbons curl into the letter, the upper one whips out into a tapered tail, and a slit-pupil eye sits in the counter. It is built from flat planes that step pine, sea-jade, emerald and mint, with a bone crescent inside the bowl, hard edges and no outlines. The rest of the interface takes its construction from it.
 
-- **Files.** `apps/glamour/public/glamour-mark.svg` (64 unit grid, transparent) and `apps/glamour/src-tauri/icons/icon.svg` (1024 tile).
-- **Colors.** Spirit `#36F1A0` with a spirit-core `#E8FFF4` crescent. Nothing else.
-- **Sizes.** Crisp from 16 px up. Use 24 px in the rail, 104 px on the stage, 28 px in the live bar, 48 px in empty states.
+- **Files.** `apps/glamour/public/glamour-mark.png` (1024 px, transparent, no baked aura) and `glamour-mark-128.png` for small sizes. The platform icons live in `apps/glamour/src-tauri/icons/`.
+- **Colors.** The mark's own greens and bone. Nothing is added or swapped, and the eye is never recolored.
+- **Sizes.** 32 px in the rail, 108 px on the stage, 96 px in dialogs, 48 px in empty states. Use `glamour-mark-128.png` at 48 px and below.
 - **Clear space.** Keep a quarter of the mark's height clear on every side.
-- **Grounds.** The mark is drawn for dark grounds (canvas, rail, tile). On light grounds, use the app icon tile instead, because the pale core disappears on white.
-- **The icon.** The same mark on a flat `#0A100E` rounded tile (896 px inside 1024, 208 px corner radius) with a soft spirit aura behind it. It has no rim, emboss or filigree. Generate the platform PNG, ICO and ICNS files from `icon.svg` with `npx tauri icon src-tauri/icons/icon.svg`.
+- **Grounds.** The mark is drawn for dark grounds. On light grounds, use the app icon tile instead.
+- **The icon.** The same mark on a flat `#0B0F12` rounded tile, with no aura, rim, emboss or filigree. `icon.png`, the sized PNGs, `icon.ico` and `icon.icns` are rasterised from the 1024 px master.
 - **Don't** recolor the mark, add strokes or glows to it, set it in a circle or medal, rotate it, or animate its shape. It may fade, move and scale (the crest glides into the live bar).
 
 ## Atmosphere: the Veil

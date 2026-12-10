@@ -254,8 +254,8 @@ export function WardrobeView({ wardrobe, onWardrobe, onRescan, active }: Wardrob
           </p>
         ) : (
           <ul className="hero-grid">
-            {heroes.map((h) => (
-              <li key={h.slug}>
+            {heroes.map((h, i) => (
+              <li key={h.slug} style={{ '--i': i } as React.CSSProperties}>
                 <HeroTile hero={h} onOpen={() => setOpenSlug(h.slug)} />
               </li>
             ))}
@@ -269,7 +269,7 @@ export function WardrobeView({ wardrobe, onWardrobe, onRescan, active }: Wardrob
         ? createPortal(
             <div className="dropzone" aria-hidden="true">
               <div className="dropzone-inner">
-                <img src="/glamour-mark-128.png" alt="" width={48} height={48} />
+                <img src="/glamour-mark-48.png" srcSet="/glamour-mark-48.png 1x, /glamour-mark-96.png 2x" alt="" width={48} height={48} />
                 <div className="dropzone-title">Drop to add to your mods</div>
                 <div className="muted" style={{ marginTop: 8 }}>
                   Glamour sorts each .vpk to its hero.

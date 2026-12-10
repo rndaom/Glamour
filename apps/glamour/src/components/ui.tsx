@@ -111,8 +111,12 @@ export function Disclosure({
   onOpenChange,
   children,
   dataAttr,
+  count,
+  countTone,
 }: {
   label: string;
+  count?: number;
+  countTone?: 'attention';
   defaultOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
   children: ReactNode;
@@ -134,6 +138,11 @@ export function Disclosure({
       >
         <ChevronRight strokeWidth={1.75} />
         {label}
+        {count !== undefined ? (
+          <span className="disclosure-count" data-tone={countTone}>
+            {count}
+          </span>
+        ) : null}
       </button>
       {open ? <div className="disclosure-body">{children}</div> : null}
     </div>
@@ -236,7 +245,6 @@ export function HeroPortrait({
     <div className={className ? `portrait ${className}` : 'portrait'} ref={ref} data-has-art={url ? '' : undefined}>
       {!url || !loaded ? (
         <span className="crest" aria-hidden="true">
-          <span className="crest-ring" />
           <span className="monogram">{initials(name)}</span>
         </span>
       ) : null}

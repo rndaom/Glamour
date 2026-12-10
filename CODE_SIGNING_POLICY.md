@@ -82,10 +82,10 @@ Once SignPath Foundation signing is active, verify Windows installers and execut
 
 ```powershell
 # Verify Authenticode signature via PowerShell
-Get-AuthenticodeSignature .\Glamour_0.2.4_x64-setup.exe | Format-List Status, SignerCertificate, TimeStamperCertificate
+Get-AuthenticodeSignature .\Glamour_0.2.5_x64-setup.exe | Format-List Status, SignerCertificate, TimeStamperCertificate
 
 # Or verify via Windows SDK signtool
-signtool verify /pa /v .\Glamour_0.2.4_x64-setup.exe
+signtool verify /pa /v .\Glamour_0.2.5_x64-setup.exe
 ```
 
 Verify the SHA-256 checksum of any release download against `SHA256SUMS.txt`:
@@ -95,7 +95,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 ```
 
 ```powershell
-Get-FileHash .\Glamour_0.2.4_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Glamour_0.2.5_x64-setup.exe -Algorithm SHA256
 ```
 
 ## Incident Response

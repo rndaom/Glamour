@@ -56,7 +56,7 @@ export function Sidebar({ screen, open, tone, statusText, onNavigate, onOpenChan
           title="Open menu  ["
           onClick={() => onOpenChange(!open)}
         >
-          <img src="/glamour-mark-128.png" alt="" width={32} height={32} />
+          <img src="/glamour-mark-32.png" srcSet="/glamour-mark-32.png 1x, /glamour-mark-64.png 2x" alt="" width={32} height={32} />
         </button>
         <div className="rail-nav">
           {SCREENS.map(({ id, label, icon: Icon }) => (
@@ -89,7 +89,7 @@ export function Sidebar({ screen, open, tone, statusText, onNavigate, onOpenChan
         inert={!open}
       >
         <button type="button" className="rail-mark" aria-label="Close menu" onClick={() => onOpenChange(false)}>
-          <img src="/glamour-mark-128.png" alt="" width={32} height={32} />
+          <img src="/glamour-mark-32.png" srcSet="/glamour-mark-32.png 1x, /glamour-mark-64.png 2x" alt="" width={32} height={32} />
           <span className="panel-label panel-wordmark">Glamour</span>
         </button>
         <div className="rail-nav">

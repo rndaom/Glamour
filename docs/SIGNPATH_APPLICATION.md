@@ -120,7 +120,7 @@ Approvals & key protection:
 - [x] OSI-approved open-source license (`MIT`), no commercial dual-licensing.
 - [x] Publicly accessible source repository on GitHub.
 - [x] Zero proprietary code or redistributed Valve game files (`--no-game` release builds; documented in `ASSET_PROVENANCE.md`).
-- [x] Actively maintained with public releases (`v0.1.0`–`v0.2.4`+) and clear public documentation (`README.md`).
+- [x] Actively maintained with public releases (`v0.1.0`–`v0.2.5`+) and clear public documentation (`README.md`).
 - [x] Free of malware, adware, telemetry, and security-control bypasses.
 - [x] `CODE_SIGNING_POLICY.md` published with exact SignPath Foundation attribution, artifact scope, roles, privacy policy, and incident response.
 - [x] `SECURITY.md` published with private vulnerability reporting and architecture guarantees.

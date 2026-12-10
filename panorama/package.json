@@ -1,6 +1,6 @@
 {
   "name": "glamour-panorama",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "In-game Deadlock Panorama UI, CitadelHTMLPanel bridge, and Source 2 VPK compiler for Glamour",
   "private": true,
   "type": "module",

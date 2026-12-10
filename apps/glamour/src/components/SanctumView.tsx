@@ -263,7 +263,18 @@ export function SanctumView(props: SanctumViewProps) {
       aria-label="Play"
     >
       <div className="idle-stack" inert={phase === 'live'}>
-        <img className="idle-mark idle-fade" src="/glamour-mark.png" alt="" width={108} height={108} />
+        <div className="idle-mark idle-fade">
+          <div className="idle-mark-body">
+            <img
+              src="/glamour-mark-132.png"
+              srcSet="/glamour-mark-132.png 1x, /glamour-mark-264.png 2x"
+              alt=""
+              width={132}
+              height={132}
+            />
+            <span className="idle-glint" aria-hidden="true" />
+          </div>
+        </div>
         <h1 className="idle-wordmark idle-fade">Glamour</h1>
         <div
           ref={magnetRef}
@@ -522,7 +533,13 @@ function LiveBlock(props: SanctumViewProps & { chipRef: RefObject<HTMLDivElement
             <HeroPortrait key={slug} slug={slug} name={title} eager className="portrait-hero" />
           ) : (
             <div className="live-hero-crest">
-              <img src="/glamour-mark.png" alt="" width={96} height={96} />
+              <img
+                src="/glamour-mark-96.png"
+                srcSet="/glamour-mark-96.png 1x, /glamour-mark-192.png 2x"
+                alt=""
+                width={96}
+                height={96}
+              />
             </div>
           )}
           <div ref={chipRef} className="live-chip" tabIndex={-1} data-live-chip="">
