@@ -100,6 +100,7 @@ export interface SteamAccountInfo {
   localconfigPath: string;
   currentLaunchOptions: string;
   glamourConfigured: boolean;
+  launcherNeedsUpdate?: boolean;
 }
 
 export interface SteamDiscovery {

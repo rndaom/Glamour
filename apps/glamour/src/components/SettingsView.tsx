@@ -492,12 +492,17 @@ function AdvancedSection({
         setSteamOpenFor(accountId);
       } else {
         setSteamOpenFor(null);
-        onNotice(res.status === 'installed' ? 'Added.' : 'That did not work. Health shows why.');
+        onNotice(
+          res.status === 'installed'
+            ? 'Updated.'
+            : (res.message || 'That did not work. Health shows why.'),
+        );
         setDiscovery(await getSteamDiscovery());
         await onStatusRefresh();
       }
-    } catch {
-      onNotice('That did not work. Health shows why.');
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+      onNotice(detail || 'That did not work. Health shows why.');
     } finally {
       setWorking(false);
     }
@@ -518,13 +523,16 @@ function AdvancedSection({
         setUninstallSteamOpen(false);
         setConfirmUninstall(false);
         onNotice(
-          res.status === 'uninstalled' ? 'Glamour was removed from Steam.' : 'Uninstall did not finish. Health shows why.',
+          res.status === 'uninstalled'
+            ? 'Glamour was removed from Steam.'
+            : (res.message || 'Uninstall did not finish. Health shows why.'),
         );
         setDiscovery(await getSteamDiscovery().catch(() => null));
         await onStatusRefresh();
       }
-    } catch {
-      onNotice('Uninstall did not finish. Health shows why.');
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+      onNotice(detail || 'Uninstall did not finish. Health shows why.');
     } finally {
       setWorking(false);
     }
@@ -545,10 +553,10 @@ function AdvancedSection({
                 <span>
                   <span>{a.personaName}</span>
                   <span className="small faint" style={{ marginLeft: 12 }}>
-                    {a.glamourConfigured ? 'Added' : 'Not added'}
+                    {a.launcherNeedsUpdate ? 'Needs update' : a.glamourConfigured ? 'Added' : 'Not added'}
                   </span>
                 </span>
-                {a.glamourConfigured ? null : steamOpenFor === a.accountId ? (
+                {a.glamourConfigured && !a.launcherNeedsUpdate ? null : steamOpenFor === a.accountId ? (
                   <span className="inline-actions small muted">
                     Steam is open.
                     <button
@@ -567,7 +575,7 @@ function AdvancedSection({
                     disabled={working}
                     onClick={() => void addAccount(a.accountId, false)}
                   >
-                    Add
+                    {a.launcherNeedsUpdate ? 'Update' : 'Add'}
                   </button>
                 )}
               </li>

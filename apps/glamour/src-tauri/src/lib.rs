@@ -804,6 +804,19 @@ async fn open_folder(app: tauri::AppHandle, target: String) -> Result<(), String
     .await
     .map_err(|e| format!("open_folder task failed: {e}"))??;
 
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("APPDIR").is_some() {
+        let mut cmd = Command::new("xdg-open");
+        steam_vdf::sanitize_linux_appimage_env(&mut cmd);
+        cmd.arg(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to open folder: {e}"))?;
+        return Ok(());
+    }
+
     app.opener()
         .open_path(path.to_string_lossy().into_owned(), None::<&str>)
         .map_err(|e| format!("failed to open folder: {e}"))
@@ -817,6 +830,18 @@ async fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), Str
         .any(|scheme| trimmed.starts_with(scheme));
     if !allowed {
         return Err("refused to open unsupported URL scheme".to_string());
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("APPDIR").is_some() {
+        let mut cmd = Command::new("xdg-open");
+        steam_vdf::sanitize_linux_appimage_env(&mut cmd);
+        cmd.arg(trimmed)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to open URL: {e}"))?;
+        return Ok(());
     }
     app.opener()
         .open_url(trimmed, None::<&str>)

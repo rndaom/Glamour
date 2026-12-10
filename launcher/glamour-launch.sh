@@ -258,6 +258,15 @@ if [[ -n "$CITADEL_DIR" && -x "$AGENT_BIN" ]]; then
   fi
 fi
 
+# Shield Proton's Python runtime if Steam was ever launched from a Linux AppImage that leaked
+# PYTHONHOME/PYTHONPATH pointing into a temporary /tmp/.mount_* FUSE directory.
+if [[ "${PYTHONHOME:-}" == /tmp/.mount_* ]]; then
+  unset PYTHONHOME
+fi
+if [[ "${PYTHONPATH:-}" == *"/tmp/.mount_"* ]]; then
+  unset PYTHONPATH
+fi
+
 # Ensure -condebug is present so glamour-agent detects Match Found before map load.
 HAS_CONDEBUG=0
 for arg in "$@"; do

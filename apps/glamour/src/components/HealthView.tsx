@@ -9,7 +9,7 @@ import {
   type HealthCheckReport,
   type LiveRuntimeStatus,
 } from '../lib/ipc';
-import { FIX_LABEL, checkName, checkSentence } from './copy';
+import { checkName, checkSentence, fixLabel } from './copy';
 import { Disclosure, Switch, useNotice } from './ui';
 
 interface HealthViewProps {
@@ -66,12 +66,18 @@ export function HealthView({ report, onReport, onStatusRefresh }: HealthViewProp
         setSteamPrompt(null);
         setRowNote({
           id: check.id,
-          text: res.ok ? 'Fixed.' : 'That did not work. Technical details below say why.',
+          text: res.ok
+            ? 'Fixed.'
+            : (res.message || 'That did not work. Technical details below say why.'),
         });
         if (check.fixAction === 'setup_steam') await onStatusRefresh();
       }
-    } catch {
-      setRowNote({ id: check.id, text: 'That did not work. Technical details below say why.' });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+      setRowNote({
+        id: check.id,
+        text: detail ? `Could not finish: ${detail}` : 'That did not work. Technical details below say why.',
+      });
     } finally {
       setFixing(null);
     }
@@ -137,7 +143,7 @@ export function HealthView({ report, onReport, onStatusRefresh }: HealthViewProp
                     onClick={() => void fix(c)}
                     disabled={fixing !== null}
                   >
-                    {fixing === c.id ? 'Fixing' : (FIX_LABEL[c.fixAction] ?? 'Fix')}
+                    {fixing === c.id ? 'Fixing' : fixLabel(c)}
                   </button>
                 ) : (
                   <span />

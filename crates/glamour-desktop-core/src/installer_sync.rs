@@ -15,9 +15,10 @@ use crate::branding::{
     expected_launcher_path, runtime_state_dir,
 };
 use crate::steam_vdf::{
-    PatchLocalConfigResult, SteamAccount, compose_launch_options, discover_steam_accounts,
-    discover_steam_root, is_steam_running, launch_steam, patch_localconfig_file,
-    request_steam_shutdown, resolve_existing_citadel_dir, strip_launch_options,
+    PatchLocalConfigResult, SteamAccount, compose_launch_options,
+    discover_steam_accounts_for_launcher, discover_steam_root, is_steam_running, launch_steam,
+    patch_localconfig_file, request_steam_shutdown, resolve_existing_citadel_dir,
+    strip_launch_options,
 };
 use crate::{Error, Result};
 
@@ -589,7 +590,7 @@ pub fn setup_steam_one_click(req: SetupRequest) -> Result<SetupResult> {
 
     let accounts = steam_root
         .as_deref()
-        .map(discover_steam_accounts)
+        .map(|root| discover_steam_accounts_for_launcher(root, &sync.launcher_path))
         .unwrap_or_default();
 
     let target_accounts = filter_accounts(&accounts, &req.account_ids);
@@ -645,7 +646,7 @@ pub fn setup_steam_one_click(req: SetupRequest) -> Result<SetupResult> {
 
     let updated_accounts = steam_root
         .as_deref()
-        .map(discover_steam_accounts)
+        .map(|root| discover_steam_accounts_for_launcher(root, &sync.launcher_path))
         .unwrap_or(accounts);
 
     let changed_count = patched_accounts.iter().filter(|p| p.changed).count();
@@ -684,9 +685,10 @@ pub fn uninstall_one_click(req: UninstallRequest) -> Result<UninstallResult> {
     let steam_root = req.steam_root.or_else(discover_steam_root);
     let citadel_dir = resolve_existing_citadel_dir(req.citadel_dir.as_deref(), steam_root.as_deref());
 
+    let expected_launcher = expected_launcher_path(&prefix);
     let accounts = steam_root
         .as_deref()
-        .map(discover_steam_accounts)
+        .map(|root| discover_steam_accounts_for_launcher(root, &expected_launcher))
         .unwrap_or_default();
     let target_accounts = filter_accounts(&accounts, &req.account_ids);
     let accounts_needing_patch: Vec<&SteamAccount> = target_accounts
@@ -755,7 +757,7 @@ pub fn uninstall_one_click(req: UninstallRequest) -> Result<UninstallResult> {
 
     let updated_accounts = steam_root
         .as_deref()
-        .map(discover_steam_accounts)
+        .map(|root| discover_steam_accounts_for_launcher(root, &expected_launcher))
         .unwrap_or(accounts);
 
     let message = if req.purge_user_data {

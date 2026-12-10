@@ -168,6 +168,24 @@ BUILD_MODE="tauri-bundles"
 
 echo "Running Tauri Linux build (--bundles $BUNDLES)..."
 if (cd "$APP_DIR" && NO_STRIP=true npx tauri build --bundles "$BUNDLES"); then
+  # Guard against Tauri resource-glob flattening regressions: verify nested runtime files
+  # were preserved inside the built AppImage staging tree / .deb archive.
+  for bundle_root in "$TAURI_DIR/target/release/bundle" "$REPO_ROOT/target/release/bundle"; do
+    appdir_runtime="$bundle_root/appimage/Glamour.AppDir/usr/lib/Glamour/runtime"
+    if [[ -d "$bundle_root/appimage/Glamour.AppDir" ]]; then
+      for req in \
+        "$appdir_runtime/glamour-agent" \
+        "$appdir_runtime/launcher/glamour-launch.sh" \
+        "$appdir_runtime/panorama/dist/manifest.json" \
+        "$appdir_runtime/panorama/dist/files/panorama/scripts/glamour.vjs_c"; do
+        if [[ ! -f "$req" ]]; then
+          echo "Error: packaged AppImage missing expected nested runtime file: $req" >&2
+          exit 1
+        fi
+      done
+    fi
+  done
+
   shopt -s nullglob
   for bundle_root in "$TAURI_DIR/target/release/bundle" "$REPO_ROOT/target/release/bundle"; do
     for artifact in "$bundle_root"/appimage/*.AppImage "$bundle_root"/deb/*.deb "$bundle_root"/rpm/*.rpm; do

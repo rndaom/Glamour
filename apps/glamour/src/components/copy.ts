@@ -107,6 +107,20 @@ export const FIX_LABEL: Readonly<Record<string, string>> = {
   sync_bundle: 'Update',
 };
 
+function isSteamLauncherUpdate(check: HealthCheckItem): boolean {
+  return (
+    check.id === 'steam_launch_options' &&
+    check.summary.toLowerCase().includes('needs update')
+  );
+}
+
+export function fixLabel(check: HealthCheckItem): string {
+  if (isSteamLauncherUpdate(check)) {
+    return 'Update';
+  }
+  return (check.fixAction && FIX_LABEL[check.fixAction]) || 'Fix';
+}
+
 export function checkName(check: HealthCheckItem): string {
   return CHECK_COPY[check.id]?.name ?? check.name;
 }
@@ -114,6 +128,9 @@ export function checkName(check: HealthCheckItem): string {
 export function checkSentence(check: HealthCheckItem): string {
   if (check.status === 'pass') {
     return CHECK_COPY[check.id]?.ok ?? check.summary;
+  }
+  if (isSteamLauncherUpdate(check)) {
+    return 'Deadlock\u2019s Steam launch option points to an older path. Update puts the current one in place.';
   }
   if (check.fixAction && FIX_COPY[check.fixAction]) {
     return FIX_COPY[check.fixAction];

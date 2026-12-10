@@ -182,8 +182,11 @@ export function SanctumView(props: SanctumViewProps) {
       }
       let ids = accountIds;
       if (ids.length === 0 && disc) {
+        const stale = disc.accounts
+          .filter((a) => a.launcherNeedsUpdate)
+          .map((a) => a.accountId);
         const recent = disc.accounts.find((a) => a.mostRecent) ?? disc.accounts[0];
-        ids = recent ? [recent.accountId] : [];
+        ids = Array.from(new Set([...(recent ? [recent.accountId] : []), ...stale]));
         setAccountIds(ids);
       }
       const res = await setupSteamOneClick({ accountIds: ids, autoRestartSteam });
@@ -199,11 +202,18 @@ export function SanctumView(props: SanctumViewProps) {
         setSetupNote({ text: 'Glamour could not find Steam. Install Steam and Deadlock, then try again.' });
       } else {
         setSetupStep('ready');
-        setSetupNote({ text: 'Setup did not finish. Health shows what went wrong.', to: 'health' });
+        setSetupNote({
+          text: res.message || 'Setup did not finish. Health shows what went wrong.',
+          to: 'health',
+        });
       }
-    } catch {
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
       setSetupStep('ready');
-      setSetupNote({ text: 'Setup did not finish. Health shows what went wrong.', to: 'health' });
+      setSetupNote({
+        text: detail || 'Setup did not finish. Health shows what went wrong.',
+        to: 'health',
+      });
     }
   };
 

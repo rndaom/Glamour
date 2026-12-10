@@ -6,8 +6,9 @@ use glamour_desktop_core::health::{
     HealthCheckOptions, RemediationOptions, run_health_check, run_remediation,
 };
 use glamour_desktop_core::installer_sync::{
-    RuntimeBundlePaths, UninstallRequest, UninstallStatus, stamp_linux_launcher_script,
-    stamp_windows_launcher_ps1, sync_runtime_prefix, uninstall_one_click,
+    RuntimeBundlePaths, UninstallRequest, UninstallStatus, discover_bundled_resources,
+    stamp_linux_launcher_script, stamp_windows_launcher_ps1, sync_runtime_prefix,
+    uninstall_one_click,
 };
 use glamour_desktop_core::mod_overview::{
     apply_settings_patch_offline, clear_all_quarantined, clear_peer_cache, decode_vtex_c_to_png,
@@ -19,9 +20,10 @@ use glamour_desktop_core::runtime_status::{
     read_live_beacon_at, read_recent_logs_from, redact_log_line,
 };
 use glamour_desktop_core::steam_vdf::{
-    compose_launch_options, detect_chained_wrappers, discover_steam_accounts, is_glamour_configured,
-    is_steam_running, parse_loginusers_vdf, patch_launch_options_in_vdf, patch_localconfig_file,
-    read_launch_options, steam_id64_to_account_id32, strip_launch_options,
+    compose_launch_options, detect_chained_wrappers, discover_steam_accounts,
+    discover_steam_with_root, is_glamour_configured, is_steam_running, parse_loginusers_vdf,
+    patch_launch_options_in_vdf, patch_localconfig_file, read_launch_options,
+    steam_id64_to_account_id32, strip_launch_options,
 };
 use glamour_desktop_core::updater::{
     ReleaseAsset, is_newer_version, parse_github_release_json, parse_semver,
@@ -1172,4 +1174,101 @@ fn legacy_synclock_and_glamor_launchers_upgrade_and_strip_cleanly() {
         redact_log_line("X-Synclock-Token: supersecret123 X-Glamour-Token: othersecret456"),
         "X-Synclock-Token: [REDACTED] X-Glamour-Token: [REDACTED]"
     );
+}
+
+#[test]
+fn packaged_tauri_resource_dir_preserves_nested_runtime_layout() {
+    let dir = make_temp_dir("tauri_resource_layout");
+    let res_dir = dir.join("Glamour.AppDir/usr/lib/Glamour");
+    let runtime = res_dir.join("runtime");
+    let pan_scripts = runtime.join("panorama/dist/files/panorama/scripts");
+    let launcher_dir = runtime.join("launcher");
+    std::fs::create_dir_all(&pan_scripts).unwrap();
+    std::fs::create_dir_all(&launcher_dir).unwrap();
+
+    let agent_path = runtime.join(branding::agent_binary_filename());
+    std::fs::write(&agent_path, b"fake-agent").unwrap();
+    std::fs::write(pan_scripts.join("glamour.vjs_c"), b"fake-vjs").unwrap();
+    std::fs::write(
+        runtime.join("panorama/dist/manifest.json"),
+        r#"{"clientVersion":"6899"}"#,
+    )
+    .unwrap();
+    #[cfg(target_os = "windows")]
+    {
+        std::fs::write(launcher_dir.join("glamour-launch.cmd"), b"@echo off\r\n").unwrap();
+        std::fs::write(launcher_dir.join("glamour-launch.ps1"), b"param()\r\n").unwrap();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::fs::write(launcher_dir.join("glamour-launch.sh"), b"#!/bin/sh\n").unwrap();
+    }
+
+    // Both resource_dir (`.../usr/lib/Glamour`) and its `runtime` child must resolve directly
+    // into the packaged tree (never falling back to a dev checkout).
+    for probe in [res_dir.as_path(), runtime.as_path()] {
+        let found = discover_bundled_resources(Some(probe)).unwrap();
+        assert_eq!(found.agent_bin, agent_path);
+        assert_eq!(found.panorama_files_dir, runtime.join("panorama/dist/files"));
+        assert_eq!(
+            found.panorama_manifest.as_deref(),
+            Some(runtime.join("panorama/dist/manifest.json").as_path())
+        );
+        assert_eq!(found.launcher_dir, launcher_dir);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn steam_discovery_flags_legacy_or_stale_launcher_paths_for_update() {
+    let dir = make_temp_dir("steam_stale_launcher");
+    let steam_root = dir.join("steam");
+    let prefix = dir.join("prefix");
+    let expected = branding::expected_launcher_path(&prefix);
+    std::fs::create_dir_all(steam_root.join("userdata/11111/config")).unwrap();
+    std::fs::create_dir_all(steam_root.join("userdata/22222/config")).unwrap();
+
+    let legacy_opts =
+        "/opt/sbc-launch /old/synclock/launcher/synclock-launch.sh %command% -condebug";
+    let current_opts = compose_launch_options("", &expected, cfg!(target_os = "windows"));
+    let escaped_current = current_opts.replace('\\', "\\\\").replace('"', "\\\"");
+
+    std::fs::write(
+        steam_root.join("userdata/11111/config/localconfig.vdf"),
+        sample_localconfig(&format!(
+            "\t\t\t\t\t\"1422450\"\n\
+             \t\t\t\t\t{{\n\
+             \t\t\t\t\t\t\"LaunchOptions\"\t\t\"{legacy_opts}\"\n\
+             \t\t\t\t\t}}\n"
+        )),
+    )
+    .unwrap();
+    std::fs::write(
+        steam_root.join("userdata/22222/config/localconfig.vdf"),
+        sample_localconfig(&format!(
+            "\t\t\t\t\t\"1422450\"\n\
+             \t\t\t\t\t{{\n\
+             \t\t\t\t\t\t\"LaunchOptions\"\t\t\"{escaped_current}\"\n\
+             \t\t\t\t\t}}\n"
+        )),
+    )
+    .unwrap();
+
+    let disc = discover_steam_with_root(Some(&steam_root), Some(&prefix), None);
+    let legacy = disc.accounts.iter().find(|a| a.account_id == "11111").unwrap();
+    assert!(legacy.glamour_configured);
+    assert!(
+        legacy.launcher_needs_update,
+        "legacy synclock launcher path must be flagged as needing update"
+    );
+
+    let current = disc.accounts.iter().find(|a| a.account_id == "22222").unwrap();
+    assert!(current.glamour_configured);
+    assert!(
+        !current.launcher_needs_update,
+        "canonical launcher path must not be flagged as needing update"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

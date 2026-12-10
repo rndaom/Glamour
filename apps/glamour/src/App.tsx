@@ -77,6 +77,14 @@ export default function App() {
     }
   }, []);
 
+  const refreshAfterSetup = useCallback(async () => {
+    const next = await refreshStatus();
+    void runHealthCheck(false)
+      .then((r) => setHealth(r))
+      .catch(() => undefined);
+    return next;
+  }, [refreshStatus]);
+
   const refreshWardrobe = useCallback(async (forceRescan = false) => {
     const next = await getWardrobeOverview(forceRescan);
     setWardrobe(next);
@@ -265,7 +273,7 @@ export default function App() {
                 onOpenHealth={() => navigate('health')}
                 onOpenUpdates={openUpdates}
                 onOpenSettings={() => navigate('settings')}
-                onStatusRefresh={refreshStatus}
+                onStatusRefresh={refreshAfterSetup}
                 onSettingsChange={applySettings}
               />
             ) : null}
@@ -296,7 +304,7 @@ export default function App() {
                 onUpdate={setUpdate}
                 onSettingsChange={applySettings}
                 onWardrobe={setWardrobe}
-                onStatusRefresh={refreshStatus}
+                onStatusRefresh={refreshAfterSetup}
               />
             ) : null}
           </main>

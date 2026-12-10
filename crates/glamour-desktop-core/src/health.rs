@@ -21,7 +21,7 @@ use crate::mod_overview::clear_all_quarantined;
 use crate::runtime_status::redact_log_line;
 use crate::steam_vdf::{
     SteamDiscovery, detect_chained_wrappers, discover_steam_with_root,
-    extract_configured_launcher_path, resolve_existing_citadel_dir,
+    launcher_matches_expected, resolve_existing_citadel_dir,
 };
 use crate::{Error, Result};
 
@@ -252,7 +252,6 @@ fn check_steam_launch_options(steam: &SteamDiscovery) -> HealthCheckItem {
         };
     }
 
-    let expected_norm = normalize_cmp_path(&steam.expected_launcher_path);
     let mut exact_count = 0usize;
     let mut stale_path_count = 0usize;
     let mut unconfigured_count = 0usize;
@@ -265,9 +264,12 @@ fn check_steam_launch_options(steam: &SteamDiscovery) -> HealthCheckItem {
             }
         }
         if acct.glamour_configured {
-            let configured_path = extract_configured_launcher_path(&acct.current_launch_options)
-                .map(|s| normalize_cmp_path(Path::new(&s)));
-            if configured_path.as_deref() == Some(expected_norm.as_str()) {
+            if !acct.launcher_needs_update
+                && launcher_matches_expected(
+                    &acct.current_launch_options,
+                    &steam.expected_launcher_path,
+                )
+            {
                 exact_count += 1;
             } else {
                 stale_path_count += 1;
@@ -500,18 +502,6 @@ pub fn run_remediation(action_id: &str, opts: RemediationOptions) -> Result<Reme
         other => Err(Error::InvalidInput(format!(
             "Unknown remediation action: '{other}'"
         ))),
-    }
-}
-
-fn normalize_cmp_path(p: &Path) -> String {
-    let s = p.to_string_lossy().replace('\\', "/");
-    #[cfg(target_os = "windows")]
-    {
-        s.to_ascii_lowercase()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        s
     }
 }
 

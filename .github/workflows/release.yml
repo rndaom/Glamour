@@ -147,6 +147,35 @@ jobs:
           npm ci
           npx tauri build --bundles appimage,deb,rpm
 
+      - name: Verify nested runtime resources inside Linux bundles
+        run: |
+          set -euo pipefail
+          found_appdir=0
+          for bundle_root in apps/glamour/src-tauri/target/release/bundle target/release/bundle; do
+            appdir_rt="$bundle_root/appimage/Glamour.AppDir/usr/lib/Glamour/runtime"
+            if [[ -d "$bundle_root/appimage/Glamour.AppDir" ]]; then
+              found_appdir=1
+              for req in \
+                "$appdir_rt/glamour-agent" \
+                "$appdir_rt/launcher/glamour-launch.sh" \
+                "$appdir_rt/panorama/dist/manifest.json" \
+                "$appdir_rt/panorama/dist/files/panorama/scripts/glamour.vjs_c"; do
+                [[ -f "$req" ]] || { echo "Error: AppImage missing nested runtime file: $req" >&2; exit 1; }
+              done
+            fi
+            shopt -s nullglob
+            for deb in "$bundle_root"/deb/*.deb; do
+              dpkg-deb -c "$deb" | grep -q 'runtime/launcher/glamour-launch\.sh$' || { echo "Error: $deb missing runtime/launcher/glamour-launch.sh" >&2; exit 1; }
+              dpkg-deb -c "$deb" | grep -q 'runtime/panorama/dist/files/panorama/scripts/glamour\.vjs_c$' || { echo "Error: $deb missing nested glamour.vjs_c" >&2; exit 1; }
+            done
+            for rpm_pkg in "$bundle_root"/rpm/*.rpm; do
+              rpm -qlp "$rpm_pkg" | grep -q 'runtime/launcher/glamour-launch\.sh$' || { echo "Error: $rpm_pkg missing runtime/launcher/glamour-launch.sh" >&2; exit 1; }
+              rpm -qlp "$rpm_pkg" | grep -q 'runtime/panorama/dist/files/panorama/scripts/glamour\.vjs_c$' || { echo "Error: $rpm_pkg missing nested glamour.vjs_c" >&2; exit 1; }
+            done
+            shopt -u nullglob
+          done
+          [[ "$found_appdir" -eq 1 ]] || { echo "Error: Glamour.AppDir not found for resource verification" >&2; exit 1; }
+
       - name: Collect and normalize Linux desktop installers
         run: |
           set -euo pipefail
@@ -342,6 +371,45 @@ jobs:
         run: |
           npm ci
           npx tauri build --bundles nsis,msi
+
+      - name: Verify nested runtime resources inside Windows bundles
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $targetRoots = @(
+            (Join-Path $PWD "apps/glamour/src-tauri/target/release"),
+            (Join-Path $PWD "target/release")
+          )
+          $runtimeRoot = $targetRoots | ForEach-Object { Join-Path $_ "runtime" } | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $runtimeRoot) {
+            throw "Missing staged target/release/runtime directory after Tauri Windows build"
+          }
+          foreach ($rel in @(
+            "glamour-agent.exe",
+            "launcher\glamour-launch.cmd",
+            "launcher\glamour-launch.ps1",
+            "panorama\dist\manifest.json",
+            "panorama\dist\files\panorama\scripts\glamour.vjs_c"
+          )) {
+            $full = Join-Path $runtimeRoot $rel
+            if (-not (Test-Path $full)) {
+              throw "Staged Windows runtime missing nested resource: $full"
+            }
+          }
+          $nsi = $targetRoots | ForEach-Object { Get-ChildItem -Path (Join-Path $_ "nsis") -Filter "installer.nsi" -Recurse -ErrorAction SilentlyContinue } | Select-Object -First 1
+          if ($nsi) {
+            $nsiText = Get-Content -Raw $nsi.FullName
+            if ($nsiText -notmatch 'panorama\\dist\\files\\panorama\\scripts' -or $nsiText -notmatch 'glamour-launch\.ps1') {
+              throw "NSIS installer.nsi does not preserve nested runtime paths ($($nsi.FullName))"
+            }
+          }
+          $wxs = $targetRoots | ForEach-Object { Get-ChildItem -Path (Join-Path $_ "wix") -Filter "main.wxs" -Recurse -ErrorAction SilentlyContinue } | Select-Object -First 1
+          if ($wxs) {
+            $wxsText = Get-Content -Raw $wxs.FullName
+            if ($wxsText -notmatch 'glamour\.vjs_c' -or $wxsText -notmatch 'glamour-launch\.ps1') {
+              throw "WiX main.wxs missing expected nested runtime resources ($($wxs.FullName))"
+            }
+          }
 
       - name: Collect and normalize Windows desktop installers
         shell: pwsh

@@ -126,7 +126,10 @@ pub async fn get_live_runtime_status(
     config_dir_override: Option<&Path>,
 ) -> LiveRuntimeStatus {
     let steam = discover_steam(prefix_override, citadel_override);
-    let steam_configured = steam.accounts.iter().any(|a| a.glamour_configured);
+    let steam_configured = steam
+        .accounts
+        .iter()
+        .any(|a| a.glamour_configured && !a.launcher_needs_update);
     let deadlock_found = steam.deadlock_citadel_dir.is_some();
 
     let cfg_dir = config_dir_override

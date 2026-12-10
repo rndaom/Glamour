@@ -35,6 +35,8 @@ pub struct SteamAccount {
     pub localconfig_path: PathBuf,
     pub current_launch_options: String,
     pub glamour_configured: bool,
+    #[serde(default)]
+    pub launcher_needs_update: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,7 +101,7 @@ pub fn discover_steam_with_root(
     let deadlock_citadel_dir = resolve_existing_citadel_dir(citadel_override, steam_root.as_deref());
     let accounts = steam_root
         .as_deref()
-        .map(discover_steam_accounts)
+        .map(|root| discover_steam_accounts_for_launcher(root, &launcher_path))
         .unwrap_or_default();
 
     SteamDiscovery {
@@ -269,8 +271,19 @@ pub(crate) fn parse_reg_query_string_value(stdout: &str, value_name: &str) -> Op
     None
 }
 
-/// Scans `<steam_root>/config/loginusers.vdf` and `<steam_root>/userdata/<id>/config/localconfig.vdf`.
+/// Scans `<steam_root>/config/loginusers.vdf` and `<steam_root>/userdata/<id>/config/localconfig.vdf`
+/// using the canonical runtime launcher path to flag stale or legacy launch options.
 pub fn discover_steam_accounts(steam_root: &Path) -> Vec<SteamAccount> {
+    let expected_launcher = expected_launcher_path(&canonical_runtime_prefix());
+    discover_steam_accounts_for_launcher(steam_root, &expected_launcher)
+}
+
+/// Scans Steam accounts under `steam_root` and checks each account's configured launcher token
+/// against `expected_launcher`.
+pub fn discover_steam_accounts_for_launcher(
+    steam_root: &Path,
+    expected_launcher: &Path,
+) -> Vec<SteamAccount> {
     let login_users = std::fs::read_to_string(steam_root.join("config/loginusers.vdf"))
         .ok()
         .map(|raw| parse_loginusers_vdf(&raw))
@@ -304,6 +317,8 @@ pub fn discover_steam_accounts(steam_root: &Path) -> Vec<SteamAccount> {
             .and_then(|raw| read_launch_options(&raw, DEADLOCK_APP_ID).ok().flatten())
             .unwrap_or_default();
         let glamour_configured = is_glamour_configured(&current_launch_options);
+        let launcher_needs_update = glamour_configured
+            && !launcher_matches_expected(&current_launch_options, expected_launcher);
 
         let login = login_users.get(&name);
         let steam_id64 = login.map(|u| u.steam_id64.clone()).or_else(|| {
@@ -331,6 +346,7 @@ pub fn discover_steam_accounts(steam_root: &Path) -> Vec<SteamAccount> {
                 localconfig_path,
                 current_launch_options,
                 glamour_configured,
+                launcher_needs_update,
             },
         ));
     }
@@ -821,6 +837,27 @@ pub fn extract_configured_launcher_path(launch_options: &str) -> Option<String> 
         .into_iter()
         .find(|t| is_glamour_launcher_token(&t.unquoted))
         .map(|t| t.unquoted)
+}
+
+pub(crate) fn normalize_cmp_path(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    #[cfg(target_os = "windows")]
+    {
+        s.to_ascii_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        s
+    }
+}
+
+/// Returns `true` when `launch_options` references `expected_launcher` cleanly.
+pub fn launcher_matches_expected(launch_options: &str, expected_launcher: &Path) -> bool {
+    let expected_norm = normalize_cmp_path(expected_launcher);
+    extract_configured_launcher_path(launch_options)
+        .map(|s| normalize_cmp_path(Path::new(&s)))
+        .as_deref()
+        == Some(expected_norm.as_str())
 }
 
 /// Detects other known wrapper commands chained in Launch Options (e.g. `sbc-launch`, `gamemoderun`, `mangohud`).
@@ -1329,6 +1366,76 @@ fn is_linux_zombie(proc_dir: &Path) -> bool {
     false
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn compute_sanitized_appimage_env(
+    vars: &[(String, String)],
+    appdir: &str,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let appdir_trimmed = appdir.trim_end_matches('/');
+    if appdir_trimmed.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    const ALWAYS_REMOVE: &[&str] = &[
+        "APPIMAGE",
+        "APPDIR",
+        "ARGV0",
+        "OWD",
+        "OLDPWD",
+        "PYTHONHOME",
+        "PYTHONDONTWRITEBYTECODE",
+        "GTK_THEME",
+        "WEBKIT_GST_ALLOWED_URI_PROTOCOLS",
+    ];
+
+    let mut remove_keys: Vec<String> = ALWAYS_REMOVE.iter().map(|s| (*s).to_string()).collect();
+    let mut updated_vars: Vec<(String, String)> = Vec::new();
+
+    for (key, val) in vars {
+        if ALWAYS_REMOVE.contains(&key.as_str()) {
+            continue;
+        }
+        if !val.contains(appdir_trimmed) {
+            continue;
+        }
+        if val.contains(':') {
+            let kept: Vec<&str> = val
+                .split(':')
+                .filter(|entry| !entry.is_empty() && !entry.contains(appdir_trimmed))
+                .collect();
+            if kept.is_empty() {
+                remove_keys.push(key.clone());
+            } else {
+                updated_vars.push((key.clone(), kept.join(":")));
+            }
+        } else {
+            remove_keys.push(key.clone());
+        }
+    }
+
+    (remove_keys, updated_vars)
+}
+
+/// Removes AppImage-injected environment variables (`APPDIR`, `PYTHONHOME`, `PYTHONPATH`,
+/// `LD_LIBRARY_PATH`, `PERLLIB`, `QT_PLUGIN_PATH`, `GST_*`, `GTK_*`, and `$APPDIR` prefixes in
+/// `PATH`/`XDG_DATA_DIRS`) from a child [`Command`] on Linux so spawned external programs
+/// (especially Steam and Proton's Python runtime) never inherit temporary FUSE mount paths.
+#[cfg(target_os = "linux")]
+pub fn sanitize_linux_appimage_env(cmd: &mut Command) {
+    let Some(appdir) = std::env::var_os("APPDIR") else {
+        return;
+    };
+    let appdir_str = appdir.to_string_lossy().into_owned();
+    let current_vars: Vec<(String, String)> = std::env::vars().collect();
+    let (remove_keys, updated_vars) = compute_sanitized_appimage_env(&current_vars, &appdir_str);
+    for key in remove_keys {
+        cmd.env_remove(key);
+    }
+    for (key, val) in updated_vars {
+        cmd.env(key, val);
+    }
+}
+
 /// Gracefully requests Steam shutdown (`steam -shutdown` / `steam.exe -shutdown`) and polls
 /// up to 10 seconds for Steam to exit.
 pub fn request_steam_shutdown() -> Result<()> {
@@ -1342,22 +1449,21 @@ pub fn request_steam_shutdown() -> Result<()> {
         let is_flatpak = root
             .as_deref()
             .is_some_and(|p| p.to_string_lossy().contains(".var/app/com.valvesoftware.Steam"));
-        let spawned = if is_flatpak {
-            Command::new("flatpak")
-                .args(["run", "com.valvesoftware.Steam", "-shutdown"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
+        let mut cmd = if is_flatpak {
+            let mut c = Command::new("flatpak");
+            c.args(["run", "com.valvesoftware.Steam", "-shutdown"]);
+            c
         } else {
-            Command::new("steam")
-                .arg("-shutdown")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
+            let mut c = Command::new("steam");
+            c.arg("-shutdown");
+            c
         };
-        spawned.map_err(|e| Error::Process(format!("failed to run steam -shutdown: {e}")))?;
+        sanitize_linux_appimage_env(&mut cmd);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| Error::Process(format!("failed to run steam -shutdown: {e}")))?;
     }
 
     #[cfg(target_os = "windows")]
@@ -1401,21 +1507,19 @@ pub fn launch_steam() -> Result<()> {
         let is_flatpak = root
             .as_deref()
             .is_some_and(|p| p.to_string_lossy().contains(".var/app/com.valvesoftware.Steam"));
-        let res = if is_flatpak {
-            Command::new("flatpak")
-                .args(["run", "com.valvesoftware.Steam"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
+        let mut cmd = if is_flatpak {
+            let mut c = Command::new("flatpak");
+            c.args(["run", "com.valvesoftware.Steam"]);
+            c
         } else {
             Command::new("steam")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
         };
-        res.map_err(|e| Error::Process(format!("failed to launch Steam: {e}")))?;
+        sanitize_linux_appimage_env(&mut cmd);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| Error::Process(format!("failed to launch Steam: {e}")))?;
         Ok(())
     }
 
@@ -1456,8 +1560,9 @@ pub fn launch_deadlock() -> Result<()> {
     let uri = format!("steam://rungameid/{DEADLOCK_APP_ID}");
     #[cfg(target_os = "linux")]
     {
-        Command::new("xdg-open")
-            .arg(&uri)
+        let mut cmd = Command::new("xdg-open");
+        sanitize_linux_appimage_env(&mut cmd);
+        cmd.arg(&uri)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1490,7 +1595,7 @@ pub fn launch_deadlock() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_reg_query_string_value;
+    use super::{compute_sanitized_appimage_env, parse_reg_query_string_value};
 
     #[test]
     fn windows_reg_query_parses_steam_path_with_spaces() {
@@ -1501,5 +1606,59 @@ HKEY_CURRENT_USER\\Software\\Valve\\Steam\r\n\
             parse_reg_query_string_value(out, "SteamPath").as_deref(),
             Some("c:/program files (x86)/steam")
         );
+    }
+
+    #[test]
+    fn appimage_env_sanitizer_strips_pythonhome_and_all_mount_paths() {
+        let appdir = "/tmp/.mount_GlamoueIChAG";
+        let vars = vec![
+            ("APPDIR".into(), appdir.into()),
+            ("APPIMAGE".into(), "/home/u/Glamour_0.2.0_amd64.AppImage".into()),
+            ("PYTHONHOME".into(), format!("{appdir}/usr/")),
+            ("PYTHONPATH".into(), format!("{appdir}/usr/share/pyshared/:")),
+            ("PYTHONDONTWRITEBYTECODE".into(), "1".into()),
+            ("PERLLIB".into(), format!("{appdir}/usr/share/perl5/:{appdir}/usr/lib/perl5/:")),
+            ("QT_PLUGIN_PATH".into(), format!("{appdir}/usr/lib/qt5/plugins/:")),
+            ("GST_PLUGIN_SYSTEM_PATH_1_0".into(), format!("{appdir}/usr/lib/gstreamer-1.0:")),
+            ("GTK_EXE_PREFIX".into(), format!("{appdir}//usr")),
+            ("GTK_THEME".into(), "Adwaita:dark".into()),
+            ("OLDPWD".into(), format!("{appdir}/usr")),
+            (
+                "PATH".into(),
+                format!("{appdir}/usr/bin/:{appdir}/usr/sbin/:/usr/local/bin:/usr/bin"),
+            ),
+            (
+                "XDG_DATA_DIRS".into(),
+                format!("{appdir}/usr/share/:/usr/local/share:/usr/share"),
+            ),
+            ("DISPLAY".into(), ":0".into()),
+            ("WAYLAND_DISPLAY".into(), "wayland-1".into()),
+        ];
+
+        let (removed, updated) = compute_sanitized_appimage_env(&vars, appdir);
+        for key in [
+            "APPDIR",
+            "APPIMAGE",
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "PYTHONDONTWRITEBYTECODE",
+            "PERLLIB",
+            "QT_PLUGIN_PATH",
+            "GST_PLUGIN_SYSTEM_PATH_1_0",
+            "GTK_EXE_PREFIX",
+            "GTK_THEME",
+            "OLDPWD",
+        ] {
+            assert!(
+                removed.iter().any(|k| k == key),
+                "expected {key} to be removed, got removed={removed:?}"
+            );
+        }
+        assert!(updated.contains(&("PATH".into(), "/usr/local/bin:/usr/bin".into())));
+        assert!(updated.contains(&("XDG_DATA_DIRS".into(), "/usr/local/share:/usr/share".into())));
+        assert!(!removed.iter().any(|k| k == "DISPLAY" || k == "WAYLAND_DISPLAY"));
+        for (_, val) in &updated {
+            assert!(!val.contains(appdir), "leaked APPDIR in updated env: {val}");
+        }
     }
 }
