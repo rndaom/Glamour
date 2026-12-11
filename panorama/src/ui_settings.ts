@@ -71,12 +71,21 @@ export class SettingsTabView {
     });
 
     this.buildToggleRow(body, {
-      id: 'GlamourSet_allowStrangerUploads',
-      title: 'Auto-Load Custom Uploads',
-      desc: 'Off (Recommended): only GameBanana mods and friends you allow load automatically.',
-      value: s.allowStrangerUploads,
-      getValue: () => this.ctx.bridge.getState().settings.allowStrangerUploads,
-      onToggle: (next) => this.ctx.patchSettings({ allowStrangerUploads: next }),
+      id: 'GlamourSet_allowStrangerCustomSkins',
+      title: 'Auto-load Custom Skins',
+      desc: 'Load safety-checked custom skins from strangers without clicking.',
+      value: s.allowStrangerCustomSkins,
+      getValue: () => this.ctx.bridge.getState().settings.allowStrangerCustomSkins,
+      onToggle: (next) => this.ctx.patchSettings({ allowStrangerCustomSkins: next }),
+    });
+
+    this.buildToggleRow(body, {
+      id: 'GlamourSet_allowStrangerCustomAudio',
+      title: 'Auto-load Custom Audio',
+      desc: 'Load safety-checked custom audio from strangers without clicking.',
+      value: s.allowStrangerCustomAudio,
+      getValue: () => this.ctx.bridge.getState().settings.allowStrangerCustomAudio,
+      onToggle: (next) => this.ctx.patchSettings({ allowStrangerCustomAudio: next }),
     });
 
     const matchHdr = this.ctx.make('Label', body, 'GlamourMatchPrefHeader', 'GlamourSectionTitle');
@@ -121,9 +130,14 @@ export class SettingsTabView {
     setFlag(body.FindChildTraverse('GlamourSet_hideNsfw'), 'GlamourOn', s.hideNsfw);
     setFlag(body.FindChildTraverse('GlamourSet_streamerSfwOnly'), 'GlamourOn', s.streamerSfwOnly);
     setFlag(
-      body.FindChildTraverse('GlamourSet_allowStrangerUploads'),
+      body.FindChildTraverse('GlamourSet_allowStrangerCustomSkins'),
       'GlamourOn',
-      s.allowStrangerUploads,
+      s.allowStrangerCustomSkins,
+    );
+    setFlag(
+      body.FindChildTraverse('GlamourSet_allowStrangerCustomAudio'),
+      'GlamourOn',
+      s.allowStrangerCustomAudio,
     );
 
     const fallbackVal = s.vanillaWhenPeerUnmodded ? 'vanilla' : 'keep_local';

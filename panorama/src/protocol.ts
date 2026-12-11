@@ -77,11 +77,14 @@ export interface GlamourSettings {
   hideNsfw: boolean;
   streamerSfwOnly: boolean;
   allowStrangerUploads: boolean;
+  allowStrangerCustomSkins: boolean;
+  allowStrangerCustomAudio: boolean;
   vanillaWhenPeerUnmodded: boolean;
   maxDownloadWaitMs: number;
   cacheCapMb: number;
   perHeroShare: Record<string, boolean>;
   perHeroPreferLocal: Record<string, boolean>;
+  trustedPeerNames?: Record<string, string>;
 }
 
 export interface InstalledModInfo {
@@ -146,6 +149,14 @@ export interface MatchPeerState {
   trusted: boolean;
   nsfw: boolean;
   missedWindow: boolean;
+  source?: 'gamebanana' | 'r2' | string;
+  hasVisuals?: boolean;
+  hasAudio?: boolean;
+  byteSize?: number;
+  reportCount?: number;
+  audioPendingApproval?: boolean;
+  audioLayerName?: string | null;
+  audioLayerBytes?: number | null;
 }
 
 export interface MatchState {
@@ -214,6 +225,8 @@ export const DEFAULT_SETTINGS: Readonly<GlamourSettings> = Object.freeze({
   hideNsfw: true,
   streamerSfwOnly: false,
   allowStrangerUploads: false,
+  allowStrangerCustomSkins: false,
+  allowStrangerCustomAudio: false,
   vanillaWhenPeerUnmodded: false,
   maxDownloadWaitMs: DEFAULT_MAP_LOAD_WAIT_MS,
   cacheCapMb: DEFAULT_CACHE_CAP_MB,
@@ -287,14 +300,37 @@ export function normalizeSettings(raw: unknown): GlamourSettings {
     }
   }
 
-  return {
+  const rawLegacyUploads =
+    typeof src.allowStrangerUploads === 'boolean' ? src.allowStrangerUploads : undefined;
+  const rawCustomSkins =
+    typeof src.allowStrangerCustomSkins === 'boolean'
+      ? src.allowStrangerCustomSkins
+      : typeof src.allow_stranger_custom_skins === 'boolean'
+        ? src.allow_stranger_custom_skins
+        : undefined;
+  const rawCustomAudio =
+    typeof src.allowStrangerCustomAudio === 'boolean'
+      ? src.allowStrangerCustomAudio
+      : typeof src.allow_stranger_custom_audio === 'boolean'
+        ? src.allow_stranger_custom_audio
+        : undefined;
+
+  const allowStrangerCustomSkins =
+    rawCustomSkins ?? rawLegacyUploads ?? DEFAULT_SETTINGS.allowStrangerCustomSkins;
+  const allowStrangerCustomAudio =
+    rawCustomAudio ?? rawLegacyUploads ?? DEFAULT_SETTINGS.allowStrangerCustomAudio;
+  const allowStrangerUploads =
+    rawCustomSkins !== undefined || rawCustomAudio !== undefined
+      ? allowStrangerCustomSkins && allowStrangerCustomAudio
+      : (rawLegacyUploads ?? DEFAULT_SETTINGS.allowStrangerUploads);
+
+  const out: GlamourSettings = {
     enabled: typeof src.enabled === 'boolean' ? src.enabled : DEFAULT_SETTINGS.enabled,
     hideNsfw: typeof src.hideNsfw === 'boolean' ? src.hideNsfw : DEFAULT_SETTINGS.hideNsfw,
     streamerSfwOnly: streamerRaw,
-    allowStrangerUploads:
-      typeof src.allowStrangerUploads === 'boolean'
-        ? src.allowStrangerUploads
-        : DEFAULT_SETTINGS.allowStrangerUploads,
+    allowStrangerUploads,
+    allowStrangerCustomSkins,
+    allowStrangerCustomAudio,
     vanillaWhenPeerUnmodded: vanillaFallbackRaw,
     maxDownloadWaitMs: clampInt(
       waitSource,
@@ -311,6 +347,20 @@ export function normalizeSettings(raw: unknown): GlamourSettings {
     perHeroShare,
     perHeroPreferLocal,
   };
+
+  const rawTrustedNames = src.trustedPeerNames ?? src.trusted_peer_names;
+  if (isRecord(rawTrustedNames)) {
+    const trustedPeerNames: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawTrustedNames)) {
+      const id = k.trim();
+      if (id && typeof v === 'string' && v.trim()) {
+        trustedPeerNames[id] = v.trim();
+      }
+    }
+    out.trustedPeerNames = trustedPeerNames;
+  }
+
+  return out;
 }
 
 function normalizeInstalledMod(raw: unknown): InstalledModInfo | null {
@@ -480,6 +530,15 @@ function normalizeMatchPeer(raw: unknown): MatchPeerState | null {
     typeof raw.status === 'string' && VALID_PEER_STATUSES.has(raw.status)
       ? (raw.status as PeerModStatus)
       : 'Vanilla fallback';
+  const rawSource = raw.source;
+  const rawHasVisuals = raw.hasVisuals ?? raw.has_visuals;
+  const rawHasAudio = raw.hasAudio ?? raw.has_audio;
+  const rawByteSize = raw.byteSize ?? raw.byte_size;
+  const rawReportCount = raw.reportCount ?? raw.report_count;
+  const rawAudioPending = raw.audioPendingApproval ?? raw.audio_pending_approval;
+  const rawAudioLayerName = raw.audioLayerName ?? raw.audio_layer_name;
+  const rawAudioLayerBytes = raw.audioLayerBytes ?? raw.audio_layer_bytes;
+
   const peer: MatchPeerState = {
     peerId,
     heroSlug,
@@ -494,6 +553,28 @@ function normalizeMatchPeer(raw: unknown): MatchPeerState | null {
     trusted: Boolean(raw.trusted),
     nsfw: Boolean(raw.nsfw),
     missedWindow: Boolean(raw.missedWindow),
+    source: typeof rawSource === 'string' && rawSource.trim() ? rawSource.trim() : 'r2',
+    hasVisuals: typeof rawHasVisuals === 'boolean' ? rawHasVisuals : true,
+    hasAudio: typeof rawHasAudio === 'boolean' ? rawHasAudio : false,
+    byteSize:
+      typeof rawByteSize === 'number' && Number.isFinite(rawByteSize) && rawByteSize >= 0
+        ? Math.floor(rawByteSize)
+        : 0,
+    reportCount:
+      typeof rawReportCount === 'number' && Number.isFinite(rawReportCount) && rawReportCount >= 0
+        ? Math.floor(rawReportCount)
+        : 0,
+    audioPendingApproval: typeof rawAudioPending === 'boolean' ? rawAudioPending : false,
+    audioLayerName:
+      typeof rawAudioLayerName === 'string' && rawAudioLayerName.trim()
+        ? rawAudioLayerName.trim()
+        : null,
+    audioLayerBytes:
+      typeof rawAudioLayerBytes === 'number' &&
+      Number.isFinite(rawAudioLayerBytes) &&
+      rawAudioLayerBytes >= 0
+        ? Math.floor(rawAudioLayerBytes)
+        : null,
   };
   if (typeof raw.sliceSha256 === 'string' && raw.sliceSha256.trim()) {
     peer.sliceSha256 = raw.sliceSha256.trim();
@@ -666,6 +747,12 @@ export function sanitizeSettingsPatch(patch: Partial<GlamourSettings>): Partial<
   }
   if (typeof patch.allowStrangerUploads === 'boolean') {
     out.allowStrangerUploads = patch.allowStrangerUploads;
+  }
+  if (typeof patch.allowStrangerCustomSkins === 'boolean') {
+    out.allowStrangerCustomSkins = patch.allowStrangerCustomSkins;
+  }
+  if (typeof patch.allowStrangerCustomAudio === 'boolean') {
+    out.allowStrangerCustomAudio = patch.allowStrangerCustomAudio;
   }
   if (typeof patch.vanillaWhenPeerUnmodded === 'boolean') {
     out.vanillaWhenPeerUnmodded = patch.vanillaWhenPeerUnmodded;

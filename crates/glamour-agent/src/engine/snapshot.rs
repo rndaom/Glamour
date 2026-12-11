@@ -46,19 +46,44 @@ impl GlamourEngine {
         let mut peers: Vec<UiPeerEntry> = st
             .peers_by_hero
             .values()
-            .map(|p| UiPeerEntry {
-                peer_id: p.peer_id.clone(),
-                hero_slug: p.hero_slug.clone(),
-                player_name: p.player_name.clone(),
-                mod_name: p.descriptor.display_name.clone(),
-                slice_sha256: p.descriptor.slice_sha256.clone(),
-                gb_mod_id: p.descriptor.gb_mod_id,
-                status: p.status.clone(),
-                hidden: st.settings.hidden_peers.contains(&p.peer_id),
-                muted: st.settings.muted_peers.contains(&p.peer_id),
-                trusted: st.settings.trusted_peers.contains(&p.peer_id),
-                nsfw: p.descriptor.nsfw,
-                missed_window: p.missed_window,
+            .map(|p| {
+                let report_count = p
+                    .descriptor
+                    .report_count
+                    .unwrap_or(0)
+                    .saturating_add(
+                        p.descriptor
+                            .audio_layer
+                            .as_ref()
+                            .and_then(|al| al.report_count)
+                            .unwrap_or(0),
+                    );
+                UiPeerEntry {
+                    peer_id: p.peer_id.clone(),
+                    hero_slug: p.hero_slug.clone(),
+                    player_name: p.player_name.clone(),
+                    mod_name: p.descriptor.display_name.clone(),
+                    slice_sha256: p.descriptor.slice_sha256.clone(),
+                    gb_mod_id: p.descriptor.gb_mod_id,
+                    status: p.status.clone(),
+                    hidden: st.settings.hidden_peers.contains(&p.peer_id),
+                    muted: st.settings.muted_peers.contains(&p.peer_id),
+                    trusted: super::peer_sync::is_peer_trusted(&st.settings, &p.peer_id),
+                    nsfw: p.descriptor.nsfw,
+                    missed_window: p.missed_window,
+                    source: p.descriptor.source.clone(),
+                    has_visuals: p.descriptor.has_visuals,
+                    has_audio: p.descriptor.has_audio || p.descriptor.audio_layer.is_some(),
+                    byte_size: p.descriptor.byte_size,
+                    report_count,
+                    audio_pending_approval: p.audio_pending_approval,
+                    audio_layer_name: p
+                        .descriptor
+                        .audio_layer
+                        .as_ref()
+                        .map(|al| al.display_name.clone()),
+                    audio_layer_bytes: p.descriptor.audio_layer.as_ref().map(|al| al.byte_size),
+                }
             })
             .collect();
 
@@ -79,6 +104,13 @@ impl GlamourEngine {
                 } else {
                     None
                 }
+                .or_else(|| {
+                    st.settings
+                        .trusted_peer_names
+                        .get(&rp.device_id.to_ascii_lowercase())
+                        .filter(|name| !name.trim().is_empty())
+                        .cloned()
+                })
                 .unwrap_or_else(|| format!("Player {}", short_prefix(&rp.device_id, 6)));
                 let hidden = st.settings.hidden_peers.contains(&rp.device_id);
                 let status = if hidden {
@@ -98,9 +130,17 @@ impl GlamourEngine {
                     status: status.into(),
                     hidden,
                     muted: st.settings.muted_peers.contains(&rp.device_id),
-                    trusted: st.settings.trusted_peers.contains(&rp.device_id),
+                    trusted: super::peer_sync::is_peer_trusted(&st.settings, &rp.device_id),
                     nsfw: false,
                     missed_window: false,
+                    source: "r2".into(),
+                    has_visuals: false,
+                    has_audio: false,
+                    byte_size: 0,
+                    report_count: 0,
+                    audio_pending_approval: false,
+                    audio_layer_name: None,
+                    audio_layer_bytes: None,
                 });
             }
         }
@@ -268,8 +308,17 @@ impl GlamourEngine {
                     let st = self.state.read().unwrap();
                     st.peers_by_hero
                         .values()
-                        .find(|p| p.descriptor.slice_sha256.eq_ignore_ascii_case(&norm_sha))
-                        .and_then(|p| p.descriptor.gb_mod_id)
+                        .find_map(|p| {
+                            if p.descriptor.slice_sha256.eq_ignore_ascii_case(&norm_sha) {
+                                p.descriptor.gb_mod_id
+                            } else if let Some(ref al) = p.descriptor.audio_layer
+                                && al.slice_sha256.eq_ignore_ascii_case(&norm_sha)
+                            {
+                                al.gb_mod_id
+                            } else {
+                                None
+                            }
+                        })
                         .filter(|&id| id > 0)
                 });
                 Ok(UiCommandEffect::FlagMod {
@@ -313,6 +362,8 @@ impl GlamourEngine {
             let prev_hide_nsfw = st.settings.hide_nsfw;
             let prev_streamer_sfw = st.settings.streamer_sfw_only;
             let prev_allow_strangers = st.settings.allow_stranger_uploads;
+            let prev_allow_stranger_skins = st.settings.allow_stranger_custom_skins;
+            let prev_allow_stranger_audio = st.settings.allow_stranger_custom_audio;
             let prev_vanilla_unmodded = st.settings.vanilla_when_peer_unmodded;
             let prev_cache_cap = st.settings.cache_cap_mb;
 
@@ -325,9 +376,7 @@ impl GlamourEngine {
             if let Some(v) = patch.streamer_sfw_only {
                 st.settings.streamer_sfw_only = v;
             }
-            if let Some(v) = patch.allow_stranger_uploads {
-                st.settings.allow_stranger_uploads = v;
-            }
+            st.settings.apply_stranger_trust_patch(&patch);
             if let Some(v) = patch.vanilla_when_peer_unmodded {
                 st.settings.vanilla_when_peer_unmodded = v;
             }
@@ -367,7 +416,9 @@ impl GlamourEngine {
             let enabled_now = st.settings.enabled;
             let peer_filter_changed = st.settings.hide_nsfw != prev_hide_nsfw
                 || st.settings.streamer_sfw_only != prev_streamer_sfw
-                || st.settings.allow_stranger_uploads != prev_allow_strangers;
+                || st.settings.allow_stranger_uploads != prev_allow_strangers
+                || st.settings.allow_stranger_custom_skins != prev_allow_stranger_skins
+                || st.settings.allow_stranger_custom_audio != prev_allow_stranger_audio;
             let vanilla_unmodded_changed =
                 st.settings.vanilla_when_peer_unmodded != prev_vanilla_unmodded;
             let cache_cap_decreased = st.settings.cache_cap_mb < prev_cache_cap;

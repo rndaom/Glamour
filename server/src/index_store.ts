@@ -1,4 +1,5 @@
 import {
+  type AudioLayerDescriptor,
   DEFAULT_CHEAT_FLAG_THRESHOLD,
   DEFAULT_NSFW_FLAG_THRESHOLD,
   type FlagReason,
@@ -589,11 +590,177 @@ export async function recordModFlag(
   };
 }
 
+export function computeReportCount(flagCounts?: ModFlagCounts): number {
+  if (!flagCounts) {
+    return 0;
+  }
+  return (flagCounts.nsfw ?? 0) + (flagCounts.broken ?? 0) + (flagCounts.cheat ?? 0);
+}
+
+/**
+ * Enriches and validates a decoupled AudioLayerDescriptor against authoritative
+ * KV MOD_INDEX and R2 MOD_SLICES state.
+ * Clients can never forge verifiedSfw, source="gamebanana", downloadUrl, or reportCount.
+ * Returns null if the audio layer is blocked, has an unverified/invalid GameBanana claim
+ * with no R2 fallback, or is an R2 audio layer absent from MOD_SLICES.
+ */
+export async function enrichAudioLayerDescriptor(
+  kv: KVNamespace,
+  audioLayer: AudioLayerDescriptor,
+  r2?: R2Bucket,
+): Promise<AudioLayerDescriptor | null> {
+  const sha256 = audioLayer.sliceSha256.toLowerCase();
+  const [hashRecord, initialGbRecord] = await Promise.all([
+    getModIndexRecord(kv, sha256),
+    audioLayer.gbModId !== undefined
+      ? getGbModRecord(kv, audioLayer.gbModId)
+      : Promise.resolve(null),
+  ]);
+  const gbRecord =
+    initialGbRecord ??
+    (hashRecord?.gbModId !== undefined && hashRecord.gbModId !== audioLayer.gbModId
+      ? await getGbModRecord(kv, hashRecord.gbModId)
+      : null);
+
+  if (hashRecord?.blocked || gbRecord?.blocked) {
+    return null;
+  }
+
+  const gbNsfw = gbRecord?.nsfw ?? false;
+  const indexNsfw = hashRecord?.nsfw ?? false;
+  const nsfw = Boolean(audioLayer.nsfw) || indexNsfw || gbNsfw;
+  const reportCount = computeReportCount(hashRecord?.flagCounts);
+
+  const effectiveGbFileId = hashRecord?.gbFileId ?? audioLayer.gbFileId;
+  const matchedCleanGbFile =
+    gbRecord && !gbRecord.blocked && effectiveGbFileId !== undefined
+      ? gbRecord.files.find(
+          (f) =>
+            f.gbFileId === effectiveGbFileId &&
+            !f.avPending &&
+            !f.unsafe &&
+            (!f.sha256 || f.sha256 === sha256) &&
+            isAllowedGameBananaUrl(f.downloadUrl),
+        )
+      : undefined;
+
+  let source: ModSource;
+  let gbModId: number | undefined;
+  let gbFileId: number | undefined;
+  let downloadUrl: string | undefined;
+  let verifiedSfw = false;
+  let r2HeadSize: number | undefined;
+
+  if (hashRecord) {
+    if (hashRecord.source === "gamebanana" && !hashRecord.avPending) {
+      if (hashRecord.downloadUrl && isAllowedGameBananaUrl(hashRecord.downloadUrl)) {
+        source = "gamebanana";
+        gbModId = hashRecord.gbModId ?? audioLayer.gbModId;
+        gbFileId = hashRecord.gbFileId ?? audioLayer.gbFileId;
+        downloadUrl = hashRecord.downloadUrl;
+        verifiedSfw = !nsfw && !hashRecord.nsfw && !hashRecord.blocked && hashRecord.verifiedSfw;
+      } else if (matchedCleanGbFile) {
+        source = "gamebanana";
+        gbModId = hashRecord.gbModId ?? gbRecord?.gbModId;
+        gbFileId = matchedCleanGbFile.gbFileId;
+        downloadUrl = matchedCleanGbFile.downloadUrl;
+        verifiedSfw = !nsfw && !hashRecord.nsfw && !hashRecord.blocked && hashRecord.verifiedSfw;
+      } else {
+        const head = r2 ? await r2.head(r2SliceKey(sha256)) : null;
+        const hasVerifiedR2 = r2 ? head !== null : Boolean(hashRecord.r2Stored);
+        if (!hasVerifiedR2) {
+          return null;
+        }
+        source = "r2";
+        downloadUrl = sliceDownloadRoute(sha256);
+        verifiedSfw = false;
+        r2HeadSize = head?.size;
+      }
+    } else if (hashRecord.source === "gamebanana") {
+      // Pending AV scan on hash-indexed GameBanana audio file: never grant verifiedSfw.
+      verifiedSfw = false;
+      const head = r2 ? await r2.head(r2SliceKey(sha256)) : null;
+      const hasVerifiedR2 = r2 ? head !== null : Boolean(hashRecord.r2Stored);
+      if (hasVerifiedR2) {
+        source = "r2";
+        downloadUrl = sliceDownloadRoute(sha256);
+        r2HeadSize = head?.size;
+      } else if (hashRecord.downloadUrl && isAllowedGameBananaUrl(hashRecord.downloadUrl)) {
+        source = "gamebanana";
+        gbModId = hashRecord.gbModId ?? audioLayer.gbModId;
+        gbFileId = hashRecord.gbFileId ?? audioLayer.gbFileId;
+        downloadUrl = hashRecord.downloadUrl;
+      } else {
+        return null;
+      }
+    } else {
+      const head = r2 ? await r2.head(r2SliceKey(sha256)) : null;
+      const hasVerifiedR2 = r2 ? head !== null : hashRecord.r2Stored !== false;
+      if (!hasVerifiedR2) {
+        return null;
+      }
+      source = "r2";
+      downloadUrl = sliceDownloadRoute(sha256);
+      verifiedSfw = false;
+      r2HeadSize = head?.size;
+    }
+  } else if (audioLayer.source === "gamebanana") {
+    if (gbRecord && !gbRecord.blocked && matchedCleanGbFile) {
+      source = "gamebanana";
+      gbModId = gbRecord.gbModId;
+      gbFileId = matchedCleanGbFile.gbFileId;
+      downloadUrl = matchedCleanGbFile.downloadUrl;
+      verifiedSfw = !nsfw && !gbRecord.nsfw;
+    } else {
+      const head = r2 ? await r2.head(r2SliceKey(sha256)) : null;
+      if (!head) {
+        return null;
+      }
+      source = "r2";
+      downloadUrl = sliceDownloadRoute(sha256);
+      verifiedSfw = false;
+      r2HeadSize = head.size;
+    }
+  } else {
+    if (r2) {
+      const head = await r2.head(r2SliceKey(sha256));
+      if (!head) {
+        return null;
+      }
+      r2HeadSize = head.size;
+    }
+    source = "r2";
+    downloadUrl = sliceDownloadRoute(sha256);
+    verifiedSfw = false;
+  }
+
+  const byteSize =
+    hashRecord?.byteSize !== undefined && hashRecord.byteSize > 0
+      ? hashRecord.byteSize
+      : r2HeadSize !== undefined && r2HeadSize > 0
+        ? r2HeadSize
+        : audioLayer.byteSize;
+
+  return {
+    sliceSha256: sha256,
+    source,
+    ...(gbModId !== undefined ? { gbModId } : {}),
+    ...(gbFileId !== undefined ? { gbFileId } : {}),
+    ...(downloadUrl !== undefined ? { downloadUrl } : {}),
+    displayName: sanitizeDisplayName(audioLayer.displayName, 64),
+    byteSize,
+    nsfw,
+    verifiedSfw,
+    reportCount,
+  };
+}
+
 /**
  * Enriches a client-submitted HeroModDescriptor with authoritative KV MOD_INDEX state.
  * Clients can never downgrade server-side NSFW flags, spoof source="gamebanana",
- * inject untrusted downloadUrls, or forge verifiedSfw.
- * Returns null if the mod is blocked (cheat threshold exceeded or GB mod blocked).
+ * inject untrusted downloadUrls, forge verifiedSfw, or forge reportCount.
+ * Returns null if the primary mod is blocked (cheat threshold exceeded or GB mod blocked).
+ * If a decoupled audioLayer fails validation or is blocked, only audioLayer is dropped.
  */
 export async function enrichHeroModDescriptor(
   kv: KVNamespace,
@@ -618,6 +785,7 @@ export async function enrichHeroModDescriptor(
   const gbNsfw = gbRecord?.nsfw ?? false;
   const indexNsfw = hashRecord?.nsfw ?? false;
   const nsfw = Boolean(descriptor.nsfw) || indexNsfw || gbNsfw;
+  const reportCount = computeReportCount(hashRecord?.flagCounts);
 
   const effectiveGbFileId = hashRecord?.gbFileId ?? descriptor.gbFileId;
   const matchedCleanGbFile =
@@ -697,6 +865,16 @@ export async function enrichHeroModDescriptor(
     verifiedSfw = false;
   }
 
+  const hadInputAudioLayer = descriptor.audioLayer !== undefined;
+  const enrichedAudioLayer = descriptor.audioLayer
+    ? await enrichAudioLayerDescriptor(kv, descriptor.audioLayer, r2)
+    : null;
+  const hasAudio = enrichedAudioLayer
+    ? descriptor.hasAudio
+    : hadInputAudioLayer
+      ? (hashRecord?.hasAudio ?? (!descriptor.hasVisuals && descriptor.hasAudio))
+      : descriptor.hasAudio;
+
   return {
     heroSlug: descriptor.heroSlug.toLowerCase(),
     sliceSha256: sha256,
@@ -707,8 +885,10 @@ export async function enrichHeroModDescriptor(
     displayName: descriptor.displayName,
     byteSize: hashRecord?.byteSize ?? descriptor.byteSize,
     hasVisuals: descriptor.hasVisuals,
-    hasAudio: descriptor.hasAudio,
+    hasAudio,
     nsfw,
     verifiedSfw,
+    ...(enrichedAudioLayer ? { audioLayer: enrichedAudioLayer } : {}),
+    reportCount,
   };
 }

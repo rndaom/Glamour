@@ -88,6 +88,19 @@ export type ModSource = "gamebanana" | "r2";
 
 export type FlagReason = "nsfw" | "broken" | "cheat";
 
+export interface AudioLayerDescriptor {
+  sliceSha256: string;
+  source: ModSource;
+  gbModId?: number;
+  gbFileId?: number;
+  downloadUrl?: string;
+  displayName: string;
+  byteSize: number;
+  nsfw: boolean;
+  verifiedSfw: boolean;
+  reportCount?: number;
+}
+
 export interface HeroModDescriptor {
   heroSlug: string;
   sliceSha256: string;
@@ -101,6 +114,8 @@ export interface HeroModDescriptor {
   hasAudio: boolean;
   nsfw: boolean;
   verifiedSfw: boolean;
+  audioLayer?: AudioLayerDescriptor;
+  reportCount?: number;
 }
 
 export interface ModFlagCounts {
@@ -357,6 +372,130 @@ export function isAllowedGameBananaUrl(value: unknown): value is string {
   }
 }
 
+const SLICE_ROUTE_RE = /^\/v1\/slices\/([0-9a-f]{64})$/i;
+
+export function isAllowedSliceDownloadUrl(
+  value: unknown,
+  expectedSha256?: string,
+): value is string {
+  if (typeof value !== "string" || value.length === 0 || value.length > 512) {
+    return false;
+  }
+  const rawUrl: string = value;
+  if (/[\u0000-\u001f\u007f\\]/.test(rawUrl)) {
+    return false;
+  }
+  const relMatch = SLICE_ROUTE_RE.exec(rawUrl);
+  if (relMatch?.[1]) {
+    return !expectedSha256 || relMatch[1].toLowerCase() === expectedSha256.toLowerCase();
+  }
+  if (isAllowedGameBananaUrl(rawUrl as unknown)) {
+    return true;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return false;
+    }
+    if (rawUrl.includes("?") || rawUrl.includes("#")) {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase();
+    const isHttps = parsed.protocol === "https:";
+    const isLocalHttp =
+      parsed.protocol === "http:" &&
+      (host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1");
+    if (!isHttps && !isLocalHttp) {
+      return false;
+    }
+    const pathMatch = SLICE_ROUTE_RE.exec(parsed.pathname);
+    if (!pathMatch?.[1]) {
+      return false;
+    }
+    return !expectedSha256 || pathMatch[1].toLowerCase() === expectedSha256.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+export function parseAudioLayerDescriptor(value: unknown): AudioLayerDescriptor | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  const raw = value as Record<string, unknown>;
+
+  if (!isValidSha256(raw.sliceSha256)) {
+    return null;
+  }
+  if (raw.source !== "gamebanana" && raw.source !== "r2") {
+    return null;
+  }
+  if (typeof raw.displayName !== "string" || raw.displayName.trim().length === 0) {
+    return null;
+  }
+  if (
+    typeof raw.byteSize !== "number" ||
+    !Number.isFinite(raw.byteSize) ||
+    !Number.isInteger(raw.byteSize) ||
+    raw.byteSize <= 0 ||
+    raw.byteSize > MAX_SLICE_BYTES
+  ) {
+    return null;
+  }
+  if (typeof raw.nsfw !== "boolean" || typeof raw.verifiedSfw !== "boolean") {
+    return null;
+  }
+
+  let gbModId: number | undefined;
+  if (raw.gbModId !== undefined && raw.gbModId !== null) {
+    if (typeof raw.gbModId !== "number" || !Number.isInteger(raw.gbModId) || raw.gbModId <= 0) {
+      return null;
+    }
+    gbModId = raw.gbModId;
+  }
+
+  let gbFileId: number | undefined;
+  if (raw.gbFileId !== undefined && raw.gbFileId !== null) {
+    if (typeof raw.gbFileId !== "number" || !Number.isInteger(raw.gbFileId) || raw.gbFileId <= 0) {
+      return null;
+    }
+    gbFileId = raw.gbFileId;
+  }
+
+  const normalizedSha256 = raw.sliceSha256.toLowerCase();
+
+  let downloadUrl: string | undefined;
+  if (raw.downloadUrl !== undefined && raw.downloadUrl !== null) {
+    if (!isAllowedSliceDownloadUrl(raw.downloadUrl, normalizedSha256)) {
+      return null;
+    }
+    downloadUrl = raw.downloadUrl;
+  }
+
+  if (raw.reportCount !== undefined && raw.reportCount !== null) {
+    if (
+      typeof raw.reportCount !== "number" ||
+      !Number.isFinite(raw.reportCount) ||
+      !Number.isInteger(raw.reportCount) ||
+      raw.reportCount < 0
+    ) {
+      return null;
+    }
+  }
+
+  return {
+    sliceSha256: normalizedSha256,
+    source: raw.source,
+    ...(gbModId !== undefined ? { gbModId } : {}),
+    ...(gbFileId !== undefined ? { gbFileId } : {}),
+    ...(downloadUrl !== undefined ? { downloadUrl } : {}),
+    displayName: sanitizeDisplayName(raw.displayName, 64),
+    byteSize: raw.byteSize,
+    nsfw: raw.nsfw,
+    verifiedSfw: raw.verifiedSfw,
+  };
+}
+
 export function parseHeroModDescriptor(value: unknown): HeroModDescriptor | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return null;
@@ -415,6 +554,28 @@ export function parseHeroModDescriptor(value: unknown): HeroModDescriptor | null
     downloadUrl = raw.downloadUrl;
   }
 
+  if (raw.reportCount !== undefined && raw.reportCount !== null) {
+    if (
+      typeof raw.reportCount !== "number" ||
+      !Number.isFinite(raw.reportCount) ||
+      !Number.isInteger(raw.reportCount) ||
+      raw.reportCount < 0
+    ) {
+      return null;
+    }
+  }
+
+  let audioLayer: AudioLayerDescriptor | undefined;
+  let strippedMalformedAudioLayer = false;
+  if (raw.audioLayer !== undefined && raw.audioLayer !== null) {
+    const parsedAudio = parseAudioLayerDescriptor(raw.audioLayer);
+    if (parsedAudio !== null) {
+      audioLayer = parsedAudio;
+    } else {
+      strippedMalformedAudioLayer = true;
+    }
+  }
+
   return {
     heroSlug: raw.heroSlug.toLowerCase(),
     sliceSha256: raw.sliceSha256.toLowerCase(),
@@ -425,8 +586,9 @@ export function parseHeroModDescriptor(value: unknown): HeroModDescriptor | null
     displayName: sanitizeDisplayName(raw.displayName, 64),
     byteSize: raw.byteSize,
     hasVisuals: raw.hasVisuals,
-    hasAudio: raw.hasAudio,
+    hasAudio: strippedMalformedAudioLayer && raw.hasVisuals ? false : raw.hasAudio,
     nsfw: raw.nsfw,
     verifiedSfw: raw.verifiedSfw,
+    ...(audioLayer !== undefined ? { audioLayer } : {}),
   };
 }

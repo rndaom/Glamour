@@ -6,6 +6,9 @@ import type { PanoramaPanel, PanoramaScheduleHandle } from './panorama';
 import type { LocalHeroState, MatchPeerState, StateSnapshot } from './protocol';
 import {
   UiHostContext,
+  formatCustomModActionLabel,
+  formatCustomModMeta,
+  formatPendingAudioLabel,
   friendlyPeerStatus,
   hideTextTooltip,
   isPanelValid,
@@ -154,8 +157,9 @@ export class MatchTabView {
     );
   }
 
-  private peerStatusKind(status: string): 'loaded' | 'blocked' | 'warn' | 'neutral' {
+  private peerStatusKind(status: string): 'loaded' | 'blocked' | 'warn' | 'info' | 'neutral' {
     if (status === 'Loaded') return 'loaded';
+    if (status === 'Blocked: Unverified Upload') return 'info';
     if (
       status === 'Blocked: Safety' ||
       status === 'Blocked: Crash Quarantine' ||
@@ -170,7 +174,6 @@ export class MatchTabView {
     if (
       status === 'Blocked: NSFW' ||
       status === 'Blocked: Streamer SFW' ||
-      status === 'Blocked: Unverified Upload' ||
       status === 'Static Mode (Needs WinFsp)' ||
       status === 'Downloading' ||
       status === 'Verifying'
@@ -178,6 +181,14 @@ export class MatchTabView {
       return 'warn';
     }
     return 'neutral';
+  }
+
+  private trustButtonLabel(peer: MatchPeerState): string {
+    if (peer.trusted) return 'Allowed';
+    if (peer.status === 'Blocked: Unverified Upload') {
+      return formatCustomModActionLabel(peer);
+    }
+    return 'Allow';
   }
 
   private formatReconnectDesc(missedCount: number): string {
@@ -287,20 +298,51 @@ export class MatchTabView {
           ? 'GlamourStatusBadge GlamourStatusBlocked'
           : statusKind === 'warn'
             ? 'GlamourStatusBadge GlamourStatusWarn'
-            : 'GlamourStatusBadge';
+            : statusKind === 'info'
+              ? 'GlamourStatusBadge GlamourStatusInfo'
+              : 'GlamourStatusBadge';
     const badge = this.ctx.make('Label', info, `GlamourPeerStatus_${cardKey}`, statusCls);
-    badge.text = friendlyPeerStatus(peer.status);
+    badge.text = friendlyPeerStatus(peer.status, peer);
     badge.hittest = false;
 
     const needsTrust = !peer.trusted && peer.status === 'Blocked: Unverified Upload';
     const hint = this.ctx.make('Label', card, `GlamourPeerHint_${cardKey}`, 'GlamourPeerHint');
-    hint.text = 'Custom mod not listed on GameBanana — click Allow to load it.';
+    hint.text = formatCustomModMeta(peer);
     hint.hittest = false;
     hint.style.visibility = needsTrust ? 'visible' : 'collapse';
 
+    const hasPendingAudio = peer.status === 'Loaded' && Boolean(peer.audioPendingApproval);
+    const audioRow = this.ctx.make('Panel', card, `GlamourAudioRow_${cardKey}`, 'GlamourPeerAudioRow');
+    audioRow.style.visibility = hasPendingAudio ? 'visible' : 'collapse';
+    const loadAudioBtn = this.ctx.make(
+      'Button',
+      audioRow,
+      `GlamourLoadAudio_${cardKey}`,
+      'GlamourAudioLoadBtn',
+    );
+    const loadAudioLbl = this.ctx.make(
+      'Label',
+      loadAudioBtn,
+      `GlamourLoadAudioLbl_${cardKey}`,
+      'GlamourAudioLoadLabel',
+    );
+    loadAudioLbl.text = formatPendingAudioLabel(peer);
+    loadAudioLbl.hittest = false;
+    loadAudioBtn.SetPanelEvent('onactivate', () => {
+      hideTextTooltip(this.ctx.api, loadAudioBtn);
+      this.ctx.sendOrWarn(
+        { cmd: 'set_peer_override', peerId, trusted: true },
+        'Loading custom audio...',
+      );
+    });
+    this.ctx.bindTooltip(
+      loadAudioBtn,
+      "Load this player's custom sound pack now and trust future custom mods from them.",
+    );
+
     const actions = this.ctx.make('Panel', card, '', 'GlamourPeerActions');
 
-    // Allow / Allowed friend button (unlocks custom uploads under default safe mode)
+    // Load / Allow friend button (unlocks custom mods under default balanced mode)
     const trustBtn = this.ctx.make(
       'Button',
       actions,
@@ -314,27 +356,35 @@ export class MatchTabView {
       }`,
     );
     const trustLbl = this.ctx.make('Label', trustBtn, `GlamourTrustLbl_${cardKey}`, 'GlamourActionLabel');
-    trustLbl.text = peer.trusted ? 'Allowed' : 'Allow';
+    trustLbl.text = this.trustButtonLabel(peer);
     trustLbl.hittest = false;
     trustBtn.SetPanelEvent('onactivate', () => {
       hideTextTooltip(this.ctx.api, trustBtn);
       const cur = this.findLivePeer(peerId, heroSlug);
       const curTrusted = cur ? cur.trusted : false;
       const curModName = cur ? cur.modName : null;
-      this.ctx.sendOrWarn(
-        { cmd: 'set_peer_override', peerId, trusted: !curTrusted },
-        curTrusted
-          ? 'Removed friend approval'
+      const isAudioOnly = cur ? !(cur.hasVisuals ?? true) && Boolean(cur.hasAudio) : false;
+      const pendingText = curTrusted
+        ? 'Removed from trusted friends'
+        : cur?.status === 'Blocked: Unverified Upload'
+          ? isAudioOnly
+            ? 'Loading custom audio...'
+            : 'Loading custom mod...'
           : curModName
-            ? 'Approved — downloading mod...'
-            : 'Approved — future custom mods will load automatically',
-      );
+            ? 'Trusted — loading mod...'
+            : 'Trusted — future custom mods will load automatically';
+      this.ctx.sendOrWarn({ cmd: 'set_peer_override', peerId, trusted: !curTrusted }, pendingText);
     });
     trustBtn.SetPanelEvent('onmouseover', () => {
       const cur = this.findLivePeer(peerId, heroSlug);
+      const isAudioOnly = cur ? !(cur.hasVisuals ?? true) && Boolean(cur.hasAudio) : false;
       const tip = cur?.trusted
-        ? 'Click to stop auto-loading custom uploads from this player.'
-        : 'Allow custom (non-GameBanana) mods from this player.';
+        ? 'Click to stop auto-loading custom mods from this player.'
+        : cur?.status === 'Blocked: Unverified Upload'
+          ? isAudioOnly
+            ? 'Load this custom sound pack and trust future custom mods from this player.'
+            : 'Load this custom mod and trust future custom mods from this player.'
+          : 'Auto-load custom mods from this player.';
       try {
         this.ctx.api.DispatchEvent('CitadelUIShowTextTooltip', trustBtn, tip);
       } catch {
@@ -440,23 +490,35 @@ export class MatchTabView {
     const badge = body.FindChildTraverse(`GlamourPeerStatus_${cardKey}`);
     if (isPanelValid(badge)) {
       const kind = this.peerStatusKind(peer.status);
-      badge.text = friendlyPeerStatus(peer.status);
+      badge.text = friendlyPeerStatus(peer.status, peer);
       setFlag(badge, 'GlamourStatusLoaded', kind === 'loaded');
       setFlag(badge, 'GlamourStatusBlocked', kind === 'blocked');
       setFlag(badge, 'GlamourStatusWarn', kind === 'warn');
+      setFlag(badge, 'GlamourStatusInfo', kind === 'info');
     }
 
     const needsTrust = !peer.trusted && peer.status === 'Blocked: Unverified Upload';
     const hint = body.FindChildTraverse(`GlamourPeerHint_${cardKey}`);
     if (isPanelValid(hint)) {
+      hint.text = formatCustomModMeta(peer);
       hint.style.visibility = needsTrust ? 'visible' : 'collapse';
+    }
+
+    const hasPendingAudio = peer.status === 'Loaded' && Boolean(peer.audioPendingApproval);
+    const audioRow = body.FindChildTraverse(`GlamourAudioRow_${cardKey}`);
+    if (isPanelValid(audioRow)) {
+      audioRow.style.visibility = hasPendingAudio ? 'visible' : 'collapse';
+    }
+    const audioLbl = body.FindChildTraverse(`GlamourLoadAudioLbl_${cardKey}`);
+    if (isPanelValid(audioLbl)) {
+      audioLbl.text = formatPendingAudioLabel(peer);
     }
 
     const trustBtn = body.FindChildTraverse(`GlamourTrust_${cardKey}`);
     setFlag(trustBtn, 'GlamourActionTrusted', peer.trusted);
     setFlag(trustBtn, 'GlamourActionTrustPrompt', needsTrust);
     const trustLbl = body.FindChildTraverse(`GlamourTrustLbl_${cardKey}`);
-    if (isPanelValid(trustLbl)) trustLbl.text = peer.trusted ? 'Allowed' : 'Allow';
+    if (isPanelValid(trustLbl)) trustLbl.text = this.trustButtonLabel(peer);
 
     const hideBtn = body.FindChildTraverse(`GlamourHide_${cardKey}`);
     setFlag(hideBtn, 'GlamourActionActive', peer.hidden);

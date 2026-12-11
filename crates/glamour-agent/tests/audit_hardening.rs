@@ -499,6 +499,8 @@ fn make_descriptor(
         has_audio,
         nsfw: false,
         verified_sfw,
+        audio_layer: None,
+        report_count: None,
     }
 }
 
@@ -549,6 +551,8 @@ fn agt_c1_audio_cdr_preserved_on_rotation_and_blocked_vpk_never_cached_or_mounte
     let stock = build_synthetic_stock(&base);
     let settings = GlamourSettings {
         allow_stranger_uploads: true,
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
         ..Default::default()
     };
     let engine = init_engine(&base, stock, settings);
@@ -687,6 +691,8 @@ fn agt_c2_repeated_room_state_does_not_duplicate_downloads_or_rearm_gates() {
         stock,
         GlamourSettings {
             allow_stranger_uploads: true,
+            allow_stranger_custom_skins: true,
+            allow_stranger_custom_audio: true,
             ..Default::default()
         },
     );
@@ -731,6 +737,8 @@ fn agt_c3_and_m2_match_epoch_guards_stale_downloads_and_gate_guard_releases_on_e
         stock,
         GlamourSettings {
             allow_stranger_uploads: true,
+            allow_stranger_custom_skins: true,
+            allow_stranger_custom_audio: true,
             ..Default::default()
         },
     );
@@ -926,6 +934,8 @@ async fn agt_c5_l3_crash_sentinel_clean_flag_and_quarantine_recovery() {
         Arc::clone(&stock),
         GlamourSettings {
             allow_stranger_uploads: true,
+            allow_stranger_custom_skins: true,
+            allow_stranger_custom_audio: true,
             ..Default::default()
         },
     );
@@ -1108,6 +1118,8 @@ fn agt_h3_hideout_rejoin_preserves_peer_skins_and_next_match_clears_them() {
         stock,
         GlamourSettings {
             allow_stranger_uploads: true,
+            allow_stranger_custom_skins: true,
+            allow_stranger_custom_audio: true,
             ..Default::default()
         },
     );

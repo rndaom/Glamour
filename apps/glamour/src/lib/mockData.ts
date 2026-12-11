@@ -254,6 +254,8 @@ function buildInitialSettings(): GlamourSettings {
     hideNsfw: true,
     streamerSfwOnly: false,
     allowStrangerUploads: false,
+    allowStrangerCustomSkins: false,
+    allowStrangerCustomAudio: false,
     vanillaWhenPeerUnmodded: false,
     maxDownloadWaitMs: 3500,
     cacheCapMb: 2048,
@@ -292,6 +294,10 @@ function buildInitialSettings(): GlamourSettings {
     hiddenPeers: [],
     mutedPeers: [],
     trustedPeers: ['peer-9f3a1c8e2b4d', 'peer-4c7e8b12a0f1'],
+    trustedPeerNames: {
+      'peer-9f3a1c8e2b4d': 'Marrow',
+      'peer-4c7e8b12a0f1': 'Bellwether',
+    },
     quarantinedHashes: [
       'e41b90f7c23d81a4569e01b7f2c34890d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6',
     ],
@@ -780,6 +786,14 @@ function buildInMatchPeers(): LivePeerEntry[] {
       trusted: true,
       nsfw: false,
       missedWindow: false,
+      source: 'gamebanana',
+      hasVisuals: true,
+      hasAudio: false,
+      byteSize: 19_650_000,
+      reportCount: 0,
+      audioPendingApproval: false,
+      audioLayerName: null,
+      audioLayerBytes: null,
     },
     {
       peerId: 'peer-4c7e8b12a0f1',
@@ -794,6 +808,36 @@ function buildInMatchPeers(): LivePeerEntry[] {
       trusted: true,
       nsfw: false,
       missedWindow: false,
+      source: 'gamebanana',
+      hasVisuals: true,
+      hasAudio: false,
+      byteSize: 16_890_000,
+      reportCount: 0,
+      audioPendingApproval: false,
+      audioLayerName: null,
+      audioLayerBytes: null,
+    },
+    {
+      peerId: 'peer-8c19e4b20a3d',
+      heroSlug: 'chrono',
+      playerName: 'Sable',
+      modName: 'Astral Horologist',
+      sliceSha256:
+        '4b96dd345026b93f478b065ec0123456789a4b23456789a4b23456789a012345',
+      status: 'Loaded',
+      hidden: false,
+      muted: false,
+      trusted: false,
+      nsfw: false,
+      missedWindow: false,
+      source: 'gamebanana',
+      hasVisuals: true,
+      hasAudio: false,
+      byteSize: 20_340_000,
+      reportCount: 0,
+      audioPendingApproval: true,
+      audioLayerName: 'Clockwork Chime SFX',
+      audioLayerBytes: 2_202_009,
     },
     {
       peerId: 'peer-71d4e2a908bb',
@@ -808,12 +852,20 @@ function buildInMatchPeers(): LivePeerEntry[] {
       trusted: false,
       nsfw: false,
       missedWindow: false,
+      source: 'gamebanana',
+      hasVisuals: true,
+      hasAudio: true,
+      byteSize: 15_780_000,
+      reportCount: 0,
+      audioPendingApproval: false,
+      audioLayerName: null,
+      audioLayerBytes: null,
     },
     {
       peerId: 'peer-2e88a01fc550',
       heroSlug: 'wraith',
       playerName: 'Croupier',
-      modName: 'Custom Unindexed Upload',
+      modName: 'Parlour Jazz Ability SFX',
       sliceSha256:
         '9911cc22dd33ee44ff5500112233445566778899aabbccddeeff001122334455',
       status: 'Blocked: Unverified Upload',
@@ -822,6 +874,14 @@ function buildInMatchPeers(): LivePeerEntry[] {
       trusted: false,
       nsfw: false,
       missedWindow: false,
+      source: 'r2',
+      hasVisuals: false,
+      hasAudio: true,
+      byteSize: 2_202_009,
+      reportCount: 0,
+      audioPendingApproval: false,
+      audioLayerName: null,
+      audioLayerBytes: null,
     },
     {
       peerId: 'peer-5a12b7d43109',
@@ -835,6 +895,14 @@ function buildInMatchPeers(): LivePeerEntry[] {
       trusted: false,
       nsfw: false,
       missedWindow: false,
+      source: 'r2',
+      hasVisuals: false,
+      hasAudio: false,
+      byteSize: 0,
+      reportCount: 0,
+      audioPendingApproval: false,
+      audioLayerName: null,
+      audioLayerBytes: null,
     },
   ];
 }
@@ -917,6 +985,8 @@ export class MockGlamourStore {
       citadelDir:
         '/mnt/fast/SteamLibrary/steamapps/common/Deadlock/game/citadel',
       softwareRenderer: false,
+      deviceId:
+        '9f3a1c8e2b4d5a6f7e8d9c0b1a2f3e4d5c6b7a8990a1b2c3d4e5f60718293a4b',
     };
 
     this.settings = buildInitialSettings();
@@ -1466,8 +1536,15 @@ export class MockGlamourStore {
           peer.trusted = override.trusted;
           if (override.trusted && peer.status === 'Blocked: Unverified Upload') {
             peer.status = 'Loaded';
-          } else if (!override.trusted && peer.status === 'Loaded') {
+          } else if (
+            !override.trusted &&
+            peer.status === 'Loaded' &&
+            peer.source !== 'gamebanana'
+          ) {
             peer.status = 'Blocked: Unverified Upload';
+          }
+          if (override.trusted && peer.audioPendingApproval) {
+            peer.audioPendingApproval = false;
           }
         }
       }
@@ -1476,9 +1553,27 @@ export class MockGlamourStore {
   }
 
   updateSettings(patch: GlamourSettingsPatch): GlamourSettings {
+    const hasSplit =
+      patch.allowStrangerCustomSkins !== undefined ||
+      patch.allowStrangerCustomAudio !== undefined;
+    const allowStrangerCustomSkins = hasSplit
+      ? (patch.allowStrangerCustomSkins ??
+        this.settings.allowStrangerCustomSkins)
+      : (patch.allowStrangerUploads ?? this.settings.allowStrangerCustomSkins);
+    const allowStrangerCustomAudio = hasSplit
+      ? (patch.allowStrangerCustomAudio ??
+        this.settings.allowStrangerCustomAudio)
+      : (patch.allowStrangerUploads ?? this.settings.allowStrangerCustomAudio);
+    const allowStrangerUploads = hasSplit
+      ? allowStrangerCustomSkins && allowStrangerCustomAudio
+      : (patch.allowStrangerUploads ?? this.settings.allowStrangerUploads);
+
     this.settings = {
       ...this.settings,
       ...patch,
+      allowStrangerCustomSkins,
+      allowStrangerCustomAudio,
+      allowStrangerUploads,
       maxDownloadWaitMs: Math.min(
         10000,
         Math.max(
@@ -1567,10 +1662,44 @@ export class MockGlamourStore {
     return clone(this.settings);
   }
 
+  addTrustedPeer(peerId: string, nickname?: string): GlamourSettings {
+    const normalized = peerId.trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(normalized)) {
+      throw new Error('Friend code must be a 64-character hex ID.');
+    }
+    if (!this.settings.trustedPeers.includes(normalized)) {
+      this.settings.trustedPeers = [...this.settings.trustedPeers, normalized];
+    }
+    const cleanName = nickname?.trim();
+    if (cleanName) {
+      this.settings.trustedPeerNames = {
+        ...(this.settings.trustedPeerNames ?? {}),
+        [normalized]: cleanName,
+      };
+    }
+    for (const peer of this.liveStatus.activePeers) {
+      if (peer.peerId.toLowerCase() === normalized) {
+        peer.trusted = true;
+        if (peer.status === 'Blocked: Unverified Upload') {
+          peer.status = 'Loaded';
+        }
+        if (peer.audioPendingApproval) {
+          peer.audioPendingApproval = false;
+        }
+      }
+    }
+    return clone(this.settings);
+  }
+
   removeTrustedPeer(peerId: string): GlamourSettings {
     this.settings.trustedPeers = this.settings.trustedPeers.filter(
       (p) => p !== peerId,
     );
+    if (this.settings.trustedPeerNames && peerId in this.settings.trustedPeerNames) {
+      const nextNames = { ...this.settings.trustedPeerNames };
+      delete nextNames[peerId];
+      this.settings.trustedPeerNames = nextNames;
+    }
     return clone(this.settings);
   }
 

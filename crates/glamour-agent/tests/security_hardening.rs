@@ -341,6 +341,8 @@ async fn blocks_off_allowlist_redirects_and_crash_sentinel_quarantines_hashes() 
     let mut cfg = GlamourSettings {
         server_url: format!("http://{redir_addr}"),
         allow_stranger_uploads: true,
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
         ..Default::default()
     };
     cfg.save(&base.join("settings.json")).unwrap();
@@ -379,6 +381,8 @@ async fn blocks_off_allowlist_redirects_and_crash_sentinel_quarantines_hashes() 
             has_audio: false,
             nsfw: false,
             verified_sfw: true,
+            audio_layer: None,
+            report_count: None,
         },
     );
     let needed = engine.process_room_state(

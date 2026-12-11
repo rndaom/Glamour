@@ -333,16 +333,27 @@ describe('GlamourEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
       reason: 'nsfw',
     });
 
-    // 3. Settings tab: toggle Allow Stranger Uploads, Streamer Mode, Cache Cap 4096, Per-Hero Prefer Local
+    // 3. Settings tab: toggle split stranger Custom Skins & Custom Audio, Streamer Mode, Cache Cap 4096
     ui.selectTab('settings');
-    const strangerToggle = env.escapeMenu.FindChildTraverse(
-      'GlamourSet_allowStrangerUploads',
+    expect(env.escapeMenu.FindChildTraverse('GlamourSet_allowStrangerUploads')).toBeNull();
+    const strangerSkinsToggle = env.escapeMenu.FindChildTraverse(
+      'GlamourSet_allowStrangerCustomSkins',
     ) as MockPanel;
-    strangerToggle.trigger('onactivate');
+    strangerSkinsToggle.trigger('onactivate');
     drainBridgeOutbound(env);
     expect(lastSentCommand(htmlPanel)).toEqual({
       cmd: 'update_settings',
-      patch: { allowStrangerUploads: true },
+      patch: { allowStrangerCustomSkins: true },
+    });
+
+    const strangerAudioToggle = env.escapeMenu.FindChildTraverse(
+      'GlamourSet_allowStrangerCustomAudio',
+    ) as MockPanel;
+    strangerAudioToggle.trigger('onactivate');
+    drainBridgeOutbound(env);
+    expect(lastSentCommand(htmlPanel)).toEqual({
+      cmd: 'update_settings',
+      patch: { allowStrangerCustomAudio: true },
     });
 
     const streamerToggle = env.escapeMenu.FindChildTraverse(
@@ -1014,12 +1025,15 @@ describe('GlamourEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     const flagBtn = env.escapeMenu.FindChildTraverse('GlamourFlag_peer_1__nano') as MockPanel;
     const flagLbl = env.escapeMenu.FindChildTraverse('GlamourFlagLbl_peer_1__nano') as MockPanel;
 
-    expect(statusBadge.text).toBe('Needs Approval');
-    expect(statusBadge.BHasClass('GlamourStatusWarn')).toBe(true);
+    expect(statusBadge.text).toBe('Custom Skin');
+    expect(statusBadge.BHasClass('GlamourStatusInfo')).toBe(true);
+    expect(statusBadge.BHasClass('GlamourStatusWarn')).toBe(false);
+    expect(statusBadge.BHasClass('GlamourStatusBlocked')).toBe(false);
     expect(missedTag.style.visibility).toBe('collapse');
     expect(reconBox.style.visibility).toBe('collapse');
     expect(hintLbl.style.visibility).toBe('visible');
-    expect(trustLbl.text).toBe('Allow');
+    expect(hintLbl.text).toBe('Custom Skin · Safety checked · 0 reports');
+    expect(trustLbl.text).toBe('Load & Trust');
     expect(flagBtn.BHasClass('GlamourDisabled')).toBe(true);
 
     // Push updated peer state with same structural key (inMatch, matchId, peerId + heroSlug).
@@ -1055,6 +1069,7 @@ describe('GlamourEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     // All badges, labels, classes, and hints updated in-place.
     expect(statusBadge.text).toBe('Active');
     expect(statusBadge.BHasClass('GlamourStatusLoaded')).toBe(true);
+    expect(statusBadge.BHasClass('GlamourStatusInfo')).toBe(false);
     expect(statusBadge.BHasClass('GlamourStatusWarn')).toBe(false);
     expect(modLbl.text).toBe('Cyber Calico v2');
     expect(missedTag.style.visibility).toBe('visible');
@@ -1887,5 +1902,209 @@ describe('GlamourEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     env.dispatched.length = 0;
     ui.close();
     expect(env.dispatched.some((d) => d.eventName === 'CitadelUIHideTextTooltip')).toBe(true);
+  });
+
+  it('renders calm Custom Audio/Skin/Mod badges, metadata, Load Audio actions, and decoupled + Load Custom Audio button', () => {
+    const { env, ui, htmlPanel } = setupUiEnv();
+    const mkSnap = (opts: {
+      audioPendingApproval?: boolean;
+      audioLayerName?: string | null;
+      audioLayerBytes?: number | null;
+      allowSkins?: boolean;
+      allowAudio?: boolean;
+    } = {}) => ({
+      type: 'state_snapshot',
+      connected: true,
+      soundGen: 0,
+      settings: {
+        enabled: true,
+        hideNsfw: true,
+        streamerSfwOnly: false,
+        allowStrangerUploads: Boolean(opts.allowSkins && opts.allowAudio),
+        allowStrangerCustomSkins: Boolean(opts.allowSkins),
+        allowStrangerCustomAudio: Boolean(opts.allowAudio),
+        vanillaWhenPeerUnmodded: false,
+        maxDownloadWaitMs: 3500,
+        cacheCapMb: 2048,
+        perHeroShare: {},
+        perHeroPreferLocal: {},
+      },
+      localHeroes: [],
+      globalPacks: [],
+      matchState: {
+        inMatch: true,
+        matchId: '7777',
+        localHeroSlug: 'atlas',
+        peers: [
+          {
+            peerId: 'p_audio',
+            heroSlug: 'wraith',
+            playerName: 'SoundPlayer',
+            modName: 'Jazz Ability SFX',
+            sliceSha256: '1111aaaa',
+            status: 'Blocked: Unverified Upload',
+            hidden: false,
+            muted: false,
+            trusted: false,
+            nsfw: false,
+            missedWindow: false,
+            source: 'r2',
+            hasVisuals: false,
+            hasAudio: true,
+            byteSize: 2_202_009,
+            reportCount: 0,
+          },
+          {
+            peerId: 'p_skin',
+            heroSlug: 'haze',
+            playerName: 'SkinPlayer',
+            modName: 'Custom Noir Haze',
+            sliceSha256: '2222bbbb',
+            status: 'Blocked: Unverified Upload',
+            hidden: false,
+            muted: false,
+            trusted: false,
+            nsfw: false,
+            missedWindow: false,
+            source: 'r2',
+            hasVisuals: true,
+            hasAudio: false,
+            byteSize: 14_680_064,
+            reportCount: 1,
+          },
+          {
+            peerId: 'p_combo',
+            heroSlug: 'nano',
+            playerName: 'ComboPlayer',
+            modName: 'Full Custom Overhaul',
+            sliceSha256: '3333cccc',
+            status: 'Blocked: Unverified Upload',
+            hidden: false,
+            muted: false,
+            trusted: false,
+            nsfw: false,
+            missedWindow: false,
+            source: 'r2',
+            hasVisuals: true,
+            hasAudio: true,
+            byteSize: 8_808_038,
+            reportCount: 3,
+          },
+          {
+            peerId: 'p_decoupled',
+            heroSlug: 'lash',
+            playerName: 'MixedPlayer',
+            modName: 'GameBanana Ringmaster',
+            sliceSha256: '4444dddd',
+            status: 'Loaded',
+            hidden: false,
+            muted: false,
+            trusted: false,
+            nsfw: false,
+            missedWindow: false,
+            source: 'gamebanana',
+            hasVisuals: true,
+            hasAudio: false,
+            byteSize: 16_000_000,
+            reportCount: 0,
+            audioPendingApproval: opts.audioPendingApproval ?? true,
+            audioLayerName: opts.audioLayerName ?? null,
+            audioLayerBytes: opts.audioLayerBytes ?? 2_202_009,
+          },
+        ],
+      },
+    });
+
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_READY:1');
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:3:${JSON.stringify(mkSnap())}`);
+
+    ui.open();
+    ui.selectTab('match');
+
+    // Audio-only custom mod: calm Custom Audio badge, metadata, and Load Audio button
+    const audioBadge = env.escapeMenu.FindChildTraverse('GlamourPeerStatus_p_audio__wraith') as MockPanel;
+    const audioHint = env.escapeMenu.FindChildTraverse('GlamourPeerHint_p_audio__wraith') as MockPanel;
+    const audioTrustLbl = env.escapeMenu.FindChildTraverse('GlamourTrustLbl_p_audio__wraith') as MockPanel;
+    expect(audioBadge.text).toBe('Custom Audio');
+    expect(audioBadge.BHasClass('GlamourStatusInfo')).toBe(true);
+    expect(audioBadge.BHasClass('GlamourStatusWarn')).toBe(false);
+    expect(audioBadge.BHasClass('GlamourStatusBlocked')).toBe(false);
+    expect(audioHint.style.visibility).toBe('visible');
+    expect(audioHint.text).toBe('Custom Sound Pack · 2.1 MB · Safety checked · 0 reports');
+    expect(audioTrustLbl.text).toBe('Load Audio');
+
+    // Skin-only custom mod: calm Custom Skin badge, metadata with singular report, Load & Trust button
+    const skinBadge = env.escapeMenu.FindChildTraverse('GlamourPeerStatus_p_skin__haze') as MockPanel;
+    const skinHint = env.escapeMenu.FindChildTraverse('GlamourPeerHint_p_skin__haze') as MockPanel;
+    const skinTrustLbl = env.escapeMenu.FindChildTraverse('GlamourTrustLbl_p_skin__haze') as MockPanel;
+    expect(skinBadge.text).toBe('Custom Skin');
+    expect(skinBadge.BHasClass('GlamourStatusInfo')).toBe(true);
+    expect(skinHint.text).toBe('Custom Skin · 14 MB · Safety checked · 1 report');
+    expect(skinTrustLbl.text).toBe('Load & Trust');
+
+    // Skin + audio custom mod: calm Custom Mod badge, plural reports, Load & Trust button
+    const comboBadge = env.escapeMenu.FindChildTraverse('GlamourPeerStatus_p_combo__nano') as MockPanel;
+    const comboHint = env.escapeMenu.FindChildTraverse('GlamourPeerHint_p_combo__nano') as MockPanel;
+    const comboTrustLbl = env.escapeMenu.FindChildTraverse('GlamourTrustLbl_p_combo__nano') as MockPanel;
+    expect(comboBadge.text).toBe('Custom Mod');
+    expect(comboBadge.BHasClass('GlamourStatusInfo')).toBe(true);
+    expect(comboHint.text).toBe('Custom Mod · 8.4 MB · Safety checked · 3 reports');
+    expect(comboTrustLbl.text).toBe('Load & Trust');
+
+    // Decoupled GameBanana skin + custom audio: skin badge stays green Active, inline + Load Custom Audio button
+    const decBadge = env.escapeMenu.FindChildTraverse('GlamourPeerStatus_p_decoupled__lash') as MockPanel;
+    const decAudioRow = env.escapeMenu.FindChildTraverse('GlamourAudioRow_p_decoupled__lash') as MockPanel;
+    const decAudioBtn = env.escapeMenu.FindChildTraverse('GlamourLoadAudio_p_decoupled__lash') as MockPanel;
+    const decAudioLbl = env.escapeMenu.FindChildTraverse('GlamourLoadAudioLbl_p_decoupled__lash') as MockPanel;
+    expect(decBadge.text).toBe('Active');
+    expect(decBadge.BHasClass('GlamourStatusLoaded')).toBe(true);
+    expect(decAudioRow.style.visibility).toBe('visible');
+    expect(decAudioLbl.text).toBe('+ Load Custom Audio (2.1 MB)');
+
+    // Clicking + Load Custom Audio sends set_peer_override { peerId, trusted: true }
+    decAudioBtn.trigger('onactivate');
+    drainBridgeOutbound(env);
+    expect(lastSentCommand(htmlPanel)).toEqual({
+      cmd: 'set_peer_override',
+      peerId: 'p_decoupled',
+      trusted: true,
+    });
+
+    // Named audio layer patches label in-place without destroying button
+    env.emitHtmlTitle(
+      htmlPanel,
+      `GLAMOUR:1:4:${JSON.stringify(mkSnap({ audioPendingApproval: true, audioLayerName: 'Harbor Bell SFX' }))}`,
+    );
+    expect(env.escapeMenu.FindChildTraverse('GlamourLoadAudio_p_decoupled__lash')).toBe(decAudioBtn);
+    expect(decAudioLbl.text).toBe('+ Load Harbor Bell SFX (2.1 MB)');
+
+    // Once approved (audioPendingApproval: false), button collapses in-place
+    env.emitHtmlTitle(
+      htmlPanel,
+      `GLAMOUR:1:5:${JSON.stringify(mkSnap({ audioPendingApproval: false, allowSkins: true, allowAudio: false }))}`,
+    );
+    expect(decAudioRow.style.visibility).toBe('collapse');
+
+    // Settings tab reflects split toggles independently in-place
+    ui.selectTab('settings');
+    const skinsBtn = env.escapeMenu.FindChildTraverse('GlamourSet_allowStrangerCustomSkins') as MockPanel;
+    const audioBtn = env.escapeMenu.FindChildTraverse('GlamourSet_allowStrangerCustomAudio') as MockPanel;
+    expect(skinsBtn.BHasClass('GlamourOn')).toBe(true);
+    expect(audioBtn.BHasClass('GlamourOn')).toBe(false);
+
+    audioBtn.trigger('onactivate');
+    drainBridgeOutbound(env);
+    expect(lastSentCommand(htmlPanel)).toEqual({
+      cmd: 'update_settings',
+      patch: { allowStrangerCustomAudio: true },
+    });
+
+    env.emitHtmlTitle(
+      htmlPanel,
+      `GLAMOUR:1:6:${JSON.stringify(mkSnap({ audioPendingApproval: false, allowSkins: true, allowAudio: true }))}`,
+    );
+    expect(env.escapeMenu.FindChildTraverse('GlamourSet_allowStrangerCustomAudio')).toBe(audioBtn);
+    expect(audioBtn.BHasClass('GlamourOn')).toBe(true);
   });
 });

@@ -442,6 +442,8 @@ describe('Panorama multi-match roster resync and rapid 60 KiB+ Settings resilien
       hideNsfw: true,
       streamerSfwOnly: false,
       allowStrangerUploads: false,
+      allowStrangerCustomSkins: false,
+      allowStrangerCustomAudio: false,
       vanillaWhenPeerUnmodded: false,
       maxDownloadWaitMs: 3500,
       cacheCapMb: 2048,
@@ -465,8 +467,11 @@ describe('Panorama multi-match roster resync and rapid 60 KiB+ Settings resilien
     runtime.ui.selectTab('settings');
 
     const hideNsfwBtn = env.escapeMenu.FindChildTraverse('GlamourSet_hideNsfw') as MockPanel;
-    const strangerBtn = env.escapeMenu.FindChildTraverse(
-      'GlamourSet_allowStrangerUploads',
+    const strangerSkinsBtn = env.escapeMenu.FindChildTraverse(
+      'GlamourSet_allowStrangerCustomSkins',
+    ) as MockPanel;
+    const strangerAudioBtn = env.escapeMenu.FindChildTraverse(
+      'GlamourSet_allowStrangerCustomAudio',
     ) as MockPanel;
     const streamerBtn = env.escapeMenu.FindChildTraverse(
       'GlamourSet_streamerSfwOnly',
@@ -476,7 +481,8 @@ describe('Panorama multi-match roster resync and rapid 60 KiB+ Settings resilien
       'GlamourSet_unmoddedPeerFallback_vanilla',
     ) as MockPanel;
     expect(hideNsfwBtn).not.toBeNull();
-    expect(strangerBtn).not.toBeNull();
+    expect(strangerSkinsBtn).not.toBeNull();
+    expect(strangerAudioBtn).not.toBeNull();
     expect(streamerBtn).not.toBeNull();
     expect(enabledBtn).not.toBeNull();
     expect(vanillaFallbackBtn).not.toBeNull();
@@ -495,9 +501,17 @@ describe('Panorama multi-match roster resync and rapid 60 KiB+ Settings resilien
         },
       },
       {
-        panel: strangerBtn,
-        expectedPatch: { allowStrangerUploads: true },
+        panel: strangerSkinsBtn,
+        expectedPatch: { allowStrangerCustomSkins: true },
         applyToAuthoritative: () => {
+          authoritativeSettings.allowStrangerCustomSkins = true;
+        },
+      },
+      {
+        panel: strangerAudioBtn,
+        expectedPatch: { allowStrangerCustomAudio: true },
+        applyToAuthoritative: () => {
+          authoritativeSettings.allowStrangerCustomAudio = true;
           authoritativeSettings.allowStrangerUploads = true;
         },
       },
@@ -574,18 +588,26 @@ describe('Panorama multi-match roster resync and rapid 60 KiB+ Settings resilien
 
     // Verify every toggle panel kept exact DOM identity and matches the final Settings state.
     expect(env.escapeMenu.FindChildTraverse('GlamourSet_hideNsfw')).toBe(hideNsfwBtn);
-    expect(env.escapeMenu.FindChildTraverse('GlamourSet_allowStrangerUploads')).toBe(strangerBtn);
+    expect(env.escapeMenu.FindChildTraverse('GlamourSet_allowStrangerCustomSkins')).toBe(
+      strangerSkinsBtn,
+    );
+    expect(env.escapeMenu.FindChildTraverse('GlamourSet_allowStrangerCustomAudio')).toBe(
+      strangerAudioBtn,
+    );
     expect(env.escapeMenu.FindChildTraverse('GlamourSet_streamerSfwOnly')).toBe(streamerBtn);
     expect(env.escapeMenu.FindChildTraverse('GlamourSet_enabled')).toBe(enabledBtn);
 
     expect(hideNsfwBtn.BHasClass('GlamourOn')).toBe(true);
-    expect(strangerBtn.BHasClass('GlamourOn')).toBe(true);
+    expect(strangerSkinsBtn.BHasClass('GlamourOn')).toBe(true);
+    expect(strangerAudioBtn.BHasClass('GlamourOn')).toBe(true);
     expect(streamerBtn.BHasClass('GlamourOn')).toBe(true);
     expect(enabledBtn.BHasClass('GlamourOn')).toBe(false);
     expect(vanillaFallbackBtn.BHasClass('GlamourSelected')).toBe(true);
 
     const finalSettings = runtime.bridge.getState().settings;
     expect(finalSettings.hideNsfw).toBe(true);
+    expect(finalSettings.allowStrangerCustomSkins).toBe(true);
+    expect(finalSettings.allowStrangerCustomAudio).toBe(true);
     expect(finalSettings.allowStrangerUploads).toBe(true);
     expect(finalSettings.streamerSfwOnly).toBe(true);
     expect(finalSettings.vanillaWhenPeerUnmodded).toBe(true);

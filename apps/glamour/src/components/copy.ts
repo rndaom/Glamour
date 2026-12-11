@@ -37,8 +37,75 @@ export function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
+export function formatModSize(bytes: number): string {
+  if (bytes >= 1024 ** 3) {
+    const gb = bytes / 1024 ** 3;
+    return `${gb >= 10 ? Math.round(gb) : gb.toFixed(1)} GB`;
+  }
+  if (bytes >= 1024 ** 2) {
+    const mb = bytes / 1024 ** 2;
+    return `${mb >= 10 ? Math.round(mb) : mb.toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${Math.round(bytes)} B`;
+}
+
 export function formatMegabytes(mb: number): string {
   return mb >= 1024 ? `${mb / 1024} GB` : `${mb} MB`;
+}
+
+export function customModLabel(
+  peer: Pick<LivePeerEntry, 'hasVisuals' | 'hasAudio'>,
+): string {
+  const hasVisuals = peer.hasVisuals ?? true;
+  const hasAudio = peer.hasAudio ?? false;
+  if (!hasVisuals && hasAudio) return 'Custom Audio';
+  if (hasVisuals && !hasAudio) return 'Custom Skin';
+  return 'Custom Mod';
+}
+
+export function customModMeta(
+  peer: Pick<LivePeerEntry, 'hasVisuals' | 'hasAudio' | 'byteSize' | 'reportCount'>,
+): string {
+  const hasVisuals = peer.hasVisuals ?? true;
+  const hasAudio = peer.hasAudio ?? false;
+  const typeLabel =
+    !hasVisuals && hasAudio
+      ? 'Custom Sound Pack'
+      : hasVisuals && !hasAudio
+        ? 'Custom Skin'
+        : 'Custom Mod';
+  const parts = [typeLabel];
+  if (typeof peer.byteSize === 'number' && Number.isFinite(peer.byteSize) && peer.byteSize > 0) {
+    parts.push(formatModSize(peer.byteSize));
+  }
+  parts.push('Safety checked');
+  const reports =
+    typeof peer.reportCount === 'number' && Number.isFinite(peer.reportCount) && peer.reportCount > 0
+      ? Math.floor(peer.reportCount)
+      : 0;
+  parts.push(reports === 1 ? '1 report' : `${reports} reports`);
+  return parts.join(' \u00b7 ');
+}
+
+export function customModActionLabel(
+  peer: Pick<LivePeerEntry, 'hasVisuals' | 'hasAudio'>,
+): string {
+  const hasVisuals = peer.hasVisuals ?? true;
+  const hasAudio = peer.hasAudio ?? false;
+  return !hasVisuals && hasAudio ? 'Load Audio' : 'Load & Trust';
+}
+
+export function pendingAudioActionLabel(
+  peer: Pick<LivePeerEntry, 'audioLayerName' | 'audioLayerBytes'>,
+): string {
+  const name = peer.audioLayerName?.trim() ?? '';
+  const bytes =
+    typeof peer.audioLayerBytes === 'number' && Number.isFinite(peer.audioLayerBytes)
+      ? peer.audioLayerBytes
+      : 0;
+  const sizePart = bytes > 0 ? ` (${formatModSize(bytes)})` : '';
+  return name ? `+ Load ${name}${sizePart}` : `+ Load Custom Audio${sizePart}`;
 }
 
 export function peerStatusText(peer: LivePeerEntry, hiddenByYou: boolean): string {
@@ -77,7 +144,7 @@ export function peerStatusText(peer: LivePeerEntry, hiddenByYou: boolean): strin
     case 'Blocked: Unsafe Archive':
       return 'Hidden, unsafe archive';
     case 'Blocked: Unverified Upload':
-      return 'Hidden, uploaded by a stranger';
+      return customModLabel(peer);
     case 'Hidden':
       return 'Hidden by you';
     default:

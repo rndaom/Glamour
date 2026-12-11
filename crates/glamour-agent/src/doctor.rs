@@ -1770,16 +1770,13 @@ fn read_settings_readonly(config_dir: &Path) -> LoadedSettingsReadonly {
     let mut hints = Vec::new();
     if settings_path.is_file() {
         match std::fs::read_to_string(&settings_path) {
-            Ok(raw) => match serde_json::from_str::<GlamourSettings>(&raw) {
-                Ok(mut s) => {
-                    s.sanitize_in_place();
-                    LoadedSettingsReadonly {
-                        settings: s,
-                        config_state: "loaded",
-                        warnings,
-                        hints,
-                    }
-                }
+            Ok(raw) => match GlamourSettings::from_json_str(&raw) {
+                Ok(s) => LoadedSettingsReadonly {
+                    settings: s,
+                    config_state: "loaded",
+                    warnings,
+                    hints,
+                },
                 Err(e) => {
                     warnings.push(format!("settings.json parse error ({e}); using defaults"));
                     hints.push(format!(
@@ -1830,8 +1827,12 @@ fn check_local_mods(
         "disabled"
     } else if settings.streamer_sfw_only {
         "streamer-sfw-only"
-    } else if settings.allow_stranger_uploads {
-        "open (stranger uploads allowed)"
+    } else if settings.allow_stranger_custom_skins && settings.allow_stranger_custom_audio {
+        "open (stranger skins + audio allowed)"
+    } else if settings.allow_stranger_custom_skins {
+        "partial (stranger skins allowed)"
+    } else if settings.allow_stranger_custom_audio {
+        "partial (stranger audio allowed)"
     } else {
         "public-safe (indexed + trusted peers)"
     };

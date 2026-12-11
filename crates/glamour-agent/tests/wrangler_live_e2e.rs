@@ -574,6 +574,8 @@ async fn two_agents_sync_zstd_multipart_bundle_through_live_wrangler_worker() {
     let cfg_b = GlamourSettings {
         server_url: srv_url.clone(),
         allow_stranger_uploads: true,
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
         ..Default::default()
     };
     cfg_b.save(&peer_b_dir.join("settings.json")).unwrap();
@@ -603,6 +605,8 @@ async fn two_agents_sync_zstd_multipart_bundle_through_live_wrangler_worker() {
         has_audio: false,
         nsfw: false,
         verified_sfw: false,
+        audio_layer: None,
+        report_count: None,
     };
 
     let _ = engine_b.on_match_found("555444333".into());

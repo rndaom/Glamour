@@ -1157,6 +1157,8 @@ async fn e2e_real_agents_bidirectional_preload_and_handshake_race() {
 
     let trusted_settings = GlamourSettings {
         allow_stranger_uploads: true,
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
         max_download_wait_ms: 4000,
         ..Default::default()
     };
@@ -1305,6 +1307,8 @@ async fn e2e_real_agents_many_mods_late_confirm_honest_reload_and_match2_isolati
 
     let trusted_settings = GlamourSettings {
         allow_stranger_uploads: true,
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
         max_download_wait_ms: 2500,
         ..Default::default()
     };
@@ -1715,6 +1719,8 @@ fn e2e_direct_materialized_mode_never_lies_with_loaded_status() {
     let stock = Arc::new(VpkArchive::open(cit.join("pak01_dir.vpk")).unwrap());
     let settings = GlamourSettings {
         allow_stranger_uploads: true,
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
         ..Default::default()
     };
     let cfg_path = base.join("settings.json");
@@ -1752,6 +1758,8 @@ fn e2e_direct_materialized_mode_never_lies_with_loaded_status() {
             has_audio: false,
             nsfw: false,
             verified_sfw: true,
+            audio_layer: None,
+            report_count: None,
         },
     );
     let _ = engine.process_room_state(
@@ -1863,6 +1871,8 @@ async fn e2e_real_deadlock_46_heroes_and_real_local_mod_two_binaries_through_wra
 
     let trusted = GlamourSettings {
         allow_stranger_uploads: true,
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
         max_download_wait_ms: 6000,
         ..Default::default()
     };
@@ -1978,6 +1988,8 @@ async fn e2e_real_agents_orphaned_kv_r2_stored_self_heals_and_syncs_to_peer() {
 
     let trusted_settings = GlamourSettings {
         allow_stranger_uploads: true,
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
         max_download_wait_ms: 4000,
         ..Default::default()
     };

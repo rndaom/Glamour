@@ -12,9 +12,10 @@ use glamour_desktop_core::installer_sync::{
     sync_installed_runtime_if_needed, sync_runtime_prefix, uninstall_one_click,
 };
 use glamour_desktop_core::mod_overview::{
-    apply_settings_patch_offline, clear_all_quarantined, clear_peer_cache, decode_vtex_c_to_png,
-    extract_hero_portraits, get_wardrobe_overview_with_cache, import_vpk_to_library,
-    select_hero_slot, set_hero_sharing, unquarantine_hash,
+    add_trusted_peer, apply_settings_patch_offline, clear_all_quarantined, clear_peer_cache,
+    decode_vtex_c_to_png, extract_hero_portraits, get_wardrobe_overview_with_cache,
+    import_vpk_to_library, remove_trusted_peer, select_hero_slot, set_hero_sharing,
+    unquarantine_hash,
 };
 use glamour_desktop_core::runtime_status::{
     RuntimeBeacon, forward_live_command_at, get_live_runtime_status_with_beacon,
@@ -1503,6 +1504,91 @@ async fn runtime_bundle_detects_stale_panorama_and_auto_syncs_installed_prefix()
             .unwrap()
             .is_none()
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn add_and_remove_trusted_peer_validates_friend_code_and_persists_names() {
+    let dir = make_temp_dir("trusted_friends");
+    let config_dir = dir.join("config");
+
+    // 1. Reject malformed friend codes.
+    assert!(add_trusted_peer(&config_dir, "", Some("Alice")).await.is_err());
+    assert!(add_trusted_peer(&config_dir, "too_short", Some("Alice")).await.is_err());
+    assert!(add_trusted_peer(&config_dir, &"z".repeat(64), Some("Alice")).await.is_err());
+    assert!(add_trusted_peer(&config_dir, &"a".repeat(63), Some("Alice")).await.is_err());
+    assert!(add_trusted_peer(&config_dir, &"a".repeat(65), Some("Alice")).await.is_err());
+
+    // Pre-populate hidden_peers to verify add_trusted_peer does NOT unhide them.
+    let friend_code_upper = "AbCdEf0123456789".repeat(4);
+    let friend_code_lower = friend_code_upper.to_ascii_lowercase();
+    let settings_path = config_dir.join("settings.json");
+    let mut init = GlamourSettings::default();
+    init.hidden_peers.insert(friend_code_lower.clone());
+    init.save(&settings_path).unwrap();
+
+    // 2. Add valid friend code with mixed case, whitespace, control chars, and >32-char nickname.
+    let added = add_trusted_peer(
+        &config_dir,
+        &format!("  {friend_code_upper}\n"),
+        Some("  \x07DuoPartnerWithAReallyLongNicknameExceeding32Chars  "),
+    )
+    .await
+    .unwrap();
+    assert!(added.settings.trusted_peers.contains(&friend_code_lower));
+    assert!(added.settings.hidden_peers.contains(&friend_code_lower));
+    assert_eq!(
+        added
+            .settings
+            .trusted_peer_names
+            .get(&friend_code_lower)
+            .map(String::as_str),
+        Some("DuoPartnerWithAReallyLongNicknam")
+    );
+
+    // Reload from disk to confirm persistence.
+    let reloaded = GlamourSettings::load_or_default(&settings_path);
+    assert!(reloaded.trusted_peers.contains(&friend_code_lower));
+    assert_eq!(
+        reloaded
+            .trusted_peer_names
+            .get(&friend_code_lower)
+            .map(String::as_str),
+        Some("DuoPartnerWithAReallyLongNicknam")
+    );
+
+    // 3. Removing trusted peer cleans up BOTH `trusted_peers` AND `trusted_peer_names`.
+    assert!(remove_trusted_peer(&config_dir, &friend_code_upper).await.unwrap());
+    let after_remove = GlamourSettings::load_or_default(&settings_path);
+    assert!(!after_remove.trusted_peers.contains(&friend_code_lower));
+    assert!(!after_remove.trusted_peer_names.contains_key(&friend_code_lower));
+    assert!(!remove_trusted_peer(&config_dir, &friend_code_lower).await.unwrap());
+
+    // 4. Granular stranger patches persist independently and sync legacy `allow_stranger_uploads`.
+    let patch_audio = apply_settings_patch_offline(
+        &config_dir,
+        &SettingsPatch {
+            allow_stranger_custom_audio: Some(true),
+            ..SettingsPatch::default()
+        },
+    )
+    .unwrap();
+    assert!(!patch_audio.allow_stranger_custom_skins);
+    assert!(patch_audio.allow_stranger_custom_audio);
+    assert!(!patch_audio.allow_stranger_uploads);
+
+    let patch_skins = apply_settings_patch_offline(
+        &config_dir,
+        &SettingsPatch {
+            allow_stranger_custom_skins: Some(true),
+            ..SettingsPatch::default()
+        },
+    )
+    .unwrap();
+    assert!(patch_skins.allow_stranger_custom_skins);
+    assert!(patch_skins.allow_stranger_custom_audio);
+    assert!(patch_skins.allow_stranger_uploads);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

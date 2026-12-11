@@ -589,32 +589,36 @@ impl GlamourEngine {
         let Some(hero_info) = self.catalog.get(hero_slug) else {
             return Ok(());
         };
-        let (enabled, peer_audio, local_audio_vpk, local_label) = {
+        let (enabled, peer_audio, peer_visuals_active, local_audio_vpk, local_label) = {
             let st = self.state.read().unwrap();
+            let mut peer_visuals_active: Option<String> = None;
             let p_audio = st.peers_by_hero.get(hero_slug).and_then(|p| {
-                if !p.verified {
+                let policy = super::peer_sync::peer_layer_trust_policy(
+                    &st.settings,
+                    hero_slug,
+                    &p.peer_id,
+                    &p.descriptor,
+                );
+                if p.mounted_in_bank && policy.visuals_allowed && p.verified {
+                    peer_visuals_active = Some(p.descriptor.display_name.clone());
+                }
+                if !policy.audio_allowed {
                     return None;
                 }
-                let trusted_src = super::peer_sync::is_trusted_gamebanana_descriptor(&p.descriptor)
-                    || st.settings.allow_stranger_uploads
-                    || st.settings.trusted_peers.contains(&p.peer_id);
-                let unquarantined = !st
-                    .settings
-                    .quarantined_hashes
-                    .contains(&p.descriptor.slice_sha256);
-                let allow_aud = unquarantined
-                    && trusted_src
-                    && p.descriptor.has_audio
-                    && !st.settings.muted_peers.contains(&p.peer_id)
-                    && !(st.settings.hide_nsfw && p.descriptor.nsfw)
-                    && !(st.settings.streamer_sfw_only && !p.descriptor.verified_sfw)
-                    && !st.settings.prefers_local_for(hero_slug);
-                if allow_aud {
+                if let Some(ref al) = p.descriptor.audio_layer {
+                    if !p.audio_verified {
+                        return None;
+                    }
+                    p.cached_audio_vpk_path
+                        .clone()
+                        .map(|path| (path, al.display_name.clone()))
+                } else {
+                    if !p.verified {
+                        return None;
+                    }
                     p.cached_vpk_path
                         .clone()
                         .map(|path| (path, p.descriptor.display_name.clone()))
-                } else {
-                    None
                 }
             });
 
@@ -645,7 +649,7 @@ impl GlamourEngine {
                 audio: audio_mod,
             }
             .display_name();
-            (st.settings.enabled, p_audio, a_vpk, l_lbl)
+            (st.settings.enabled, p_audio, peer_visuals_active, a_vpk, l_lbl)
         };
 
         if !enabled {
@@ -667,15 +671,19 @@ impl GlamourEngine {
                             eprintln!(
                                 "[glamour-engine] peer Audio CDR failed on rotation for {hero_slug}: {e}"
                             );
-                            let local_files = local_audio_vpk
-                                .as_deref()
-                                .map(|vpk| {
-                                    self.extract_hero_audio_files(
-                                        hero_slug, hero_info, vpk, sound_gen,
-                                    )
-                                })
-                                .unwrap_or_default();
-                            (local_files, local_label)
+                            if let Some(vis_lbl) = peer_visuals_active {
+                                (BTreeMap::new(), vis_lbl)
+                            } else {
+                                let local_files = local_audio_vpk
+                                    .as_deref()
+                                    .map(|vpk| {
+                                        self.extract_hero_audio_files(
+                                            hero_slug, hero_info, vpk, sound_gen,
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                (local_files, local_label)
+                            }
                         }
                     }
                 }
@@ -683,15 +691,22 @@ impl GlamourEngine {
                     eprintln!(
                         "[glamour-engine] cached peer VPK unreadable on audio rotation for {hero_slug}: {e}"
                     );
-                    let local_files = local_audio_vpk
-                        .as_deref()
-                        .map(|vpk| {
-                            self.extract_hero_audio_files(hero_slug, hero_info, vpk, sound_gen)
-                        })
-                        .unwrap_or_default();
-                    (local_files, local_label)
+                    if let Some(vis_lbl) = peer_visuals_active {
+                        (BTreeMap::new(), vis_lbl)
+                    } else {
+                        let local_files = local_audio_vpk
+                            .as_deref()
+                            .map(|vpk| {
+                                self.extract_hero_audio_files(hero_slug, hero_info, vpk, sound_gen)
+                            })
+                            .unwrap_or_default();
+                        (local_files, local_label)
+                    }
                 }
             }
+        } else if let Some(vis_lbl) = peer_visuals_active {
+            // Peer visuals are mounted while peer audio is muted or pending approval: keep audio vanilla.
+            (BTreeMap::new(), vis_lbl)
         } else {
             let local_files = local_audio_vpk
                 .as_deref()
@@ -722,31 +737,34 @@ impl GlamourEngine {
             let st = self.state.read().unwrap();
             let mg = *st.model_gen.get(hero_slug).unwrap_or(&0);
             let p_info = st.peers_by_hero.get(hero_slug).and_then(|p| {
-                if !p.verified {
+                let policy = super::peer_sync::peer_layer_trust_policy(
+                    &st.settings,
+                    hero_slug,
+                    &p.peer_id,
+                    &p.descriptor,
+                );
+                let skin_path = if policy.visuals_allowed && p.verified {
+                    p.cached_vpk_path.clone()
+                } else {
+                    None
+                };
+                let audio_path = if !policy.audio_allowed {
+                    None
+                } else if p.descriptor.audio_layer.is_some() {
+                    if p.audio_verified {
+                        p.cached_audio_vpk_path.clone()
+                    } else {
+                        None
+                    }
+                } else if p.verified {
+                    p.cached_vpk_path.clone()
+                } else {
+                    None
+                };
+                if skin_path.is_none() && audio_path.is_none() {
                     return None;
                 }
-                let trusted_src = super::peer_sync::is_trusted_gamebanana_descriptor(&p.descriptor)
-                    || st.settings.allow_stranger_uploads
-                    || st.settings.trusted_peers.contains(&p.peer_id);
-                let unquarantined = !st
-                    .settings
-                    .quarantined_hashes
-                    .contains(&p.descriptor.slice_sha256);
-                let policy_ok = unquarantined
-                    && trusted_src
-                    && !(st.settings.hide_nsfw && p.descriptor.nsfw)
-                    && !(st.settings.streamer_sfw_only && !p.descriptor.verified_sfw)
-                    && !st.settings.prefers_local_for(hero_slug);
-                Some((
-                    p.cached_vpk_path.clone(),
-                    p.descriptor.display_name.clone(),
-                    policy_ok
-                        && p.descriptor.has_visuals
-                        && !st.settings.hidden_peers.contains(&p.peer_id),
-                    policy_ok
-                        && p.descriptor.has_audio
-                        && !st.settings.muted_peers.contains(&p.peer_id),
-                ))
+                Some((skin_path, audio_path, p.descriptor.display_name.clone()))
             });
 
             let allow_local = !st.in_match
@@ -790,31 +808,45 @@ impl GlamourEngine {
             return Ok(());
         }
 
-        if let Some((Some(cached_path), label, allow_vis, allow_aud)) = peer_info
-            && (allow_vis || allow_aud)
-            && let Ok(peer_vpk) =
-                VpkArchive::open_untrusted_inline(&cached_path, MAX_UNTRUSTED_VPK_BYTES)
-        {
-            match self.apply_hero_vpks(
-                hero_slug,
-                if allow_vis { Some(&peer_vpk) } else { None },
-                if allow_aud { Some(&peer_vpk) } else { None },
-                &label,
-                model_gen,
-                sound_gen,
-                true,
-            ) {
-                Ok(true) => {
-                    self.set_peer_mounted_flag(hero_slug, true);
-                    return Ok(());
-                }
-                Ok(false) => {
-                    // Peer VPK yielded no effective files for allowed slots; fall through to local/vanilla.
-                }
-                Err(e) => {
-                    eprintln!(
-                        "[glamour-engine] refusing to mount peer VPK for {hero_slug} after safety/CDR error: {e}"
-                    );
+        if let Some((skin_path, audio_path, label)) = peer_info {
+            let skin_vpk = skin_path
+                .as_deref()
+                .and_then(|p| VpkArchive::open_untrusted_inline(p, MAX_UNTRUSTED_VPK_BYTES).ok());
+            let same_path = skin_path.is_some() && skin_path == audio_path;
+            let separate_audio_vpk = if same_path {
+                None
+            } else {
+                audio_path.as_deref().and_then(|p| {
+                    VpkArchive::open_untrusted_inline(p, MAX_UNTRUSTED_VPK_BYTES).ok()
+                })
+            };
+            let audio_vpk_ref = if same_path {
+                skin_vpk.as_ref()
+            } else {
+                separate_audio_vpk.as_ref()
+            };
+            if skin_vpk.is_some() || audio_vpk_ref.is_some() {
+                match self.apply_hero_vpks(
+                    hero_slug,
+                    skin_vpk.as_ref(),
+                    audio_vpk_ref,
+                    &label,
+                    model_gen,
+                    sound_gen,
+                    true,
+                ) {
+                    Ok(true) => {
+                        self.set_peer_mounted_flag(hero_slug, true);
+                        return Ok(());
+                    }
+                    Ok(false) => {
+                        // Peer VPK yielded no effective files for allowed slots; fall through to local/vanilla.
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[glamour-engine] refusing to mount peer VPK for {hero_slug} after safety/CDR error: {e}"
+                        );
+                    }
                 }
             }
         }

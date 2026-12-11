@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
-import { Copy, Download, FolderOpen } from 'lucide-react';
+import { Check, Copy, Download, FolderOpen } from 'lucide-react';
 import {
+  addTrustedPeer,
   checkForUpdates,
   clearPeerCache,
   copyText,
@@ -37,6 +38,47 @@ interface SettingsViewProps {
 }
 
 const CACHE_STEPS = [256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
+const FRIEND_CODE_RE = /^[0-9a-f]{64}$/;
+
+type TrustPresetId = 'streamer' | 'balanced' | 'open';
+
+const TRUST_PRESETS: ReadonlyArray<{
+  id: TrustPresetId;
+  label: string;
+  desc: string;
+  patch: GlamourSettingsPatch;
+}> = [
+  {
+    id: 'streamer',
+    label: 'Streamer Safe',
+    desc: 'Verified SFW GameBanana mods only.',
+    patch: {
+      streamerSfwOnly: true,
+      allowStrangerCustomSkins: false,
+      allowStrangerCustomAudio: false,
+    },
+  },
+  {
+    id: 'balanced',
+    label: 'Balanced',
+    desc: 'GameBanana & friends auto-load; stranger custom mods wait for a click.',
+    patch: {
+      streamerSfwOnly: false,
+      allowStrangerCustomSkins: false,
+      allowStrangerCustomAudio: false,
+    },
+  },
+  {
+    id: 'open',
+    label: 'Open',
+    desc: 'Auto-load all safety-checked custom skins and audio.',
+    patch: {
+      streamerSfwOnly: false,
+      allowStrangerCustomSkins: true,
+      allowStrangerCustomAudio: true,
+    },
+  },
+];
 
 function isValidSyncServerUrl(raw: string): boolean {
   const trimmed = raw.trim();
@@ -84,7 +126,16 @@ export function SettingsView(props: SettingsViewProps) {
     const run = async (): Promise<boolean> => {
       const base = settingsRef.current;
       if (!base) return false;
-      const optimistic = { ...base, ...p };
+      const optimistic: GlamourSettings = { ...base, ...p };
+      if (p.allowStrangerCustomSkins !== undefined || p.allowStrangerCustomAudio !== undefined) {
+        const nextSkins =
+          p.allowStrangerCustomSkins ?? base.allowStrangerCustomSkins ?? base.allowStrangerUploads;
+        const nextAudio =
+          p.allowStrangerCustomAudio ?? base.allowStrangerCustomAudio ?? base.allowStrangerUploads;
+        optimistic.allowStrangerCustomSkins = nextSkins;
+        optimistic.allowStrangerCustomAudio = nextAudio;
+        optimistic.allowStrangerUploads = nextSkins && nextAudio;
+      }
       settingsRef.current = optimistic;
       props.onSettingsChange(optimistic);
       try {
@@ -114,6 +165,22 @@ export function SettingsView(props: SettingsViewProps) {
     }
   }, [anchor]);
 
+  const allowStrangerSkins = settings
+    ? (settings.allowStrangerCustomSkins ?? settings.allowStrangerUploads)
+    : false;
+  const allowStrangerAudio = settings
+    ? (settings.allowStrangerCustomAudio ?? settings.allowStrangerUploads)
+    : false;
+  const activePreset: TrustPresetId | null = !settings
+    ? null
+    : settings.streamerSfwOnly && !allowStrangerSkins && !allowStrangerAudio
+      ? 'streamer'
+      : !settings.streamerSfwOnly && !allowStrangerSkins && !allowStrangerAudio
+        ? 'balanced'
+        : !settings.streamerSfwOnly && allowStrangerSkins && allowStrangerAudio
+          ? 'open'
+          : null;
+
   return (
     <div className="screen" data-view="settings">
       <div className="page">
@@ -132,6 +199,27 @@ export function SettingsView(props: SettingsViewProps) {
               <>
                 <section className="card settings-card">
                   <h2 className="card-title">Safety and privacy</h2>
+                  <div className="preset-grid" role="radiogroup" aria-label="Trust preset">
+                    {TRUST_PRESETS.map((preset) => {
+                      const active = activePreset === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          className="preset-card"
+                          onClick={() => void patch(preset.patch)}
+                        >
+                          <span className="preset-head">
+                            <span className="preset-name">{preset.label}</span>
+                            <span className="preset-dot" aria-hidden="true" />
+                          </span>
+                          <span className="preset-desc">{preset.desc}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
                   <SwitchRow
                     label="Enable Glamour"
                     caption="Turn off to see everyone in their default look."
@@ -145,16 +233,28 @@ export function SettingsView(props: SettingsViewProps) {
                     onChange={(v) => void patch({ hideNsfw: v })}
                   />
                   <SwitchRow
-                    label="Streamer mode"
-                    caption="Only show mods that are safe to have on stream."
-                    checked={settings.streamerSfwOnly}
-                    onChange={(v) => void patch({ streamerSfwOnly: v })}
+                    label="Auto-load custom skins from strangers"
+                    caption="Load safety-checked custom skins without waiting for a click."
+                    checked={allowStrangerSkins}
+                    onChange={(v) =>
+                      void patch(
+                        v && settings.streamerSfwOnly
+                          ? { streamerSfwOnly: false, allowStrangerCustomSkins: true }
+                          : { allowStrangerCustomSkins: v },
+                      )
+                    }
                   />
                   <SwitchRow
-                    label="Auto-load custom uploads"
-                    caption="Load mods that players uploaded themselves, even from people you do not know."
-                    checked={settings.allowStrangerUploads}
-                    onChange={(v) => void patch({ allowStrangerUploads: v })}
+                    label="Auto-load custom audio from strangers"
+                    caption="Load safety-checked custom sound packs without waiting for a click."
+                    checked={allowStrangerAudio}
+                    onChange={(v) =>
+                      void patch(
+                        v && settings.streamerSfwOnly
+                          ? { streamerSfwOnly: false, allowStrangerCustomAudio: true }
+                          : { allowStrangerCustomAudio: v },
+                      )
+                    }
                   />
                 </section>
 
@@ -183,6 +283,7 @@ export function SettingsView(props: SettingsViewProps) {
               <h2 className="card-title">Trust and Steam</h2>
               {settings ? (
                 <PeopleSection
+                  appInfo={appInfo}
                   settings={settings}
                   onSettingsChange={props.onSettingsChange}
                   onWardrobeRefresh={props.onWardrobeRefresh}
@@ -373,12 +474,14 @@ function MatchSection({
 // ---------------------------------------------------------------------------
 
 function PeopleSection({
+  appInfo,
   settings,
   onSettingsChange,
   onWardrobeRefresh,
   onStatusRefresh,
   onNotice,
 }: {
+  appInfo: AppInfo | null;
   settings: GlamourSettings;
   onSettingsChange: (s: GlamourSettings) => void;
   onWardrobeRefresh: () => void;
@@ -386,8 +489,60 @@ function PeopleSection({
   onNotice: (text: string) => void;
 }) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [friendCode, setFriendCode] = useState('');
+  const [friendName, setFriendName] = useState('');
+  const [friendError, setFriendError] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | undefined>(undefined);
+  const deviceId = appInfo?.deviceId?.trim() || null;
   const trusted = settings.trustedPeers;
+  const trustedNames = settings.trustedPeerNames ?? {};
   const blocked = settings.quarantinedHashes;
+
+  useEffect(() => () => window.clearTimeout(copyTimerRef.current), []);
+
+  const copyFriendCode = async () => {
+    if (!deviceId) return;
+    try {
+      await copyText(deviceId);
+      setCopiedCode(true);
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedCode(false), 2000);
+      onNotice('Friend Code copied.');
+    } catch {
+      onNotice('Could not copy to clipboard.');
+    }
+  };
+
+  const handleAddPeer = async () => {
+    if (busyKey !== null) return;
+    const normalized = friendCode.trim().toLowerCase();
+    if (!FRIEND_CODE_RE.test(normalized)) {
+      setFriendError('Enter a valid 64-character hex Friend Code.');
+      return;
+    }
+    if (deviceId && normalized === deviceId.toLowerCase()) {
+      setFriendError('That is your own Friend Code.');
+      return;
+    }
+    setFriendError(null);
+    setBusyKey('add-peer');
+    try {
+      const cleanName = friendName.trim();
+      const updated = await addTrustedPeer(normalized, cleanName || undefined);
+      onSettingsChange(updated);
+      setFriendCode('');
+      setFriendName('');
+      onNotice(cleanName ? `Added ${cleanName} to trusted friends.` : 'Added trusted friend.');
+      onWardrobeRefresh();
+      await onStatusRefresh();
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+      setFriendError(detail || 'Could not add trusted friend. Try again.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
 
   const removePeer = async (id: string) => {
     if (busyKey !== null) return;
@@ -397,7 +552,7 @@ function PeopleSection({
       onWardrobeRefresh();
       await onStatusRefresh();
     } catch {
-      onNotice('Could not remove trusted player. Try again.');
+      onNotice('Could not remove trusted friend. Try again.');
     } finally {
       setBusyKey(null);
     }
@@ -419,31 +574,122 @@ function PeopleSection({
 
   return (
     <div className="trust">
-      {trusted.length === 0 && blocked.length === 0 ? (
-        <p className="setting-caption" style={{ marginTop: 0 }}>
-          No trusted players or blocked mods.
-        </p>
-      ) : null}
+      <div className="settings-block">
+        <div className="setting-label">Your Friend Code</div>
+        <div className="setting-caption">
+          Share this before queueing so custom mods auto-load for friends.
+        </div>
+        {deviceId ? (
+          <div className="friend-code-row">
+            <code className="friend-code mono" title={deviceId}>
+              {deviceId}
+            </code>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => void copyFriendCode()}
+            >
+              {copiedCode ? <Check strokeWidth={1.75} /> : <Copy strokeWidth={1.75} />}
+              {copiedCode ? 'Copied' : 'Copy'}
+            </button>
+          </div>
+        ) : (
+          <p className="small faint" style={{ margin: '8px 0 0' }}>
+            Available once Glamour finishes starting.
+          </p>
+        )}
+      </div>
+
+      <div className="settings-block">
+        <div className="setting-label">Add trusted friend</div>
+        <div className="setting-caption">
+          Paste a 64-character Friend Code so their custom skins and audio auto-load.
+        </div>
+        <form
+          className="friend-form"
+          noValidate
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleAddPeer();
+          }}
+        >
+          <label className="field">
+            <input
+              type="text"
+              className={friendCode ? 'mono' : undefined}
+              value={friendCode}
+              placeholder="64-character Friend Code"
+              aria-label="Friend code"
+              aria-invalid={friendError ? true : undefined}
+              spellCheck={false}
+              autoComplete="off"
+              onChange={(e) => {
+                setFriendCode(e.target.value);
+                if (friendError) setFriendError(null);
+              }}
+            />
+          </label>
+          <div className="friend-form-row">
+            <label className="field">
+              <input
+                type="text"
+                value={friendName}
+                placeholder="Name (optional)"
+                aria-label="Friend name"
+                maxLength={40}
+                onChange={(e) => setFriendName(e.target.value)}
+              />
+            </label>
+            <button
+              type="submit"
+              className="btn btn-secondary btn-sm"
+              style={{ height: 40 }}
+              disabled={busyKey !== null || !friendCode.trim()}
+            >
+              {busyKey === 'add-peer' ? 'Adding' : 'Add'}
+            </button>
+          </div>
+          {friendError ? (
+            <p className="field-error" role="alert">
+              {friendError}
+            </p>
+          ) : null}
+        </form>
+      </div>
+
       {trusted.length > 0 ? (
         <div className="settings-block">
-          <Disclosure label="Trusted players" count={trusted.length}>
+          <Disclosure label="Trusted friends" count={trusted.length} defaultOpen>
             <div className="setting-caption" style={{ marginTop: 0 }}>
-              Their custom uploads always load for you.
+              Their custom skins and audio always load for you.
             </div>
             <ul className="list-plain">
-              {trusted.map((id) => (
-                <li key={id}>
-                  <span className="muted">Player {id.replace(/^peer-/, '').slice(0, 6)}</span>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    disabled={busyKey !== null}
-                    onClick={() => void removePeer(id)}
-                  >
-                    Remove
-                  </button>
-                </li>
-              ))}
+              {trusted.map((id) => {
+                const nickname = trustedNames[id]?.trim();
+                const shortId = id.replace(/^peer-/, '').slice(0, 8);
+                return (
+                  <li key={id}>
+                    <span className="trusted-peer-label">
+                      {nickname ? (
+                        <>
+                          <span>{nickname}</span>
+                          <span className="small faint mono">{shortId}</span>
+                        </>
+                      ) : (
+                        <span className="muted mono">{shortId}</span>
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      disabled={busyKey !== null}
+                      onClick={() => void removePeer(id)}
+                    >
+                      Remove
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
           </Disclosure>
         </div>

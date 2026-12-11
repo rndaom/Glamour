@@ -645,9 +645,7 @@ pub fn apply_settings_patch_offline(
     if let Some(v) = patch.streamer_sfw_only {
         settings.streamer_sfw_only = v;
     }
-    if let Some(v) = patch.allow_stranger_uploads {
-        settings.allow_stranger_uploads = v;
-    }
+    settings.apply_stranger_trust_patch(patch);
     if let Some(v) = patch.vanilla_when_peer_unmodded {
         settings.vanilla_when_peer_unmodded = v;
     }
@@ -908,7 +906,13 @@ pub async fn set_peer_override(
         if t {
             settings.trusted_peers.insert(trimmed.to_string());
         } else {
-            settings.trusted_peers.remove(trimmed);
+            settings
+                .trusted_peers
+                .retain(|p| !p.eq_ignore_ascii_case(trimmed));
+            settings
+                .trusted_peer_names
+                .remove(&trimmed.to_ascii_lowercase());
+            settings.trusted_peer_names.remove(trimmed);
         }
     }
     settings.sanitize_in_place();
@@ -987,13 +991,83 @@ pub fn clear_all_quarantined(config_dir: &Path) -> Result<usize> {
     Ok(count)
 }
 
-/// Removes a trusted friend peer from `settings.trusted_peers` and forwards the override if live.
-pub async fn remove_trusted_peer(config_dir: &Path, peer_id: &str) -> Result<bool> {
-    let trimmed = peer_id.trim();
+/// Validates a 64-character hex Friend Code (`peer_id`), adds it to `settings.trusted_peers`
+/// with an optional sanitized nickname (`<= 32` chars) in `settings.trusted_peer_names`, persists
+/// `settings.json`, and forwards `SetPeerOverride { trusted: Some(true) }` if the agent is live.
+pub async fn add_trusted_peer(
+    config_dir: &Path,
+    peer_id: &str,
+    nickname: Option<&str>,
+) -> Result<SettingsUpdateResult> {
+    let normalized = peer_id.trim().to_ascii_lowercase();
+    if normalized.len() != 64
+        || !normalized
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(Error::InvalidInput(
+            "Invalid friend code: expected a 64-character hexadecimal Device ID.".into(),
+        ));
+    }
+
+    let sanitized_nickname: Option<String> = nickname.and_then(|raw| {
+        let cleaned: String = raw
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(32)
+            .collect();
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned)
+        }
+    });
+
     let settings_path = config_dir.join("settings.json");
     let mut settings = GlamourSettings::load_or_default(&settings_path);
-    let removed = settings.trusted_peers.remove(trimmed);
+    settings
+        .trusted_peers
+        .retain(|existing| !existing.eq_ignore_ascii_case(&normalized));
+    settings.trusted_peers.insert(normalized.clone());
+    if let Some(name) = sanitized_nickname {
+        settings.trusted_peer_names.insert(normalized.clone(), name);
+    }
+    settings.sanitize_in_place();
+    settings.save(&settings_path)?;
+
+    let cmd = serde_json::to_value(UiCommand::SetPeerOverride {
+        peer_id: normalized,
+        hidden: None,
+        muted: None,
+        trusted: Some(true),
+    })?;
+    let forwarded_live = forward_live_command(&cmd).await.unwrap_or(false);
+    Ok(SettingsUpdateResult {
+        settings,
+        forwarded_live,
+    })
+}
+
+/// Removes a trusted friend peer from `settings.trusted_peers` and `settings.trusted_peer_names`,
+/// and forwards the override if live.
+pub async fn remove_trusted_peer(config_dir: &Path, peer_id: &str) -> Result<bool> {
+    let trimmed = peer_id.trim();
+    let lowered = trimmed.to_ascii_lowercase();
+    let settings_path = config_dir.join("settings.json");
+    let mut settings = GlamourSettings::load_or_default(&settings_path);
+    let before = settings.trusted_peers.len();
+    settings
+        .trusted_peers
+        .retain(|existing| !existing.eq_ignore_ascii_case(trimmed));
+    let removed_peer = settings.trusted_peers.len() < before;
+    let removed_name = settings.trusted_peer_names.remove(&lowered).is_some()
+        || settings.trusted_peer_names.remove(trimmed).is_some();
+    let removed = removed_peer || removed_name;
     if removed {
+        settings.sanitize_in_place();
         settings.save(&settings_path)?;
         let cmd = serde_json::to_value(UiCommand::SetPeerOverride {
             peer_id: trimmed.to_string(),

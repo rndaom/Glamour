@@ -35,6 +35,7 @@ import {
   AUTH_HEADER_SERVER_TIME,
   AUTH_HEADER_SIG,
   AUTH_HEADER_TS,
+  type AudioLayerDescriptor,
   type FlagResponse,
   type HeroModDescriptor,
   MAX_MODS_PER_PEER,
@@ -54,6 +55,9 @@ import {
   type ServerRoomMessage,
   type UploadSliceResponse,
   isAllowedGameBananaUrl,
+  isAllowedSliceDownloadUrl,
+  parseAudioLayerDescriptor,
+  parseHeroModDescriptor,
 } from "../src/protocol";
 
 // ---------------------------------------------------------------------------
@@ -3620,5 +3624,914 @@ describe("Server Security & Hardening Regression Suite", () => {
     expect(enrichedOrphanAv?.source).toBe("gamebanana");
     expect(enrichedOrphanAv?.downloadUrl).toBe("https://gamebanana.com/dl/1998877");
     expect(enrichedOrphanAv?.verifiedSfw).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7. Decoupled AudioLayer & Community reportCount Tests
+// ---------------------------------------------------------------------------
+
+describe("Decoupled AudioLayer & Community reportCount", () => {
+  it("enriches decoupled GameBanana SFW skin + custom R2 audioLayer independently through MatchRoom join -> room_state", async () => {
+    const { env, ctx } = createTestEnv();
+    const uploader = await generateDeviceKeypair();
+    const now = Math.floor(Date.now() / 1000);
+    const matchId = "match-decoupled-audio-1";
+
+    // 1. Upload custom R2 audio slice
+    const audioBytes = makeVpkBytes("custom-abrams-voice-pack-v1");
+    const audioSha = await sha256Hex(audioBytes);
+    const putHeaders = await buildSignedAuthHeaders(
+      uploader.privateKey,
+      uploader.pubKeyHex,
+      now,
+      AUTH_ACTIONS.PUT_SLICE,
+      audioSha,
+    );
+    const putRes = await callWorker(
+      new Request(`https://glamour.test/v1/slices/${audioSha}`, {
+        method: "PUT",
+        headers: {
+          ...putHeaders,
+          [SLICE_HEADER_HERO]: "atlas",
+          [SLICE_HEADER_NAME]: "Custom Voice Pack",
+          [SLICE_HEADER_HAS_VISUALS]: "false",
+          [SLICE_HEADER_HAS_AUDIO]: "true",
+          [SLICE_HEADER_NSFW]: "false",
+        },
+        body: audioBytes,
+      }),
+      env,
+      ctx,
+    );
+    expect(putRes.status).toBe(201);
+
+    // 2. Upload a second custom R2 audio slice flagged NSFW to ensure audioLayer.nsfw does NOT pollute primary GB skin
+    const nsfwAudioBytes = makeVpkBytes("nsfw-haze-voice-pack");
+    const nsfwAudioSha = await sha256Hex(nsfwAudioBytes);
+    const nsfwPutHeaders = await buildSignedAuthHeaders(
+      uploader.privateKey,
+      uploader.pubKeyHex,
+      now,
+      AUTH_ACTIONS.PUT_SLICE,
+      nsfwAudioSha,
+    );
+    expect(
+      (
+        await callWorker(
+          new Request(`https://glamour.test/v1/slices/${nsfwAudioSha}`, {
+            method: "PUT",
+            headers: {
+              ...nsfwPutHeaders,
+              [SLICE_HEADER_HERO]: "haze",
+              [SLICE_HEADER_NAME]: "Spicy Voice Pack",
+              [SLICE_HEADER_HAS_VISUALS]: "false",
+              [SLICE_HEADER_HAS_AUDIO]: "true",
+              [SLICE_HEADER_NSFW]: "true",
+            },
+            body: nsfwAudioBytes,
+          }),
+          env,
+          ctx,
+        )
+      ).status,
+    ).toBe(201);
+
+    // 3. Seed verified SFW GameBanana primary skins and a verified SFW GameBanana audio mod
+    await putGbModRecord(env.MOD_INDEX, {
+      gbModId: 610001,
+      displayName: "Cyber Abrams Skin",
+      nsfw: false,
+      hasContentRatings: false,
+      files: [
+        {
+          gbFileId: 2100001,
+          fileName: "cyber_abrams.zip",
+          downloadUrl: "https://gamebanana.com/dl/2100001",
+          byteSize: 8192,
+        },
+      ],
+      updatedAt: "2026-12-11T00:00:00.000Z",
+    });
+    await putGbModRecord(env.MOD_INDEX, {
+      gbModId: 610002,
+      displayName: "Shadow Haze Skin",
+      nsfw: false,
+      hasContentRatings: false,
+      files: [
+        {
+          gbFileId: 2100002,
+          fileName: "shadow_haze.zip",
+          downloadUrl: "https://gamebanana.com/dl/2100002",
+          byteSize: 6144,
+        },
+      ],
+      updatedAt: "2026-12-11T00:00:00.000Z",
+    });
+    await putGbModRecord(env.MOD_INDEX, {
+      gbModId: 610003,
+      displayName: "Official Synth SFX",
+      nsfw: false,
+      hasContentRatings: false,
+      files: [
+        {
+          gbFileId: 2100003,
+          fileName: "synth_sfx.zip",
+          downloadUrl: "https://gamebanana.com/dl/2100003",
+          byteSize: 4096,
+        },
+      ],
+      updatedAt: "2026-12-11T00:00:00.000Z",
+    });
+
+    const atlasSkinSha = await sha256Hex("gb-cyber-abrams-skin");
+    const hazeSkinSha = await sha256Hex("gb-shadow-haze-skin");
+    const gbAudioSha = await sha256Hex("gb-synth-sfx-audio");
+
+    const ws1 = await connectToMatchRoom(env, ctx, matchId);
+    const ws2 = await connectToMatchRoom(env, ctx, matchId);
+
+    const kp1 = await joinPeer(ws1, matchId, ["atlas", "haze", "nano"], {
+      atlas: {
+        heroSlug: "atlas",
+        sliceSha256: atlasSkinSha,
+        source: "gamebanana",
+        gbModId: 610001,
+        gbFileId: 2100001,
+        downloadUrl: "https://gamebanana.com/dl/2100001",
+        displayName: "Cyber Abrams Skin",
+        byteSize: 8192,
+        hasVisuals: true,
+        hasAudio: true,
+        nsfw: false,
+        verifiedSfw: false, // Server should promote to true for verified SFW GB skin
+        reportCount: 99, // Client-forged reportCount MUST be overwritten by server authority
+        audioLayer: {
+          sliceSha256: audioSha,
+          source: "r2",
+          downloadUrl: `https://glamour.test/v1/slices/${audioSha}`,
+          displayName: "<b>Custom Voice Pack</b>",
+          byteSize: 1234, // Server overrides with authoritative R2/index byteSize
+          nsfw: false,
+          verifiedSfw: true, // Client spoof MUST be forced false for R2 audioLayer
+          reportCount: 77, // Client-forged reportCount MUST be overwritten
+        },
+      },
+      haze: {
+        heroSlug: "haze",
+        sliceSha256: hazeSkinSha,
+        source: "gamebanana",
+        gbModId: 610002,
+        gbFileId: 2100002,
+        downloadUrl: "https://gamebanana.com/dl/2100002",
+        displayName: "Shadow Haze Skin",
+        byteSize: 6144,
+        hasVisuals: true,
+        hasAudio: true,
+        nsfw: false,
+        verifiedSfw: true,
+        audioLayer: {
+          sliceSha256: nsfwAudioSha,
+          source: "r2",
+          displayName: "Spicy Voice Pack",
+          byteSize: nsfwAudioBytes.byteLength,
+          nsfw: false, // Server overrides to true from MOD_INDEX
+          verifiedSfw: true, // Server forces false
+        },
+      },
+      nano: {
+        heroSlug: "nano",
+        sliceSha256: atlasSkinSha,
+        source: "gamebanana",
+        gbModId: 610001,
+        gbFileId: 2100001,
+        displayName: "Cyber Skin + GB Audio",
+        byteSize: 8192,
+        hasVisuals: true,
+        hasAudio: true,
+        nsfw: false,
+        verifiedSfw: false,
+        audioLayer: {
+          sliceSha256: gbAudioSha,
+          source: "gamebanana",
+          gbModId: 610003,
+          gbFileId: 2100003,
+          downloadUrl: "https://files.gamebanana.com/mods/wrong_url_should_be_overwritten.zip",
+          displayName: "Official Synth SFX",
+          byteSize: 4096,
+          nsfw: false,
+          verifiedSfw: false,
+        },
+      },
+    });
+
+    await joinPeer(ws2, matchId, ["inferno"], {});
+
+    const roomState = ws2.lastMessage() as RoomStateMessage;
+    expect(roomState.type).toBe("room_state");
+    const peer1 = roomState.peers.find((p) => p.deviceId === kp1.deviceId)!;
+    expect(peer1).toBeDefined();
+
+    // Primary GameBanana skin remains source="gamebanana" + verifiedSfw=true, unpolluted by R2 audioLayer
+    const atlas = peer1.mods.atlas!;
+    expect(atlas.source).toBe("gamebanana");
+    expect(atlas.verifiedSfw).toBe(true);
+    expect(atlas.nsfw).toBe(false);
+    expect(atlas.gbModId).toBe(610001);
+    expect(atlas.gbFileId).toBe(2100001);
+    expect(atlas.downloadUrl).toBe("https://gamebanana.com/dl/2100001");
+    expect(atlas.hasVisuals).toBe(true);
+    expect(atlas.hasAudio).toBe(true);
+    expect(atlas.reportCount).toBe(0);
+
+    // Custom R2 audioLayer carries independent R2 source, verifiedSfw=false, sanitized name, and reportCount=0
+    expect(atlas.audioLayer).toEqual({
+      sliceSha256: audioSha,
+      source: "r2",
+      downloadUrl: `/v1/slices/${audioSha}`,
+      displayName: "bCustom Voice Pack/b",
+      byteSize: audioBytes.byteLength,
+      nsfw: false,
+      verifiedSfw: false,
+      reportCount: 0,
+    });
+
+    // NSFW R2 audioLayer flips audioLayer.nsfw=true without polluting primary SFW GB skin
+    const haze = peer1.mods.haze!;
+    expect(haze.source).toBe("gamebanana");
+    expect(haze.verifiedSfw).toBe(true);
+    expect(haze.nsfw).toBe(false);
+    expect(haze.reportCount).toBe(0);
+    expect(haze.audioLayer?.source).toBe("r2");
+    expect(haze.audioLayer?.nsfw).toBe(true);
+    expect(haze.audioLayer?.verifiedSfw).toBe(false);
+    expect(haze.audioLayer?.reportCount).toBe(0);
+
+    // Verified GameBanana audioLayer gets canonical GB URL + verifiedSfw=true
+    const nano = peer1.mods.nano!;
+    expect(nano.source).toBe("gamebanana");
+    expect(nano.verifiedSfw).toBe(true);
+    expect(nano.audioLayer?.source).toBe("gamebanana");
+    expect(nano.audioLayer?.gbModId).toBe(610003);
+    expect(nano.audioLayer?.gbFileId).toBe(2100003);
+    expect(nano.audioLayer?.downloadUrl).toBe("https://gamebanana.com/dl/2100003");
+    expect(nano.audioLayer?.verifiedSfw).toBe(true);
+    expect(nano.audioLayer?.reportCount).toBe(0);
+  });
+
+  it("drops blocked, spoofed, missing-R2, and malformed audioLayers cleanly while preserving the valid GameBanana primary skin", async () => {
+    const { env, ctx } = createTestEnv();
+    const uploader = await generateDeviceKeypair();
+    const now = Math.floor(Date.now() / 1000);
+    const matchId = "match-drop-bad-audio";
+
+    // Seed verified SFW GameBanana primary skin
+    await putGbModRecord(env.MOD_INDEX, {
+      gbModId: 620001,
+      displayName: "Clean Primary Skin",
+      nsfw: false,
+      hasContentRatings: false,
+      files: [
+        {
+          gbFileId: 2200001,
+          fileName: "clean_primary.zip",
+          downloadUrl: "https://gamebanana.com/dl/2200001",
+          byteSize: 8192,
+        },
+      ],
+      updatedAt: "2026-12-11T00:00:00.000Z",
+    });
+
+    // Seed a blocked audio slice in MOD_INDEX
+    const blockedAudioSha = await sha256Hex("blocked-cheat-audio-layer");
+    await putModIndexRecord(env.MOD_INDEX, {
+      sha256: blockedAudioSha,
+      source: "r2",
+      r2Stored: true,
+      byteSize: 2048,
+      sourceNsfw: false,
+      nsfw: false,
+      verifiedSfw: false,
+      blocked: true,
+      flagCounts: { nsfw: 0, broken: 0, cheat: 5 },
+      flagReporters: { nsfw: [], broken: [], cheat: ["c1", "c2", "c3", "c4", "c5"] },
+      updatedAt: "2026-12-11T00:00:00.000Z",
+    });
+
+    // Upload an R2 fallback audio slice for testing spoofed GB claim WITH R2 fallback
+    const fallbackAudioBytes = makeVpkBytes("spoofed-gb-with-r2-fallback-audio");
+    const fallbackAudioSha = await sha256Hex(fallbackAudioBytes);
+    const putHeaders = await buildSignedAuthHeaders(
+      uploader.privateKey,
+      uploader.pubKeyHex,
+      now,
+      AUTH_ACTIONS.PUT_SLICE,
+      fallbackAudioSha,
+    );
+    expect(
+      (
+        await callWorker(
+          new Request(`https://glamour.test/v1/slices/${fallbackAudioSha}`, {
+            method: "PUT",
+            headers: {
+              ...putHeaders,
+              [SLICE_HEADER_HERO]: "inferno",
+              [SLICE_HEADER_NAME]: "Fallback Audio",
+              [SLICE_HEADER_HAS_VISUALS]: "false",
+              [SLICE_HEADER_HAS_AUDIO]: "true",
+            },
+            body: fallbackAudioBytes,
+          }),
+          env,
+          ctx,
+        )
+      ).status,
+    ).toBe(201);
+
+    // Seed an avPending GB audio record (unbacked initially, then uploaded to R2)
+    const avAudioBytes = makeVpkBytes("gb-av-pending-audio");
+    const avAudioSha = await sha256Hex(avAudioBytes);
+    await putModIndexRecord(env.MOD_INDEX, {
+      sha256: avAudioSha,
+      source: "gamebanana",
+      gbModId: 620099,
+      gbFileId: 2200099,
+      downloadUrl: "https://gamebanana.com/dl/2200099",
+      displayName: "Pending AV Audio",
+      byteSize: avAudioBytes.byteLength,
+      sourceNsfw: false,
+      r2Stored: false,
+      avPending: true,
+      nsfw: false,
+      verifiedSfw: false,
+      blocked: false,
+      flagCounts: { nsfw: 0, broken: 0, cheat: 0 },
+      flagReporters: emptyFlagReporters(),
+      updatedAt: "2026-12-11T00:00:00.000Z",
+    });
+
+    const primarySha = await sha256Hex("clean-primary-gb-skin");
+    const spoofedAudioNoR2Sha = await sha256Hex("spoofed-gb-audio-no-r2");
+    const unuploadedR2AudioSha = await sha256Hex("unuploaded-r2-audio");
+
+    const ws = await connectToMatchRoom(env, ctx, matchId);
+    const kp = await generateDeviceKeypair();
+    const matchHash = await sha256Hex(matchId);
+    const sig = await signAuthMessage(kp.privateKey, now, AUTH_ACTIONS.MATCH_JOIN, matchHash);
+
+    // Send raw JSON join containing valid primary skins paired with every invalid/blocked audioLayer variant
+    await ws.sendAndWait(
+      JSON.stringify({
+        type: "join",
+        deviceId: kp.deviceId,
+        pubKeyHex: kp.pubKeyHex,
+        ts: now,
+        sig,
+        rosterHeroes: ["atlas", "haze", "nano", "inferno", "warden", "lash"],
+        mods: {
+          // 1. Blocked audioLayer -> dropped, primary GB skin intact, hasAudio cleared to false
+          atlas: {
+            heroSlug: "atlas",
+            sliceSha256: primarySha,
+            source: "gamebanana",
+            gbModId: 620001,
+            gbFileId: 2200001,
+            displayName: "Clean Primary Skin",
+            byteSize: 8192,
+            hasVisuals: true,
+            hasAudio: true,
+            nsfw: false,
+            verifiedSfw: true,
+            audioLayer: {
+              sliceSha256: blockedAudioSha,
+              source: "r2",
+              displayName: "Blocked Cheat Audio",
+              byteSize: 2048,
+              nsfw: false,
+              verifiedSfw: false,
+            },
+          },
+          // 2. Spoofed GB audioLayer with no R2 fallback -> dropped, primary GB skin intact
+          haze: {
+            heroSlug: "haze",
+            sliceSha256: primarySha,
+            source: "gamebanana",
+            gbModId: 620001,
+            gbFileId: 2200001,
+            displayName: "Clean Primary Skin",
+            byteSize: 8192,
+            hasVisuals: true,
+            hasAudio: true,
+            nsfw: false,
+            verifiedSfw: true,
+            audioLayer: {
+              sliceSha256: spoofedAudioNoR2Sha,
+              source: "gamebanana",
+              gbModId: 999999,
+              gbFileId: 888888,
+              downloadUrl: "https://gamebanana.com/dl/888888",
+              displayName: "Spoofed GB Audio",
+              byteSize: 2048,
+              nsfw: false,
+              verifiedSfw: true,
+            },
+          },
+          // 3. Un-uploaded R2 audioLayer (missing from MOD_SLICES) -> dropped, primary GB skin intact
+          nano: {
+            heroSlug: "nano",
+            sliceSha256: primarySha,
+            source: "gamebanana",
+            gbModId: 620001,
+            gbFileId: 2200001,
+            displayName: "Clean Primary Skin",
+            byteSize: 8192,
+            hasVisuals: true,
+            hasAudio: true,
+            nsfw: false,
+            verifiedSfw: true,
+            audioLayer: {
+              sliceSha256: unuploadedR2AudioSha,
+              source: "r2",
+              displayName: "Never Uploaded Audio",
+              byteSize: 4096,
+              nsfw: false,
+              verifiedSfw: false,
+            },
+          },
+          // 4. Spoofed GB audioLayer WITH valid R2 fallback -> downgraded to R2 (verifiedSfw=false), primary GB stays verifiedSfw=true
+          inferno: {
+            heroSlug: "inferno",
+            sliceSha256: primarySha,
+            source: "gamebanana",
+            gbModId: 620001,
+            gbFileId: 2200001,
+            displayName: "Clean Primary Skin",
+            byteSize: 8192,
+            hasVisuals: true,
+            hasAudio: true,
+            nsfw: false,
+            verifiedSfw: true,
+            audioLayer: {
+              sliceSha256: fallbackAudioSha,
+              source: "gamebanana",
+              gbModId: 999999,
+              gbFileId: 888888,
+              downloadUrl: "https://gamebanana.com/dl/888888",
+              displayName: "Spoofed GB But In R2",
+              byteSize: fallbackAudioBytes.byteLength,
+              nsfw: false,
+              verifiedSfw: true,
+            },
+          },
+          // 5. Malformed audioLayer (bad sha256 + byteSize: 0 + evil URL) -> stripped cleanly, primary GB skin intact
+          warden: {
+            heroSlug: "warden",
+            sliceSha256: primarySha,
+            source: "gamebanana",
+            gbModId: 620001,
+            gbFileId: 2200001,
+            displayName: "Clean Primary Skin",
+            byteSize: 8192,
+            hasVisuals: true,
+            hasAudio: true,
+            nsfw: false,
+            verifiedSfw: true,
+            audioLayer: {
+              sliceSha256: "not-a-valid-sha256",
+              source: "gamebanana",
+              downloadUrl: "https://evil.example/payload.zip",
+              displayName: "Malformed Audio",
+              byteSize: 0,
+              nsfw: false,
+              verifiedSfw: true,
+            },
+          },
+          // 6. avPending GB audioLayer (unbacked in R2) -> keeps verified GB URL with verifiedSfw=false
+          lash: {
+            heroSlug: "lash",
+            sliceSha256: primarySha,
+            source: "gamebanana",
+            gbModId: 620001,
+            gbFileId: 2200001,
+            displayName: "Clean Primary Skin",
+            byteSize: 8192,
+            hasVisuals: true,
+            hasAudio: true,
+            nsfw: false,
+            verifiedSfw: true,
+            audioLayer: {
+              sliceSha256: avAudioSha,
+              source: "gamebanana",
+              gbModId: 620099,
+              gbFileId: 2200099,
+              downloadUrl: "https://gamebanana.com/dl/2200099",
+              displayName: "Pending AV Audio",
+              byteSize: avAudioBytes.byteLength,
+              nsfw: false,
+              verifiedSfw: true,
+            },
+          },
+        },
+      }),
+    );
+
+    const state = ws.lastMessage() as RoomStateMessage;
+    expect(state.type).toBe("room_state");
+    const peer = state.peers.find((p) => p.deviceId === kp.deviceId)!;
+    expect(peer).toBeDefined();
+
+    // Cases 1, 2, 3, 5: audioLayer dropped, primary GB skin fully preserved!
+    for (const hero of ["atlas", "haze", "nano", "warden"] as const) {
+      expect(peer.mods[hero]?.source).toBe("gamebanana");
+      expect(peer.mods[hero]?.verifiedSfw).toBe(true);
+      expect(peer.mods[hero]?.downloadUrl).toBe("https://gamebanana.com/dl/2200001");
+      expect(peer.mods[hero]?.hasVisuals).toBe(true);
+      expect(peer.mods[hero]?.hasAudio).toBe(false);
+      expect(peer.mods[hero]?.audioLayer).toBeUndefined();
+      expect(peer.mods[hero]?.reportCount).toBe(0);
+    }
+
+    // Case 4: spoofed GB audioLayer with R2 fallback downgraded to R2, primary stays GB verifiedSfw=true
+    expect(peer.mods.inferno?.source).toBe("gamebanana");
+    expect(peer.mods.inferno?.verifiedSfw).toBe(true);
+    expect(peer.mods.inferno?.audioLayer?.source).toBe("r2");
+    expect(peer.mods.inferno?.audioLayer?.verifiedSfw).toBe(false);
+    expect(peer.mods.inferno?.audioLayer?.downloadUrl).toBe(`/v1/slices/${fallbackAudioSha}`);
+    expect(peer.mods.inferno?.audioLayer?.gbModId).toBeUndefined();
+    expect(peer.mods.inferno?.audioLayer?.gbFileId).toBeUndefined();
+
+    // Case 6: avPending GB audioLayer without R2 keeps GB URL with verifiedSfw=false; once in R2, serves from R2
+    expect(peer.mods.lash?.source).toBe("gamebanana");
+    expect(peer.mods.lash?.verifiedSfw).toBe(true);
+    expect(peer.mods.lash?.audioLayer?.source).toBe("gamebanana");
+    expect(peer.mods.lash?.audioLayer?.downloadUrl).toBe("https://gamebanana.com/dl/2200099");
+    expect(peer.mods.lash?.audioLayer?.verifiedSfw).toBe(false);
+
+    // Upload avPending audio to R2 and verify enrichHeroModDescriptor switches audioLayer to R2 (verifiedSfw=false)
+    await env.MOD_SLICES.put(`slices/${avAudioSha}`, avAudioBytes);
+    const enrichedWithR2 = await enrichHeroModDescriptor(
+      env.MOD_INDEX,
+      {
+        heroSlug: "lash",
+        sliceSha256: primarySha,
+        source: "gamebanana",
+        gbModId: 620001,
+        gbFileId: 2200001,
+        displayName: "Clean Primary Skin",
+        byteSize: 8192,
+        hasVisuals: true,
+        hasAudio: true,
+        nsfw: false,
+        verifiedSfw: true,
+        audioLayer: {
+          sliceSha256: avAudioSha,
+          source: "gamebanana",
+          gbModId: 620099,
+          gbFileId: 2200099,
+          displayName: "Pending AV Audio",
+          byteSize: avAudioBytes.byteLength,
+          nsfw: false,
+          verifiedSfw: true,
+        },
+      },
+      env.MOD_SLICES,
+    );
+    expect(enrichedWithR2?.source).toBe("gamebanana");
+    expect(enrichedWithR2?.verifiedSfw).toBe(true);
+    expect(enrichedWithR2?.audioLayer?.source).toBe("r2");
+    expect(enrichedWithR2?.audioLayer?.downloadUrl).toBe(`/v1/slices/${avAudioSha}`);
+    expect(enrichedWithR2?.audioLayer?.verifiedSfw).toBe(false);
+
+    // Direct parser strict validation unit checks for malformed audioLayer inputs
+    const validAudio: AudioLayerDescriptor = {
+      sliceSha256: fallbackAudioSha,
+      source: "r2",
+      downloadUrl: `/v1/slices/${fallbackAudioSha}`,
+      displayName: "Valid Audio",
+      byteSize: 1024,
+      nsfw: false,
+      verifiedSfw: false,
+    };
+    expect(parseAudioLayerDescriptor(validAudio)).not.toBeNull();
+    expect(parseAudioLayerDescriptor(null)).toBeNull();
+    expect(parseAudioLayerDescriptor("not-an-object")).toBeNull();
+    expect(parseAudioLayerDescriptor([])).toBeNull();
+    expect(parseAudioLayerDescriptor({ ...validAudio, sliceSha256: "short" })).toBeNull();
+    expect(parseAudioLayerDescriptor({ ...validAudio, source: "http" })).toBeNull();
+    expect(parseAudioLayerDescriptor({ ...validAudio, byteSize: 0 })).toBeNull();
+    expect(parseAudioLayerDescriptor({ ...validAudio, byteSize: -1 })).toBeNull();
+    expect(parseAudioLayerDescriptor({ ...validAudio, byteSize: MAX_SLICE_BYTES + 1 })).toBeNull();
+    expect(parseAudioLayerDescriptor({ ...validAudio, displayName: "   " })).toBeNull();
+    expect(parseAudioLayerDescriptor({ ...validAudio, gbModId: 0 })).toBeNull();
+    expect(parseAudioLayerDescriptor({ ...validAudio, gbFileId: -5 })).toBeNull();
+    expect(
+      parseAudioLayerDescriptor({ ...validAudio, downloadUrl: "https://evil.example/a.zip" }),
+    ).toBeNull();
+    expect(
+      parseAudioLayerDescriptor({ ...validAudio, downloadUrl: "javascript:alert(1)" }),
+    ).toBeNull();
+    expect(
+      parseAudioLayerDescriptor({
+        ...validAudio,
+        downloadUrl: `/v1/slices/${primarySha}`, // hash mismatch
+      }),
+    ).toBeNull();
+    expect(
+      isAllowedSliceDownloadUrl(`http://127.0.0.1:8787/v1/slices/${fallbackAudioSha}`, fallbackAudioSha),
+    ).toBe(true);
+    expect(
+      isAllowedSliceDownloadUrl("https://files.gamebanana.com/mods/../secret.zip"),
+    ).toBe(false);
+
+    // parseHeroModDescriptor strips malformed audioLayer without rejecting the valid primary descriptor
+    const parsedWithBadAudio = parseHeroModDescriptor({
+      heroSlug: "atlas",
+      sliceSha256: primarySha,
+      source: "gamebanana",
+      gbModId: 620001,
+      gbFileId: 2200001,
+      displayName: "Clean Primary Skin",
+      byteSize: 8192,
+      hasVisuals: true,
+      hasAudio: true,
+      nsfw: false,
+      verifiedSfw: true,
+      audioLayer: { ...validAudio, byteSize: MAX_SLICE_BYTES + 1 },
+    });
+    expect(parsedWithBadAudio).not.toBeNull();
+    expect(parsedWithBadAudio?.audioLayer).toBeUndefined();
+    expect(parsedWithBadAudio?.hasAudio).toBe(false);
+  });
+
+  it("maintains 100% backwards compatibility for legacy v0.2.9 HeroModDescriptor payloads without audioLayer or reportCount", async () => {
+    const { env, ctx } = createTestEnv();
+    const matchId = "match-legacy-v029";
+    const now = Math.floor(Date.now() / 1000);
+
+    await putGbModRecord(env.MOD_INDEX, {
+      gbModId: 630001,
+      displayName: "Legacy GB Skin",
+      nsfw: false,
+      hasContentRatings: false,
+      files: [
+        {
+          gbFileId: 2300001,
+          fileName: "legacy_gb.zip",
+          downloadUrl: "https://gamebanana.com/dl/2300001",
+          byteSize: 4096,
+        },
+      ],
+      updatedAt: "2026-12-11T00:00:00.000Z",
+    });
+
+    const gbSha = await sha256Hex("legacy-v029-gb-skin");
+    const r2Sha = await sha256Hex("legacy-v029-r2-skin");
+
+    const ws = await connectToMatchRoom(env, ctx, matchId);
+    const kp = await generateDeviceKeypair();
+    const matchHash = await sha256Hex(matchId);
+    const sig = await signAuthMessage(kp.privateKey, now, AUTH_ACTIONS.MATCH_JOIN, matchHash);
+
+    // Raw v0.2.9 wire JSON with no audioLayer and no reportCount fields
+    await ws.sendAndWait(
+      JSON.stringify({
+        type: "join",
+        deviceId: kp.deviceId,
+        pubKeyHex: kp.pubKeyHex,
+        ts: now,
+        sig,
+        rosterHeroes: ["atlas", "haze"],
+        mods: {
+          atlas: {
+            heroSlug: "atlas",
+            sliceSha256: gbSha,
+            source: "gamebanana",
+            gbModId: 630001,
+            gbFileId: 2300001,
+            downloadUrl: "https://gamebanana.com/dl/2300001",
+            displayName: "Legacy GB Skin",
+            byteSize: 4096,
+            hasVisuals: true,
+            hasAudio: false,
+            nsfw: false,
+            verifiedSfw: true,
+          },
+          haze: {
+            heroSlug: "haze",
+            sliceSha256: r2Sha,
+            source: "r2",
+            displayName: "Legacy R2 Skin",
+            byteSize: 2048,
+            hasVisuals: true,
+            hasAudio: true,
+            nsfw: false,
+            verifiedSfw: false,
+          },
+        },
+      }),
+    );
+
+    const state = ws.lastMessage() as RoomStateMessage;
+    expect(state.type).toBe("room_state");
+    const peer = state.peers.find((p) => p.deviceId === kp.deviceId)!;
+    expect(peer).toBeDefined();
+
+    expect(peer.mods.atlas).toEqual({
+      heroSlug: "atlas",
+      sliceSha256: gbSha,
+      source: "gamebanana",
+      gbModId: 630001,
+      gbFileId: 2300001,
+      downloadUrl: "https://gamebanana.com/dl/2300001",
+      displayName: "Legacy GB Skin",
+      byteSize: 4096,
+      hasVisuals: true,
+      hasAudio: false,
+      nsfw: false,
+      verifiedSfw: true,
+      reportCount: 0,
+    });
+    expect(peer.mods.atlas?.audioLayer).toBeUndefined();
+
+    expect(peer.mods.haze).toEqual({
+      heroSlug: "haze",
+      sliceSha256: r2Sha,
+      source: "r2",
+      downloadUrl: `/v1/slices/${r2Sha}`,
+      displayName: "Legacy R2 Skin",
+      byteSize: 2048,
+      hasVisuals: true,
+      hasAudio: true,
+      nsfw: false,
+      verifiedSfw: false,
+      reportCount: 0,
+    });
+    expect(peer.mods.haze?.audioLayer).toBeUndefined();
+  });
+
+  it("populates reportCount accurately from server flagCounts after /v1/flag calls on both primary skins and audioLayers", async () => {
+    const { env, ctx } = createTestEnv();
+    const uploader = await generateDeviceKeypair();
+    const now = Math.floor(Date.now() / 1000);
+
+    // Seed verified SFW GameBanana primary skin
+    await putGbModRecord(env.MOD_INDEX, {
+      gbModId: 640001,
+      displayName: "Reported GB Skin",
+      nsfw: false,
+      hasContentRatings: false,
+      files: [
+        {
+          gbFileId: 2400001,
+          fileName: "reported_gb.zip",
+          downloadUrl: "https://gamebanana.com/dl/2400001",
+          byteSize: 8192,
+        },
+      ],
+      updatedAt: "2026-12-11T00:00:00.000Z",
+    });
+    const gbSkinSha = await sha256Hex("reported-gb-skin-slice");
+
+    // Upload custom R2 audioLayer
+    const audioBytes = makeVpkBytes("reported-r2-audio-layer");
+    const audioSha = await sha256Hex(audioBytes);
+    const putHeaders = await buildSignedAuthHeaders(
+      uploader.privateKey,
+      uploader.pubKeyHex,
+      now,
+      AUTH_ACTIONS.PUT_SLICE,
+      audioSha,
+    );
+    expect(
+      (
+        await callWorker(
+          new Request(`https://glamour.test/v1/slices/${audioSha}`, {
+            method: "PUT",
+            headers: {
+              ...putHeaders,
+              [SLICE_HEADER_HERO]: "atlas",
+              [SLICE_HEADER_NAME]: "Reported Audio",
+              [SLICE_HEADER_HAS_VISUALS]: "false",
+              [SLICE_HEADER_HAS_AUDIO]: "true",
+            },
+            body: audioBytes,
+          }),
+          env,
+          ctx,
+        )
+      ).status,
+    ).toBe(201);
+
+    const submitFlag = async (
+      reporter: Awaited<ReturnType<typeof generateDeviceKeypair>>,
+      ip: string,
+      payload: { sha256: string; reason: "nsfw" | "broken" | "cheat"; gbModId?: number },
+    ): Promise<FlagResponse> => {
+      const body = JSON.stringify(payload);
+      const headers = await buildSignedAuthHeaders(
+        reporter.privateKey,
+        reporter.pubKeyHex,
+        now,
+        AUTH_ACTIONS.FLAG,
+        await sha256Hex(body),
+      );
+      const res = await callWorker(
+        new Request("https://glamour.test/v1/flag", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "CF-Connecting-IP": ip,
+            ...headers,
+          },
+          body,
+        }),
+        env,
+        ctx,
+      );
+      expect(res.status).toBe(200);
+      return (await res.json()) as FlagResponse;
+    };
+
+    const r1 = await generateDeviceKeypair();
+    const r2 = await generateDeviceKeypair();
+    const r3 = await generateDeviceKeypair();
+    const r4 = await generateDeviceKeypair();
+    const r5 = await generateDeviceKeypair();
+
+    // Flag primary GB skin via gbModId fallback: 1 broken + 1 nsfw + 1 duplicate broken (ignored) => reportCount = 2
+    expect((await submitFlag(r1, "198.51.100.1", { sha256: gbSkinSha, reason: "broken", gbModId: 640001 })).accepted).toBe(true);
+    expect((await submitFlag(r1, "198.51.100.1", { sha256: gbSkinSha, reason: "broken", gbModId: 640001 })).accepted).toBe(false);
+    expect((await submitFlag(r2, "203.0.113.1", { sha256: gbSkinSha, reason: "nsfw", gbModId: 640001 })).accepted).toBe(true);
+
+    // Flag custom R2 audioLayer: 1 broken + 1 nsfw + 1 cheat => reportCount = 3 (below thresholds)
+    expect((await submitFlag(r1, "198.51.100.1", { sha256: audioSha, reason: "broken" })).accepted).toBe(true);
+    expect((await submitFlag(r2, "203.0.113.1", { sha256: audioSha, reason: "nsfw" })).accepted).toBe(true);
+    expect((await submitFlag(r3, "192.0.2.1", { sha256: audioSha, reason: "cheat" })).accepted).toBe(true);
+
+    const buildMod = (): HeroModDescriptor => ({
+      heroSlug: "atlas",
+      sliceSha256: gbSkinSha,
+      source: "gamebanana",
+      gbModId: 640001,
+      gbFileId: 2400001,
+      downloadUrl: "https://gamebanana.com/dl/2400001",
+      displayName: "Reported GB Skin",
+      byteSize: 8192,
+      hasVisuals: true,
+      hasAudio: true,
+      nsfw: false,
+      verifiedSfw: true,
+      audioLayer: {
+        sliceSha256: audioSha,
+        source: "r2",
+        displayName: "Reported Audio",
+        byteSize: audioBytes.byteLength,
+        nsfw: false,
+        verifiedSfw: false,
+      },
+    });
+
+    // Join MatchRoom and verify exact reportCounts on both primary skin (2) and audioLayer (3)
+    const ws1 = await connectToMatchRoom(env, ctx, "match-report-counts-1");
+    await joinPeer(ws1, "match-report-counts-1", ["atlas"], { atlas: buildMod() });
+    const state1 = ws1.lastMessage() as RoomStateMessage;
+    expect(state1.peers[0]?.mods.atlas?.source).toBe("gamebanana");
+    expect(state1.peers[0]?.mods.atlas?.verifiedSfw).toBe(true);
+    expect(state1.peers[0]?.mods.atlas?.nsfw).toBe(false);
+    expect(state1.peers[0]?.mods.atlas?.reportCount).toBe(2);
+    expect(state1.peers[0]?.mods.atlas?.audioLayer?.source).toBe("r2");
+    expect(state1.peers[0]?.mods.atlas?.audioLayer?.nsfw).toBe(false);
+    expect(state1.peers[0]?.mods.atlas?.audioLayer?.reportCount).toBe(3);
+
+    // Push audioLayer over NSFW threshold (3 nsfw + 1 broken + 1 cheat = 5 reports)
+    expect((await submitFlag(r3, "192.0.2.1", { sha256: audioSha, reason: "nsfw" })).accepted).toBe(true);
+    expect((await submitFlag(r4, "198.18.1.1", { sha256: audioSha, reason: "nsfw" })).accepted).toBe(true);
+
+    const ws2 = await connectToMatchRoom(env, ctx, "match-report-counts-2");
+    await joinPeer(ws2, "match-report-counts-2", ["atlas"], { atlas: buildMod() });
+    const state2 = ws2.lastMessage() as RoomStateMessage;
+    expect(state2.peers[0]?.mods.atlas?.nsfw).toBe(false);
+    expect(state2.peers[0]?.mods.atlas?.verifiedSfw).toBe(true);
+    expect(state2.peers[0]?.mods.atlas?.reportCount).toBe(2);
+    expect(state2.peers[0]?.mods.atlas?.audioLayer?.nsfw).toBe(true);
+    expect(state2.peers[0]?.mods.atlas?.audioLayer?.verifiedSfw).toBe(false);
+    expect(state2.peers[0]?.mods.atlas?.audioLayer?.reportCount).toBe(5);
+
+    // Push audioLayer over cheat block threshold (5 cheat reports) -> ONLY audioLayer dropped, primary GB skin stays intact!
+    expect((await submitFlag(r1, "198.51.100.1", { sha256: audioSha, reason: "cheat" })).accepted).toBe(true);
+    expect((await submitFlag(r2, "203.0.113.1", { sha256: audioSha, reason: "cheat" })).accepted).toBe(true);
+    expect((await submitFlag(r4, "198.18.1.1", { sha256: audioSha, reason: "cheat" })).accepted).toBe(true);
+    const fifthCheat = await submitFlag(r5, "198.18.2.1", { sha256: audioSha, reason: "cheat" });
+    expect(fifthCheat.accepted).toBe(true);
+    expect(fifthCheat.blocked).toBe(true);
+
+    const ws3 = await connectToMatchRoom(env, ctx, "match-report-counts-3");
+    await joinPeer(ws3, "match-report-counts-3", ["atlas"], { atlas: buildMod() });
+    const state3 = ws3.lastMessage() as RoomStateMessage;
+    expect(state3.peers[0]?.mods.atlas?.source).toBe("gamebanana");
+    expect(state3.peers[0]?.mods.atlas?.verifiedSfw).toBe(true);
+    expect(state3.peers[0]?.mods.atlas?.reportCount).toBe(2);
+    expect(state3.peers[0]?.mods.atlas?.hasAudio).toBe(false);
+    expect(state3.peers[0]?.mods.atlas?.audioLayer).toBeUndefined();
   });
 });

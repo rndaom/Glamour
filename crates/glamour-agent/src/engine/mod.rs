@@ -119,6 +119,12 @@ impl ActiveLocalHeroLoadout {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerFetchPlan {
+    pub need_primary: bool,
+    pub need_audio_layer: bool,
+}
+
 #[derive(Debug, Clone)]
 struct ActivePeerRecord {
     peer_id: String,
@@ -128,8 +134,16 @@ struct ActivePeerRecord {
     status: String,
     missed_window: bool,
     cached_vpk_path: Option<PathBuf>,
-    /// True ONLY after the cached peer VPK passed `validate_hero_files` and Audio CDR.
+    /// True ONLY after the primary cached peer VPK passed `validate_hero_files` and Audio CDR.
     verified: bool,
+    /// Cached path for a decoupled `descriptor.audio_layer` VPK (`blobs/<audio_sha>.vpk`).
+    cached_audio_vpk_path: Option<PathBuf>,
+    /// True ONLY after `cached_audio_vpk_path` passed `validate_hero_files` and Audio CDR.
+    audio_verified: bool,
+    /// In-flight or terminal status of the decoupled audio layer (if any).
+    audio_status: Option<String>,
+    /// True when the peer has custom audio held back strictly pending trust approval.
+    audio_pending_approval: bool,
     /// True while this peer's verified assets are currently mounted inside `VirtualVpkBank`.
     mounted_in_bank: bool,
 }
@@ -447,7 +461,7 @@ impl GlamourEngine {
 
     /// Returns true iff falling back from a failed GameBanana download to an R2 slice is permitted
     /// under current safety/trust settings (disabled when `streamer_sfw_only` is enabled or when
-    /// `allow_stranger_uploads` is false and the peer is not explicitly trusted).
+    /// stranger uploads are disallowed and the peer is not explicitly trusted).
     pub fn is_r2_fallback_allowed_for_peer(&self, peer_id: Option<&str>) -> bool {
         let st = self.state.read().unwrap();
         if st.settings.streamer_sfw_only {
@@ -456,7 +470,86 @@ impl GlamourEngine {
         if st.settings.allow_stranger_uploads {
             return true;
         }
-        peer_id.is_some_and(|pid| st.settings.trusted_peers.contains(pid))
+        peer_id.is_some_and(|pid| peer_sync::is_peer_trusted(&st.settings, pid))
+    }
+
+    /// Granular trust check for downloading an R2 slice containing `has_visuals` and/or `has_audio`.
+    pub fn is_r2_allowed_for_descriptor(
+        &self,
+        peer_id: Option<&str>,
+        has_visuals: bool,
+        has_audio: bool,
+    ) -> bool {
+        let st = self.state.read().unwrap();
+        if st.settings.streamer_sfw_only {
+            return false;
+        }
+        if peer_id.is_some_and(|pid| peer_sync::is_peer_trusted(&st.settings, pid)) {
+            return true;
+        }
+        (has_visuals && st.settings.allow_stranger_custom_skins)
+            || (has_audio && st.settings.allow_stranger_custom_audio)
+    }
+
+    /// Determines which layers (primary slice and/or decoupled `audio_layer`) currently need
+    /// downloading/verification for `(req_epoch, peer_id, hero_slug, desc)`.
+    pub fn peer_fetch_plan(
+        &self,
+        req_epoch: u64,
+        peer_id: Option<&str>,
+        hero_slug: &str,
+        desc: &HeroModDescriptor,
+    ) -> PeerFetchPlan {
+        let st = self.state.read().unwrap();
+        if !st.in_match || st.match_epoch != req_epoch || !st.settings.enabled {
+            return PeerFetchPlan {
+                need_primary: false,
+                need_audio_layer: false,
+            };
+        }
+        let Some(rec) = st.peers_by_hero.get(hero_slug) else {
+            let pid = peer_id.unwrap_or("");
+            let policy = peer_sync::peer_layer_trust_policy(&st.settings, hero_slug, pid, desc);
+            return PeerFetchPlan {
+                need_primary: policy.wants_primary,
+                need_audio_layer: policy.wants_audio_layer,
+            };
+        };
+        if let Some(expected_peer) = peer_id
+            && rec.peer_id != expected_peer
+        {
+            return PeerFetchPlan {
+                need_primary: false,
+                need_audio_layer: false,
+            };
+        }
+        if !rec
+            .descriptor
+            .slice_sha256
+            .eq_ignore_ascii_case(&desc.slice_sha256)
+        {
+            return PeerFetchPlan {
+                need_primary: false,
+                need_audio_layer: false,
+            };
+        }
+        let policy = peer_sync::peer_layer_trust_policy(
+            &st.settings,
+            hero_slug,
+            &rec.peer_id,
+            &rec.descriptor,
+        );
+        let primary_ready =
+            rec.verified && rec.cached_vpk_path.as_ref().is_some_and(|p| p.exists());
+        let audio_ready = rec.audio_verified
+            && rec
+                .cached_audio_vpk_path
+                .as_ref()
+                .is_some_and(|p| p.exists());
+        PeerFetchPlan {
+            need_primary: policy.wants_primary && !primary_ready,
+            need_audio_layer: policy.wants_audio_layer && !audio_ready,
+        }
     }
 
     pub fn set_mount_mode(&self, mode: impl Into<String>) {

@@ -1093,7 +1093,42 @@
   margin-left: 50px;
   font-family: sans;
   font-size: 11px;
-  color: #DFC07A;
+  color: #94B4C6;
+}
+.GlamourPeerAudioRow {
+  width: fit-children;
+  flow-children: right;
+  margin-top: 6px;
+  margin-left: 50px;
+}
+.GlamourAudioLoadBtn {
+  width: fit-children;
+  height: 24px;
+  padding: 0px 11px;
+  border-radius: 12px;
+  border: 1px solid #2E4B5E;
+  background-color: #111F29;
+  transition-property: background-color, border-color;
+  transition-duration: 0.1s;
+}
+.GlamourAudioLoadBtn:hover {
+  border-color: #6EA8CC;
+  background-color: #182C3A;
+  sound: soundMainMenuHover;
+}
+.GlamourAudioLoadBtn:active {
+  sound: soundMainMenuActivate;
+}
+.GlamourAudioLoadLabel {
+  vertical-align: center;
+  font-family: sans;
+  font-weight: semi-bold;
+  font-size: 11px;
+  white-space: nowrap;
+  color: #B4DBF0;
+}
+.GlamourAudioLoadBtn:hover .GlamourAudioLoadLabel {
+  color: #E6F4FC;
 }
 .GlamourStatusBadge {
   vertical-align: center;
@@ -1123,6 +1158,11 @@
   border-color: #6F6038;
   color: #DFC07A;
   background-color: #262114;
+}
+.GlamourStatusInfo {
+  border-color: #2E4B5E;
+  color: #9CC8E2;
+  background-color: #111F29;
 }
 
 .GlamourPeerActions {

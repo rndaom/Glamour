@@ -28,7 +28,9 @@ use serde::{Deserialize, Serialize};
 use glamour_agent::config::{
     BridgeStateSnapshot, GlamourSettings, SettingsPatch, UiCommand, UiPeerEntry, UiSyncProgress,
     default_cache_dir, default_config_dir, is_valid_server_url,
+    migrate_legacy_synclock_config_if_needed,
 };
+use glamour_agent::identity::DeviceIdentity;
 use tauri::image::Image as TauriImage;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -202,6 +204,7 @@ pub struct AppInfo {
     pub runtime_state_dir: String,
     pub agent_log_path: String,
     pub citadel_dir: Option<String>,
+    pub device_id: Option<String>,
     pub software_renderer: bool,
 }
 
@@ -285,6 +288,10 @@ pub struct GlamourSettingsPatch {
     pub hide_nsfw: Option<bool>,
     pub streamer_sfw_only: Option<bool>,
     pub allow_stranger_uploads: Option<bool>,
+    #[serde(default)]
+    pub allow_stranger_custom_skins: Option<bool>,
+    #[serde(default)]
+    pub allow_stranger_custom_audio: Option<bool>,
     pub vanilla_when_peer_unmodded: Option<bool>,
     pub max_download_wait_ms: Option<u64>,
     pub cache_cap_mb: Option<u64>,
@@ -447,6 +454,11 @@ async fn get_app_info() -> Result<AppInfo, String> {
     tokio::task::spawn_blocking(|| {
         let info = branding::branding_info();
         let citadel_dir = resolve_citadel_dir().map(|p| p.to_string_lossy().into_owned());
+        let config_dir = default_config_dir();
+        let _ = migrate_legacy_synclock_config_if_needed(&config_dir);
+        let device_id = DeviceIdentity::load_or_create(&config_dir.join("device.key"))
+            .ok()
+            .map(|id| id.device_id);
         AppInfo {
             name: info.app_name,
             version: info.app_version,
@@ -463,6 +475,7 @@ async fn get_app_info() -> Result<AppInfo, String> {
             runtime_state_dir: info.runtime_state_dir,
             agent_log_path: info.agent_log_path,
             citadel_dir,
+            device_id,
             software_renderer: is_software_renderer(),
         }
     })
@@ -833,6 +846,8 @@ async fn update_settings(patch: GlamourSettingsPatch) -> Result<GlamourSettings,
         hide_nsfw: patch.hide_nsfw,
         streamer_sfw_only: patch.streamer_sfw_only,
         allow_stranger_uploads: patch.allow_stranger_uploads,
+        allow_stranger_custom_skins: patch.allow_stranger_custom_skins,
+        allow_stranger_custom_audio: patch.allow_stranger_custom_audio,
         vanilla_when_peer_unmodded: patch.vanilla_when_peer_unmodded,
         max_download_wait_ms: patch.max_download_wait_ms,
         cache_cap_mb: patch.cache_cap_mb,
@@ -853,9 +868,7 @@ async fn update_settings(patch: GlamourSettingsPatch) -> Result<GlamourSettings,
         if let Some(v) = patch_for_disk.streamer_sfw_only {
             settings.streamer_sfw_only = v;
         }
-        if let Some(v) = patch_for_disk.allow_stranger_uploads {
-            settings.allow_stranger_uploads = v;
-        }
+        settings.apply_stranger_trust_patch(&patch_for_disk);
         if let Some(v) = patch_for_disk.vanilla_when_peer_unmodded {
             settings.vanilla_when_peer_unmodded = v;
         }
@@ -951,6 +964,18 @@ async fn unquarantine_hash(hash: String) -> Result<GlamourSettings, String> {
     })
     .await
     .map_err(|e| format!("unquarantine_hash task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn add_trusted_peer(
+    peer_id: String,
+    nickname: Option<String>,
+) -> Result<GlamourSettings, String> {
+    let config_dir = default_config_dir();
+    mod_overview::add_trusted_peer(&config_dir, &peer_id, nickname.as_deref())
+        .await
+        .map(|res| res.settings)
+        .map_err(|e| format!("failed to add trusted peer: {e}"))
 }
 
 #[tauri::command]
@@ -1565,6 +1590,7 @@ pub fn run() {
             import_vpk_file,
             clear_peer_cache,
             unquarantine_hash,
+            add_trusted_peer,
             remove_trusted_peer,
             run_health_check,
             run_health_remediation,

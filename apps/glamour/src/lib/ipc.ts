@@ -32,6 +32,7 @@ export interface AppInfo {
   agentLogPath: string;
   citadelDir: string | null;
   softwareRenderer?: boolean;
+  deviceId?: string | null;
 }
 
 export type RuntimeState =
@@ -63,6 +64,14 @@ export interface LivePeerEntry {
   trusted: boolean;
   nsfw: boolean;
   missedWindow: boolean;
+  source?: 'gamebanana' | 'r2' | string;
+  hasVisuals?: boolean;
+  hasAudio?: boolean;
+  byteSize?: number;
+  reportCount?: number;
+  audioPendingApproval?: boolean;
+  audioLayerName?: string | null;
+  audioLayerBytes?: number | null;
 }
 
 export interface SyncProgress {
@@ -170,6 +179,8 @@ export interface GlamourSettings {
   hideNsfw: boolean;
   streamerSfwOnly: boolean;
   allowStrangerUploads: boolean;
+  allowStrangerCustomSkins: boolean;
+  allowStrangerCustomAudio: boolean;
   vanillaWhenPeerUnmodded: boolean;
   maxDownloadWaitMs: number;
   cacheCapMb: number;
@@ -182,6 +193,7 @@ export interface GlamourSettings {
   hiddenPeers: string[];
   mutedPeers: string[];
   trustedPeers: string[];
+  trustedPeerNames?: Record<string, string>;
   quarantinedHashes: string[];
 }
 
@@ -190,6 +202,8 @@ export interface GlamourSettingsPatch {
   hideNsfw?: boolean;
   streamerSfwOnly?: boolean;
   allowStrangerUploads?: boolean;
+  allowStrangerCustomSkins?: boolean;
+  allowStrangerCustomAudio?: boolean;
   vanillaWhenPeerUnmodded?: boolean;
   maxDownloadWaitMs?: number;
   cacheCapMb?: number;
@@ -585,6 +599,19 @@ export async function unquarantineHash(hash: string): Promise<GlamourSettings> {
     return (await loadMockStore()).unquarantineHash(hash);
   }
   return invoke<GlamourSettings>('unquarantine_hash', { hash });
+}
+
+export async function addTrustedPeer(
+  peerId: string,
+  nickname?: string,
+): Promise<GlamourSettings> {
+  if (!isTauriRuntime()) {
+    return (await loadMockStore()).addTrustedPeer(peerId, nickname);
+  }
+  return invoke<GlamourSettings>('add_trusted_peer', {
+    peerId,
+    nickname: nickname?.trim() || null,
+  });
 }
 
 export async function removeTrustedPeer(

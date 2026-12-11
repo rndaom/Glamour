@@ -6,6 +6,7 @@ import type { PanoramaDollar, PanoramaPanel, PanoramaScheduleHandle } from './pa
 import type {
   InstalledModInfo,
   LocalHeroState,
+  MatchPeerState,
   SyncProgressState,
   GlamourSettings,
 } from './protocol';
@@ -158,7 +159,80 @@ export function isHeroModdedForSolo(hero: LocalHeroState): boolean {
   return hero.installedMods.some((m) => (m.packHeroCount ?? 1) <= 1);
 }
 
-export function friendlyPeerStatus(status: string): string {
+export function customModBadgeLabel(
+  peer?: Pick<MatchPeerState, 'hasVisuals' | 'hasAudio'>,
+): string {
+  if (!peer) return 'Custom Mod';
+  const hasVisuals = peer.hasVisuals ?? true;
+  const hasAudio = peer.hasAudio ?? false;
+  if (!hasVisuals && hasAudio) return 'Custom Audio';
+  if (hasVisuals && !hasAudio) return 'Custom Skin';
+  return 'Custom Mod';
+}
+
+export function formatModSize(bytes: number): string {
+  if (bytes >= 1024 ** 3) {
+    const gb = bytes / 1024 ** 3;
+    return `${gb >= 10 ? Math.round(gb) : gb.toFixed(1)} GB`;
+  }
+  if (bytes >= 1024 ** 2) {
+    const mb = bytes / 1024 ** 2;
+    return `${mb >= 10 ? Math.round(mb) : mb.toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${Math.round(bytes / 1024)} KB`;
+  }
+  return `${Math.round(bytes)} B`;
+}
+
+export function formatCustomModMeta(
+  peer: Pick<MatchPeerState, 'hasVisuals' | 'hasAudio' | 'byteSize' | 'reportCount'>,
+): string {
+  const hasVisuals = peer.hasVisuals ?? true;
+  const hasAudio = peer.hasAudio ?? false;
+  const typeLabel =
+    !hasVisuals && hasAudio
+      ? 'Custom Sound Pack'
+      : hasVisuals && !hasAudio
+        ? 'Custom Skin'
+        : 'Custom Mod';
+  const parts = [typeLabel];
+  if (typeof peer.byteSize === 'number' && Number.isFinite(peer.byteSize) && peer.byteSize > 0) {
+    parts.push(formatModSize(peer.byteSize));
+  }
+  parts.push('Safety checked');
+  const reports =
+    typeof peer.reportCount === 'number' && Number.isFinite(peer.reportCount) && peer.reportCount > 0
+      ? Math.floor(peer.reportCount)
+      : 0;
+  parts.push(reports === 1 ? '1 report' : `${reports} reports`);
+  return parts.join(' · ');
+}
+
+export function formatCustomModActionLabel(
+  peer: Pick<MatchPeerState, 'hasVisuals' | 'hasAudio'>,
+): string {
+  const hasVisuals = peer.hasVisuals ?? true;
+  const hasAudio = peer.hasAudio ?? false;
+  return !hasVisuals && hasAudio ? 'Load Audio' : 'Load & Trust';
+}
+
+export function formatPendingAudioLabel(
+  peer: Pick<MatchPeerState, 'audioLayerName' | 'audioLayerBytes'>,
+): string {
+  const name = peer.audioLayerName?.trim() ?? '';
+  const bytes =
+    typeof peer.audioLayerBytes === 'number' && Number.isFinite(peer.audioLayerBytes)
+      ? peer.audioLayerBytes
+      : 0;
+  const sizePart = bytes > 0 ? ` (${formatModSize(bytes)})` : '';
+  return name ? `+ Load ${name}${sizePart}` : `+ Load Custom Audio${sizePart}`;
+}
+
+export function friendlyPeerStatus(
+  status: string,
+  peer?: Pick<MatchPeerState, 'hasVisuals' | 'hasAudio'>,
+): string {
   switch (status) {
     case 'Loaded':
       return 'Active';
@@ -177,7 +251,7 @@ export function friendlyPeerStatus(status: string): string {
     case 'Static Mode (Needs WinFsp)':
       return 'Needs WinFsp';
     case 'Blocked: Unverified Upload':
-      return 'Needs Approval';
+      return customModBadgeLabel(peer);
     case 'Blocked: NSFW':
       return 'Hidden (NSFW)';
     case 'Blocked: Streamer SFW':

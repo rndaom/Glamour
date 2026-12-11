@@ -21,6 +21,8 @@ describe('protocol defaults and settings normalization', () => {
       hideNsfw: true,
       streamerSfwOnly: false,
       allowStrangerUploads: false,
+      allowStrangerCustomSkins: false,
+      allowStrangerCustomAudio: false,
       vanillaWhenPeerUnmodded: false,
       maxDownloadWaitMs: DEFAULT_MAP_LOAD_WAIT_MS,
       cacheCapMb: DEFAULT_CACHE_CAP_MB,
@@ -31,6 +33,8 @@ describe('protocol defaults and settings normalization', () => {
     expect(DEFAULT_SETTINGS.hideNsfw).toBe(true);
     expect(DEFAULT_SETTINGS.streamerSfwOnly).toBe(false);
     expect(DEFAULT_SETTINGS.allowStrangerUploads).toBe(false);
+    expect(DEFAULT_SETTINGS.allowStrangerCustomSkins).toBe(false);
+    expect(DEFAULT_SETTINGS.allowStrangerCustomAudio).toBe(false);
     expect(DEFAULT_SETTINGS.vanillaWhenPeerUnmodded).toBe(false);
     expect(DEFAULT_SETTINGS.maxDownloadWaitMs).toBe(3500);
     expect(DEFAULT_SETTINGS.cacheCapMb).toBe(2048);
@@ -58,6 +62,46 @@ describe('protocol defaults and settings normalization', () => {
     expect(high.maxDownloadWaitMs).toBe(10000);
     expect(high.cacheCapMb).toBe(32768);
     expect(high.vanillaWhenPeerUnmodded).toBe(false);
+  });
+
+  it('normalizes split custom skins/audio stranger controls, compat allowStrangerUploads, and optional trustedPeerNames', () => {
+    // Legacy allowStrangerUploads: true propagates to both split booleans
+    const legacy = normalizeSettings({ allowStrangerUploads: true });
+    expect(legacy.allowStrangerCustomSkins).toBe(true);
+    expect(legacy.allowStrangerCustomAudio).toBe(true);
+    expect(legacy.allowStrangerUploads).toBe(true);
+
+    // Skins only -> compat allowStrangerUploads is false
+    const skinsOnly = normalizeSettings({
+      allowStrangerCustomSkins: true,
+      allowStrangerCustomAudio: false,
+    });
+    expect(skinsOnly.allowStrangerCustomSkins).toBe(true);
+    expect(skinsOnly.allowStrangerCustomAudio).toBe(false);
+    expect(skinsOnly.allowStrangerUploads).toBe(false);
+
+    // Both true -> compat allowStrangerUploads is true
+    const both = normalizeSettings({
+      allowStrangerCustomSkins: true,
+      allowStrangerCustomAudio: true,
+      trustedPeerNames: { abc123: '  Marrow  ', '': 'ignored' },
+    });
+    expect(both.allowStrangerCustomSkins).toBe(true);
+    expect(both.allowStrangerCustomAudio).toBe(true);
+    expect(both.allowStrangerUploads).toBe(true);
+    expect(both.trustedPeerNames).toEqual({ abc123: 'Marrow' });
+
+    expect(
+      JSON.parse(
+        serializeCommand({
+          cmd: 'update_settings',
+          patch: { allowStrangerCustomSkins: true, allowStrangerCustomAudio: false },
+        }),
+      ),
+    ).toEqual({
+      cmd: 'update_settings',
+      patch: { allowStrangerCustomSkins: true, allowStrangerCustomAudio: false },
+    });
   });
 });
 
@@ -527,5 +571,73 @@ describe('protocol snapshot parsing and command serialization', () => {
         }),
       ),
     ).toEqual({ cmd: 'flag_mod', sliceSha256: 'abcd', reason: 'nsfw', gbModId: 551234 });
+  });
+
+  it('normalizes MatchPeerState custom mod metadata and decoupled audio layer fields with defaults', () => {
+    const snap = normalizeStateSnapshot({
+      connected: true,
+      soundGen: 0,
+      settings: {},
+      localHeroes: [],
+      matchState: {
+        inMatch: true,
+        matchId: '999',
+        localHeroSlug: 'atlas',
+        peers: [
+          {
+            peerId: 'p_defaults',
+            heroSlug: 'haze',
+            playerName: 'DefaultsPeer',
+            modName: 'Mystery Mod',
+            status: 'Blocked: Unverified Upload',
+            hidden: false,
+            muted: false,
+            trusted: false,
+            nsfw: false,
+            missedWindow: false,
+          },
+          {
+            peerId: 'p_audio_layer',
+            heroSlug: 'lash',
+            playerName: 'DecoupledPeer',
+            modName: 'Ringmaster Skin',
+            status: 'Loaded',
+            hidden: false,
+            muted: false,
+            trusted: false,
+            nsfw: false,
+            missedWindow: false,
+            source: 'gamebanana',
+            hasVisuals: true,
+            hasAudio: false,
+            byteSize: 16_000_000,
+            reportCount: 2,
+            audioPendingApproval: true,
+            audioLayerName: 'Harbor Bell SFX',
+            audioLayerBytes: 2_202_009,
+          },
+        ],
+      },
+    });
+
+    const p0 = snap.matchState.peers[0];
+    expect(p0.source).toBe('r2');
+    expect(p0.hasVisuals).toBe(true);
+    expect(p0.hasAudio).toBe(false);
+    expect(p0.byteSize).toBe(0);
+    expect(p0.reportCount).toBe(0);
+    expect(p0.audioPendingApproval).toBe(false);
+    expect(p0.audioLayerName).toBeNull();
+    expect(p0.audioLayerBytes).toBeNull();
+
+    const p1 = snap.matchState.peers[1];
+    expect(p1.source).toBe('gamebanana');
+    expect(p1.hasVisuals).toBe(true);
+    expect(p1.hasAudio).toBe(false);
+    expect(p1.byteSize).toBe(16_000_000);
+    expect(p1.reportCount).toBe(2);
+    expect(p1.audioPendingApproval).toBe(true);
+    expect(p1.audioLayerName).toBe('Harbor Bell SFX');
+    expect(p1.audioLayerBytes).toBe(2_202_009);
   });
 });

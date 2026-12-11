@@ -13,12 +13,12 @@ use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, State};
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post, put};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use glamour_agent::config::{
-    HeroModDescriptor, PeerStateWire, RosterPlayerReport, SettingsPatch, GlamourSettings,
-    UiCommand,
+    AudioLayerDescriptor, GlamourSettings, HeroModDescriptor, PeerStateWire, RosterPlayerReport,
+    SettingsPatch, UiCommand,
 };
 use glamour_agent::engine::{GlamourEngine, UiCommandEffect};
 use glamour_agent::identity::{DeviceIdentity, sha256_hex};
@@ -516,6 +516,8 @@ fn make_descriptor(
         has_audio: false,
         nsfw,
         verified_sfw,
+        audio_layer: None,
+        report_count: None,
     }
 }
 
@@ -1445,6 +1447,8 @@ fn late_peer_audio_concurrent_rotation_and_wraparound_never_mounts_wrong_gen() {
 
     let settings = GlamourSettings {
         allow_stranger_uploads: true,
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
         vanilla_when_peer_unmodded: false,
         ..Default::default()
     };
@@ -1559,6 +1563,643 @@ fn late_peer_audio_concurrent_rotation_and_wraparound_never_mounts_wrong_gen() {
         assert!(!p.missed_window);
     }
 
+    engine.clear_crash_sentinel();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn build_hero_combined_vpk_bytes(slug: &str, variant: &str, amplitude: i16) -> Vec<u8> {
+    let mdl_path = format!("models/heroes_staging/{slug}/{slug}.vmdl_c");
+    let mat_path = format!("models/heroes_staging/{slug}/materials/{slug}_body.vmat_c");
+    let snd_path = format!("sounds/abilities/{slug}/cast.vsnd_c");
+    let mdl = make_model_bytes(slug, variant);
+    let mat = make_material_bytes(slug, variant);
+    let snd = make_pcm16_vsnd_bytes(amplitude);
+    build_vpk_bytes(&[(&mdl_path, &mdl), (&mat_path, &mat), (&snd_path, &snd)])
+}
+
+fn build_hero_audio_vpk_with_trailing_marker(
+    slug: &str,
+    amplitude: i16,
+    marker: &[u8],
+) -> Vec<u8> {
+    let snd_path = format!("sounds/abilities/{slug}/cast.vsnd_c");
+    let mut snd = make_pcm16_vsnd_bytes(amplitude);
+    let mut parsed = VrfResource::parse(&snd).unwrap();
+    parsed.trailing_data.extend_from_slice(marker);
+    snd = parsed.serialize().unwrap();
+    build_vpk_bytes(&[(&snd_path, &snd)])
+}
+
+#[test]
+fn granular_stranger_skin_vs_audio_policy_gates_independently() {
+    let base = unique_temp_dir("granular_stranger");
+    let stock = build_synthetic_stock_vpk(&base);
+    let engine = init_engine(&base, Arc::clone(&stock), None);
+    let _ = engine.on_match_found("match_granular_1".into());
+    engine.on_map_loading("start");
+
+    let skin_only_vpk = build_hero_skin_vpk_bytes("atlas", "stranger_skin");
+    let skin_only_sha = sha256_hex(&skin_only_vpk);
+    let mut skin_desc = make_descriptor(
+        "atlas",
+        skin_only_sha.clone(),
+        "r2",
+        "Stranger Skin",
+        skin_only_vpk.len() as u64,
+        false,
+        false,
+    );
+    skin_desc.has_visuals = true;
+    skin_desc.has_audio = false;
+
+    let (audio_only_vpk, _) = build_hero_audio_vpk_bytes("nano", 3200);
+    let audio_only_sha = sha256_hex(&audio_only_vpk);
+    let mut audio_desc = make_descriptor(
+        "nano",
+        audio_only_sha.clone(),
+        "r2",
+        "Stranger Audio",
+        audio_only_vpk.len() as u64,
+        false,
+        false,
+    );
+    audio_desc.has_visuals = false;
+    audio_desc.has_audio = true;
+
+    let combo_vpk = build_hero_combined_vpk_bytes("chrono", "stranger_combo", 3600);
+    let combo_sha = sha256_hex(&combo_vpk);
+    let mut combo_desc = make_descriptor(
+        "chrono",
+        combo_sha.clone(),
+        "r2",
+        "Stranger Combo",
+        combo_vpk.len() as u64,
+        false,
+        false,
+    );
+    combo_desc.has_visuals = true;
+    combo_desc.has_audio = true;
+
+    let peers = vec![
+        PeerStateWire {
+            device_id: "peer_skin_only".into(),
+            roster_heroes: vec!["atlas".into()],
+            confirmed_hero: Some("atlas".into()),
+            mods: BTreeMap::from([("atlas".into(), skin_desc)]),
+        },
+        PeerStateWire {
+            device_id: "peer_audio_only".into(),
+            roster_heroes: vec!["nano".into()],
+            confirmed_hero: Some("nano".into()),
+            mods: BTreeMap::from([("nano".into(), audio_desc)]),
+        },
+        PeerStateWire {
+            device_id: "peer_combo".into(),
+            roster_heroes: vec!["chrono".into()],
+            confirmed_hero: Some("chrono".into()),
+            mods: BTreeMap::from([("chrono".into(), combo_desc)]),
+        },
+    ];
+
+    // 1. Default safe mode (both false) blocks all 3 custom R2 stranger mods.
+    let initial = engine.process_room_state(&peers, Instant::now() + Duration::from_secs(5));
+    assert!(initial.is_empty());
+    let peer_card = |slug: &str| {
+        engine
+            .snapshot()
+            .match_state
+            .peers
+            .into_iter()
+            .find(|p| p.hero_slug == slug)
+            .unwrap()
+    };
+    assert_eq!(peer_card("atlas").status, "Blocked: Unverified Upload");
+    assert_eq!(peer_card("nano").status, "Blocked: Unverified Upload");
+    assert_eq!(peer_card("chrono").status, "Blocked: Unverified Upload");
+
+    // 2. Enable ONLY `allowStrangerCustomAudio = true` (skins remain false):
+    //    `atlas` stays blocked; `nano` + `chrono` schedule download; `chrono` mounts AUDIO ONLY!
+    let eff_audio = engine
+        .handle_ui_command(UiCommand::UpdateSettings {
+            patch: SettingsPatch {
+                allow_stranger_custom_audio: Some(true),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    let fetched_slugs: Vec<String> = eff_audio
+        .into_vec()
+        .into_iter()
+        .flat_map(|e| match e {
+            UiCommandEffect::FetchTrustedPeers(list) => {
+                list.into_iter().map(|(s, _)| s).collect::<Vec<_>>()
+            }
+            _ => Vec::new(),
+        })
+        .collect();
+    assert!(!fetched_slugs.contains(&"atlas".to_string()));
+    assert!(fetched_slugs.contains(&"nano".to_string()));
+    assert!(fetched_slugs.contains(&"chrono".to_string()));
+    assert_eq!(peer_card("atlas").status, "Blocked: Unverified Upload");
+
+    assert!(
+        engine
+            .apply_downloaded_peer_mod("nano", &audio_only_sha, &audio_only_vpk)
+            .unwrap()
+    );
+    assert!(
+        engine
+            .apply_downloaded_peer_mod("chrono", &combo_sha, &combo_vpk)
+            .unwrap()
+    );
+    assert_eq!(peer_card("nano").status, "Loaded");
+    assert_eq!(peer_card("chrono").status, "Loaded");
+    assert!(!peer_card("chrono").audio_pending_approval);
+
+    let sg_audio_only = engine.snapshot().sound_gen;
+    let (_, chrono_files) = engine
+        .bank
+        .active_hero_files("chrono")
+        .expect("chrono audio must be mounted");
+    assert!(
+        chrono_files
+            .keys()
+            .any(|k| k.starts_with(&format!("sounds/glamour/chrono/r{sg_audio_only}/"))),
+        "chrono modded audio must be mounted when allowStrangerCustomAudio=true"
+    );
+    assert!(
+        !chrono_files.keys().any(|k| k.ends_with(".vmdl_c") || k.ends_with(".vmat_c")),
+        "untrusted stranger visuals MUST NOT be mounted when allowStrangerCustomSkins=false, got {:?}",
+        chrono_files.keys().collect::<Vec<_>>()
+    );
+
+    // 3. Flip to `allowStrangerCustomSkins = true, allowStrangerCustomAudio = false`:
+    //    `atlas` schedules download; `nano` reverts to Blocked & unmounts; `chrono` switches to VISUALS ONLY + `audio_pending_approval == true`!
+    let eff_skins = engine
+        .handle_ui_command(UiCommand::UpdateSettings {
+            patch: SettingsPatch {
+                allow_stranger_custom_skins: Some(true),
+                allow_stranger_custom_audio: Some(false),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    let skin_fetched: Vec<String> = eff_skins
+        .into_vec()
+        .into_iter()
+        .flat_map(|e| match e {
+            UiCommandEffect::FetchTrustedPeers(list) => {
+                list.into_iter().map(|(s, _)| s).collect::<Vec<_>>()
+            }
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(skin_fetched, vec!["atlas".to_string()]);
+    assert_eq!(peer_card("nano").status, "Blocked: Unverified Upload");
+    assert!(engine.bank.active_hero_files("nano").is_none());
+
+    assert!(
+        engine
+            .apply_downloaded_peer_mod("atlas", &skin_only_sha, &skin_only_vpk)
+            .unwrap()
+    );
+    assert_eq!(peer_card("atlas").status, "Loaded");
+    assert_eq!(peer_card("chrono").status, "Loaded");
+    assert!(
+        peer_card("chrono").audio_pending_approval,
+        "chrono combined R2 mod must flag audio_pending_approval when skins allowed & audio blocked"
+    );
+    let (_, chrono_vis_only) = engine
+        .bank
+        .active_hero_files("chrono")
+        .expect("chrono visuals must be mounted");
+    assert!(
+        chrono_vis_only.keys().any(|k| k.ends_with(".vmdl_c")),
+        "chrono visuals must mount when allowStrangerCustomSkins=true"
+    );
+    assert!(
+        !chrono_vis_only.keys().any(|k| k.starts_with("sounds/")),
+        "chrono untrusted audio must remain vanilla when allowStrangerCustomAudio=false"
+    );
+
+    engine.clear_crash_sentinel();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn decoupled_gamebanana_skin_and_custom_audio_layer_e2e() {
+    let base = unique_temp_dir("decoupled_gb_audio");
+    let stock = build_synthetic_stock_vpk(&base);
+
+    let skin_vpk = Arc::new(build_hero_skin_vpk_bytes("nano", "gb_calico_skin"));
+    let skin_sha = sha256_hex(&skin_vpk);
+    let cdr_marker = b"UNTRUSTED_DECOUPLED_AUDIO_CDR_MARKER";
+    let audio_vpk = Arc::new(build_hero_audio_vpk_with_trailing_marker(
+        "nano",
+        3800,
+        cdr_marker,
+    ));
+    let audio_sha = sha256_hex(&audio_vpk);
+
+    let gb_hits = Arc::new(AtomicUsize::new(0));
+    let r2_hits = Arc::new(AtomicUsize::new(0));
+
+    let gb_skin = Arc::clone(&skin_vpk);
+    let gb_hits_c = Arc::clone(&gb_hits);
+    let gb_app = Router::new().route(
+        "/mods/gb_calico.vpk",
+        get(move || {
+            let b = Arc::clone(&gb_skin);
+            let h = Arc::clone(&gb_hits_c);
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                (axum::http::StatusCode::OK, (*b).clone()).into_response()
+            }
+        }),
+    );
+    let gb_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let gb_origin = format!("http://{}", gb_listener.local_addr().unwrap());
+    let gb_srv = tokio::spawn(async move {
+        let _ = axum::serve(gb_listener, gb_app).await;
+    });
+
+    let r2_audio = Arc::clone(&audio_vpk);
+    let r2_sha_expected = audio_sha.clone();
+    let r2_hits_c = Arc::clone(&r2_hits);
+    let r2_app = Router::new().route(
+        "/v1/slices/{sha}",
+        get(move |AxumPath(sha): AxumPath<String>| {
+            let b = Arc::clone(&r2_audio);
+            let exp = r2_sha_expected.clone();
+            let h = Arc::clone(&r2_hits_c);
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                if sha == exp {
+                    (axum::http::StatusCode::OK, (*b).clone()).into_response()
+                } else {
+                    axum::http::StatusCode::NOT_FOUND.into_response()
+                }
+            }
+        }),
+    );
+    let r2_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let r2_origin = format!("http://{}", r2_listener.local_addr().unwrap());
+    let r2_srv = tokio::spawn(async move {
+        let _ = axum::serve(r2_listener, r2_app).await;
+    });
+
+    // Receiver uses DEFAULT safe settings (`allow_stranger_custom_skins=false, allow_stranger_custom_audio=false`).
+    let rx_settings = GlamourSettings {
+        server_url: r2_origin.clone(),
+        ..Default::default()
+    };
+    let engine = init_engine(&base, Arc::clone(&stock), Some(rx_settings));
+    let client =
+        SyncClient::with_loopback_gb_mirrors(Arc::clone(&engine), &[&gb_origin]).unwrap();
+
+    let _ = engine.on_match_found("match_decoupled_1".into());
+    engine.on_map_loading("start");
+
+    let desc = HeroModDescriptor {
+        hero_slug: "nano".into(),
+        slice_sha256: skin_sha.clone(),
+        source: "gamebanana".into(),
+        gb_mod_id: Some(4242),
+        gb_file_id: Some(9001),
+        download_url: Some(format!("{gb_origin}/mods/gb_calico.vpk")),
+        display_name: "Gothic Calico".into(),
+        byte_size: skin_vpk.len() as u64,
+        has_visuals: true,
+        has_audio: true,
+        nsfw: false,
+        verified_sfw: true,
+        audio_layer: Some(AudioLayerDescriptor {
+            slice_sha256: audio_sha.clone(),
+            source: "r2".into(),
+            gb_mod_id: None,
+            gb_file_id: None,
+            download_url: Some(format!("/v1/slices/{audio_sha}")),
+            display_name: "Custom Meow SFX".into(),
+            byte_size: audio_vpk.len() as u64,
+            nsfw: false,
+            verified_sfw: false,
+            report_count: Some(2),
+        }),
+        report_count: Some(1),
+    };
+
+    let needed = engine.process_room_state(
+        &[PeerStateWire {
+            device_id: "peer_decoupled_stranger".into(),
+            roster_heroes: vec!["nano".into()],
+            confirmed_hero: Some("nano".into()),
+            mods: BTreeMap::from([("nano".into(), desc.clone())]),
+        }],
+        Instant::now() + Duration::from_secs(5),
+    );
+    assert_eq!(needed.len(), 1);
+
+    // 1. Stranger auto-downloads ONLY the GameBanana skin (0 R2 requests!) and mounts visuals immediately.
+    let skin_out = client
+        .fetch_and_apply_peer_mod_result(&r2_origin, "nano", &desc)
+        .await
+        .expect("GameBanana skin must load immediately for stranger");
+    assert_eq!(skin_out.applied_sha256, skin_sha);
+    assert_eq!(gb_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        r2_hits.load(Ordering::SeqCst),
+        0,
+        "untrusted custom audioLayer must NOT be downloaded before approval"
+    );
+
+    let snap1 = engine.snapshot();
+    let card1 = &snap1.match_state.peers[0];
+    assert_eq!(card1.status, "Loaded");
+    assert_eq!(card1.source, "gamebanana");
+    assert!(card1.has_visuals);
+    assert!(card1.has_audio);
+    assert_eq!(card1.byte_size, skin_vpk.len() as u64);
+    assert_eq!(card1.report_count, 3);
+    assert!(card1.audio_pending_approval);
+    assert_eq!(card1.audio_layer_name.as_deref(), Some("Custom Meow SFX"));
+    assert_eq!(card1.audio_layer_bytes, Some(audio_vpk.len() as u64));
+
+    let (_, files1) = engine
+        .bank
+        .active_hero_files("nano")
+        .expect("GameBanana skin visuals must be mounted");
+    assert!(files1.keys().any(|k| k.ends_with(".vmdl_c")));
+    assert!(
+        !files1.keys().any(|k| k.starts_with("sounds/")),
+        "unapproved custom audioLayer must not mount before Trust"
+    );
+    let sg_before_trust = snap1.sound_gen;
+
+    // 2. User trusts the peer mid-match -> queues FetchTrustedPeers, keeps visuals Loaded, downloads ONLY audioLayer!
+    let trust_eff = engine
+        .handle_ui_command(UiCommand::SetPeerOverride {
+            peer_id: "peer_decoupled_stranger".into(),
+            hidden: None,
+            muted: None,
+            trusted: Some(true),
+        })
+        .unwrap();
+    let queued_audio = match trust_eff {
+        UiCommandEffect::FetchTrustedPeers(list) => list,
+        other => panic!("expected FetchTrustedPeers for decoupled audioLayer, got {other:?}"),
+    };
+    assert_eq!(queued_audio.len(), 1);
+    assert_eq!(queued_audio[0].0, "nano");
+    assert_eq!(engine.snapshot().match_state.peers[0].status, "Loaded");
+
+    let audio_out = client
+        .fetch_and_apply_peer_mod_result(&r2_origin, "nano", &queued_audio[0].1)
+        .await
+        .expect("trusted decoupled audioLayer must download and mount cleanly");
+    assert_eq!(audio_out.applied_sha256, audio_sha);
+    assert_eq!(
+        gb_hits.load(Ordering::SeqCst),
+        1,
+        "GameBanana skin must NOT be re-downloaded when trusting audioLayer"
+    );
+    assert_eq!(r2_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        engine.cached_blob_path(&audio_sha).is_file(),
+        "verified decoupled audioLayer must be cached in blobs/<audio_sha>.vpk"
+    );
+
+    let snap2 = engine.snapshot();
+    let card2 = &snap2.match_state.peers[0];
+    assert_eq!(card2.status, "Loaded");
+    assert!(card2.trusted);
+    assert!(!card2.audio_pending_approval);
+    let sg_after_trust = snap2.sound_gen;
+    assert_ne!(
+        sg_after_trust, sg_before_trust,
+        "mounting decoupled audioLayer mid-match must rotate sound_gen"
+    );
+
+    // Both GameBanana skin visuals AND CDR-disarmed custom audio must be active together!
+    let (_, files2) = engine
+        .bank
+        .active_hero_files("nano")
+        .expect("nano must have both visuals and audio mounted");
+    assert!(
+        files2.keys().any(|k| k.ends_with(".vmdl_c")),
+        "GameBanana skin visuals must remain intact after audioLayer mounts"
+    );
+    let plan = engine.sound_plans.get("nano").unwrap();
+    let stem = plan
+        .stock_to_slot_stem
+        .get("sounds/abilities/nano/cast.vsnd")
+        .unwrap();
+    let audio_slot = format!("sounds/glamour/nano/r{sg_after_trust}/{stem}_c");
+    assert!(
+        engine.bank.has_active_file("nano", &audio_slot),
+        "modded audio slot {audio_slot} must be served immediately"
+    );
+    let mounted_audio_bytes = read_bank_slot_bytes(&engine, "nano", &audio_slot, 64 * 1024);
+    assert!(
+        !mounted_audio_bytes
+            .windows(cdr_marker.len())
+            .any(|w| w == cdr_marker),
+        "Audio CDR must strip untrusted trailing bytes from decoupled audioLayer"
+    );
+
+    // 3. Toggling Mute -> Unmute and Hide -> Unhide preserves decoupled visuals + audio!
+    engine
+        .handle_ui_command(UiCommand::SetPeerOverride {
+            peer_id: "peer_decoupled_stranger".into(),
+            hidden: None,
+            muted: Some(true),
+            trusted: None,
+        })
+        .unwrap();
+    let sg_muted = engine.snapshot().sound_gen;
+    let (_, files_muted) = engine.bank.active_hero_files("nano").unwrap();
+    assert!(files_muted.keys().any(|k| k.ends_with(".vmdl_c")));
+    assert!(
+        !files_muted
+            .keys()
+            .any(|k| k.starts_with(&format!("sounds/glamour/nano/r{sg_muted}/")))
+    );
+
+    engine
+        .handle_ui_command(UiCommand::SetPeerOverride {
+            peer_id: "peer_decoupled_stranger".into(),
+            hidden: None,
+            muted: Some(false),
+            trusted: None,
+        })
+        .unwrap();
+    let sg_unmuted = engine.snapshot().sound_gen;
+    let unmuted_slot = format!("sounds/glamour/nano/r{sg_unmuted}/{stem}_c");
+    assert!(engine.bank.has_active_file("nano", &unmuted_slot));
+    assert!(
+        engine
+            .bank
+            .active_hero_files("nano")
+            .unwrap()
+            .1
+            .keys()
+            .any(|k| k.ends_with(".vmdl_c"))
+    );
+
+    // Hide -> Unhide triggers full `reapply_hero_effective_state` composing both cached VPKs.
+    engine
+        .handle_ui_command(UiCommand::SetPeerOverride {
+            peer_id: "peer_decoupled_stranger".into(),
+            hidden: Some(true),
+            muted: None,
+            trusted: None,
+        })
+        .unwrap();
+    engine
+        .handle_ui_command(UiCommand::SetPeerOverride {
+            peer_id: "peer_decoupled_stranger".into(),
+            hidden: Some(false),
+            muted: None,
+            trusted: None,
+        })
+        .unwrap();
+    let sg_unhidden = engine.snapshot().sound_gen;
+    let unhidden_slot = format!("sounds/glamour/nano/r{sg_unhidden}/{stem}_c");
+    let (_, files_unhidden) = engine.bank.active_hero_files("nano").unwrap();
+    assert!(files_unhidden.keys().any(|k| k.ends_with(".vmdl_c")));
+    assert!(engine.bank.has_active_file("nano", &unhidden_slot));
+
+    gb_srv.abort();
+    r2_srv.abort();
+    engine.clear_crash_sentinel();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn decoupled_publishing_keeps_gamebanana_skin_and_uploads_audio_layer() {
+    let base = unique_temp_dir("decoupled_publish");
+    let stock = build_synthetic_stock_vpk(&base);
+    let library = base.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+
+    let skin_vpk = build_hero_skin_vpk_bytes("nano", "gb_skin_pub");
+    let skin_raw_sha = sha256_hex(&skin_vpk);
+    let (audio_vpk, _) = build_hero_audio_vpk_bytes("nano", 3400);
+    std::fs::write(library.join("01_gb_skin.vpk"), &skin_vpk).unwrap();
+    std::fs::write(library.join("02_custom_audio.vpk"), &audio_vpk).unwrap();
+
+    let uploaded_headers: Arc<Mutex<Vec<(String, String, String)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let skin_sha_for_srv = skin_raw_sha.clone();
+    let uploaded_for_srv = Arc::clone(&uploaded_headers);
+
+    let app = Router::new()
+        .route(
+            "/v1/resolve-hash",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let gb_sha = skin_sha_for_srv.clone();
+                async move {
+                    let sha = body
+                        .get("sha256")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if sha.eq_ignore_ascii_case(&gb_sha) {
+                        axum::Json(serde_json::json!({
+                            "found": true,
+                            "entry": {
+                                "source": "gamebanana",
+                                "gbModId": 7777,
+                                "gbFileId": 8888,
+                                "downloadUrl": "https://files.gamebanana.com/mods/gb_skin_pub.vpk",
+                                "nsfw": false,
+                                "verifiedSfw": true,
+                                "blocked": false
+                            }
+                        }))
+                    } else {
+                        axum::Json(serde_json::json!({ "found": false }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/slices/{sha}",
+            put(
+                move |AxumPath(sha): AxumPath<String>, headers: axum::http::HeaderMap| {
+                    let rec = Arc::clone(&uploaded_for_srv);
+                    async move {
+                        let has_vis = headers
+                            .get("x-glamour-has-visuals")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        let has_aud = headers
+                            .get("x-glamour-has-audio")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        rec.lock().unwrap().push((sha.clone(), has_vis, has_aud));
+                        axum::Json(serde_json::json!({
+                            "deduplicated": false,
+                            "entry": {
+                                "source": "r2",
+                                "downloadUrl": format!("/v1/slices/{sha}"),
+                                "nsfw": false,
+                                "verifiedSfw": false,
+                                "blocked": false
+                            }
+                        }))
+                    }
+                },
+            ),
+        );
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let srv_url = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let settings = GlamourSettings {
+        server_url: srv_url.clone(),
+        ..Default::default()
+    };
+    let engine = init_engine(&base, Arc::clone(&stock), Some(settings));
+    let client = SyncClient::new(Arc::clone(&engine));
+
+    // Confirm both skin and audio are active as separate local mods on `nano`.
+    let loadouts = engine.active_shareable_loadouts();
+    let nano_loadout = loadouts.get("nano").expect("nano loadout must exist");
+    let skin_mod = nano_loadout.skin.as_ref().expect("skin active");
+    let audio_mod = nano_loadout.audio.as_ref().expect("audio active");
+    assert_ne!(skin_mod.id, audio_mod.id);
+
+    client.sync_hero_loadout("nano").await;
+
+    let (_roster, published) = engine.shareable_local_mods();
+    let pub_desc = published
+        .get("nano")
+        .expect("nano decoupled descriptor must be published");
+    assert_eq!(pub_desc.source, "gamebanana");
+    assert_eq!(pub_desc.slice_sha256, skin_raw_sha);
+    assert_eq!(pub_desc.gb_mod_id, Some(7777));
+    assert_eq!(pub_desc.gb_file_id, Some(8888));
+    assert!(pub_desc.has_visuals);
+    assert!(pub_desc.has_audio);
+
+    let al = pub_desc
+        .audio_layer
+        .as_ref()
+        .expect("decoupled audio_layer must be populated");
+    assert_eq!(al.source, "r2");
+    assert!(!al.verified_sfw);
+
+    let uploads = uploaded_headers.lock().unwrap();
+    assert_eq!(uploads.len(), 1, "only the custom audio slice should be uploaded to R2");
+    assert_eq!(uploads[0].0, al.slice_sha256);
+    assert_eq!(uploads[0].1, "false", "audio_layer upload must have has_visuals=false");
+    assert_eq!(uploads[0].2, "true", "audio_layer upload must have has_audio=true");
+
+    srv.abort();
     engine.clear_crash_sentinel();
     let _ = std::fs::remove_dir_all(&base);
 }

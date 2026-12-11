@@ -24,10 +24,16 @@ pub struct GlamourSettings {
     pub enabled: bool,
     pub hide_nsfw: bool,
     pub streamer_sfw_only: bool,
+    /// Legacy aggregate flag kept synced to `allow_stranger_custom_skins && allow_stranger_custom_audio`.
     /// Security default (`false`): auto-sync indexed GameBanana mods and `trusted_peers` only.
-    /// When `false`, anonymous raw personal R2 uploads from strangers are blocked until trusted or opted in.
     #[serde(default)]
     pub allow_stranger_uploads: bool,
+    /// Security default (`false`): allow anonymous custom R2 3D skins from untrusted strangers.
+    #[serde(default)]
+    pub allow_stranger_custom_skins: bool,
+    /// Security default (`false`): allow anonymous custom R2 audio/SFX from untrusted strangers.
+    #[serde(default)]
+    pub allow_stranger_custom_audio: bool,
     pub vanilla_when_peer_unmodded: bool,
     pub max_download_wait_ms: u64,
     pub cache_cap_mb: u64,
@@ -49,9 +55,12 @@ pub struct GlamourSettings {
     pub hidden_peers: BTreeSet<String>,
     #[serde(default)]
     pub muted_peers: BTreeSet<String>,
-    /// Friend device IDs whose personal R2 hero slices are trusted even when `allow_stranger_uploads` is false.
+    /// Friend device IDs whose personal R2 hero slices are trusted even when stranger toggles are off.
     #[serde(default)]
     pub trusted_peers: BTreeSet<String>,
+    /// Optional user-assigned friend nicknames keyed by lowercase 64-char hex device ID.
+    #[serde(default)]
+    pub trusted_peer_names: BTreeMap<String, String>,
     /// Slice SHA-256 hashes auto-quarantined by the Crash Sentinel after an unclean Deadlock exit.
     #[serde(default)]
     pub quarantined_hashes: BTreeSet<String>,
@@ -64,6 +73,8 @@ impl Default for GlamourSettings {
             hide_nsfw: true,
             streamer_sfw_only: false,
             allow_stranger_uploads: false,
+            allow_stranger_custom_skins: false,
+            allow_stranger_custom_audio: false,
             vanilla_when_peer_unmodded: false,
             max_download_wait_ms: 3500,
             cache_cap_mb: 2048,
@@ -76,6 +87,7 @@ impl Default for GlamourSettings {
             hidden_peers: BTreeSet::new(),
             muted_peers: BTreeSet::new(),
             trusted_peers: BTreeSet::new(),
+            trusted_peer_names: BTreeMap::new(),
             quarantined_hashes: BTreeSet::new(),
         }
     }
@@ -100,9 +112,29 @@ pub fn is_valid_server_url(raw: &str) -> bool {
 }
 
 impl GlamourSettings {
+    /// Parses settings JSON with backwards-compatible migration from legacy `allowStrangerUploads: true`
+    /// into granular `allowStrangerCustomSkins` / `allowStrangerCustomAudio` when those keys were
+    /// omitted from the raw JSON object.
+    pub fn from_json_str(raw: &str) -> std::result::Result<Self, serde_json::Error> {
+        let val: serde_json::Value = serde_json::from_str(raw)?;
+        let mut parsed: Self = serde_json::from_value(val.clone())?;
+        if let Some(obj) = val.as_object()
+            && parsed.allow_stranger_uploads
+        {
+            if !obj.contains_key("allowStrangerCustomSkins") {
+                parsed.allow_stranger_custom_skins = true;
+            }
+            if !obj.contains_key("allowStrangerCustomAudio") {
+                parsed.allow_stranger_custom_audio = true;
+            }
+        }
+        parsed.sanitize_in_place();
+        Ok(parsed)
+    }
+
     pub fn load_or_default(path: &Path) -> Self {
         let mut settings = match std::fs::read_to_string(path) {
-            Ok(raw) => match serde_json::from_str::<Self>(&raw) {
+            Ok(raw) => match Self::from_json_str(&raw) {
                 Ok(parsed) => parsed,
                 Err(e) => {
                     let bak = corrupt_backup_path(path);
@@ -128,7 +160,31 @@ impl GlamourSettings {
         settings
     }
 
+    /// Applies stranger-trust patch fields (`allow_stranger_uploads`, `allow_stranger_custom_skins`,
+    /// `allow_stranger_custom_audio`) and keeps the legacy aggregate `allow_stranger_uploads` synced
+    /// to `allow_stranger_custom_skins && allow_stranger_custom_audio`.
+    pub fn apply_stranger_trust_patch(&mut self, patch: &SettingsPatch) {
+        if let Some(v) = patch.allow_stranger_uploads {
+            if patch.allow_stranger_custom_skins.is_none() {
+                self.allow_stranger_custom_skins = v;
+            }
+            if patch.allow_stranger_custom_audio.is_none() {
+                self.allow_stranger_custom_audio = v;
+            }
+        }
+        if let Some(v) = patch.allow_stranger_custom_skins {
+            self.allow_stranger_custom_skins = v;
+        }
+        if let Some(v) = patch.allow_stranger_custom_audio {
+            self.allow_stranger_custom_audio = v;
+        }
+        self.allow_stranger_uploads =
+            self.allow_stranger_custom_skins && self.allow_stranger_custom_audio;
+    }
+
     pub fn sanitize_in_place(&mut self) {
+        self.allow_stranger_uploads =
+            self.allow_stranger_custom_skins && self.allow_stranger_custom_audio;
         self.max_download_wait_ms = self
             .max_download_wait_ms
             .clamp(MIN_DOWNLOAD_WAIT_MS, MAX_DOWNLOAD_WAIT_MS);
@@ -145,6 +201,35 @@ impl GlamourSettings {
             .map(|h| h.trim().to_ascii_lowercase())
             .filter(|h| !h.is_empty())
             .collect();
+
+        let trusted_lower: BTreeSet<String> = self
+            .trusted_peers
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .collect();
+        let mut clean_names = BTreeMap::new();
+        for (raw_key, raw_name) in &self.trusted_peer_names {
+            let key = raw_key.trim().to_ascii_lowercase();
+            let valid_hex_64 = key.len() == 64
+                && key
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            if !valid_hex_64 || !trusted_lower.contains(&key) {
+                continue;
+            }
+            let cleaned: String = raw_name
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .chars()
+                .take(32)
+                .collect();
+            if !cleaned.is_empty() {
+                clean_names.insert(key, cleaned);
+            }
+        }
+        self.trusted_peer_names = clean_names;
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -153,7 +238,10 @@ impl GlamourSettings {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string_pretty(self)?;
+        let mut to_save = self.clone();
+        to_save.allow_stranger_uploads =
+            to_save.allow_stranger_custom_skins && to_save.allow_stranger_custom_audio;
+        let json = serde_json::to_string_pretty(&to_save)?;
         let seq = SETTINGS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let file_name = path
             .file_name()
@@ -194,6 +282,10 @@ pub struct SettingsPatch {
     pub hide_nsfw: Option<bool>,
     pub streamer_sfw_only: Option<bool>,
     pub allow_stranger_uploads: Option<bool>,
+    #[serde(default)]
+    pub allow_stranger_custom_skins: Option<bool>,
+    #[serde(default)]
+    pub allow_stranger_custom_audio: Option<bool>,
     pub vanilla_when_peer_unmodded: Option<bool>,
     pub max_download_wait_ms: Option<u64>,
     pub cache_cap_mb: Option<u64>,
@@ -208,6 +300,26 @@ pub fn room_key_for_match(match_id: &str, lobby_id: &str) -> String {
     crate::identity::sha256_hex(format!("glamour-room:{match_id}:{lobby_id}").as_bytes())
 }
 
+/// Independent decoupled audio layer attached to a GameBanana skin `HeroModDescriptor`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioLayerDescriptor {
+    pub slice_sha256: String,
+    pub source: String, // "gamebanana" | "r2"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gb_mod_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gb_file_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
+    pub display_name: String,
+    pub byte_size: u64,
+    pub nsfw: bool,
+    pub verified_sfw: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_count: Option<u32>,
+}
+
 /// Sync wire descriptor matching `server/src/protocol.ts`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -215,11 +327,11 @@ pub struct HeroModDescriptor {
     pub hero_slug: String,
     pub slice_sha256: String,
     pub source: String, // "gamebanana" | "r2"
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gb_mod_id: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gb_file_id: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_url: Option<String>,
     pub display_name: String,
     pub byte_size: u64,
@@ -227,6 +339,10 @@ pub struct HeroModDescriptor {
     pub has_audio: bool,
     pub nsfw: bool,
     pub verified_sfw: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_layer: Option<AudioLayerDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -353,6 +469,10 @@ pub struct UiMatchState {
     pub peers: Vec<UiPeerEntry>,
 }
 
+fn default_peer_source() -> String {
+    "r2".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiPeerEntry {
@@ -370,6 +490,22 @@ pub struct UiPeerEntry {
     pub trusted: bool,
     pub nsfw: bool,
     pub missed_window: bool,
+    #[serde(default = "default_peer_source")]
+    pub source: String,
+    #[serde(default = "default_true")]
+    pub has_visuals: bool,
+    #[serde(default)]
+    pub has_audio: bool,
+    #[serde(default)]
+    pub byte_size: u64,
+    #[serde(default)]
+    pub report_count: u32,
+    #[serde(default)]
+    pub audio_pending_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_layer_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_layer_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -577,7 +713,7 @@ pub fn migrate_legacy_synclock_config_from(
         let dest_settings = target_dir.join("settings.json");
         if !dest_settings.exists() {
             let raw = std::fs::read_to_string(&legacy_settings)?;
-            if let Ok(mut parsed) = serde_json::from_str::<GlamourSettings>(&raw) {
+            if let Ok(mut parsed) = GlamourSettings::from_json_str(&raw) {
                 let trimmed = parsed.server_url.trim().trim_end_matches('/');
                 if trimmed.eq_ignore_ascii_case("https://synclock.rndaom.com") {
                     parsed.server_url = DEFAULT_SERVER_URL.into();
@@ -779,5 +915,156 @@ mod migration_tests {
         assert_eq!(migrated.server_url, "https://mods.example.org");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_allow_stranger_uploads_migrates_and_respects_explicit_granular_flags() {
+        let root = unique_dir("stranger_mig");
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Legacy JSON with only `allowStrangerUploads: true` migrates BOTH granular flags to true.
+        let legacy_path = root.join("legacy_true.json");
+        std::fs::write(&legacy_path, r#"{"allowStrangerUploads": true}"#).unwrap();
+        let legacy_loaded = GlamourSettings::load_or_default(&legacy_path);
+        assert!(legacy_loaded.allow_stranger_custom_skins);
+        assert!(legacy_loaded.allow_stranger_custom_audio);
+        assert!(legacy_loaded.allow_stranger_uploads);
+
+        // 2. Explicit `false` on skins stays false while missing audio inherits `true`; aggregate syncs to false.
+        let split_skins_false = root.join("split_skins_false.json");
+        std::fs::write(
+            &split_skins_false,
+            r#"{"allowStrangerUploads": true, "allowStrangerCustomSkins": false}"#,
+        )
+        .unwrap();
+        let loaded_split = GlamourSettings::load_or_default(&split_skins_false);
+        assert!(!loaded_split.allow_stranger_custom_skins);
+        assert!(loaded_split.allow_stranger_custom_audio);
+        assert!(!loaded_split.allow_stranger_uploads);
+
+        // 3. Explicit `false` on both stays false even if legacy flag was true.
+        let both_false = root.join("both_false.json");
+        std::fs::write(
+            &both_false,
+            r#"{"allowStrangerUploads": true, "allowStrangerCustomSkins": false, "allowStrangerCustomAudio": false}"#,
+        )
+        .unwrap();
+        let loaded_false = GlamourSettings::load_or_default(&both_false);
+        assert!(!loaded_false.allow_stranger_custom_skins);
+        assert!(!loaded_false.allow_stranger_custom_audio);
+        assert!(!loaded_false.allow_stranger_uploads);
+
+        // 4. Patching legacy `allow_stranger_uploads` sets both granular flags; patching one granular flag updates aggregate.
+        let mut settings = GlamourSettings::default();
+        settings.apply_stranger_trust_patch(&SettingsPatch {
+            allow_stranger_uploads: Some(true),
+            ..Default::default()
+        });
+        assert!(settings.allow_stranger_custom_skins);
+        assert!(settings.allow_stranger_custom_audio);
+        assert!(settings.allow_stranger_uploads);
+
+        settings.apply_stranger_trust_patch(&SettingsPatch {
+            allow_stranger_custom_skins: Some(false),
+            ..Default::default()
+        });
+        assert!(!settings.allow_stranger_custom_skins);
+        assert!(settings.allow_stranger_custom_audio);
+        assert!(!settings.allow_stranger_uploads);
+
+        // Save + reload preserves granular split cleanly.
+        let roundtrip_path = root.join("roundtrip.json");
+        settings.save(&roundtrip_path).unwrap();
+        let reloaded = GlamourSettings::load_or_default(&roundtrip_path);
+        assert!(!reloaded.allow_stranger_custom_skins);
+        assert!(reloaded.allow_stranger_custom_audio);
+        assert!(!reloaded.allow_stranger_uploads);
+
+        // 5. `trusted_peer_names` sanitization: lowercase 64-char hex, <= 32 chars, only retained when in `trusted_peers`.
+        let valid_peer = "A".repeat(64);
+        let valid_peer_lower = "a".repeat(64);
+        let untrusted_peer = "b".repeat(64);
+        let mut named = GlamourSettings::default();
+        named.trusted_peers.insert(valid_peer_lower.clone());
+        named
+            .trusted_peer_names
+            .insert(valid_peer, "  \x07SuperLongFriendNicknameOver32Characters!!  ".into());
+        named
+            .trusted_peer_names
+            .insert(untrusted_peer, "Ghost".into());
+        named
+            .trusted_peer_names
+            .insert("not-hex-64".into(), "BadKey".into());
+        named.sanitize_in_place();
+        assert_eq!(named.trusted_peer_names.len(), 1);
+        assert_eq!(
+            named.trusted_peer_names.get(&valid_peer_lower).map(String::as_str),
+            Some("SuperLongFriendNicknameOver32Cha")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ui_peer_entry_and_audio_layer_descriptor_camel_case_json_contract() {
+        // Legacy UiPeerEntry JSON without new fields deserializes with locked defaults.
+        let legacy_peer_json = r#"{
+            "peerId": "peer1",
+            "heroSlug": "nano",
+            "playerName": "Player 1",
+            "modName": "Skin",
+            "sliceSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "status": "Loaded",
+            "hidden": false,
+            "muted": false,
+            "trusted": false,
+            "nsfw": false,
+            "missedWindow": false
+        }"#;
+        let parsed: UiPeerEntry = serde_json::from_str(legacy_peer_json).unwrap();
+        assert_eq!(parsed.source, "r2");
+        assert!(parsed.has_visuals);
+        assert!(!parsed.has_audio);
+        assert_eq!(parsed.byte_size, 0);
+        assert_eq!(parsed.report_count, 0);
+        assert!(!parsed.audio_pending_approval);
+        assert_eq!(parsed.audio_layer_name, None);
+        assert_eq!(parsed.audio_layer_bytes, None);
+
+        // Decoupled HeroModDescriptor with AudioLayerDescriptor serializes exact camelCase keys.
+        let desc = HeroModDescriptor {
+            hero_slug: "nano".into(),
+            slice_sha256: "1".repeat(64),
+            source: "gamebanana".into(),
+            gb_mod_id: Some(123),
+            gb_file_id: Some(456),
+            download_url: Some("https://files.gamebanana.com/mods/test.vpk".into()),
+            display_name: "GB Calico".into(),
+            byte_size: 4096,
+            has_visuals: true,
+            has_audio: true,
+            nsfw: false,
+            verified_sfw: true,
+            audio_layer: Some(AudioLayerDescriptor {
+                slice_sha256: "2".repeat(64),
+                source: "r2".into(),
+                gb_mod_id: None,
+                gb_file_id: None,
+                download_url: Some(format!("/v1/slices/{}", "2".repeat(64))),
+                display_name: "Custom Meow SFX".into(),
+                byte_size: 2048,
+                nsfw: false,
+                verified_sfw: false,
+                report_count: Some(1),
+            }),
+            report_count: Some(2),
+        };
+        let v = serde_json::to_value(&desc).unwrap();
+        assert_eq!(v["reportCount"], 2);
+        assert_eq!(v["audioLayer"]["sliceSha256"], "2".repeat(64));
+        assert_eq!(v["audioLayer"]["displayName"], "Custom Meow SFX");
+        assert_eq!(v["audioLayer"]["byteSize"], 2048);
+        assert_eq!(v["audioLayer"]["verifiedSfw"], false);
+        assert_eq!(v["audioLayer"]["reportCount"], 1);
     }
 }

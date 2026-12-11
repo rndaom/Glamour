@@ -458,6 +458,8 @@ mod tests {
                 has_audio: false,
                 nsfw: true,
                 verified_sfw: false,
+                audio_layer: None,
+                report_count: None,
             },
         );
         let needed = engine.process_room_state(
@@ -492,6 +494,8 @@ mod tests {
                 has_audio: false,
                 nsfw: false,
                 verified_sfw: false,
+                audio_layer: None,
+                report_count: None,
             },
         );
         // Default Public Safe mode blocks anonymous stranger R2 uploads until trusted or opted in!
@@ -1053,6 +1057,8 @@ mod tests {
             has_audio: false,
             nsfw: false,
             verified_sfw: true,
+            audio_layer: None,
+            report_count: None,
         };
         let mut peer_mods = BTreeMap::new();
         peer_mods.insert("nano".into(), mk_desc("nano", '1'));
@@ -1723,6 +1729,8 @@ mod tests {
                 has_audio: true,
                 nsfw: false,
                 verified_sfw: false,
+                audio_layer: None,
+                report_count: None,
             },
         );
         assert!(upd_rx.try_recv().is_ok(), "register_published_descriptor must broadcast loadout update");
@@ -1773,6 +1781,8 @@ mod tests {
             has_audio: true,
             nsfw: false,
             verified_sfw: false,
+            audio_layer: None,
+            report_count: None,
         };
         let mut many_mods = BTreeMap::new();
         for (i, slug) in ["atlas", "bebop", "chrono", "drifter", "forge", "ghost", "haze", "inferno"]

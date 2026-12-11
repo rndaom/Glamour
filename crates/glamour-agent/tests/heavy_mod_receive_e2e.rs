@@ -333,6 +333,8 @@ fn run_receiver_roundtrip(
         has_audio,
         nsfw: false,
         verified_sfw: true,
+        audio_layer: None,
+        report_count: None,
     };
     let mut mods = BTreeMap::new();
     mods.insert(hero_slug.to_string(), desc);

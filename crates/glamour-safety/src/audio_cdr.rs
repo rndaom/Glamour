@@ -133,6 +133,82 @@ pub fn pcm16_windowed_peak_rms_dbfs(pcm16_le: &[u8], sample_rate: u32, channels:
     }
 }
 
+/// Target maximum 200ms windowed RMS ceiling in dBFS for untrusted peer audio.
+pub const TARGET_WINDOWED_RMS_DBFS: f64 = -12.0;
+/// True-peak ceiling in dBFS (~27570 on signed 16-bit PCM) so instantaneous spikes cannot clip at 0 dBFS.
+pub const PEAK_CEILING_DBFS: f64 = -1.5;
+/// Soft-knee onset in dBFS for C2-smooth `tanh` peak limiting below `PEAK_CEILING_DBFS`.
+const PEAK_SOFT_KNEE_DBFS: f64 = -3.0;
+
+/// Deterministically attenuates and peak-limits interleaved little-endian `PCM16` samples in place
+/// so untrusted peer audio cannot exceed `-12.0 dBFS` 200ms windowed RMS or `-1.5 dBFS` peak.
+///
+/// - Never boosts quiet audio (applied gain is strictly `<= 1.0`).
+/// - Leaves audio whose 200ms windowed peak RMS is `<= -12.0 dBFS` and peak magnitude is
+///   `<= -1.5 dBFS` completely untouched (bit-identical) and returns `false`.
+/// - Returns `true` when RMS gain reduction and/or soft-knee peak limiting was applied.
+pub fn normalize_and_limit_pcm16(pcm16_le: &mut [u8], sample_rate: u32, channels: u32) -> bool {
+    if pcm16_le.len() < 2 {
+        return false;
+    }
+
+    let peak_rms_db = pcm16_windowed_peak_rms_dbfs(pcm16_le, sample_rate, channels);
+    let needs_rms_attenuation =
+        peak_rms_db.is_finite() && peak_rms_db > TARGET_WINDOWED_RMS_DBFS;
+    let rms_gain = if needs_rms_attenuation {
+        10f64
+            .powf((TARGET_WINDOWED_RMS_DBFS - peak_rms_db) / 20.0)
+            .clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
+    let peak_ceiling = 10f64.powf(PEAK_CEILING_DBFS / 20.0);
+    let peak_ceiling_i16 = (peak_ceiling * 32768.0).floor() as i32;
+    let peak_knee = 10f64.powf(PEAK_SOFT_KNEE_DBFS / 20.0);
+    let knee_headroom = peak_ceiling - peak_knee;
+
+    let (chunks, _) = pcm16_le.as_chunks_mut::<2>();
+    let mut max_abs_sample: i32 = 0;
+    for chunk in chunks.iter() {
+        let abs = i32::from(i16::from_le_bytes(*chunk)).abs();
+        if abs > max_abs_sample {
+            max_abs_sample = abs;
+        }
+    }
+
+    let max_post_rms_norm = (f64::from(max_abs_sample) / 32768.0) * rms_gain;
+    let needs_peak_limit = if needs_rms_attenuation {
+        max_post_rms_norm > peak_ceiling
+    } else {
+        max_abs_sample > peak_ceiling_i16
+    };
+
+    if !needs_rms_attenuation && !needs_peak_limit {
+        return false;
+    }
+
+    let clamp_bound = f64::from(peak_ceiling_i16);
+    for chunk in chunks {
+        let mut norm = (f64::from(i16::from_le_bytes(*chunk)) / 32768.0) * rms_gain;
+        if needs_peak_limit {
+            let abs = norm.abs();
+            if abs > peak_knee {
+                let excess = abs - peak_knee;
+                let shaped = peak_knee + knee_headroom * (excess / knee_headroom).tanh();
+                norm = shaped.copysign(norm);
+            }
+        }
+        // Truncate toward zero so quantization never pushes windowed RMS or peaks back above target.
+        let out = (norm * 32768.0)
+            .trunc()
+            .clamp(-clamp_bound, clamp_bound) as i16;
+        *chunk = out.to_le_bytes();
+    }
+
+    true
+}
+
 /// Computes the exact byte length of consecutive valid MPEG Layer I/II/III frames from the start
 /// of `raw_mp3`, trimming trailing ID3v1 (`TAG...`), APEv2 (`APETAGEX...`), and appended garbage.
 pub fn trim_trailing_mp3_junk(raw_mp3: &[u8]) -> &[u8] {
@@ -367,8 +443,9 @@ pub fn decode_and_verify_mp3(
 
 /// Content Disarm & Reconstruction (CDR) for untrusted peer `.vsnd_c` audio:
 /// - Strips unexpected VRF blocks (keeping only `CTRL`, `DATA`, `RED2`, `RERL`).
-/// - Trims trailing garbage past `m_nStreamingSize` on `PCM16` inputs.
-/// - Re-encodes decoded `MP3` bitstreams into clean canonical `PCM16` whenever the
+/// - Trims trailing garbage past `m_nStreamingSize` on `PCM16` inputs and applies peak +
+///   200ms windowed-RMS loudness limiting (`-12.0 dBFS` RMS / `-1.5 dBFS` peak ceiling).
+/// - Re-encodes decoded `MP3` bitstreams into clean canonical, loudness-limited `PCM16` whenever the
 ///   final serialized `.vsnd_c` fits within `max_slot_bytes` (downmixing stereo -> mono if needed),
 ///   preventing untrusted MP3 bitstreams from ever reaching Deadlock's C++ MP3 decoder.
 /// - On MP3 fallback (when PCM16 exceeds `max_slot_bytes`), strips ID3v2 headers and trailing
@@ -453,6 +530,16 @@ pub fn disarm_vsnd_bytes(
         if channels == 0 || channels > 2 {
             return Err(format!("PCM16 m_nChannels ({channels}) invalid"));
         }
+        let sample_rate = doc
+            .root
+            .get("m_vSound")
+            .and_then(|vs| vs.get("m_nRate"))
+            .and_then(kv3_usize)
+            .and_then(|r| u32::try_from(r).ok())
+            .unwrap_or(0);
+        if !(8000..=96000).contains(&sample_rate) {
+            return Err(format!("PCM16 m_nRate ({sample_rate}) invalid"));
+        }
         if let Some(bits_node) = doc.root.get("m_vSound").and_then(|vs| vs.get("m_nBits"))
             && kv3_usize(bits_node) != Some(16)
         {
@@ -480,6 +567,11 @@ pub fn disarm_vsnd_bytes(
             }
         }
         vrf.trailing_data.truncate(declared_streaming_size);
+        normalize_and_limit_pcm16(
+            &mut vrf.trailing_data[..declared_streaming_size],
+            sample_rate,
+            channels as u32,
+        );
         let out = vrf.serialize().map_err(|e| e.to_string())?;
         if out.len() > max_slot_bytes {
             return Err(format!(
@@ -500,7 +592,8 @@ pub fn disarm_vsnd_bytes(
         let effective_tail = &vrf.trailing_data[..declared_streaming_size];
         let decoded = decode_and_verify_mp3(effective_tail, max_duration_secs)?;
 
-        let try_build_pcm = |pcm_bytes: Vec<u8>, ch: u32| -> Result<Vec<u8>, String> {
+        let try_build_pcm = |mut pcm_bytes: Vec<u8>, ch: u32| -> Result<Vec<u8>, String> {
+            normalize_and_limit_pcm16(&mut pcm_bytes, decoded.sample_rate, ch);
             let mut candidate_doc = doc.clone();
             let sample_count = u32::try_from(pcm_bytes.len() / (2 * ch as usize))
                 .map_err(|_| "PCM16 sample_count exceeds u32".to_string())?;
@@ -665,4 +758,490 @@ pub fn disarm_vsnd_bytes(
     }
 
     Err(format!("unsupported vsnd_c format '{fmt}'"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glamour_vrf::vrf::{RESOURCE_HEADER_VERSION, VrfBlock};
+
+    // Valid 0.324s stereo 16 kHz 24 kbps MP3 (440 Hz sine, ~-3.63 dBFS windowed RMS, peak ~31149).
+    const LOUD_STEREO_MP3_HEX: &str = concat!(
+        "fff338640005ec2d6e2fa48c010000034801400000069d924a009ce739ce739c1440c59185c131592204080100c244e0",
+        "f83e7e200c707fc10838eefe8f3fca7bfa3dfd1dca2d0030c30c0001812437fff82409237dbbfb9262072730ec083c3a",
+        "05f008d1f18d80b8d06c6432fff33864270c24c55e2acdd0000000034801800000281803e1a19a0186881828d459c282",
+        "14110dff22a454c8bc5effc991cd1cd2911622dffe625d264c8bc5e31fffcba5d492321284bfe0d094240d55fffff831",
+        "418b74ddd661804201518086050181960171819409c98444fff338641c08f03b2800efa4008000034801c000002be99b",
+        "9c23a1ace62ed1880a2201857010e983981ae980260be98168020980400079080085ea77998834c8a5fffffa658a60a0",
+        "46302665072656b866d22602981e4604f03ba60c78aec64836e2469a38e5060a6033a65afff338642b08503d20006ffd",
+        "3200000348000000008b87185a6673a1266587462101e060b8380559cf24726725fffff89a420283c6864444a630c06a",
+        "756604d0244608d846261330c4c6608f86c6cb71078619b85b26e0b967547d468ba9066c88a62201c060bc2008437534",
+        "fff338643f09283d1e006ffd3200000348000000007223749ffffd5ffffffa95fffff7c490108074c0c70cdc583344eb",
+        "c1cc11800b0c1ef0164c44402b8d62d0ba8eede0570c4e50784c17909e4c0a01cb0c02b0a302805288600c1b250c9dec",
+        "01f885d13fffff52fffffc1cfff338644c08f43d1c006ffa34000003480000000034e75d45ee300e014302c030300908",
+        "730cf127321f3a1341bf8d38b012431440c030600aa30581443036068307a040301800a4585dee5c0e0e4eea02808112",
+        "31b0180c06030180000ffff3a303c1efcbeec50ba8cc4338fff338645b07c83d3200af180000000348014000001c28d8",
+        "651006ae030ecc2f69b01882e0e0e540146c0303c93f5be0654f81a126166c0342ffe0624186fe181c1b058807ffe27b",
+        "0b471398dd0d5e297fffc7c882e3264c8a0c71933ffff8b9c7193a39e41caa40c89957fffff33864730fd931752fccd0",
+        "010000034801800000fffc819132d1364f9689b27e80000379771f9d5448912248e1c020100960a0125b333333204cf1",
+        "282a1bc4a0a9ec1505b2a0a9eca82cfc15e5425d754c414d45342e305555555555555555555555555555555555555555",
+        "fff338644b05ec3b6d1ce30c000000034801c00000555555555555555555555555555555555555555555555555555555",
+        "555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555",
+        "555555555555555555555555"
+    );
+
+    // Valid 0.324s stereo 16 kHz 24 kbps MP3 (440 Hz sine, ~-18.35 dBFS windowed RMS, peak ~5727).
+    const QUIET_STEREO_MP3_HEX: &str = concat!(
+        "fff33864000568016a8fa08c010000034801400000e01725fb6dc000f83e0f83ef1041f07c1004010a41f07c1f3f1006",
+        "383fe0841c777f29e7f94f3fca7bfa3b950a808c0e08df3fcc26220604f48efe91263c459d2a0c6144a1d69ae61d291f",
+        "6ca6061db819a16060838186fff338642b0c88c14000ce50000000034801800000520a032a0184741bf1a8724173c180",
+        "8637fc50221521c39c32dff932454809911622dffe625d2e99178bc8fffe5d2ea40d09425ff0684a120695fffff7a915",
+        "81200133f4cc300b4038301540c0303c403c303c817330a1fff338641d09503f1200efb0000000034801c00000867534",
+        "0c853c369546e2312ec50030cd827d308803f73006c1c330368051300b00172100283000a6bcbc45cb59e5fffffa6622",
+        "020464879a26269681aefe602481b06046035a60b389d86413638468b48ce8609402e665fff3386429081c3d0e006bfd",
+        "32000003480000000008a06fb5166679da65a86461c0160a08848015fd024c4ce4fffff95a800381c6844443e624a868",
+        "f2e60440208607e83ee61140b186571ecd06b7c0edc617285226c9b3a73271067ca4c66087661d0140a09c30004af588",
+        "fff338643f08a03d0c006ffd320000034800000000e446f0ffffeafffff6ca480c403e60a386723019b276a0e6091005",
+        "c60fe80ba623201686b6a8604781e02d0628583de60c1851660520ec4601685400c02ac430860d92884ef600fc42e89f",
+        "ffffaafffffb0c0cbde8fc0dfff338645108f83d08006ffa3400000348000000000018c01e0090c0440128c01502f4c1",
+        "1f064cc2dd138cc5855324cba20638c1ba0430c08a03b8c08006e8c0520258c0ac0180c02a00608800c4c75deeb88c9d",
+        "baffd6cc340f8c3c0a3cc0702ad9083a0a070c521d8c4837fff338646009103d1a00afa4000000034801400000cf723d",
+        "0c2c578de4774c945d8f252280c528101414912031712414238ec034d8880cb21d0b4bff03028340c1e030f7c2d7fff0",
+        "6cf89cc4de189c64fffc67c4171c64a8a0c71fffe51173913311cf2265dffffc8193e6a4fff338646e0ff5313600ced4",
+        "0000000348018000005c9f3526c9f3dfffffe5f27cf17cdcf199bd80279771fb55122448923870080402582804901415",
+        "0541506a541505b1282a7b05416ca82a7b2a0b3f057950975a4c414d45342e30aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "fff338644505b427587ce308000000034801c00000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaa"
+    );
+
+    fn decode_hex(hex: &str) -> Vec<u8> {
+        let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+        pairs
+            .iter()
+            .map(|pair| {
+                let s = std::str::from_utf8(pair).unwrap();
+                u8::from_str_radix(s, 16).unwrap()
+            })
+            .collect()
+    }
+
+    fn pcm16_peak_abs(pcm16_le: &[u8]) -> i32 {
+        let (chunks, _) = pcm16_le.as_chunks::<2>();
+        chunks
+            .iter()
+            .map(|c| i32::from(i16::from_le_bytes(*c)).abs())
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn synth_sine_pcm16(
+        sample_rate: u32,
+        channels: u32,
+        duration_secs: f64,
+        freq_hz: f64,
+        rms_dbfs: f64,
+    ) -> Vec<u8> {
+        // Sine peak amplitude = rms * sqrt(2).
+        let peak_norm = (10f64.powf(rms_dbfs / 20.0) * std::f64::consts::SQRT_2).min(1.0);
+        let frames = (sample_rate as f64 * duration_secs).round() as usize;
+        let mut out = Vec::with_capacity(frames * channels as usize * 2);
+        for i in 0..frames {
+            let phase = 2.0 * std::f64::consts::PI * freq_hz * (i as f64) / (sample_rate as f64);
+            let sample = (phase.sin() * peak_norm * 32767.0).round() as i16;
+            for _ in 0..channels {
+                out.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn build_vsnd_c(
+        fmt: &str,
+        rate: u32,
+        channels: u32,
+        sample_count: u32,
+        duration_secs: f32,
+        streaming_size: u32,
+        tail: Vec<u8>,
+    ) -> Vec<u8> {
+        let mut vs_fields = vec![
+            ("m_nFormat".into(), Kv3Node::string(fmt)),
+            (
+                "m_nRate".into(),
+                Kv3Node {
+                    flag: 0,
+                    value: Kv3Value::UInt32(rate),
+                },
+            ),
+            (
+                "m_nChannels".into(),
+                Kv3Node {
+                    flag: 0,
+                    value: Kv3Value::UInt32(channels),
+                },
+            ),
+            (
+                "m_nLoopStart".into(),
+                Kv3Node {
+                    flag: 0,
+                    value: Kv3Value::Int32(-1),
+                },
+            ),
+            (
+                "m_flDuration".into(),
+                Kv3Node {
+                    flag: 0,
+                    value: Kv3Value::Float(duration_secs),
+                },
+            ),
+            (
+                "m_nSampleCount".into(),
+                Kv3Node {
+                    flag: 0,
+                    value: Kv3Value::UInt32(sample_count),
+                },
+            ),
+            (
+                "m_nStreamingSize".into(),
+                Kv3Node {
+                    flag: 0,
+                    value: Kv3Value::UInt32(streaming_size),
+                },
+            ),
+        ];
+        if fmt == "PCM16" {
+            vs_fields.push((
+                "m_nBits".into(),
+                Kv3Node {
+                    flag: 0,
+                    value: Kv3Value::UInt32(16),
+                },
+            ));
+        }
+        let doc = Kv3Document {
+            format_guid: [0u8; 16],
+            comp_method: 0,
+            root: Kv3Node::object(vec![
+                ("_class".into(), Kv3Node::string("CVoiceContainerDefault")),
+                ("m_vSound".into(), Kv3Node::object(vs_fields)),
+            ]),
+        };
+        let ctrl = doc.serialize(false).unwrap();
+        VrfResource {
+            header_version: RESOURCE_HEADER_VERSION,
+            resource_version: 1,
+            blocks: vec![VrfBlock {
+                tag: *b"CTRL",
+                data: ctrl,
+            }],
+            trailing_data: tail,
+        }
+        .serialize()
+        .unwrap()
+    }
+
+    #[test]
+    fn normalize_and_limit_leaves_quiet_normal_audio_bit_identical() {
+        // 1. Standard -18 dBFS sine wave (mono & stereo) passes through untouched.
+        for channels in [1u32, 2u32] {
+            let orig = synth_sine_pcm16(44100, channels, 0.8, 440.0, -18.0);
+            let mut buf = orig.clone();
+            let attenuated = normalize_and_limit_pcm16(&mut buf, 44100, channels);
+            assert!(!attenuated, "quiet -18 dBFS audio must not be attenuated");
+            assert_eq!(buf, orig, "quiet -18 dBFS audio must be bit-identical");
+        }
+
+        // 2. Quiet -18 dBFS audio with isolated peaks below -1.5 dBFS (e.g. -2.0 dBFS = 26030) stays bit-identical.
+        let mut orig = synth_sine_pcm16(44100, 1, 0.6, 440.0, -18.0);
+        for idx in [100usize, 101, 5000, 5001] {
+            let val: i16 = if idx % 2 == 0 { 26030 } else { -26030 };
+            orig[idx * 2..idx * 2 + 2].copy_from_slice(&val.to_le_bytes());
+        }
+        let mut buf = orig.clone();
+        assert!(pcm16_windowed_peak_rms_dbfs(&buf, 44100, 1) < -12.0);
+        let attenuated = normalize_and_limit_pcm16(&mut buf, 44100, 1);
+        assert!(!attenuated, "audio with peaks below -1.5 dBFS must pass through unchanged");
+        assert_eq!(buf, orig);
+
+        // 3. Degenerate / silent slices never panic and return false.
+        let mut empty = Vec::new();
+        assert!(!normalize_and_limit_pcm16(&mut empty, 0, 0));
+        let mut odd = vec![0x7Fu8];
+        assert!(!normalize_and_limit_pcm16(&mut odd, 44100, 1));
+        let mut silence = vec![0u8; 4096];
+        assert!(!normalize_and_limit_pcm16(&mut silence, 44100, 2));
+        assert!(silence.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn normalize_and_limit_attenuates_loud_rms_and_full_scale_spikes() {
+        // 1. Loud -5 dBFS sine wave -> attenuated cleanly to <= -11.5 dBFS windowed RMS, idempotent on second pass.
+        let mut loud_sine = synth_sine_pcm16(44100, 2, 0.8, 440.0, -5.0);
+        assert!(pcm16_windowed_peak_rms_dbfs(&loud_sine, 44100, 2) > -5.5);
+        assert!(normalize_and_limit_pcm16(&mut loud_sine, 44100, 2));
+        let after_rms = pcm16_windowed_peak_rms_dbfs(&loud_sine, 44100, 2);
+        let after_peak = pcm16_peak_abs(&loud_sine);
+        assert!(
+            (-12.5..=-11.5).contains(&after_rms),
+            "expected -5 dBFS sine to normalize near -12 dBFS, got {after_rms:.2} dBFS"
+        );
+        assert!(after_peak <= 27600, "peak {after_peak} exceeded 27600 ceiling");
+        let snapshot = loud_sine.clone();
+        assert!(
+            !normalize_and_limit_pcm16(&mut loud_sine, 44100, 2),
+            "second pass must be idempotent"
+        );
+        assert_eq!(loud_sine, snapshot);
+
+        // 2. Full-scale 0 dBFS square wave (+32767 / -32768) -> no overflow on i16::MIN, <= -11.5 dBFS RMS & <= 27600 peak.
+        let mut square = Vec::with_capacity(44100 * 2);
+        for i in 0..22050usize {
+            let s: i16 = if (i / 32).is_multiple_of(2) {
+                i16::MAX
+            } else {
+                i16::MIN
+            };
+            square.extend_from_slice(&s.to_le_bytes());
+        }
+        assert!(normalize_and_limit_pcm16(&mut square, 44100, 1));
+        assert!(pcm16_windowed_peak_rms_dbfs(&square, 44100, 1) <= -11.5);
+        assert!(pcm16_peak_abs(&square) <= 27600);
+
+        // 3. Silence-padded 0 dBFS ear-rape burst (2s silence + 0.3s square wave).
+        let mut burst = vec![0u8; 2 * 16000 * 2];
+        for i in 0..(16000 * 3 / 10) {
+            let s: i16 = if i % 2 == 0 { i16::MAX } else { i16::MIN };
+            burst.extend_from_slice(&s.to_le_bytes());
+        }
+        assert!(normalize_and_limit_pcm16(&mut burst, 16000, 1));
+        assert!(pcm16_windowed_peak_rms_dbfs(&burst, 16000, 1) <= -11.5);
+        assert!(pcm16_peak_abs(&burst) <= 27600);
+        assert!(burst[..16000 * 2].iter().all(|&b| b == 0), "silence prefix must remain exact zero");
+
+        // 4. Quiet -18 dBFS audio with isolated instantaneous 0 dBFS spikes (+32767 / -32768):
+        //    RMS stays < -12 dBFS, so soft peak limiter catches spikes while preserving quiet body.
+        let orig_quiet = synth_sine_pcm16(44100, 1, 0.6, 440.0, -18.0);
+        let mut spiky = orig_quiet.clone();
+        for idx in [1000usize, 1001, 1002, 1003] {
+            let s: i16 = if idx % 2 == 0 { i16::MAX } else { i16::MIN };
+            spiky[idx * 2..idx * 2 + 2].copy_from_slice(&s.to_le_bytes());
+        }
+        assert!(pcm16_windowed_peak_rms_dbfs(&spiky, 44100, 1) < -12.0);
+        assert!(normalize_and_limit_pcm16(&mut spiky, 44100, 1));
+        let limited_peak = pcm16_peak_abs(&spiky);
+        assert!(
+            limited_peak <= 27600,
+            "isolated 0 dBFS spike must be limited <= 27600, got {limited_peak}"
+        );
+        assert!(pcm16_windowed_peak_rms_dbfs(&spiky, 44100, 1) <= -11.5);
+        assert_eq!(
+            &spiky[20_000..24_000],
+            &orig_quiet[20_000..24_000],
+            "unaffected quiet samples below soft knee must remain bit-identical"
+        );
+
+        // 5. Combined -11 dBFS RMS + 0 dBFS spike triggers BOTH RMS attenuation and soft peak ceiling.
+        let mut combined = synth_sine_pcm16(44100, 1, 0.6, 440.0, -11.0);
+        combined[2000..2002].copy_from_slice(&i16::MAX.to_le_bytes());
+        combined[2002..2004].copy_from_slice(&i16::MIN.to_le_bytes());
+        assert!(normalize_and_limit_pcm16(&mut combined, 44100, 1));
+        assert!(pcm16_windowed_peak_rms_dbfs(&combined, 44100, 1) <= -11.5);
+        assert!(pcm16_peak_abs(&combined) <= 27600);
+    }
+
+    #[test]
+    fn disarm_vsnd_bytes_limits_loud_pcm16_and_preserves_quiet_pcm16() {
+        let rate = 44100u32;
+
+        // Quiet PCM16 passes through CDR with bit-identical payload.
+        let quiet_pcm = synth_sine_pcm16(rate, 1, 0.5, 440.0, -18.0);
+        let quiet_vsnd = build_vsnd_c(
+            "PCM16",
+            rate,
+            1,
+            (quiet_pcm.len() / 2) as u32,
+            0.5,
+            quiet_pcm.len() as u32,
+            quiet_pcm.clone(),
+        );
+        let disarmed_quiet = disarm_vsnd_bytes(&quiet_vsnd, 512 * 1024, 15.0).unwrap();
+        let parsed_quiet = VrfResource::parse(&disarmed_quiet).unwrap();
+        assert_eq!(parsed_quiet.trailing_data, quiet_pcm);
+
+        // Loud -5 dBFS PCM16 with appended junk gets trimmed + attenuated without truncating valid samples.
+        let loud_pcm = synth_sine_pcm16(rate, 2, 0.5, 440.0, -5.0);
+        let declared_len = loud_pcm.len();
+        let mut loud_with_junk = loud_pcm;
+        loud_with_junk.extend_from_slice(b"TRAILING_JUNK_BYTES");
+        let loud_vsnd = build_vsnd_c(
+            "PCM16",
+            rate,
+            2,
+            (declared_len / 4) as u32,
+            0.5,
+            declared_len as u32,
+            loud_with_junk,
+        );
+        let disarmed_loud = disarm_vsnd_bytes(&loud_vsnd, 512 * 1024, 15.0).unwrap();
+        let parsed_loud = VrfResource::parse(&disarmed_loud).unwrap();
+        assert_eq!(parsed_loud.trailing_data.len(), declared_len);
+        assert!(pcm16_windowed_peak_rms_dbfs(&parsed_loud.trailing_data, rate, 2) <= -11.5);
+        assert!(pcm16_peak_abs(&parsed_loud.trailing_data) <= 27600);
+
+        // Full-scale 0 dBFS square-wave PCM16 is neutralized by CDR and passes validator cleanly.
+        let mut ear_rape_pcm = Vec::with_capacity(16000 * 2);
+        for i in 0..8000usize {
+            let s: i16 = if i % 2 == 0 { i16::MAX } else { i16::MIN };
+            ear_rape_pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        let ear_rape_vsnd = build_vsnd_c(
+            "PCM16",
+            16000,
+            1,
+            8000,
+            0.5,
+            ear_rape_pcm.len() as u32,
+            ear_rape_pcm.clone(),
+        );
+        let disarmed_er = disarm_vsnd_bytes(&ear_rape_vsnd, 512 * 1024, 15.0).unwrap();
+        let parsed_er = VrfResource::parse(&disarmed_er).unwrap();
+        assert_eq!(parsed_er.trailing_data.len(), ear_rape_pcm.len());
+        assert!(pcm16_windowed_peak_rms_dbfs(&parsed_er.trailing_data, 16000, 1) <= -11.5);
+        assert!(pcm16_peak_abs(&parsed_er.trailing_data) <= 27600);
+        let mut files = std::collections::BTreeMap::new();
+        files.insert("sounds/glamour/a/r0/sfx_sm_000.vsnd_c".to_string(), disarmed_er);
+        let rep = crate::validator::validate_hero_files(
+            &crate::validator::SafetyPolicy::default(),
+            &files,
+            None,
+            None,
+            None,
+        );
+        assert!(
+            rep.passed,
+            "CDR-limited PCM16 must pass safety validator cleanly, got {:?}",
+            rep.violations
+        );
+    }
+
+    #[test]
+    fn disarm_vsnd_bytes_limits_loud_mp3_across_stereo_and_mono_downmix_paths() {
+        // 1. Quiet stereo MP3 (-18.35 dBFS windowed RMS) reconstructs to canonical stereo PCM16 without attenuation.
+        let quiet_mp3 = decode_hex(QUIET_STEREO_MP3_HEX);
+        let raw_quiet = decode_and_verify_mp3(&quiet_mp3, 15.0).unwrap();
+        assert!(
+            pcm16_windowed_peak_rms_dbfs(&raw_quiet.pcm16_le, raw_quiet.sample_rate, raw_quiet.channels)
+                < -12.0
+        );
+        let quiet_vsnd = build_vsnd_c(
+            "MP3",
+            raw_quiet.sample_rate,
+            raw_quiet.channels,
+            (raw_quiet.pcm16_le.len() / (2 * raw_quiet.channels as usize)) as u32,
+            raw_quiet.duration_secs as f32,
+            quiet_mp3.len() as u32,
+            quiet_mp3,
+        );
+        let disarmed_quiet = disarm_vsnd_bytes(&quiet_vsnd, 64 * 1024, 15.0).unwrap();
+        let vrf_quiet = VrfResource::parse(&disarmed_quiet).unwrap();
+        assert_eq!(
+            vrf_quiet.trailing_data, raw_quiet.pcm16_le,
+            "quiet MP3 CDR output must not be attenuated or altered"
+        );
+
+        // 2. Loud stereo MP3 (-3.63 dBFS windowed RMS, peak ~31149):
+        let loud_mp3 = decode_hex(LOUD_STEREO_MP3_HEX);
+        let raw_loud = decode_and_verify_mp3(&loud_mp3, 15.0).unwrap();
+        assert_eq!(raw_loud.channels, 2);
+        let raw_win_rms =
+            pcm16_windowed_peak_rms_dbfs(&raw_loud.pcm16_le, raw_loud.sample_rate, raw_loud.channels);
+        let raw_peak = pcm16_peak_abs(&raw_loud.pcm16_le);
+        assert!(raw_win_rms > -5.0, "expected loud MP3 fixture > -5 dBFS, got {raw_win_rms:.2}");
+        assert!(raw_peak > 28000, "expected loud MP3 fixture peak > 28000, got {raw_peak}");
+
+        let loud_vsnd = build_vsnd_c(
+            "MP3",
+            raw_loud.sample_rate,
+            raw_loud.channels,
+            (raw_loud.pcm16_le.len() / 4) as u32,
+            raw_loud.duration_secs as f32,
+            loud_mp3.len() as u32,
+            loud_mp3,
+        );
+
+        // 2a. Native stereo PCM16 reconstruction path.
+        let disarmed_stereo = disarm_vsnd_bytes(&loud_vsnd, 64 * 1024, 15.0).unwrap();
+        let vrf_stereo = VrfResource::parse(&disarmed_stereo).unwrap();
+        let ctrl_stereo = vrf_stereo.blocks.iter().find(|b| &b.tag == b"CTRL").unwrap();
+        let doc_stereo = Kv3Document::parse(&ctrl_stereo.data).unwrap();
+        assert_eq!(
+            doc_stereo
+                .root
+                .get("m_vSound")
+                .and_then(|v| v.get("m_nFormat"))
+                .and_then(Kv3Node::as_str),
+            Some("PCM16")
+        );
+        assert_eq!(
+            doc_stereo
+                .root
+                .get("m_vSound")
+                .and_then(|v| v.get("m_nChannels"))
+                .map(|n| &n.value),
+            Some(&Kv3Value::UInt32(2))
+        );
+        assert_eq!(vrf_stereo.trailing_data.len(), raw_loud.pcm16_le.len());
+        let stereo_rms = pcm16_windowed_peak_rms_dbfs(
+            &vrf_stereo.trailing_data,
+            raw_loud.sample_rate,
+            2,
+        );
+        let stereo_peak = pcm16_peak_abs(&vrf_stereo.trailing_data);
+        assert!(
+            stereo_rms <= -11.5,
+            "stereo MP3 CDR output RMS {stereo_rms:.2} dBFS exceeded -11.5 dBFS"
+        );
+        assert!(
+            stereo_peak <= 27600,
+            "stereo MP3 CDR output peak {stereo_peak} exceeded 27600"
+        );
+
+        // 2b. Tight slot forces mono downmix PCM16 fallback (stereo ~20.7 KiB > 14 KiB > mono ~10.4 KiB).
+        let mono_slot_cap = (raw_loud.pcm16_le.len() / 2) + 4096;
+        assert!(mono_slot_cap < raw_loud.pcm16_le.len());
+        let disarmed_mono = disarm_vsnd_bytes(&loud_vsnd, mono_slot_cap, 15.0).unwrap();
+        assert!(disarmed_mono.len() <= mono_slot_cap);
+        let vrf_mono = VrfResource::parse(&disarmed_mono).unwrap();
+        let ctrl_mono = vrf_mono.blocks.iter().find(|b| &b.tag == b"CTRL").unwrap();
+        let doc_mono = Kv3Document::parse(&ctrl_mono.data).unwrap();
+        assert_eq!(
+            doc_mono
+                .root
+                .get("m_vSound")
+                .and_then(|v| v.get("m_nFormat"))
+                .and_then(Kv3Node::as_str),
+            Some("PCM16")
+        );
+        assert_eq!(
+            doc_mono
+                .root
+                .get("m_vSound")
+                .and_then(|v| v.get("m_nChannels"))
+                .map(|n| &n.value),
+            Some(&Kv3Value::UInt32(1))
+        );
+        assert_eq!(vrf_mono.trailing_data.len(), raw_loud.pcm16_le.len() / 2);
+        let mono_rms =
+            pcm16_windowed_peak_rms_dbfs(&vrf_mono.trailing_data, raw_loud.sample_rate, 1);
+        let mono_peak = pcm16_peak_abs(&vrf_mono.trailing_data);
+        assert!(
+            mono_rms <= -11.5,
+            "mono downmix MP3 CDR output RMS {mono_rms:.2} dBFS exceeded -11.5 dBFS"
+        );
+        assert!(
+            mono_peak <= 27600,
+            "mono downmix MP3 CDR output peak {mono_peak} exceeded 27600"
+        );
+    }
 }

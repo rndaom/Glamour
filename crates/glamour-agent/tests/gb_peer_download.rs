@@ -103,6 +103,8 @@ fn build_test_engine(
     let cfg = GlamourSettings {
         server_url: server_url.to_string(),
         allow_stranger_uploads: true,
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
         ..Default::default()
     };
     cfg.save(&base.join("settings.json")).unwrap();
@@ -448,6 +450,8 @@ async fn e2e_direct_r2_slice_download_cache_and_corrupt_cache_recovery() {
         has_audio: false,
         nsfw: false,
         verified_sfw: false,
+        audio_layer: None,
+        report_count: None,
     };
 
     // 1. Cold fetch downloads from R2, verifies SHA-256 + safety, and loads cleanly.
@@ -690,6 +694,8 @@ async fn e2e_gamebanana_zip_allowlisted_redirect_multi_vpk_hero_slicing_and_deri
         has_audio: false,
         nsfw: false,
         verified_sfw: true,
+        audio_layer: None,
+        report_count: None,
     };
     register_peer_in_engine(&engine, "nano", &desc_slice_hash);
     let out_a = client
@@ -851,6 +857,8 @@ async fn e2e_blocks_off_allowlist_gb_redirect_and_malicious_zip_without_r2_bypas
         has_audio: false,
         nsfw: false,
         verified_sfw: true,
+        audio_layer: None,
+        report_count: None,
     };
     register_peer_in_engine(&engine, "nano", &redir_desc);
     let err_redir = client
@@ -1055,6 +1063,8 @@ async fn e2e_gamebanana_7z_404_and_split_vpk_cleanly_fall_back_to_r2() {
             has_audio: false,
             nsfw: false,
             verified_sfw: true,
+            audio_layer: None,
+            report_count: None,
         };
         register_peer_in_engine(&engine, "nano", &desc);
 
@@ -1145,6 +1155,8 @@ async fn e2e_gamebanana_direct_vpk_and_redirect_loop_blocked() {
         has_audio: false,
         nsfw: false,
         verified_sfw: true,
+        audio_layer: None,
+        report_count: None,
     };
     register_peer_in_engine(&engine, "nano", &direct_desc);
     let out = client
@@ -1331,6 +1343,8 @@ async fn srv_c2_r2_fallback_blocked_in_streamer_sfw_and_untrusted_public_safe() 
         let cfg = GlamourSettings {
             server_url: r2_origin.clone(),
             allow_stranger_uploads: allow_strangers,
+            allow_stranger_custom_skins: allow_strangers,
+            allow_stranger_custom_audio: allow_strangers,
             streamer_sfw_only: streamer_sfw,
             ..Default::default()
         };
@@ -1362,6 +1376,8 @@ async fn srv_c2_r2_fallback_blocked_in_streamer_sfw_and_untrusted_public_safe() 
             has_audio: false,
             nsfw: false,
             verified_sfw: true,
+            audio_layer: None,
+            report_count: None,
         };
         register_peer_in_engine(&engine, "nano", &desc);
 

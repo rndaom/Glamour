@@ -21,7 +21,13 @@ import {
   type SteamDiscovery,
   type WardrobeOverview,
 } from '../lib/ipc';
-import { peerStatusText, plural } from './copy';
+import {
+  customModActionLabel,
+  customModMeta,
+  peerStatusText,
+  pendingAudioActionLabel,
+  plural,
+} from './copy';
 import { HeroPortrait, useNotice } from './ui';
 
 export type PlayPhase = 'setup' | 'idle' | 'launching' | 'live';
@@ -462,12 +468,13 @@ function Whisper(
 
 const PEER_PREVIEW = 3;
 
-type PeerTone = 'live' | 'pending' | 'muted' | 'attention';
+type PeerTone = 'live' | 'pending' | 'info' | 'muted' | 'attention';
 
 function peerTone(peer: LivePeerEntry, hidden: boolean): PeerTone {
   if (hidden || peer.status === 'Hidden') return 'muted';
   if (peer.status === 'Loaded') return 'live';
   if (peer.status === 'Downloading' || peer.status === 'Verifying' || peer.status === 'Waiting') return 'pending';
+  if (peer.status === 'Blocked: Unverified Upload') return 'info';
   if (peer.status.startsWith('Blocked') || peer.status === 'Static Mode (Needs WinFsp)') return 'attention';
   return 'muted';
 }
@@ -701,6 +708,14 @@ function PeerRow({
 }) {
   const hasMod = peer.status !== 'Vanilla fallback' && peer.modName && peer.modName !== 'Vanilla';
   const tone = peerTone(peer, hidden);
+  const needsTrust = !hidden && !trusted && peer.status === 'Blocked: Unverified Upload';
+  const hasPendingAudio =
+    !hidden && !trusted && peer.status === 'Loaded' && Boolean(peer.audioPendingApproval);
+  const allowLabel = trusted
+    ? 'Allowed'
+    : needsTrust
+      ? customModActionLabel(peer)
+      : 'Allow';
   return (
     <li className="peer-row" data-tone={tone}>
       <HeroPortrait slug={peer.heroSlug} name={heroName} eager className="portrait-thumb" />
@@ -710,6 +725,21 @@ function PeerRow({
           {heroName}
           {hasMod ? ` \u00b7 ${peer.modName}` : ''}
         </div>
+        {needsTrust ? (
+          <div className="peer-meta">{customModMeta(peer)}</div>
+        ) : null}
+        {hasPendingAudio ? (
+          <div className="peer-audio-prompt">
+            <button
+              type="button"
+              className="peer-audio-btn"
+              disabled={busy}
+              onClick={() => onAllow(true)}
+            >
+              {pendingAudioActionLabel(peer)}
+            </button>
+          </div>
+        ) : null}
       </div>
       <span className="state-pill" data-tone={tone}>
         <span className="status-dot" />
@@ -737,12 +767,12 @@ function PeerRow({
         </button>
         <button
           type="button"
-          className="btn btn-ghost btn-sm"
+          className={needsTrust ? 'btn btn-primary btn-sm' : 'btn btn-ghost btn-sm'}
           disabled={busy}
           onClick={() => onAllow(!trusted)}
-          aria-pressed={trusted}
+          aria-pressed={!needsTrust && trusted}
         >
-          {trusted ? 'Allowed' : 'Allow'}
+          {allowLabel}
         </button>
       </div>
     </li>

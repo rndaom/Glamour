@@ -26,7 +26,7 @@ use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::config::{HeroModDescriptor, PeerStateWire, UiSyncProgress};
+use crate::config::{AudioLayerDescriptor, HeroModDescriptor, PeerStateWire, UiSyncProgress};
 use crate::engine::GlamourEngine;
 use crate::identity::{sha256_hex, short_prefix, to_hex, unix_now_secs};
 use gb_archive::{
@@ -421,6 +421,22 @@ struct ResolveHashResp {
     entry: Option<ModIndexEntry>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ModFlagCounts {
+    pub nsfw: u32,
+    pub broken: u32,
+    pub cheat: u32,
+}
+
+impl ModFlagCounts {
+    pub fn total(&self) -> u32 {
+        self.nsfw
+            .saturating_add(self.broken)
+            .saturating_add(self.cheat)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModIndexEntry {
@@ -432,6 +448,18 @@ pub struct ModIndexEntry {
     pub verified_sfw: bool,
     #[serde(default)]
     pub blocked: bool,
+    #[serde(default)]
+    pub flag_counts: Option<ModFlagCounts>,
+    #[serde(default)]
+    pub report_count: Option<u32>,
+}
+
+impl ModIndexEntry {
+    pub fn effective_report_count(&self) -> Option<u32> {
+        self.report_count
+            .or_else(|| self.flag_counts.as_ref().map(ModFlagCounts::total))
+            .filter(|&count| count > 0)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -533,6 +561,25 @@ enum UploadAttemptOutcome {
     Failed,
 }
 
+enum DecoupledSkinResolve {
+    GameBanana {
+        skin_sha: String,
+        skin_byte_size: u64,
+        skin_entry: ModIndexEntry,
+    },
+    NotGameBanana,
+    Blocked,
+    Cancelled,
+}
+
+enum AudioLayerPublishOutcome {
+    Published(AudioLayerDescriptor),
+    Blocked,
+    SkippedTooBig,
+    Cancelled,
+    Failed,
+}
+
 struct InFlightHeroUpload {
     token: u64,
     slice_key: String,
@@ -588,7 +635,13 @@ async fn sleep_or_cancel(delay: Duration, cancel_rx: Option<&mut watch::Receiver
 
 fn sig_from_mods(mods: &BTreeMap<String, HeroModDescriptor>) -> Vec<(String, String)> {
     mods.iter()
-        .map(|(slug, d)| (slug.clone(), d.slice_sha256.clone()))
+        .map(|(slug, d)| {
+            let key = match &d.audio_layer {
+                Some(al) => format!("{}+{}", d.slice_sha256, al.slice_sha256),
+                None => d.slice_sha256.clone(),
+            };
+            (slug.clone(), key)
+        })
         .collect()
 }
 
@@ -1384,6 +1437,80 @@ impl SyncClient {
             _ => None,
         };
 
+        // 0. Decoupled GameBanana Skin + Custom Audio publishing:
+        //    When a separate Skin mod AND Audio mod are both equipped (`skin.id != audio.id`),
+        //    check if the Skin resolves as an indexed GameBanana mod first. If so, keep the
+        //    GameBanana Skin as the primary descriptor and publish the Audio mod independently
+        //    as `audio_layer` so strangers can auto-load the GameBanana skin immediately while
+        //    gating only the custom audio under `allowStrangerCustomAudio` / Trust!
+        if let (Some(skin), Some(audio)) = (&loadout.skin, &loadout.audio)
+            && skin.id != audio.id
+        {
+            match self
+                .try_resolve_gamebanana_skin(
+                    base_url,
+                    lib,
+                    slug,
+                    &slice_key,
+                    skin,
+                    &mut cancel_rx,
+                )
+                .await
+            {
+                DecoupledSkinResolve::GameBanana {
+                    skin_sha,
+                    skin_byte_size,
+                    skin_entry,
+                } => {
+                    match self
+                        .resolve_or_upload_audio_layer(
+                            base_url,
+                            lib,
+                            slug,
+                            &slice_key,
+                            audio,
+                            report_part_progress_gen,
+                            &mut cancel_rx,
+                        )
+                        .await
+                    {
+                        AudioLayerPublishOutcome::Published(audio_layer) => {
+                            let skin_report_count = skin_entry.effective_report_count();
+                            self.engine.register_published_descriptor(
+                                slice_key,
+                                HeroModDescriptor {
+                                    hero_slug: slug.to_string(),
+                                    slice_sha256: skin_sha,
+                                    source: skin_entry.source,
+                                    gb_mod_id: skin_entry.gb_mod_id,
+                                    gb_file_id: skin_entry.gb_file_id,
+                                    download_url: skin_entry.download_url,
+                                    display_name: skin.display_name.clone(),
+                                    byte_size: skin_byte_size,
+                                    has_visuals: true,
+                                    has_audio: true,
+                                    nsfw: skin_entry.nsfw,
+                                    verified_sfw: skin_entry.verified_sfw,
+                                    audio_layer: Some(audio_layer),
+                                    report_count: skin_report_count,
+                                },
+                            );
+                            return HeroSyncOutcome::Published;
+                        }
+                        AudioLayerPublishOutcome::Blocked => return HeroSyncOutcome::Blocked,
+                        AudioLayerPublishOutcome::SkippedTooBig => {
+                            return HeroSyncOutcome::SkippedTooBig;
+                        }
+                        AudioLayerPublishOutcome::Cancelled => return HeroSyncOutcome::Cancelled,
+                        AudioLayerPublishOutcome::Failed => return HeroSyncOutcome::Failed,
+                    }
+                }
+                DecoupledSkinResolve::Blocked => return HeroSyncOutcome::Blocked,
+                DecoupledSkinResolve::Cancelled => return HeroSyncOutcome::Cancelled,
+                DecoupledSkinResolve::NotGameBanana => {}
+            }
+        }
+
         // 1. Check raw VPK hash first for single-mod loadouts (catches unmodified GameBanana mods cleanly).
         if let Some(m) = single_mod {
             if *cancel_rx.borrow() || !self.is_loadout_still_active(slug, &slice_key) {
@@ -1394,6 +1521,7 @@ impl SyncClient {
                 .await
             {
                 ResolveHashOutcome::Found(entry) => {
+                    let report_count = entry.effective_report_count();
                     self.engine.register_published_descriptor(
                         slice_key,
                         HeroModDescriptor {
@@ -1409,6 +1537,8 @@ impl SyncClient {
                             has_audio,
                             nsfw: entry.nsfw,
                             verified_sfw: entry.verified_sfw,
+                            audio_layer: None,
+                            report_count,
                         },
                     );
                     return HeroSyncOutcome::Published;
@@ -1484,6 +1614,7 @@ impl SyncClient {
             .await
         {
             ResolveHashOutcome::Found(entry) => {
+                let report_count = entry.effective_report_count();
                 self.engine.register_published_descriptor(
                     slice_key,
                     HeroModDescriptor {
@@ -1501,6 +1632,8 @@ impl SyncClient {
                         has_audio,
                         nsfw: entry.nsfw,
                         verified_sfw: entry.verified_sfw,
+                        audio_layer: None,
+                        report_count,
                     },
                 );
                 return HeroSyncOutcome::Published;
@@ -1548,6 +1681,7 @@ impl SyncClient {
                     .await
                 {
                     ResolveHashOutcome::Found(entry) => {
+                        let report_count = entry.effective_report_count();
                         self.engine.register_published_descriptor(
                             slice_key,
                             HeroModDescriptor {
@@ -1565,6 +1699,8 @@ impl SyncClient {
                                 has_audio,
                                 nsfw: entry.nsfw,
                                 verified_sfw: entry.verified_sfw,
+                                audio_layer: None,
+                                report_count,
                             },
                         );
                         return HeroSyncOutcome::Published;
@@ -1656,22 +1792,27 @@ impl SyncClient {
                     return HeroSyncOutcome::Blocked;
                 }
                 let desc = match entry_opt {
-                    Some(entry) => HeroModDescriptor {
-                        hero_slug: slug.to_string(),
-                        slice_sha256: wire_sha.clone(),
-                        source: entry.source,
-                        gb_mod_id: entry.gb_mod_id,
-                        gb_file_id: entry.gb_file_id,
-                        download_url: entry
-                            .download_url
-                            .or_else(|| Some(format!("{base_url}/v1/slices/{wire_sha}"))),
-                        display_name,
-                        byte_size: wire_len,
-                        has_visuals,
-                        has_audio,
-                        nsfw: entry.nsfw,
-                        verified_sfw: entry.verified_sfw,
-                    },
+                    Some(entry) => {
+                        let report_count = entry.effective_report_count();
+                        HeroModDescriptor {
+                            hero_slug: slug.to_string(),
+                            slice_sha256: wire_sha.clone(),
+                            source: entry.source,
+                            gb_mod_id: entry.gb_mod_id,
+                            gb_file_id: entry.gb_file_id,
+                            download_url: entry
+                                .download_url
+                                .or_else(|| Some(format!("{base_url}/v1/slices/{wire_sha}"))),
+                            display_name,
+                            byte_size: wire_len,
+                            has_visuals,
+                            has_audio,
+                            nsfw: entry.nsfw,
+                            verified_sfw: entry.verified_sfw,
+                            audio_layer: None,
+                            report_count,
+                        }
+                    }
                     None => HeroModDescriptor {
                         hero_slug: slug.to_string(),
                         slice_sha256: wire_sha.clone(),
@@ -1685,6 +1826,8 @@ impl SyncClient {
                         has_audio,
                         nsfw: false,
                         verified_sfw: false,
+                        audio_layer: None,
+                        report_count: None,
                     },
                 };
                 self.engine.register_published_descriptor(slice_key, desc);
@@ -1698,6 +1841,339 @@ impl SyncClient {
                 HeroSyncOutcome::Cancelled
             }
             UploadAttemptOutcome::Failed => HeroSyncOutcome::Failed,
+        }
+    }
+
+    async fn try_resolve_gamebanana_skin(
+        &self,
+        base_url: &str,
+        lib: &crate::library::LocalModLibrary,
+        slug: &str,
+        slice_key: &str,
+        skin: &crate::library::LocalHeroMod,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> DecoupledSkinResolve {
+        if *cancel_rx.borrow() || !self.is_loadout_still_active(slug, slice_key) {
+            return DecoupledSkinResolve::Cancelled;
+        }
+        // Check raw VPK hash first when the skin mod has no bundled audio.
+        if !skin.has_audio {
+            match self
+                .resolve_hash(base_url, &skin.raw_vpk_sha256, Some(cancel_rx))
+                .await
+            {
+                ResolveHashOutcome::Found(entry) if entry.source == "gamebanana" => {
+                    return DecoupledSkinResolve::GameBanana {
+                        skin_sha: skin.raw_vpk_sha256.clone(),
+                        skin_byte_size: skin.slice_byte_size,
+                        skin_entry: entry,
+                    };
+                }
+                ResolveHashOutcome::Blocked => return DecoupledSkinResolve::Blocked,
+                ResolveHashOutcome::Cancelled => return DecoupledSkinResolve::Cancelled,
+                ResolveHashOutcome::Found(_) | ResolveHashOutcome::NotFound => {}
+            }
+        }
+        if *cancel_rx.borrow() || !self.is_loadout_still_active(slug, slice_key) {
+            return DecoupledSkinResolve::Cancelled;
+        }
+        // Check skin-only exported slice hash as well (covers multi-hero GB packs or combo skin mods).
+        let lib_clone = lib.clone();
+        let skin_clone = skin.clone();
+        let Ok(Ok((skin_bytes, skin_slice_sha))) = tokio::task::spawn_blocking(move || {
+            lib_clone.export_combined_hero_slice_vpk(Some(&skin_clone), None)
+        })
+        .await
+        else {
+            return DecoupledSkinResolve::NotGameBanana;
+        };
+        if *cancel_rx.borrow() || !self.is_loadout_still_active(slug, slice_key) {
+            return DecoupledSkinResolve::Cancelled;
+        }
+        match self
+            .resolve_hash(base_url, &skin_slice_sha, Some(cancel_rx))
+            .await
+        {
+            ResolveHashOutcome::Found(entry) if entry.source == "gamebanana" => {
+                DecoupledSkinResolve::GameBanana {
+                    skin_sha: skin_slice_sha,
+                    skin_byte_size: skin_bytes.len() as u64,
+                    skin_entry: entry,
+                }
+            }
+            ResolveHashOutcome::Blocked => DecoupledSkinResolve::Blocked,
+            ResolveHashOutcome::Cancelled => DecoupledSkinResolve::Cancelled,
+            ResolveHashOutcome::Found(_) | ResolveHashOutcome::NotFound => {
+                DecoupledSkinResolve::NotGameBanana
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_or_upload_audio_layer(
+        &self,
+        base_url: &str,
+        lib: &crate::library::LocalModLibrary,
+        slug: &str,
+        slice_key: &str,
+        audio: &crate::library::LocalHeroMod,
+        report_part_progress_gen: Option<u64>,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> AudioLayerPublishOutcome {
+        let audio_name = audio.display_name.clone();
+        if *cancel_rx.borrow() || !self.is_loadout_still_active(slug, slice_key) {
+            return AudioLayerPublishOutcome::Cancelled;
+        }
+
+        // 1. Check raw VPK hash first when the audio mod is audio-only.
+        if !audio.has_visuals {
+            match self
+                .resolve_hash(base_url, &audio.raw_vpk_sha256, Some(cancel_rx))
+                .await
+            {
+                ResolveHashOutcome::Found(entry) => {
+                    let report_count = entry.effective_report_count();
+                    let download_url = if entry.source == "gamebanana" {
+                        entry.download_url
+                    } else {
+                        entry.download_url.or_else(|| {
+                            Some(format!("{base_url}/v1/slices/{}", audio.raw_vpk_sha256))
+                        })
+                    };
+                    return AudioLayerPublishOutcome::Published(AudioLayerDescriptor {
+                        slice_sha256: audio.raw_vpk_sha256.clone(),
+                        source: entry.source,
+                        gb_mod_id: entry.gb_mod_id,
+                        gb_file_id: entry.gb_file_id,
+                        download_url,
+                        display_name: audio_name,
+                        byte_size: audio.slice_byte_size,
+                        nsfw: entry.nsfw,
+                        verified_sfw: entry.verified_sfw,
+                        report_count,
+                    });
+                }
+                ResolveHashOutcome::Blocked => return AudioLayerPublishOutcome::Blocked,
+                ResolveHashOutcome::Cancelled => return AudioLayerPublishOutcome::Cancelled,
+                ResolveHashOutcome::NotFound => {}
+            }
+        }
+
+        let mut heavy_permit = if audio.slice_byte_size > SINGLE_PUT_MAX_BYTES as u64 {
+            let permit = tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel_rx) => return AudioLayerPublishOutcome::Cancelled,
+                res = self.heavy_upload_sem.acquire() => match res {
+                    Ok(p) => p,
+                    Err(_) => return AudioLayerPublishOutcome::Failed,
+                },
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        if *cancel_rx.borrow() || !self.is_loadout_still_active(slug, slice_key) {
+            return AudioLayerPublishOutcome::Cancelled;
+        }
+
+        // 2. Export standalone audio-only slice VPK.
+        let lib_clone = lib.clone();
+        let audio_clone = audio.clone();
+        let (vpk_bytes, vpk_sha) = match tokio::task::spawn_blocking(move || {
+            lib_clone.export_combined_hero_slice_vpk(None, Some(&audio_clone))
+        })
+        .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                eprintln!("[glamour-sync] failed to export audio_layer slice for {slug}: {e}");
+                return AudioLayerPublishOutcome::Failed;
+            }
+            Err(e) => {
+                eprintln!("[glamour-sync] audio_layer export worker failed for {slug}: {e}");
+                return AudioLayerPublishOutcome::Failed;
+            }
+        };
+        if *cancel_rx.borrow() || !self.is_loadout_still_active(slug, slice_key) {
+            return AudioLayerPublishOutcome::Cancelled;
+        }
+        if vpk_bytes.len() > MAX_UNTRUSTED_VPK_BYTES {
+            return AudioLayerPublishOutcome::SkippedTooBig;
+        }
+
+        // 3. Deduplicate against raw audio slice hash.
+        match self.resolve_hash(base_url, &vpk_sha, Some(cancel_rx)).await {
+            ResolveHashOutcome::Found(entry) => {
+                let report_count = entry.effective_report_count();
+                let download_url = if entry.source == "gamebanana" {
+                    entry.download_url
+                } else {
+                    entry
+                        .download_url
+                        .or_else(|| Some(format!("{base_url}/v1/slices/{vpk_sha}")))
+                };
+                return AudioLayerPublishOutcome::Published(AudioLayerDescriptor {
+                    slice_sha256: vpk_sha,
+                    source: entry.source,
+                    gb_mod_id: entry.gb_mod_id,
+                    gb_file_id: entry.gb_file_id,
+                    download_url,
+                    display_name: audio_name,
+                    byte_size: vpk_bytes.len() as u64,
+                    nsfw: entry.nsfw,
+                    verified_sfw: entry.verified_sfw,
+                    report_count,
+                });
+            }
+            ResolveHashOutcome::Blocked => return AudioLayerPublishOutcome::Blocked,
+            ResolveHashOutcome::Cancelled => return AudioLayerPublishOutcome::Cancelled,
+            ResolveHashOutcome::NotFound => {}
+        }
+
+        // 4. Optional zstd wire compression for > 32 MiB audio layers.
+        let vpk_sha_orig = vpk_sha.clone();
+        let (wire_bytes, wire_sha, was_compressed) = match tokio::task::spawn_blocking(move || {
+            prepare_wire_slice(vpk_bytes, vpk_sha)
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => return AudioLayerPublishOutcome::Failed,
+        };
+        if *cancel_rx.borrow() || !self.is_loadout_still_active(slug, slice_key) {
+            return AudioLayerPublishOutcome::Cancelled;
+        }
+        if was_compressed && wire_sha != vpk_sha_orig {
+            match self
+                .resolve_hash(base_url, &wire_sha, Some(cancel_rx))
+                .await
+            {
+                ResolveHashOutcome::Found(entry) => {
+                    let report_count = entry.effective_report_count();
+                    let download_url = if entry.source == "gamebanana" {
+                        entry.download_url
+                    } else {
+                        entry
+                            .download_url
+                            .or_else(|| Some(format!("{base_url}/v1/slices/{wire_sha}")))
+                    };
+                    return AudioLayerPublishOutcome::Published(AudioLayerDescriptor {
+                        slice_sha256: wire_sha,
+                        source: entry.source,
+                        gb_mod_id: entry.gb_mod_id,
+                        gb_file_id: entry.gb_file_id,
+                        download_url,
+                        display_name: audio_name,
+                        byte_size: wire_bytes.len() as u64,
+                        nsfw: entry.nsfw,
+                        verified_sfw: entry.verified_sfw,
+                        report_count,
+                    });
+                }
+                ResolveHashOutcome::Blocked => return AudioLayerPublishOutcome::Blocked,
+                ResolveHashOutcome::Cancelled => return AudioLayerPublishOutcome::Cancelled,
+                ResolveHashOutcome::NotFound => {}
+            }
+        }
+
+        if wire_bytes.len() > SINGLE_PUT_MAX_BYTES && heavy_permit.is_none() {
+            let permit = tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel_rx) => return AudioLayerPublishOutcome::Cancelled,
+                res = self.heavy_upload_sem.acquire() => match res {
+                    Ok(p) => p,
+                    Err(_) => return AudioLayerPublishOutcome::Failed,
+                },
+            };
+            heavy_permit = Some(permit);
+        } else if wire_bytes.len() <= SINGLE_PUT_MAX_BYTES {
+            drop(heavy_permit.take());
+        }
+
+        let _upload_permit = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel_rx) => return AudioLayerPublishOutcome::Cancelled,
+            res = self.upload_sem.acquire() => match res {
+                Ok(p) => p,
+                Err(_) => return AudioLayerPublishOutcome::Failed,
+            },
+        };
+        if *cancel_rx.borrow() || !self.is_loadout_still_active(slug, slice_key) {
+            return AudioLayerPublishOutcome::Cancelled;
+        }
+
+        let wire_len = wire_bytes.len() as u64;
+        let upload_outcome = if wire_bytes.len() <= SINGLE_PUT_MAX_BYTES {
+            self.upload_slice(
+                base_url,
+                &wire_sha,
+                wire_bytes,
+                slug,
+                &audio_name,
+                false,
+                true,
+                Some(cancel_rx),
+            )
+            .await
+        } else {
+            self.upload_slice_multipart_inner(
+                base_url,
+                &wire_sha,
+                &wire_bytes,
+                MULTIPART_PART_BYTES,
+                slug,
+                &audio_name,
+                false,
+                true,
+                report_part_progress_gen,
+                Some(cancel_rx),
+            )
+            .await
+        };
+
+        drop(_upload_permit);
+        drop(heavy_permit);
+
+        match upload_outcome {
+            UploadAttemptOutcome::Uploaded(entry_opt) => {
+                if entry_opt.as_ref().is_some_and(|e| e.blocked) {
+                    return AudioLayerPublishOutcome::Blocked;
+                }
+                let layer = match entry_opt {
+                    Some(entry) => {
+                        let report_count = entry.effective_report_count();
+                        AudioLayerDescriptor {
+                            slice_sha256: wire_sha.clone(),
+                            source: entry.source,
+                            gb_mod_id: entry.gb_mod_id,
+                            gb_file_id: entry.gb_file_id,
+                            download_url: entry
+                                .download_url
+                                .or_else(|| Some(format!("{base_url}/v1/slices/{wire_sha}"))),
+                            display_name: audio_name,
+                            byte_size: wire_len,
+                            nsfw: entry.nsfw,
+                            verified_sfw: entry.verified_sfw,
+                            report_count,
+                        }
+                    }
+                    None => AudioLayerDescriptor {
+                        slice_sha256: wire_sha.clone(),
+                        source: "r2".into(),
+                        gb_mod_id: None,
+                        gb_file_id: None,
+                        download_url: Some(format!("{base_url}/v1/slices/{wire_sha}")),
+                        display_name: audio_name,
+                        byte_size: wire_len,
+                        nsfw: false,
+                        verified_sfw: false,
+                        report_count: None,
+                    },
+                };
+                AudioLayerPublishOutcome::Published(layer)
+            }
+            UploadAttemptOutcome::Cancelled => AudioLayerPublishOutcome::Cancelled,
+            UploadAttemptOutcome::Failed => AudioLayerPublishOutcome::Failed,
         }
     }
 
@@ -3328,8 +3804,13 @@ impl SyncClient {
         };
 
         let primary_is_gb = self.is_gamebanana_url(&validated_primary);
+        let primary_has_audio = desc.has_audio && desc.audio_layer.is_none();
         let resolved_vpk: Option<(Vec<u8>, String)> = if !primary_is_gb {
-            if !self.engine.is_r2_fallback_allowed_for_peer(Some(peer_id)) {
+            if !self.engine.is_r2_allowed_for_descriptor(
+                Some(peer_id),
+                desc.has_visuals,
+                primary_has_audio,
+            ) {
                 return;
             }
             self.download_and_decode_r2_bytes_only(&primary_url, base_clean, expected_sha)
@@ -3363,7 +3844,11 @@ impl SyncClient {
             if from_gb.is_some() {
                 from_gb
             } else if primary_url != r2_url
-                && self.engine.is_r2_fallback_allowed_for_peer(Some(peer_id))
+                && self.engine.is_r2_allowed_for_descriptor(
+                    Some(peer_id),
+                    desc.has_visuals,
+                    primary_has_audio,
+                )
             {
                 self.download_and_decode_r2_bytes_only(&r2_url, base_clean, expected_sha)
                     .await
@@ -3467,6 +3952,86 @@ impl SyncClient {
             return Err(PeerDownloadError::InvalidHash(desc.slice_sha256.clone()));
         };
 
+        let Some(ref audio_layer) = desc.audio_layer else {
+            return self
+                .fetch_and_apply_primary_slice_scoped(
+                    base_url,
+                    req_epoch,
+                    peer_id,
+                    hero_slug,
+                    desc,
+                    &expected_sha,
+                    false,
+                )
+                .await;
+        };
+
+        let plan = self
+            .engine
+            .peer_fetch_plan(req_epoch, peer_id, hero_slug, desc);
+        let mut primary_res: Option<Result<PeerFetchOutcome, PeerDownloadError>> = None;
+        if plan.need_primary {
+            primary_res = Some(
+                self.fetch_and_apply_primary_slice_scoped(
+                    base_url,
+                    req_epoch,
+                    peer_id,
+                    hero_slug,
+                    desc,
+                    &expected_sha,
+                    true,
+                )
+                .await,
+            );
+        }
+
+        let plan_after = self
+            .engine
+            .peer_fetch_plan(req_epoch, peer_id, hero_slug, desc);
+        if plan_after.need_audio_layer {
+            let audio_res = self
+                .fetch_and_apply_audio_layer_scoped(
+                    base_url,
+                    req_epoch,
+                    peer_id,
+                    hero_slug,
+                    &expected_sha,
+                    audio_layer,
+                )
+                .await;
+            if primary_res.is_none() {
+                return audio_res;
+            }
+            if let Err(ref e) = audio_res {
+                eprintln!(
+                    "[glamour-dl] decoupled audio_layer failed hero={hero_slug} sha={} err={e}",
+                    short_prefix(&audio_layer.slice_sha256, 8)
+                );
+            }
+        }
+
+        match primary_res {
+            Some(res) => res,
+            None => Ok(PeerFetchOutcome {
+                source: PeerFetchSource::LocalCache,
+                applied_sha256: expected_sha,
+                archive_entry: None,
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_and_apply_primary_slice_scoped(
+        &self,
+        base_url: &str,
+        req_epoch: u64,
+        peer_id: Option<&str>,
+        hero_slug: &str,
+        desc: &HeroModDescriptor,
+        expected_sha: &str,
+        has_decoupled_audio_layer: bool,
+    ) -> Result<PeerFetchOutcome, PeerDownloadError> {
+        let expected_sha = expected_sha.to_string();
         // Deduplicate concurrent downloads for the exact same (match_epoch, hero_slug, sha256, peer_id) (AGT-C2).
         let dedup_key = (
             req_epoch,
@@ -3544,8 +4109,13 @@ impl SyncClient {
         };
 
         let primary_is_gb = self.is_gamebanana_url(&validated_primary);
+        let primary_has_audio = desc.has_audio && !has_decoupled_audio_layer;
         if !primary_is_gb {
-            if !self.engine.is_r2_fallback_allowed_for_peer(peer_id) {
+            if !self.engine.is_r2_allowed_for_descriptor(
+                peer_id,
+                desc.has_visuals,
+                primary_has_audio,
+            ) {
                 let status = if self.engine.settings().streamer_sfw_only {
                     "Blocked: Streamer SFW"
                 } else {
@@ -3683,9 +4253,14 @@ impl SyncClient {
         };
 
         // SRV-C2 client defense: ONLY fall back from a failed GameBanana download to R2 when
-        // current safety/trust policy allows R2 uploads for this peer (never when
-        // `streamer_sfw_only == true` or when `!allow_stranger_uploads && !peer_trusted`!).
-        if primary_url != r2_url && self.engine.is_r2_fallback_allowed_for_peer(peer_id) {
+        // current safety/trust policy allows R2 uploads for this peer & layer!
+        if primary_url != r2_url
+            && self.engine.is_r2_allowed_for_descriptor(
+                peer_id,
+                desc.has_visuals,
+                primary_has_audio,
+            )
+        {
             eprintln!(
                 "[glamour-sync] GameBanana download failed for {hero_slug} ({primary_failure:?}); trying R2 fallback {r2_url}"
             );
@@ -3941,6 +4516,583 @@ impl SyncClient {
             Ok(true) => {
                 if applied_sha != expected_sha {
                     self.store_derived_slice_pointer(expected_sha, hero_slug, &applied_sha)
+                        .await;
+                }
+                Ok(PeerFetchOutcome {
+                    source,
+                    applied_sha256: applied_sha,
+                    archive_entry: None,
+                })
+            }
+            _ => Err(PeerDownloadError::EngineRejected),
+        }
+    }
+
+    async fn apply_peer_audio_layer_blocking(
+        &self,
+        req_epoch: u64,
+        peer_id: Option<String>,
+        descriptor_sha: String,
+        hero_slug: String,
+        applied_audio_sha: String,
+        vpk_bytes: Vec<u8>,
+    ) -> Result<bool, PeerDownloadError> {
+        let engine = Arc::clone(&self.engine);
+        tokio::task::spawn_blocking(move || {
+            engine.apply_downloaded_peer_audio_layer_for_epoch(
+                req_epoch,
+                peer_id.as_deref(),
+                Some(&descriptor_sha),
+                &hero_slug,
+                &applied_audio_sha,
+                &vpk_bytes,
+            )
+        })
+        .await
+        .map_err(|_| PeerDownloadError::EngineRejected)?
+        .map_err(|_| PeerDownloadError::EngineRejected)
+    }
+
+    async fn try_apply_audio_layer_from_local_cache(
+        &self,
+        req_epoch: u64,
+        peer_id: Option<&str>,
+        descriptor_sha: &str,
+        expected_audio_sha: &str,
+        hero_slug: &str,
+    ) -> Option<Result<PeerFetchOutcome, PeerDownloadError>> {
+        let cached = self.engine.cached_blob_path(expected_audio_sha);
+        if cached.exists() {
+            match tokio::fs::read(&cached).await {
+                Ok(bytes)
+                    if bytes.len() <= MAX_DIRECT_SLICE_BYTES
+                        && detect_payload_format(&bytes) == PayloadFormat::Vpk
+                        && sha256_hex(&bytes) == expected_audio_sha =>
+                {
+                    self.engine.touch_cached_blob(&cached);
+                    return Some(
+                        match self
+                            .apply_peer_audio_layer_blocking(
+                                req_epoch,
+                                peer_id.map(str::to_string),
+                                descriptor_sha.to_string(),
+                                hero_slug.to_string(),
+                                expected_audio_sha.to_string(),
+                                bytes,
+                            )
+                            .await
+                        {
+                            Ok(true) => Ok(PeerFetchOutcome {
+                                source: PeerFetchSource::LocalCache,
+                                applied_sha256: expected_audio_sha.to_string(),
+                                archive_entry: None,
+                            }),
+                            _ => Err(PeerDownloadError::EngineRejected),
+                        },
+                    );
+                }
+                _ => {
+                    let _ = tokio::fs::remove_file(&cached).await;
+                }
+            }
+        }
+
+        if let Some(pointer_path) = self.derived_slice_pointer_path(expected_audio_sha, hero_slug)
+            && pointer_path.exists()
+        {
+            if let Ok(raw_ptr) = tokio::fs::read_to_string(&pointer_path).await
+                && let Some(derived_sha) = normalize_sha256(&raw_ptr)
+            {
+                let derived_blob = self.engine.cached_blob_path(&derived_sha);
+                if let Ok(bytes) = tokio::fs::read(&derived_blob).await
+                    && bytes.len() <= MAX_DIRECT_SLICE_BYTES
+                    && detect_payload_format(&bytes) == PayloadFormat::Vpk
+                    && sha256_hex(&bytes) == derived_sha
+                {
+                    self.engine.touch_cached_blob(&derived_blob);
+                    return Some(
+                        match self
+                            .apply_peer_audio_layer_blocking(
+                                req_epoch,
+                                peer_id.map(str::to_string),
+                                descriptor_sha.to_string(),
+                                hero_slug.to_string(),
+                                derived_sha.clone(),
+                                bytes,
+                            )
+                            .await
+                        {
+                            Ok(true) => Ok(PeerFetchOutcome {
+                                source: PeerFetchSource::LocalDerivedCache,
+                                applied_sha256: derived_sha,
+                                archive_entry: None,
+                            }),
+                            _ => Err(PeerDownloadError::EngineRejected),
+                        },
+                    );
+                }
+            }
+            let _ = tokio::fs::remove_file(&pointer_path).await;
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_and_apply_audio_layer_scoped(
+        &self,
+        base_url: &str,
+        req_epoch: u64,
+        peer_id: Option<&str>,
+        hero_slug: &str,
+        descriptor_sha: &str,
+        audio_layer: &AudioLayerDescriptor,
+    ) -> Result<PeerFetchOutcome, PeerDownloadError> {
+        let Some(expected_audio_sha) = normalize_sha256(&audio_layer.slice_sha256) else {
+            self.engine.mark_peer_audio_download_failed_for_epoch(
+                req_epoch,
+                peer_id,
+                Some(descriptor_sha),
+                hero_slug,
+                "Blocked: Hash Mismatch",
+            );
+            return Err(PeerDownloadError::InvalidHash(
+                audio_layer.slice_sha256.clone(),
+            ));
+        };
+
+        let dedup_key = (
+            req_epoch,
+            hero_slug.to_string(),
+            format!("audio:{expected_audio_sha}"),
+            peer_id.map(str::to_string),
+        );
+        let _dl_guard = {
+            let mut g = self
+                .in_flight_downloads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !g.insert(dedup_key.clone()) {
+                return Err(PeerDownloadError::Unavailable(
+                    "audio layer download already in flight".into(),
+                ));
+            }
+            InFlightKeyGuard {
+                set: Arc::clone(&self.in_flight_downloads),
+                key: Some(dedup_key),
+            }
+        };
+
+        let _sem_permit = self
+            .download_sem
+            .acquire()
+            .await
+            .map_err(|_| PeerDownloadError::Unavailable("download semaphore closed".into()))?;
+
+        if self.engine.match_epoch() != req_epoch {
+            return Err(PeerDownloadError::Unavailable("match epoch changed".into()));
+        }
+
+        if let Some(cached_outcome) = self
+            .try_apply_audio_layer_from_local_cache(
+                req_epoch,
+                peer_id,
+                descriptor_sha,
+                &expected_audio_sha,
+                hero_slug,
+            )
+            .await
+        {
+            return cached_outcome;
+        }
+
+        let base_clean = base_url.trim_end_matches('/');
+        let r2_url = format!("{base_clean}/v1/slices/{expected_audio_sha}");
+        let primary_url = match audio_layer
+            .download_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(u) if u.starts_with("http://") || u.starts_with("https://") => u.to_string(),
+            Some(rel) if rel.starts_with('/') => format!("{base_clean}{rel}"),
+            Some(other) => other.to_string(),
+            None if audio_layer.source == "gamebanana"
+                && audio_layer.gb_file_id.is_some_and(|id| id > 0) =>
+            {
+                format!(
+                    "https://gamebanana.com/dl/{}",
+                    audio_layer.gb_file_id.unwrap()
+                )
+            }
+            None => r2_url.clone(),
+        };
+
+        let validated_primary = match validate_download_url_with_mirrors(
+            &primary_url,
+            base_clean,
+            &self.loopback_gb_mirrors,
+        ) {
+            Ok(url) => url,
+            Err(reason) => {
+                self.engine.mark_peer_audio_download_failed_for_epoch(
+                    req_epoch,
+                    peer_id,
+                    Some(descriptor_sha),
+                    hero_slug,
+                    "Blocked: Unsafe URL",
+                );
+                return Err(PeerDownloadError::UnsafeUrl(reason));
+            }
+        };
+
+        let primary_is_gb = self.is_gamebanana_url(&validated_primary);
+        if !primary_is_gb {
+            if !self
+                .engine
+                .is_r2_allowed_for_descriptor(peer_id, false, true)
+            {
+                let status = if self.engine.settings().streamer_sfw_only {
+                    "Blocked: Streamer SFW"
+                } else {
+                    "Blocked: Unverified Upload"
+                };
+                self.engine.mark_peer_audio_download_failed_for_epoch(
+                    req_epoch,
+                    peer_id,
+                    Some(descriptor_sha),
+                    hero_slug,
+                    status,
+                );
+                return Err(PeerDownloadError::Unavailable(status.into()));
+            }
+            return self
+                .fetch_direct_r2_audio_layer(
+                    &primary_url,
+                    base_clean,
+                    req_epoch,
+                    peer_id,
+                    hero_slug,
+                    descriptor_sha,
+                    &expected_audio_sha,
+                    PeerFetchSource::DirectR2,
+                )
+                .await;
+        }
+
+        let primary_failure = match self
+            .download_bounded(&primary_url, base_clean, MAX_GB_ARCHIVE_BYTES)
+            .await
+        {
+            Ok((raw_bytes, _)) => {
+                let catalog = Arc::clone(&self.engine.catalog);
+                let hero = hero_slug.to_string();
+                let exp = expected_audio_sha.clone();
+                let extracted = tokio::task::spawn_blocking(move || {
+                    extract_hero_slice_from_payload(
+                        &raw_bytes,
+                        &catalog,
+                        &hero,
+                        Some(&exp),
+                        &ArchiveLimits::default(),
+                    )
+                })
+                .await;
+                match extracted {
+                    Ok(Ok(resolved)) => {
+                        if resolved.hash_match.is_some() {
+                            let applied_sha = resolved.vpk_sha256.clone();
+                            let source = match resolved.source_format {
+                                PayloadFormat::Zip => PeerFetchSource::GameBananaZip,
+                                _ => PeerFetchSource::GameBananaDirectVpk,
+                            };
+                            return match self
+                                .apply_peer_audio_layer_blocking(
+                                    req_epoch,
+                                    peer_id.map(str::to_string),
+                                    descriptor_sha.to_string(),
+                                    hero_slug.to_string(),
+                                    applied_sha.clone(),
+                                    resolved.vpk_bytes,
+                                )
+                                .await
+                            {
+                                Ok(true) => {
+                                    if applied_sha != expected_audio_sha {
+                                        self.store_derived_slice_pointer(
+                                            &expected_audio_sha,
+                                            hero_slug,
+                                            &applied_sha,
+                                        )
+                                        .await;
+                                    }
+                                    Ok(PeerFetchOutcome {
+                                        source,
+                                        applied_sha256: applied_sha,
+                                        archive_entry: resolved.selected_archive_entry,
+                                    })
+                                }
+                                _ => Err(PeerDownloadError::EngineRejected),
+                            };
+                        }
+                        PrimaryGbFailure::HashMismatch
+                    }
+                    Ok(Err(arch_err)) if arch_err.is_hard_security_rejection() => {
+                        let msg = arch_err.to_string();
+                        self.engine.mark_peer_audio_download_failed_for_epoch(
+                            req_epoch,
+                            peer_id,
+                            Some(descriptor_sha),
+                            hero_slug,
+                            "Blocked: Unsafe Archive",
+                        );
+                        return Err(PeerDownloadError::UnsafeArchive(msg));
+                    }
+                    Ok(Err(arch_err)) => match arch_err {
+                        gb_archive::ArchiveError::OversizedPayload { .. }
+                        | gb_archive::ArchiveError::SlicedVpkOversized { .. } => {
+                            PrimaryGbFailure::Oversized
+                        }
+                        other => PrimaryGbFailure::Unavailable(other.to_string()),
+                    },
+                    Err(join_err) => {
+                        PrimaryGbFailure::Unavailable(format!("archive worker failed: {join_err}"))
+                    }
+                }
+            }
+            Err(DownloadFailure::UnsafeUrl(reason)) => {
+                self.engine.mark_peer_audio_download_failed_for_epoch(
+                    req_epoch,
+                    peer_id,
+                    Some(descriptor_sha),
+                    hero_slug,
+                    "Blocked: Unsafe URL",
+                );
+                return Err(PeerDownloadError::UnsafeUrl(reason));
+            }
+            Err(DownloadFailure::BlockedRedirect(reason)) => {
+                self.engine.mark_peer_audio_download_failed_for_epoch(
+                    req_epoch,
+                    peer_id,
+                    Some(descriptor_sha),
+                    hero_slug,
+                    "Blocked: Unsafe URL",
+                );
+                return Err(PeerDownloadError::BlockedRedirect(reason));
+            }
+            Err(DownloadFailure::Oversized) => PrimaryGbFailure::Oversized,
+            Err(DownloadFailure::HttpStatus(code)) => {
+                PrimaryGbFailure::Unavailable(format!("GameBanana HTTP {code}"))
+            }
+            Err(DownloadFailure::Transport(msg)) => PrimaryGbFailure::Unavailable(msg),
+        };
+
+        if primary_url != r2_url
+            && self
+                .engine
+                .is_r2_allowed_for_descriptor(peer_id, false, true)
+        {
+            return self
+                .fetch_direct_r2_audio_layer(
+                    &r2_url,
+                    base_clean,
+                    req_epoch,
+                    peer_id,
+                    hero_slug,
+                    descriptor_sha,
+                    &expected_audio_sha,
+                    PeerFetchSource::R2FallbackAfterGameBanana,
+                )
+                .await;
+        }
+
+        match primary_failure {
+            PrimaryGbFailure::HashMismatch => {
+                self.engine.mark_peer_audio_download_failed_for_epoch(
+                    req_epoch,
+                    peer_id,
+                    Some(descriptor_sha),
+                    hero_slug,
+                    "Blocked: Hash Mismatch",
+                );
+                Err(PeerDownloadError::HashMismatch)
+            }
+            PrimaryGbFailure::Oversized => {
+                self.engine.mark_peer_audio_download_failed_for_epoch(
+                    req_epoch,
+                    peer_id,
+                    Some(descriptor_sha),
+                    hero_slug,
+                    "Blocked: Oversized",
+                );
+                Err(PeerDownloadError::Oversized)
+            }
+            PrimaryGbFailure::Unavailable(reason) => {
+                self.engine.mark_peer_audio_download_failed_for_epoch(
+                    req_epoch,
+                    peer_id,
+                    Some(descriptor_sha),
+                    hero_slug,
+                    "Vanilla fallback",
+                );
+                Err(PeerDownloadError::Unavailable(reason))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_direct_r2_audio_layer(
+        &self,
+        url: &str,
+        base_clean: &str,
+        req_epoch: u64,
+        peer_id: Option<&str>,
+        hero_slug: &str,
+        descriptor_sha: &str,
+        expected_audio_sha: &str,
+        source: PeerFetchSource,
+    ) -> Result<PeerFetchOutcome, PeerDownloadError> {
+        let (wire_bytes, wire_sha_actual) = match self
+            .download_bounded(url, base_clean, MAX_DIRECT_SLICE_BYTES)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(DownloadFailure::Oversized) => {
+                self.engine.mark_peer_audio_download_failed_for_epoch(
+                    req_epoch,
+                    peer_id,
+                    Some(descriptor_sha),
+                    hero_slug,
+                    "Blocked: Oversized",
+                );
+                return Err(PeerDownloadError::Oversized);
+            }
+            Err(DownloadFailure::UnsafeUrl(reason)) => {
+                self.engine.mark_peer_audio_download_failed_for_epoch(
+                    req_epoch,
+                    peer_id,
+                    Some(descriptor_sha),
+                    hero_slug,
+                    "Blocked: Unsafe URL",
+                );
+                return Err(PeerDownloadError::UnsafeUrl(reason));
+            }
+            Err(DownloadFailure::BlockedRedirect(reason)) => {
+                self.engine.mark_peer_audio_download_failed_for_epoch(
+                    req_epoch,
+                    peer_id,
+                    Some(descriptor_sha),
+                    hero_slug,
+                    "Blocked: Unsafe URL",
+                );
+                return Err(PeerDownloadError::BlockedRedirect(reason));
+            }
+            Err(DownloadFailure::HttpStatus(code)) => {
+                self.engine.mark_peer_audio_download_failed_for_epoch(
+                    req_epoch,
+                    peer_id,
+                    Some(descriptor_sha),
+                    hero_slug,
+                    "Vanilla fallback",
+                );
+                return Err(PeerDownloadError::Unavailable(format!("HTTP {code}")));
+            }
+            Err(DownloadFailure::Transport(msg)) => {
+                self.engine.mark_peer_audio_download_failed_for_epoch(
+                    req_epoch,
+                    peer_id,
+                    Some(descriptor_sha),
+                    hero_slug,
+                    "Vanilla fallback",
+                );
+                return Err(PeerDownloadError::Unavailable(msg));
+            }
+        };
+
+        let format = detect_payload_format(&wire_bytes);
+        if !matches!(format, PayloadFormat::Vpk | PayloadFormat::SyncBundle) {
+            self.engine.mark_peer_audio_download_failed_for_epoch(
+                req_epoch,
+                peer_id,
+                Some(descriptor_sha),
+                hero_slug,
+                "Blocked: Corrupt VPK",
+            );
+            return Err(PeerDownloadError::CorruptVpk(
+                "audio layer payload is neither a VPK v2 archive nor a SYNC v1 bundle".into(),
+            ));
+        }
+
+        if wire_sha_actual != expected_audio_sha {
+            self.engine.mark_peer_audio_download_failed_for_epoch(
+                req_epoch,
+                peer_id,
+                Some(descriptor_sha),
+                hero_slug,
+                "Blocked: Hash Mismatch",
+            );
+            return Err(PeerDownloadError::HashMismatch);
+        }
+
+        let (vpk_bytes, applied_sha) = match format {
+            PayloadFormat::Vpk => (wire_bytes, expected_audio_sha.to_string()),
+            PayloadFormat::SyncBundle => {
+                let decoded = tokio::task::spawn_blocking(move || {
+                    decode_sync_bundle(&wire_bytes, MAX_DIRECT_SLICE_BYTES)
+                })
+                .await
+                .map_err(|e| {
+                    self.engine.mark_peer_audio_download_failed_for_epoch(
+                        req_epoch,
+                        peer_id,
+                        Some(descriptor_sha),
+                        hero_slug,
+                        "Blocked: Corrupt VPK",
+                    );
+                    PeerDownloadError::CorruptVpk(format!("SYNC decode worker failed: {e}"))
+                })?
+                .map_err(|e| {
+                    self.engine.mark_peer_audio_download_failed_for_epoch(
+                        req_epoch,
+                        peer_id,
+                        Some(descriptor_sha),
+                        hero_slug,
+                        "Blocked: Corrupt VPK",
+                    );
+                    PeerDownloadError::CorruptVpk(e.to_string())
+                })?;
+
+                if detect_payload_format(&decoded) != PayloadFormat::Vpk {
+                    self.engine.mark_peer_audio_download_failed_for_epoch(
+                        req_epoch,
+                        peer_id,
+                        Some(descriptor_sha),
+                        hero_slug,
+                        "Blocked: Corrupt VPK",
+                    );
+                    return Err(PeerDownloadError::CorruptVpk(
+                        "decoded SYNC audio layer payload is not a valid VPK v2 archive".into(),
+                    ));
+                }
+                let decoded_sha = sha256_hex(&decoded);
+                (decoded, decoded_sha)
+            }
+            _ => unreachable!(),
+        };
+
+        match self
+            .apply_peer_audio_layer_blocking(
+                req_epoch,
+                peer_id.map(str::to_string),
+                descriptor_sha.to_string(),
+                hero_slug.to_string(),
+                applied_sha.clone(),
+                vpk_bytes,
+            )
+            .await
+        {
+            Ok(true) => {
+                if applied_sha != expected_audio_sha {
+                    self.store_derived_slice_pointer(expected_audio_sha, hero_slug, &applied_sha)
                         .await;
                 }
                 Ok(PeerFetchOutcome {
