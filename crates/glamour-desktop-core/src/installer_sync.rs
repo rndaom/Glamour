@@ -16,9 +16,9 @@ use crate::branding::{
 };
 use crate::steam_vdf::{
     PatchLocalConfigResult, SteamAccount, compose_launch_options,
-    discover_steam_accounts_for_launcher, discover_steam_root, is_steam_running, launch_steam,
-    normalize_cmp_path, patch_localconfig_file, request_steam_shutdown,
-    resolve_existing_citadel_dir, strip_launch_options,
+    discover_steam_accounts_for_launcher, discover_steam_root, is_steam_running,
+    launcher_matches_expected, launch_steam, normalize_cmp_path, patch_localconfig_file,
+    request_steam_shutdown, resolve_existing_citadel_dir, strip_launch_options,
 };
 use crate::{Error, Result};
 
@@ -524,6 +524,15 @@ pub fn runtime_prefix_needs_sync(prefix: &Path, bundle: &RuntimeBundlePaths) -> 
         return true;
     }
 
+    #[cfg(target_os = "windows")]
+    if windows_launcher_scripts_need_sync(prefix, &bundle.launcher_dir) {
+        return true;
+    }
+    #[cfg(not(target_os = "windows"))]
+    if linux_launcher_scripts_need_sync(prefix, &bundle.launcher_dir) {
+        return true;
+    }
+
     let installed_manifest = prefix.join("panorama").join("dist").join("manifest.json");
     match &bundle.panorama_manifest {
         Some(src) if src.is_file() => !files_identical(src, &installed_manifest),
@@ -531,9 +540,122 @@ pub fn runtime_prefix_needs_sync(prefix: &Path, bundle: &RuntimeBundlePaths) -> 
     }
 }
 
-/// Silently refreshes an *already-installed* runtime prefix when the bundled `glamour-agent` or
-/// Panorama UI assets differ from what is installed (e.g. after upgrading the desktop app or
-/// rebuilding Panorama assets). Does nothing if Glamour has not been installed into `prefix` yet.
+fn normalize_ps1_template(raw: &str) -> String {
+    const STAMPED_VARS: &[&str] = &[
+        "$InstalledAgentBin",
+        "$InstalledDesktopBin",
+        "$InstalledPanoramaDir",
+        "$InstalledCitadelDir",
+        "$InstalledConfigDir",
+        "$InstalledServerUrl",
+        "$InstalledBridgeUrl",
+    ];
+    let stripped = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let mut out = String::with_capacity(stripped.len());
+    for line in stripped.lines() {
+        let clean_line = line.trim_end_matches('\r');
+        // Normalize ONLY quoted string-literal assignments (`$Installed* = "..."` or `'...'`),
+        // NOT runtime logic lines like `$InstalledAgentBin = Remove-WinVerbatimPrefix $InstalledAgentBin`.
+        if let Some(var) = STAMPED_VARS.iter().find(|v| {
+            clean_line
+                .strip_prefix(&format!("{v} = "))
+                .is_some_and(|rhs| rhs.starts_with('"') || rhs.starts_with('\''))
+        }) {
+            out.push_str(var);
+            out.push_str(" = \"\"");
+        } else {
+            out.push_str(clean_line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn normalize_sh_template(raw: &str) -> String {
+    const STAMPED_VARS: &[&str] = &[
+        "INSTALLED_AGENT_BIN",
+        "INSTALLED_DESKTOP_BIN",
+        "INSTALLED_PANORAMA_DIR",
+        "INSTALLED_CITADEL_DIR",
+        "INSTALLED_CONFIG_DIR",
+        "INSTALLED_SERVER_URL",
+        "INSTALLED_BRIDGE_URL",
+    ];
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let clean_line = line.trim_end_matches('\r');
+        if let Some(var) = STAMPED_VARS.iter().find(|v| {
+            clean_line
+                .strip_prefix(&format!("{v}="))
+                .is_some_and(|rhs| rhs.starts_with('"') || rhs.starts_with('\''))
+        }) {
+            out.push_str(var);
+            out.push_str("=\"\"");
+        } else {
+            out.push_str(clean_line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Returns `true` when installed Windows launcher scripts (`glamour-launch.cmd` or
+/// `glamour-launch.ps1`) are missing or differ in logic from `launcher_dir` (ignoring stamped
+/// per-machine `$Installed*` assignments and UTF-8 BOM / CRLF differences).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn windows_launcher_scripts_need_sync(prefix: &Path, launcher_dir: &Path) -> bool {
+    let cmd_src = launcher_dir.join("glamour-launch.cmd");
+    let cmd_dst = prefix.join("glamour-launch.cmd");
+    if !cmd_dst.is_file() || (cmd_src.is_file() && !files_identical(&cmd_src, &cmd_dst)) {
+        return true;
+    }
+
+    let ps1_src = launcher_dir.join("glamour-launch.ps1");
+    let ps1_dst = prefix.join("glamour-launch.ps1");
+    if !ps1_dst.is_file() {
+        return true;
+    }
+    if ps1_src.is_file() {
+        let (Ok(raw_src), Ok(raw_dst)) = (
+            std::fs::read_to_string(&ps1_src),
+            std::fs::read_to_string(&ps1_dst),
+        ) else {
+            return true;
+        };
+        if normalize_ps1_template(&raw_src) != normalize_ps1_template(&raw_dst) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when installed `glamour-launch.sh` is missing or differs in logic from
+/// `launcher_dir` (ignoring stamped per-machine `INSTALLED_*` assignments).
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(crate) fn linux_launcher_scripts_need_sync(prefix: &Path, launcher_dir: &Path) -> bool {
+    let sh_src = launcher_dir.join("glamour-launch.sh");
+    let sh_dst = prefix.join("glamour-launch.sh");
+    if !sh_dst.is_file() {
+        return true;
+    }
+    if sh_src.is_file() {
+        let (Ok(raw_src), Ok(raw_dst)) = (
+            std::fs::read_to_string(&sh_src),
+            std::fs::read_to_string(&sh_dst),
+        ) else {
+            return true;
+        };
+        if normalize_sh_template(&raw_src) != normalize_sh_template(&raw_dst) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Silently refreshes an *already-installed* runtime prefix when the bundled `glamour-agent`,
+/// launcher scripts, or Panorama UI assets differ from what is installed (e.g. after upgrading the
+/// desktop app or rebuilding Panorama assets). Does nothing if Glamour has not been installed into
+/// `prefix` yet (and Steam has no Glamour launch options configured).
 pub fn sync_installed_runtime_if_needed(
     resource_dir: Option<&Path>,
     prefix_override: Option<&Path>,
@@ -542,7 +664,20 @@ pub fn sync_installed_runtime_if_needed(
     let prefix = prefix_override
         .map(Path::to_path_buf)
         .unwrap_or_else(canonical_runtime_prefix);
-    if !expected_launcher_path(&prefix).is_file() && !prefix.join("glamour-bundle.json").is_file() {
+    let expected_launcher = expected_launcher_path(&prefix);
+    let installed_in_prefix =
+        expected_launcher.is_file() || prefix.join("glamour-bundle.json").is_file();
+    let steam_root = discover_steam_root();
+    let configured_in_steam = !installed_in_prefix
+        && steam_root.as_deref().is_some_and(|root| {
+            discover_steam_accounts_for_launcher(root, &expected_launcher)
+                .iter()
+                .any(|a| {
+                    a.glamour_configured
+                        && launcher_matches_expected(&a.current_launch_options, &expected_launcher)
+                })
+        });
+    if !installed_in_prefix && !configured_in_steam {
         return Ok(None);
     }
 
@@ -554,7 +689,6 @@ pub fn sync_installed_runtime_if_needed(
     let config_dir = config_dir_override
         .map(Path::to_path_buf)
         .unwrap_or_else(default_config_dir);
-    let steam_root = discover_steam_root();
     let citadel_dir = resolve_existing_citadel_dir(None, steam_root.as_deref());
     let custom_server_url = {
         let settings = glamour_agent::config::GlamourSettings::load_or_default(
@@ -1384,4 +1518,150 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize> {
         }
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod launcher_diff_tests {
+    use super::*;
+
+    #[test]
+    fn windows_launcher_diff_ignores_stamped_paths_and_detects_cmd_or_ps1_body_changes() {
+        let base = std::env::temp_dir().join(format!(
+            "glamour_launcher_diff_win_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let bundle_dir = base.join("bundle");
+        let prefix = base.join("prefix");
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        std::fs::create_dir_all(&prefix).unwrap();
+
+        let cmd_v1 = "@echo off\r\npowershell -File \"%~dp0glamour-launch.ps1\" %*\r\n";
+        let ps1_v1 = "\
+$InstalledAgentBin = \"\"
+$InstalledPanoramaDir = \"\"
+$InstalledCitadelDir = \"\"
+Write-Host \"v1\"
+";
+        std::fs::write(bundle_dir.join("glamour-launch.cmd"), cmd_v1).unwrap();
+        std::fs::write(bundle_dir.join("glamour-launch.ps1"), ps1_v1).unwrap();
+
+        // Missing installed scripts -> needs sync.
+        assert!(windows_launcher_scripts_need_sync(&prefix, &bundle_dir));
+
+        // Stamp realistic Windows paths + UTF-8 BOM -> matches template, no sync needed!
+        std::fs::write(prefix.join("glamour-launch.cmd"), cmd_v1).unwrap();
+        let stamped = stamp_windows_launcher_ps1(
+            ps1_v1,
+            Path::new(r"C:\Users\Player\AppData\Local\Glamour\glamour-agent.exe"),
+            Path::new(r"C:\Users\Player\AppData\Local\Glamour\panorama\dist\files"),
+            Some(Path::new(r"C:\Games\Deadlock\game\citadel")),
+            None,
+            None,
+            None,
+        );
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(stamped.replace('\n', "\r\n").as_bytes());
+        std::fs::write(prefix.join("glamour-launch.ps1"), with_bom).unwrap();
+        assert!(!windows_launcher_scripts_need_sync(&prefix, &bundle_dir));
+
+        // Update bundled glamour-launch.ps1 body -> detected!
+        std::fs::write(
+            bundle_dir.join("glamour-launch.ps1"),
+            ps1_v1.replace("Write-Host \"v1\"", "Write-Host \"v2\""),
+        )
+        .unwrap();
+        assert!(windows_launcher_scripts_need_sync(&prefix, &bundle_dir));
+
+        // Restore ps1, update glamour-launch.cmd -> detected!
+        std::fs::write(bundle_dir.join("glamour-launch.ps1"), ps1_v1).unwrap();
+        assert!(!windows_launcher_scripts_need_sync(&prefix, &bundle_dir));
+        std::fs::write(
+            bundle_dir.join("glamour-launch.cmd"),
+            "@echo off\r\nrem v2\r\n",
+        )
+        .unwrap();
+        assert!(windows_launcher_scripts_need_sync(&prefix, &bundle_dir));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn linux_launcher_diff_ignores_stamped_paths_and_detects_script_changes() {
+        let base = std::env::temp_dir().join(format!(
+            "glamour_launcher_diff_lin_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let bundle_dir = base.join("bundle");
+        let prefix = base.join("prefix");
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        std::fs::create_dir_all(&prefix).unwrap();
+
+        let sh_v1 = "\
+#!/usr/bin/env bash
+INSTALLED_AGENT_BIN=\"\"
+INSTALLED_PANORAMA_DIR=\"\"
+INSTALLED_CITADEL_DIR=\"\"
+exec \"$@\"
+";
+        std::fs::write(bundle_dir.join("glamour-launch.sh"), sh_v1).unwrap();
+        let stamped = stamp_linux_launcher_script(
+            sh_v1,
+            Path::new("/home/u/.local/share/glamour/glamour-agent"),
+            Path::new("/home/u/.local/share/glamour/panorama/dist/files"),
+            Some(Path::new("/games/deadlock/game/citadel")),
+            None,
+            None,
+            None,
+        );
+        std::fs::write(prefix.join("glamour-launch.sh"), stamped).unwrap();
+        assert!(!linux_launcher_scripts_need_sync(&prefix, &bundle_dir));
+
+        std::fs::write(
+            bundle_dir.join("glamour-launch.sh"),
+            sh_v1.replace("exec \"$@\"", "exec \"$@\" -condebug"),
+        )
+        .unwrap();
+        assert!(linux_launcher_scripts_need_sync(&prefix, &bundle_dir));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ps1_normalizer_detects_logic_changes_on_non_literal_installed_var_lines_and_handles_desktop_bin() {
+        let repo_launcher = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../launcher");
+        let real_ps1 = std::fs::read_to_string(repo_launcher.join("glamour-launch.ps1")).unwrap();
+        let stamped = stamp_windows_launcher_ps1(
+            &real_ps1,
+            Path::new(r"C:\Users\Player\AppData\Local\Glamour\glamour-agent.exe"),
+            Path::new(r"C:\Users\Player\AppData\Local\Glamour\panorama\dist\files"),
+            Some(Path::new(r"C:\Games\Deadlock\game\citadel")),
+            None,
+            None,
+            None,
+        )
+        .replace(
+            "$InstalledDesktopBin = \"\"",
+            "$InstalledDesktopBin = 'C:\\Users\\Player\\AppData\\Local\\Glamour\\Glamour.exe'",
+        );
+        assert_eq!(
+            normalize_ps1_template(&real_ps1),
+            normalize_ps1_template(&stamped),
+            "stamped real glamour-launch.ps1 (including $InstalledDesktopBin) must normalize equal to template"
+        );
+
+        // Mutating runtime logic line `$InstalledAgentBin = Remove-WinVerbatimPrefix $InstalledAgentBin`
+        // MUST NOT be swallowed as a stamped literal assignment!
+        let mutated = real_ps1.replace(
+            "$InstalledAgentBin = Remove-WinVerbatimPrefix $InstalledAgentBin",
+            "$InstalledAgentBin = Remove-WinVerbatimPrefix ($InstalledAgentBin.Trim())",
+        );
+        assert_ne!(real_ps1, mutated);
+        assert_ne!(
+            normalize_ps1_template(&real_ps1),
+            normalize_ps1_template(&mutated),
+            "logic changes on `$InstalledAgentBin = Remove-WinVerbatimPrefix ...` must trigger launcher sync"
+        );
+    }
 }

@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::kv3_ast::{Kv3Document, Kv3Node, Kv3Value};
 use crate::remap::{
     NUM_SFX_ROTATING_GENS, SLOT_SFX_LG_COUNT, SLOT_SFX_LG_SIZE, SLOT_SFX_SM_COUNT,
-    SLOT_SFX_SM_SIZE,
+    SLOT_SFX_SM_SIZE, VRF_ALIGN_HEADROOM,
 };
 use crate::vpk::{VpkArchive, normalize_path};
 use crate::vrf::VrfResource;
@@ -325,11 +325,13 @@ impl HeroSoundSlotPlan {
                 Ok(())
             };
 
+            let sm_max_aligned = (SLOT_SFX_SM_SIZE as usize).saturating_sub(VRF_ALIGN_HEADROOM);
+            let lg_max_aligned = (SLOT_SFX_LG_SIZE as usize).saturating_sub(VRF_ALIGN_HEADROOM);
             let mut must_large = Vec::new();
             let mut loop_cues = Vec::new();
             let mut regular_cues = Vec::new();
             for cue in unique_cues {
-                if cue.2 > SLOT_SFX_SM_SIZE as usize {
+                if cue.2 > sm_max_aligned {
                     must_large.push(cue);
                 } else if cue.0.contains("_lp") {
                     loop_cues.push(cue);
@@ -344,7 +346,7 @@ impl HeroSoundSlotPlan {
             regular_cues.sort_by(by_desc_size);
 
             for (norm, compiled, stock_len) in must_large {
-                if stock_len <= SLOT_SFX_LG_SIZE as usize && next_lg < SLOT_SFX_LG_COUNT {
+                if stock_len <= lg_max_aligned && next_lg < SLOT_SFX_LG_COUNT {
                     let s = format!("sfx_lg_{next_lg:02}.vsnd");
                     next_lg += 1;
                     register_slot(norm, compiled, s)?;
@@ -365,8 +367,7 @@ impl HeroSoundSlotPlan {
                 register_slot(norm, compiled, stem)?;
             }
             for (norm, compiled, stock_len) in regular_cues {
-                let stem = if stock_len <= SLOT_SFX_LG_SIZE as usize && next_lg < SLOT_SFX_LG_COUNT
-                {
+                let stem = if stock_len <= lg_max_aligned && next_lg < SLOT_SFX_LG_COUNT {
                     let s = format!("sfx_lg_{next_lg:02}.vsnd");
                     next_lg += 1;
                     s
@@ -515,11 +516,7 @@ impl HeroSoundSlotPlan {
             else {
                 continue;
             };
-            let max_allowed = if stem.starts_with("sfx_sm_") {
-                SLOT_SFX_SM_SIZE as usize
-            } else {
-                SLOT_SFX_LG_SIZE as usize
-            };
+            let max_allowed = max_sfx_slot_payload_bytes(stem);
             if mod_bytes.len() <= max_allowed {
                 let slot_path_c = format!("sounds/glamour/{}/r{eff_gen}/{stem}_c", self.slug);
                 out.files.insert(slot_path_c, mod_bytes);
@@ -569,11 +566,7 @@ impl HeroSoundSlotPlan {
             if let Some(vpk) = mod_vpk
                 && let Some((_, mod_bytes)) = self.resolve_mod_override_bytes(stock_logical, vpk)?
             {
-                let max_allowed = if stem.starts_with("sfx_sm_") {
-                    SLOT_SFX_SM_SIZE as usize
-                } else {
-                    SLOT_SFX_LG_SIZE as usize
-                };
+                let max_allowed = max_sfx_slot_payload_bytes(stem);
                 if mod_bytes.len() <= max_allowed {
                     out.insert(slot_path_c, mod_bytes);
                     modded_count += 1;
@@ -604,11 +597,7 @@ impl HeroSoundSlotPlan {
             if let Some(vpk) = mod_vpk
                 && let Some((_, mod_bytes)) = self.resolve_mod_override_bytes(stock_logical, vpk)?
             {
-                let max_allowed = if stem.starts_with("sfx_sm_") {
-                    SLOT_SFX_SM_SIZE as usize
-                } else {
-                    SLOT_SFX_LG_SIZE as usize
-                };
+                let max_allowed = max_sfx_slot_payload_bytes(stem);
                 if mod_bytes.len() <= max_allowed {
                     out.insert(slot_path_c, mod_bytes);
                     modded_count += 1;
@@ -623,6 +612,17 @@ impl HeroSoundSlotPlan {
         }
         Ok((out, modded_count))
     }
+}
+
+/// Maximum raw `.vsnd_c` payload length that fits inside `stem`'s slot tier with room for
+/// `align_vrf_file_size_256` (up to 255 bytes of zero padding before streaming audio data).
+fn max_sfx_slot_payload_bytes(stem: &str) -> usize {
+    let slot_cap = if stem.starts_with("sfx_sm_") {
+        SLOT_SFX_SM_SIZE as usize
+    } else {
+        SLOT_SFX_LG_SIZE as usize
+    };
+    slot_cap.saturating_sub(VRF_ALIGN_HEADROOM)
 }
 
 /// Strips a seasonal event suffix (optionally followed by `_NN` digits) from a stock `.vsnd`
@@ -802,5 +802,76 @@ mod tests {
                 .as_slice(),
             b"MOD_BASE"
         );
+    }
+
+    #[test]
+    fn sound_switch_enforces_256_byte_vrf_alignment_headroom() {
+        use crate::remap::SLOT_SFX_LG_COUNT;
+
+        // Fill all 16 large slots plus 1 extra cue so the smallest cue lands in `sfx_sm_000.vsnd`.
+        let mut events = Vec::new();
+        let mut stock_blobs: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..=SLOT_SFX_LG_COUNT {
+            let logical = format!("sounds/abilities/atlas/cue_{i:02}.vsnd");
+            let compiled = format!("{logical}_c");
+            events.push((
+                format!("Hero_Atlas.Cue{i:02}"),
+                Kv3Node::object(vec![("vsnd_files".into(), Kv3Node::string(logical))]),
+            ));
+            let len = if i < SLOT_SFX_LG_COUNT { 4096 } else { 64 };
+            stock_blobs.push((compiled, vec![0x11u8; len]));
+        }
+        let se_doc = Kv3Document {
+            format_guid: [0u8; 16],
+            comp_method: 0,
+            root: Kv3Node::object(events),
+        };
+        let se_vrf = VrfResource {
+            header_version: RESOURCE_HEADER_VERSION,
+            resource_version: 1,
+            blocks: vec![VrfBlock {
+                tag: *b"DATA",
+                data: se_doc.serialize(false).unwrap(),
+            }],
+            trailing_data: Vec::new(),
+        }
+        .serialize()
+        .unwrap();
+
+        let mut stock_entries: Vec<(&str, &[u8])> =
+            vec![("soundevents/hero/abrams.vsndevts_c", &se_vrf)];
+        for (p, b) in &stock_blobs {
+            stock_entries.push((p.as_str(), b.as_slice()));
+        }
+        let stock = mk_vpk(&stock_entries);
+        let plan =
+            HeroSoundSlotPlan::build(&stock, "atlas", "soundevents/hero/abrams.vsndevts_c", 2)
+                .unwrap();
+
+        let sm_logical = format!("sounds/abilities/atlas/cue_{SLOT_SFX_LG_COUNT:02}.vsnd");
+        let sm_compiled = format!("{sm_logical}_c");
+        let stem = plan.stock_to_slot_stem.get(&sm_logical).unwrap();
+        assert!(
+            stem.starts_with("sfx_sm_"),
+            "expected small SFX slot for smallest cue, got {stem}"
+        );
+
+        let sm_max = (SLOT_SFX_SM_SIZE as usize) - VRF_ALIGN_HEADROOM;
+
+        // 1. Within 255 bytes of SLOT_SFX_SM_SIZE -> skipped as oversized (prevents align_vrf_file_size_256 overflow).
+        let near_cap_bytes = vec![0xAAu8; SLOT_SFX_SM_SIZE as usize - 100];
+        let near_mod = mk_vpk(&[(sm_compiled.as_str(), &near_cap_bytes)]);
+        let detailed_near = plan.materialize_mod_overrides_detailed(0, &near_mod).unwrap();
+        assert_eq!(detailed_near.modded_count, 0);
+        assert_eq!(detailed_near.skipped_oversized.len(), 1);
+        assert_eq!(detailed_near.skipped_oversized[0].1, near_cap_bytes.len());
+        assert_eq!(detailed_near.skipped_oversized[0].2, sm_max);
+
+        // 2. Exactly SLOT_SFX_SM_SIZE - VRF_ALIGN_HEADROOM -> accepted!
+        let exact_fit_bytes = vec![0xBBu8; sm_max];
+        let fit_mod = mk_vpk(&[(sm_compiled.as_str(), &exact_fit_bytes)]);
+        let detailed_fit = plan.materialize_mod_overrides_detailed(0, &fit_mod).unwrap();
+        assert_eq!(detailed_fit.modded_count, 1);
+        assert!(detailed_fit.skipped_oversized.is_empty());
     }
 }

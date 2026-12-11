@@ -3334,4 +3334,291 @@ describe("Server Security & Hardening Regression Suite", () => {
     expect(flagJson.nsfw).toBe(true);
     expect(flagJson.verifiedSfw).toBe(false);
   });
+
+  it("verifies R2 object existence on /v1/resolve-hash for r2Stored:true orphans & avPending GB records, and avoids 404 R2 downgrades", async () => {
+    const { env, ctx } = createTestEnv();
+    const uploader = await generateDeviceKeypair();
+    const now = Math.floor(Date.now() / 1000);
+
+    // 1. Orphaned r2Stored:true KV entry whose R2 object is absent (e.g. post-migration bucket)
+    const orphanBytes = makeVpkBytes("orphaned-r2-slice");
+    const orphanHash = await sha256Hex(orphanBytes);
+    await putModIndexRecord(env.MOD_INDEX, {
+      sha256: orphanHash,
+      source: "r2",
+      r2Stored: true,
+      downloadUrl: `/v1/slices/${orphanHash}`,
+      displayName: "Orphaned Skin",
+      heroSlug: "nano",
+      byteSize: orphanBytes.byteLength,
+      hasVisuals: true,
+      hasAudio: false,
+      sourceNsfw: false,
+      nsfw: false,
+      verifiedSfw: false,
+      blocked: false,
+      flagCounts: { nsfw: 0, broken: 0, cheat: 0 },
+      flagReporters: emptyFlagReporters(),
+      updatedAt: "2026-12-08T00:00:00.000Z",
+    });
+
+    const resolveOrphanBefore = (await (
+      await callWorker(
+        new Request("https://glamour.test/v1/resolve-hash", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sha256: orphanHash }),
+        }),
+        env,
+        ctx,
+      )
+    ).json()) as ResolveHashResponse;
+    expect(resolveOrphanBefore.found).toBe(false);
+
+    // Client self-heals by re-uploading the slice; resolve-hash and GET now succeed.
+    const putHeaders = await buildSignedAuthHeaders(
+      uploader.privateKey,
+      uploader.pubKeyHex,
+      now,
+      AUTH_ACTIONS.PUT_SLICE,
+      orphanHash,
+    );
+    const putRes = await callWorker(
+      new Request(`https://glamour.test/v1/slices/${orphanHash}`, {
+        method: "PUT",
+        headers: {
+          ...putHeaders,
+          [SLICE_HEADER_HERO]: "nano",
+          [SLICE_HEADER_NAME]: "Orphaned Skin",
+        },
+        body: orphanBytes,
+      }),
+      env,
+      ctx,
+    );
+    expect(putRes.status).toBe(201);
+
+    const resolveOrphanAfter = (await (
+      await callWorker(
+        new Request("https://glamour.test/v1/resolve-hash", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sha256: orphanHash }),
+        }),
+        env,
+        ctx,
+      )
+    ).json()) as ResolveHashResponse;
+    expect(resolveOrphanAfter.found).toBe(true);
+    expect(resolveOrphanAfter.entry?.source).toBe("r2");
+
+    const getRes = await callWorker(
+      new Request(`https://glamour.test/v1/slices/${orphanHash}`, { method: "GET" }),
+      env,
+      ctx,
+    );
+    expect(getRes.status).toBe(200);
+
+    // 2. Legacy pre-rename KV record (missing r2Stored field, synthesized as true) missing in R2 -> found: false
+    const legacyHash = await sha256Hex("legacy-synclock-record");
+    await env.MOD_INDEX.put(
+      `sha256:${legacyHash}`,
+      JSON.stringify({
+        sha256: legacyHash,
+        source: "r2",
+        byteSize: 4096,
+        nsfw: false,
+        blocked: false,
+        updatedAt: "2026-12-08T00:00:00.000Z",
+      }),
+    );
+    const resolveLegacy = (await (
+      await callWorker(
+        new Request("https://glamour.test/v1/resolve-hash", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sha256: legacyHash }),
+        }),
+        env,
+        ctx,
+      )
+    ).json()) as ResolveHashResponse;
+    expect(resolveLegacy.found).toBe(false);
+
+    // 3. Blocked orphaned r2Stored:true record still reports found: true + blocked: true
+    const blockedOrphanHash = await sha256Hex("blocked-orphan-r2");
+    await putModIndexRecord(env.MOD_INDEX, {
+      sha256: blockedOrphanHash,
+      source: "r2",
+      r2Stored: true,
+      byteSize: 2048,
+      sourceNsfw: false,
+      nsfw: false,
+      verifiedSfw: false,
+      blocked: true,
+      flagCounts: { nsfw: 0, broken: 0, cheat: 5 },
+      flagReporters: { nsfw: [], broken: [], cheat: ["a", "b", "c", "d", "e"] },
+      updatedAt: "2026-12-08T00:00:00.000Z",
+    });
+    const resolveBlocked = (await (
+      await callWorker(
+        new Request("https://glamour.test/v1/resolve-hash", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sha256: blockedOrphanHash }),
+        }),
+        env,
+        ctx,
+      )
+    ).json()) as ResolveHashResponse;
+    expect(resolveBlocked.found).toBe(true);
+    expect(resolveBlocked.entry?.blocked).toBe(true);
+
+    // 4. Hash-indexed avPending GameBanana record without R2 backing:
+    //    - resolve-hash returns found: false so uploaders can self-heal by uploading to R2
+    //    - enrichHeroModDescriptor keeps the trusted GB URL (verifiedSfw: false) rather than downgrading to a 404 R2 URL
+    const avBytes = makeVpkBytes("gb-av-pending-slice");
+    const avHash = await sha256Hex(avBytes);
+    await putModIndexRecord(env.MOD_INDEX, {
+      sha256: avHash,
+      source: "gamebanana",
+      gbModId: 912345,
+      gbFileId: 1998877,
+      downloadUrl: "https://gamebanana.com/dl/1998877",
+      displayName: "Pending AV Skin",
+      heroSlug: "atlas",
+      byteSize: avBytes.byteLength,
+      sourceNsfw: false,
+      r2Stored: false,
+      avPending: true,
+      nsfw: false,
+      verifiedSfw: false,
+      blocked: false,
+      flagCounts: { nsfw: 0, broken: 0, cheat: 0 },
+      flagReporters: emptyFlagReporters(),
+      updatedAt: "2026-12-10T00:00:00.000Z",
+    });
+
+    const resolveAvBefore = (await (
+      await callWorker(
+        new Request("https://glamour.test/v1/resolve-hash", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sha256: avHash }),
+        }),
+        env,
+        ctx,
+      )
+    ).json()) as ResolveHashResponse;
+    expect(resolveAvBefore.found).toBe(false);
+
+    const enrichedUnbacked = await enrichHeroModDescriptor(env.MOD_INDEX, {
+      heroSlug: "atlas",
+      sliceSha256: avHash,
+      source: "gamebanana",
+      gbModId: 912345,
+      gbFileId: 1998877,
+      downloadUrl: "https://evil.example/ignored.zip",
+      displayName: "Pending AV Skin",
+      byteSize: avBytes.byteLength,
+      hasVisuals: true,
+      hasAudio: false,
+      nsfw: false,
+      verifiedSfw: true,
+    });
+    expect(enrichedUnbacked?.source).toBe("gamebanana");
+    expect(enrichedUnbacked?.downloadUrl).toBe("https://gamebanana.com/dl/1998877");
+    expect(enrichedUnbacked?.verifiedSfw).toBe(false);
+
+    // Once uploaded to R2 (r2Stored: true), resolve-hash & enrichHeroModDescriptor serve it from R2 with verifiedSfw: false
+    const avPutHeaders = await buildSignedAuthHeaders(
+      uploader.privateKey,
+      uploader.pubKeyHex,
+      now,
+      AUTH_ACTIONS.PUT_SLICE,
+      avHash,
+    );
+    const avPutRes = await callWorker(
+      new Request(`https://glamour.test/v1/slices/${avHash}`, {
+        method: "PUT",
+        headers: { ...avPutHeaders, [SLICE_HEADER_HERO]: "atlas" },
+        body: avBytes,
+      }),
+      env,
+      ctx,
+    );
+    expect(avPutRes.status).toBe(201);
+    const avPutJson = (await avPutRes.json()) as {
+      entry?: { source: string; downloadUrl?: string; verifiedSfw: boolean };
+      descriptor?: { source: string; downloadUrl?: string; verifiedSfw: boolean };
+    };
+    expect(avPutJson.entry?.source).toBe("r2");
+    expect(avPutJson.entry?.downloadUrl).toBe(`/v1/slices/${avHash}`);
+    expect(avPutJson.entry?.verifiedSfw).toBe(false);
+    expect(avPutJson.descriptor?.source).toBe("r2");
+    expect(avPutJson.descriptor?.downloadUrl).toBe(`/v1/slices/${avHash}`);
+    expect(avPutJson.descriptor?.verifiedSfw).toBe(false);
+
+    const resolveAvAfter = (await (
+      await callWorker(
+        new Request("https://glamour.test/v1/resolve-hash", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sha256: avHash }),
+        }),
+        env,
+        ctx,
+      )
+    ).json()) as ResolveHashResponse;
+    expect(resolveAvAfter.found).toBe(true);
+    expect(resolveAvAfter.entry?.source).toBe("r2");
+    expect(resolveAvAfter.entry?.downloadUrl).toBe(`/v1/slices/${avHash}`);
+    expect(resolveAvAfter.entry?.verifiedSfw).toBe(false);
+
+    const enrichedBacked = await enrichHeroModDescriptor(
+      env.MOD_INDEX,
+      {
+        heroSlug: "atlas",
+        sliceSha256: avHash,
+        source: "gamebanana",
+        gbModId: 912345,
+        gbFileId: 1998877,
+        displayName: "Pending AV Skin",
+        byteSize: avBytes.byteLength,
+        hasVisuals: true,
+        hasAudio: false,
+        nsfw: false,
+        verifiedSfw: true,
+      },
+      env.MOD_SLICES,
+    );
+    expect(enrichedBacked?.source).toBe("r2");
+    expect(enrichedBacked?.downloadUrl).toBe(`/v1/slices/${avHash}`);
+    expect(enrichedBacked?.verifiedSfw).toBe(false);
+
+    // 5. Orphaned avPending + r2Stored:true record whose R2 object was deleted:
+    //    enrichHeroModDescriptor with R2 checks MOD_SLICES.head() and falls back to the verified GB URL
+    //    (verifiedSfw: false) instead of emitting a 404 R2 URL.
+    await env.MOD_SLICES.delete(`slices/${avHash}`);
+    const enrichedOrphanAv = await enrichHeroModDescriptor(
+      env.MOD_INDEX,
+      {
+        heroSlug: "atlas",
+        sliceSha256: avHash,
+        source: "gamebanana",
+        gbModId: 912345,
+        gbFileId: 1998877,
+        displayName: "Pending AV Skin",
+        byteSize: avBytes.byteLength,
+        hasVisuals: true,
+        hasAudio: false,
+        nsfw: false,
+        verifiedSfw: true,
+      },
+      env.MOD_SLICES,
+    );
+    expect(enrichedOrphanAv?.source).toBe("gamebanana");
+    expect(enrichedOrphanAv?.downloadUrl).toBe("https://gamebanana.com/dl/1998877");
+    expect(enrichedOrphanAv?.verifiedSfw).toBe(false);
+  });
 });

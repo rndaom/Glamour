@@ -14,10 +14,25 @@ export interface RosterWatcherOptions {
   api?: PanoramaDollar;
   rootPanel?: PanoramaPanel | null;
   pollIntervalSeconds?: number;
+  fastPollIntervalSeconds?: number;
   onReport: (cmd: Extract<AgentCommand, { cmd: 'report_roster' }>) => void;
 }
 
 const DEFAULT_POLL_INTERVAL_S = 1.5;
+const DEFAULT_FAST_POLL_INTERVAL_S = 0.25;
+
+const ROSTER_TRIGGER_GLOBAL_CLASSES: ReadonlySet<string> = new Set([
+  'ShowEscapeMenu',
+  'InHideout',
+  'connectedToHideout',
+  'GameStateWaitingForPlayersToJoin',
+  'GameStateHeroSelection',
+  'GameStateMatchIntro',
+  'GameStatePreGameWait',
+  'GameStateGameInProgress',
+  'GameStatePostGame',
+  'gScoreboardOpen',
+]);
 
 function isPanelValid(p: PanoramaPanel | null | undefined): p is PanoramaPanel {
   return !!(p && (!p.IsValid || p.IsValid()));
@@ -231,12 +246,14 @@ export class GlamourRosterWatcher {
   private readonly api: PanoramaDollar;
   private readonly rootPanel: PanoramaPanel | null;
   private readonly pollIntervalSeconds: number;
+  private readonly fastPollIntervalSeconds: number;
   private readonly onReport: (cmd: Extract<AgentCommand, { cmd: 'report_roster' }>) => void;
 
   private dynamicHeroIdMap: Record<string, string> | null = null;
   private lastSig: string | null = null;
   private lastRoster: RosterSnapshot = { localHeroSlug: null, players: [] };
   private hasReportedNonEmpty = false;
+  private inMatch = false;
   private pollTimer: PanoramaScheduleHandle | number | null = null;
   private globalClassHandle: number | null = null;
   private running = false;
@@ -245,6 +262,8 @@ export class GlamourRosterWatcher {
     this.api = options.api ?? $;
     this.rootPanel = options.rootPanel ?? this.safeContextPanel();
     this.pollIntervalSeconds = options.pollIntervalSeconds ?? DEFAULT_POLL_INTERVAL_S;
+    this.fastPollIntervalSeconds =
+      options.fastPollIntervalSeconds ?? Math.min(DEFAULT_FAST_POLL_INTERVAL_S, this.pollIntervalSeconds);
     this.onReport = options.onReport;
   }
 
@@ -256,13 +275,7 @@ export class GlamourRosterWatcher {
       const handle = this.api.RegisterForUnhandledEvent('GlobalClassChanged', (className: unknown) => {
         if (!this.running) return;
         const name = String(className ?? '');
-        if (
-          name === 'ShowEscapeMenu' ||
-          name === 'InHideout' ||
-          name === 'connectedToHideout' ||
-          name === 'GameStatePostGame' ||
-          name === 'gScoreboardOpen'
-        ) {
+        if (ROSTER_TRIGGER_GLOBAL_CLASSES.has(name)) {
           this.scanNow(false);
         }
       });
@@ -275,6 +288,21 @@ export class GlamourRosterWatcher {
 
     this.scanNow(false);
     this.scheduleNextPoll();
+  }
+
+  setInMatch(inMatch: boolean): void {
+    const prev = this.inMatch;
+    this.inMatch = inMatch;
+    if (!this.running) return;
+    if (inMatch && !prev) {
+      const hudRoot = findHudRootWithTopBar(this.rootPanel);
+      const snap = readTopBarRoster(hudRoot, this.dynamicHeroIdMap);
+      if (snap.players.length === 0) {
+        this.lastRoster = snap;
+        this.cancelPollTimer();
+        this.scheduleNextPoll();
+      }
+    }
   }
 
   stop(): void {
@@ -340,9 +368,24 @@ export class GlamourRosterWatcher {
     return true;
   }
 
+  private cancelPollTimer(): void {
+    if (this.pollTimer !== null) {
+      try {
+        this.api.CancelScheduled(this.pollTimer);
+      } catch {
+        // ignore
+      }
+      this.pollTimer = null;
+    }
+  }
+
   private scheduleNextPoll(): void {
     if (!this.running) return;
-    this.pollTimer = this.api.Schedule(this.pollIntervalSeconds, () => {
+    const interval =
+      this.inMatch && this.lastRoster.players.length === 0
+        ? this.fastPollIntervalSeconds
+        : this.pollIntervalSeconds;
+    this.pollTimer = this.api.Schedule(interval, () => {
       this.pollTimer = null;
       if (!this.running) return;
       this.scanNow(false);

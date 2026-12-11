@@ -225,19 +225,28 @@ export function recomputeModSafety(
 }
 
 export function toPublicModIndexEntry(record: StoredModIndexRecord): ModIndexEntry {
+  const serveAvPendingFromR2 =
+    !record.blocked &&
+    record.source === "gamebanana" &&
+    record.avPending === true &&
+    record.r2Stored === true;
   return {
     sha256: record.sha256,
-    source: record.source,
+    source: serveAvPendingFromR2 ? "r2" : record.source,
     ...(record.gbModId !== undefined ? { gbModId: record.gbModId } : {}),
     ...(record.gbFileId !== undefined ? { gbFileId: record.gbFileId } : {}),
-    ...(record.downloadUrl !== undefined ? { downloadUrl: record.downloadUrl } : {}),
+    ...(serveAvPendingFromR2
+      ? { downloadUrl: sliceDownloadRoute(record.sha256) }
+      : record.downloadUrl !== undefined
+        ? { downloadUrl: record.downloadUrl }
+        : {}),
     ...(record.displayName !== undefined ? { displayName: record.displayName } : {}),
     ...(record.heroSlug !== undefined ? { heroSlug: record.heroSlug } : {}),
     ...(record.byteSize !== undefined ? { byteSize: record.byteSize } : {}),
     ...(record.hasVisuals !== undefined ? { hasVisuals: record.hasVisuals } : {}),
     ...(record.hasAudio !== undefined ? { hasAudio: record.hasAudio } : {}),
     nsfw: record.nsfw,
-    verifiedSfw: record.verifiedSfw,
+    verifiedSfw: serveAvPendingFromR2 ? false : record.verifiedSfw,
     blocked: record.blocked,
     flagCounts: {
       nsfw: record.flagCounts.nsfw,
@@ -589,6 +598,7 @@ export async function recordModFlag(
 export async function enrichHeroModDescriptor(
   kv: KVNamespace,
   descriptor: HeroModDescriptor,
+  r2?: R2Bucket,
 ): Promise<HeroModDescriptor | null> {
   const sha256 = descriptor.sliceSha256.toLowerCase();
   const [hashRecord, initialGbRecord] = await Promise.all([
@@ -641,10 +651,25 @@ export async function enrichHeroModDescriptor(
       verifiedSfw =
         !nsfw && !hashRecord.nsfw && !hashRecord.blocked && hashRecord.verifiedSfw;
     } else if (hashRecord.source === "gamebanana") {
-      // Pending AV scan on hash-indexed GameBanana file: cannot verify SFW or trust as GB yet.
-      source = "r2";
+      // Pending AV scan on hash-indexed GameBanana file: never grant verifiedSfw.
+      // Only serve from R2 when an R2 copy is recorded AND verified present in R2 (when R2 is
+      // provided); otherwise keep the verified GB index downloadUrl (with verifiedSfw=false)
+      // instead of downgrading to an unbacked source="r2" URL that 404s.
       verifiedSfw = false;
-      downloadUrl = undefined;
+      const hasVerifiedR2 =
+        Boolean(hashRecord.r2Stored) &&
+        (r2 ? (await r2.head(r2SliceKey(sha256))) !== null : true);
+      if (hasVerifiedR2) {
+        source = "r2";
+        downloadUrl = sliceDownloadRoute(sha256);
+      } else if (hashRecord.downloadUrl && isAllowedGameBananaUrl(hashRecord.downloadUrl)) {
+        source = "gamebanana";
+        gbModId = hashRecord.gbModId ?? descriptor.gbModId;
+        gbFileId = hashRecord.gbFileId ?? descriptor.gbFileId;
+        downloadUrl = hashRecord.downloadUrl;
+      } else {
+        return null;
+      }
     } else {
       source = "r2";
       downloadUrl = sliceDownloadRoute(sha256);

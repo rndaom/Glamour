@@ -63,6 +63,10 @@ fn main() {
         glamour_lib::run_headless_uninstall_cleanup();
         return;
     }
+    if std::env::args().skip(1).any(|a| a == "--sync-runtime") {
+        glamour_lib::run_headless_sync_runtime();
+        return;
+    }
 
     #[cfg(target_os = "linux")]
     configure_linux_webkit_env();

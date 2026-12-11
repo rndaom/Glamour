@@ -1431,3 +1431,134 @@ async fn live_ws_match_session_reconnects_reannounces_loadout_and_sends_hero_con
     engine.clear_crash_sentinel();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn late_peer_audio_concurrent_rotation_and_wraparound_never_mounts_wrong_gen() {
+    let base = unique_temp_dir("concurrent_audio_rot");
+    let stock = build_synthetic_stock_vpk(&base);
+    let library = base.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+
+    // Local player equips an `atlas` audio mod so we verify local audio survives every rotation + wraparound.
+    let (local_atlas_vpk, _) = build_hero_audio_vpk_bytes("atlas", 2400);
+    std::fs::write(library.join("local_atlas_sfx.vpk"), &local_atlas_vpk).unwrap();
+
+    let settings = GlamourSettings {
+        allow_stranger_uploads: true,
+        vanilla_when_peer_unmodded: false,
+        ..Default::default()
+    };
+    let engine = init_engine(&base, Arc::clone(&stock), Some(settings));
+    let _ = engine.on_match_found("match_audio_rot_wrap".into());
+    engine.on_map_loading("start");
+    assert_eq!(engine.snapshot().sound_gen, 1);
+
+    let peer_specs = [
+        ("peer_nano", "nano", 3100i16),
+        ("peer_chrono", "chrono", 3500i16),
+        ("peer_inferno", "inferno", 3900i16),
+        ("peer_forge", "forge", 4300i16),
+    ];
+    let mut peer_vpks: BTreeMap<&str, (Vec<u8>, String)> = BTreeMap::new();
+    let mut room_peers = Vec::new();
+    for (peer_id, slug, amp) in peer_specs {
+        let (vpk, _) = build_hero_audio_vpk_bytes(slug, amp);
+        let sha = sha256_hex(&vpk);
+        let mut mods = BTreeMap::new();
+        let mut desc = make_descriptor(
+            slug,
+            sha.clone(),
+            "r2",
+            &format!("Late Audio {slug}"),
+            vpk.len() as u64,
+            false,
+            false,
+        );
+        desc.has_visuals = false;
+        desc.has_audio = true;
+        mods.insert(slug.to_string(), desc);
+        room_peers.push(PeerStateWire {
+            device_id: peer_id.to_string(),
+            roster_heroes: vec![slug.to_string()],
+            confirmed_hero: Some(slug.to_string()),
+            mods,
+        });
+        peer_vpks.insert(slug, (vpk, sha));
+    }
+
+    let needed = engine.process_room_state(&room_peers, Instant::now() + Duration::from_secs(5));
+    assert_eq!(needed.len(), 4);
+
+    // Mount the first two late peer audio mods CONCURRENTLY to stress `sound_gen` rotation contention.
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let (nano_vpk, nano_sha) = peer_vpks.get("nano").unwrap().clone();
+    let (chrono_vpk, chrono_sha) = peer_vpks.get("chrono").unwrap().clone();
+    let eng_a = Arc::clone(&engine);
+    let eng_b = Arc::clone(&engine);
+    let bar_a = Arc::clone(&barrier);
+    let bar_b = Arc::clone(&barrier);
+    let t1 = std::thread::spawn(move || {
+        bar_a.wait();
+        eng_a
+            .apply_downloaded_peer_mod("nano", &nano_sha, &nano_vpk)
+            .expect("apply nano late audio")
+    });
+    let t2 = std::thread::spawn(move || {
+        bar_b.wait();
+        eng_b
+            .apply_downloaded_peer_mod("chrono", &chrono_sha, &chrono_vpk)
+            .expect("apply chrono late audio")
+    });
+    assert!(t1.join().unwrap(), "nano late audio mount must succeed");
+    assert!(t2.join().unwrap(), "chrono late audio mount must succeed");
+    assert_eq!(
+        engine.snapshot().sound_gen,
+        3,
+        "two concurrent late audio mounts after map load must advance sound_gen 1 -> 2 -> 3"
+    );
+
+    // Mount two more late audio mods to wrap `sound_gen` around 3 -> 0 -> 1.
+    for slug in ["inferno", "forge"] {
+        let (vpk, sha) = peer_vpks.get(slug).unwrap();
+        assert!(
+            engine
+                .apply_downloaded_peer_mod(slug, sha, vpk)
+                .expect("apply sequential late audio"),
+            "late audio mount for {slug} must succeed"
+        );
+    }
+    let final_gen = engine.snapshot().sound_gen;
+    assert_eq!(
+        final_gen, 1,
+        "four late audio rotations from r1 must wrap cleanly around NUM_ROTATING_GENS (1->2->3->0->1)"
+    );
+
+    // Every mounted hero (all 4 peers + local `atlas`) MUST have active audio on `r{final_gen}`!
+    for slug in ["atlas", "nano", "chrono", "inferno", "forge"] {
+        let plan = engine.sound_plans.get(slug).unwrap();
+        let stem = plan
+            .stock_to_slot_stem
+            .get(&format!("sounds/abilities/{slug}/cast.vsnd"))
+            .unwrap();
+        let expected_slot = format!("sounds/glamour/{slug}/r{final_gen}/{stem}_c");
+        assert!(
+            engine.bank.has_active_file(slug, &expected_slot),
+            "hero '{slug}' must have active audio populated at final rotated slot {expected_slot}"
+        );
+    }
+    // Pure-audio late peer mounts must report status == "Loaded" and missed_window == false.
+    let snap = engine.snapshot();
+    for (_, slug, _) in peer_specs {
+        let p = snap
+            .match_state
+            .peers
+            .iter()
+            .find(|p| p.hero_slug == slug)
+            .unwrap();
+        assert_eq!(p.status, "Loaded");
+        assert!(!p.missed_window);
+    }
+
+    engine.clear_crash_sentinel();
+    let _ = std::fs::remove_dir_all(&base);
+}

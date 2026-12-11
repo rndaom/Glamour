@@ -4,8 +4,9 @@
 #[path = "gb_archive.rs"]
 pub mod gb_archive;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::error::Error as StdError;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,8 +20,11 @@ use sha2::{Digest, Sha256};
 use glamour_vrf::slice_codec::{decode_sync_bundle, encode_sync_zstd};
 use glamour_vrf::vpk::MAX_UNTRUSTED_VPK_BYTES;
 use thiserror::Error;
+use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::config::{HeroModDescriptor, PeerStateWire, UiSyncProgress};
 use crate::engine::GlamourEngine;
@@ -52,6 +56,9 @@ const MULTIPART_COMPLETE_MIN_TIMEOUT_SECS: u64 = 90;
 const MULTIPART_COMPLETE_MAX_TIMEOUT_SECS: u64 = 180;
 const MULTIPART_ABORT_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// RFC 8305 Happy Eyeballs stagger delay before starting the next address family in parallel so
+/// blackholed/flaky IPv6 routes on Windows never stall match WS joins by 3–11+ seconds.
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 const WS_LEAVE_TIMEOUT: Duration = Duration::from_millis(350);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
 const WS_PONG_TIMEOUT: Duration = Duration::from_secs(15);
@@ -646,6 +653,175 @@ impl Drop for SyncProgressGuard {
     }
 }
 
+struct PrefetchKeyGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for PrefetchKeyGuard {
+    fn drop(&mut self) {
+        let mut g = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        g.remove(&self.key);
+    }
+}
+
+/// Interleaves IPv6 and IPv4 socket addresses per RFC 8305 §4 (starting with the first family
+/// returned by DNS) so neither family monopolizes connection attempts.
+pub(crate) fn interleave_addrs_rfc8305(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut v6 = VecDeque::new();
+    let mut v4 = VecDeque::new();
+    let mut seen = HashSet::with_capacity(addrs.len());
+    let first_is_v6 = addrs.first().is_some_and(SocketAddr::is_ipv6);
+    for a in addrs {
+        if !seen.insert(a) {
+            continue;
+        }
+        if a.is_ipv6() {
+            v6.push_back(a);
+        } else {
+            v4.push_back(a);
+        }
+    }
+    let mut out = Vec::with_capacity(v6.len() + v4.len());
+    let mut take_v6 = first_is_v6;
+    while !v6.is_empty() || !v4.is_empty() {
+        if take_v6 {
+            if let Some(a) = v6.pop_front() {
+                out.push(a);
+            } else if let Some(a) = v4.pop_front() {
+                out.push(a);
+            }
+        } else if let Some(a) = v4.pop_front() {
+            out.push(a);
+        } else if let Some(a) = v6.pop_front() {
+            out.push(a);
+        }
+        take_v6 = !take_v6;
+    }
+    out
+}
+
+/// RFC 8305 Happy Eyeballs parallel IPv4+IPv6 TCP connector.
+///
+/// Races interleaved candidate addresses staggered by `attempt_delay`, advancing immediately when
+/// an attempt fails fast, and cancels all remaining pending attempts as soon as the first TCP
+/// handshake succeeds.
+pub(crate) async fn connect_tcp_happy_eyeballs(
+    addrs: Vec<SocketAddr>,
+    attempt_delay: Duration,
+) -> std::io::Result<TcpStream> {
+    let ordered = interleave_addrs_rfc8305(addrs);
+    if ordered.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "no socket addresses resolved",
+        ));
+    }
+
+    let mut pending = ordered.into_iter();
+    let mut attempts: JoinSet<std::io::Result<TcpStream>> = JoinSet::new();
+    let mut last_err: Option<std::io::Error> = None;
+
+    if let Some(first) = pending.next() {
+        attempts.spawn(async move { TcpStream::connect(first).await });
+    }
+
+    loop {
+        if let Some(next_addr) = pending.next() {
+            let sleep = tokio::time::sleep(attempt_delay);
+            tokio::pin!(sleep);
+            tokio::select! {
+                biased;
+                joined = attempts.join_next(), if !attempts.is_empty() => {
+                    match joined {
+                        Some(Ok(Ok(stream))) => {
+                            let _ = stream.set_nodelay(true);
+                            attempts.abort_all();
+                            return Ok(stream);
+                        }
+                        Some(Ok(Err(e))) => {
+                            last_err = Some(e);
+                            // RFC 8305 §5: on fast failure, immediately try the next address.
+                            attempts.spawn(async move { TcpStream::connect(next_addr).await });
+                        }
+                        Some(Err(_)) | None => {
+                            attempts.spawn(async move { TcpStream::connect(next_addr).await });
+                        }
+                    }
+                }
+                _ = &mut sleep => {
+                    attempts.spawn(async move { TcpStream::connect(next_addr).await });
+                }
+            }
+        } else {
+            match attempts.join_next().await {
+                Some(Ok(Ok(stream))) => {
+                    let _ = stream.set_nodelay(true);
+                    attempts.abort_all();
+                    return Ok(stream);
+                }
+                Some(Ok(Err(e))) => {
+                    last_err = Some(e);
+                }
+                Some(Err(_)) => {}
+                None => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotConnected,
+                            "all Happy Eyeballs TCP connect attempts failed",
+                        )
+                    }));
+                }
+            }
+        }
+    }
+}
+
+async fn connect_ws_happy_eyeballs(
+    ws_url: &str,
+) -> Result<
+    (
+        WebSocketStream<MaybeTlsStream<TcpStream>>,
+        tokio_tungstenite::tungstenite::handshake::client::Response,
+    ),
+    tokio_tungstenite::tungstenite::Error,
+> {
+    let parsed = Url::parse(ws_url).map_err(|e| {
+        tokio_tungstenite::tungstenite::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid WS URL: {e}"),
+        ))
+    })?;
+    let port = parsed.port_or_known_default().ok_or_else(|| {
+        tokio_tungstenite::tungstenite::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "missing port for WS URL",
+        ))
+    })?;
+    let raw_host = parsed.host_str().ok_or_else(|| {
+        tokio_tungstenite::tungstenite::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "missing host in WS URL",
+        ))
+    })?;
+    let host_unbracketed = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    let addrs: Vec<SocketAddr> = if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        tokio::net::lookup_host((host_unbracketed, port))
+            .await
+            .map_err(tokio_tungstenite::tungstenite::Error::Io)?
+            .collect()
+    };
+    let stream = connect_tcp_happy_eyeballs(addrs, HAPPY_EYEBALLS_DELAY)
+        .await
+        .map_err(tokio_tungstenite::tungstenite::Error::Io)?;
+    tokio_tungstenite::client_async_tls_with_config(ws_url, stream, None, None).await
+}
+
 type InFlightDownloadKey = (u64, String, String, Option<String>);
 type ActiveMatchCancelState = Option<(u64, watch::Receiver<bool>)>;
 
@@ -668,6 +844,7 @@ pub struct SyncClient {
     upload_sem: Arc<Semaphore>,
     heavy_upload_sem: Arc<Semaphore>,
     in_flight_downloads: Arc<Mutex<HashSet<InFlightDownloadKey>>>,
+    prefetch_inflight: Arc<Mutex<HashSet<String>>>,
     download_sem: Arc<Semaphore>,
     active_match_cancel: Arc<Mutex<ActiveMatchCancelState>>,
 }
@@ -845,6 +1022,7 @@ impl SyncClient {
             upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS)),
             heavy_upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_HEAVY_UPLOADS)),
             in_flight_downloads: Arc::new(Mutex::new(HashSet::new())),
+            prefetch_inflight: Arc::new(Mutex::new(HashSet::new())),
             download_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PEER_DOWNLOADS)),
             active_match_cancel: Arc::new(Mutex::new(None)),
         }
@@ -2358,7 +2536,7 @@ impl SyncClient {
                 _ = cancel_rx.recv() => {
                     return;
                 }
-                res = tokio::time::timeout(WS_CONNECT_TIMEOUT, tokio_tungstenite::connect_async(&ws_url)) => res,
+                res = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_ws_happy_eyeballs(&ws_url)) => res,
             };
             let ws_stream = match connect_res {
                 Ok(Ok((stream, _))) => {
@@ -3039,6 +3217,212 @@ impl SyncClient {
                     }
                 }
             }
+        }
+    }
+
+    /// Safe non-mounting background blob pre-download triggered when Deadlock reads `hero_slug`'s
+    /// `.vmdl_c` during `Map: "start"` while an unconfirmed remote peer has a policy-allowed mod
+    /// for that hero. Strictly validates and caches the blob on disk WITHOUT mounting it onto the
+    /// unconfirmed hero and WITHOUT blocking `read_chunk`.
+    pub async fn prefetch_unconfirmed_hero_mods(&self, hero_slug: &str) {
+        let candidates = self.engine.unconfirmed_peer_mods_for_hero(hero_slug);
+        if candidates.is_empty() {
+            return;
+        }
+        let base_url = self
+            .engine
+            .effective_server_url()
+            .trim_end_matches('/')
+            .to_string();
+        for (req_epoch, peer_id, desc) in candidates {
+            let Some(expected_sha) = normalize_sha256(&desc.slice_sha256) else {
+                continue;
+            };
+            {
+                let mut inflight = self
+                    .prefetch_inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !inflight.insert(expected_sha.clone()) {
+                    continue;
+                }
+            }
+            let cancel_watch = {
+                let g = self
+                    .active_match_cancel
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match g.as_ref() {
+                    Some((ep, rx)) if *ep == req_epoch => Some(rx.clone()),
+                    _ => None,
+                }
+            };
+            let client = self.clone();
+            let base = base_url.clone();
+            let slug = hero_slug.to_string();
+            tokio::spawn(async move {
+                let _guard = PrefetchKeyGuard {
+                    set: Arc::clone(&client.prefetch_inflight),
+                    key: expected_sha.clone(),
+                };
+                if let Some(mut cancel_rx) = cancel_watch {
+                    tokio::select! {
+                        biased;
+                        _ = wait_cancelled(&mut cancel_rx) => {}
+                        _ = client.prefetch_single_blob_only(&base, req_epoch, &peer_id, &slug, &expected_sha, &desc) => {}
+                    }
+                } else {
+                    client
+                        .prefetch_single_blob_only(
+                            &base,
+                            req_epoch,
+                            &peer_id,
+                            &slug,
+                            &expected_sha,
+                            &desc,
+                        )
+                        .await;
+                }
+            });
+        }
+    }
+
+    async fn prefetch_single_blob_only(
+        &self,
+        base_clean: &str,
+        req_epoch: u64,
+        peer_id: &str,
+        hero_slug: &str,
+        expected_sha: &str,
+        desc: &HeroModDescriptor,
+    ) {
+        let Ok(_permit) = self.download_sem.acquire().await else {
+            return;
+        };
+        if self.engine.match_epoch() != req_epoch
+            || self.engine.cached_blob_path(expected_sha).exists()
+        {
+            return;
+        }
+        let r2_url = format!("{base_clean}/v1/slices/{expected_sha}");
+        let primary_url = match desc
+            .download_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(u) if u.starts_with("http://") || u.starts_with("https://") => u.to_string(),
+            Some(rel) if rel.starts_with('/') => format!("{base_clean}{rel}"),
+            Some(other) => other.to_string(),
+            None if desc.source == "gamebanana" && desc.gb_file_id.is_some_and(|id| id > 0) => {
+                format!("https://gamebanana.com/dl/{}", desc.gb_file_id.unwrap())
+            }
+            None => r2_url.clone(),
+        };
+        let Ok(validated_primary) = validate_download_url_with_mirrors(
+            &primary_url,
+            base_clean,
+            &self.loopback_gb_mirrors,
+        ) else {
+            return;
+        };
+
+        let primary_is_gb = self.is_gamebanana_url(&validated_primary);
+        let resolved_vpk: Option<(Vec<u8>, String)> = if !primary_is_gb {
+            if !self.engine.is_r2_fallback_allowed_for_peer(Some(peer_id)) {
+                return;
+            }
+            self.download_and_decode_r2_bytes_only(&primary_url, base_clean, expected_sha)
+                .await
+        } else {
+            let from_gb = match self
+                .download_bounded(&primary_url, base_clean, MAX_GB_ARCHIVE_BYTES)
+                .await
+            {
+                Ok((raw_bytes, _)) => {
+                    let catalog = Arc::clone(&self.engine.catalog);
+                    let hero = hero_slug.to_string();
+                    let exp = expected_sha.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        extract_hero_slice_from_payload(
+                            &raw_bytes,
+                            &catalog,
+                            &hero,
+                            Some(&exp),
+                            &ArchiveLimits::default(),
+                        )
+                    })
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .filter(|resolved| resolved.hash_match.is_some())
+                    .map(|resolved| (resolved.vpk_bytes, resolved.vpk_sha256))
+                }
+                Err(_) => None,
+            };
+            if from_gb.is_some() {
+                from_gb
+            } else if primary_url != r2_url
+                && self.engine.is_r2_fallback_allowed_for_peer(Some(peer_id))
+            {
+                self.download_and_decode_r2_bytes_only(&r2_url, base_clean, expected_sha)
+                    .await
+            } else {
+                None
+            }
+        };
+
+        let Some((vpk_bytes, applied_sha)) = resolved_vpk else {
+            return;
+        };
+        if self.engine.match_epoch() != req_epoch {
+            return;
+        }
+        let engine = Arc::clone(&self.engine);
+        let slug = hero_slug.to_string();
+        let sha_for_check = applied_sha.clone();
+        let cached_ok = tokio::task::spawn_blocking(move || {
+            engine.validate_and_cache_peer_blob_only(&slug, &sha_for_check, &vpk_bytes)
+        })
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or(false);
+        if cached_ok && applied_sha != expected_sha {
+            self.store_derived_slice_pointer(expected_sha, hero_slug, &applied_sha)
+                .await;
+        }
+    }
+
+    async fn download_and_decode_r2_bytes_only(
+        &self,
+        url: &str,
+        base_clean: &str,
+        expected_sha: &str,
+    ) -> Option<(Vec<u8>, String)> {
+        let (wire_bytes, wire_sha) = self
+            .download_bounded(url, base_clean, MAX_DIRECT_SLICE_BYTES)
+            .await
+            .ok()?;
+        if wire_sha != expected_sha {
+            return None;
+        }
+        match detect_payload_format(&wire_bytes) {
+            PayloadFormat::Vpk => Some((wire_bytes, expected_sha.to_string())),
+            PayloadFormat::SyncBundle => {
+                let decoded = tokio::task::spawn_blocking(move || {
+                    decode_sync_bundle(&wire_bytes, MAX_DIRECT_SLICE_BYTES)
+                })
+                .await
+                .ok()?
+                .ok()?;
+                if detect_payload_format(&decoded) != PayloadFormat::Vpk {
+                    return None;
+                }
+                let decoded_sha = sha256_hex(&decoded);
+                Some((decoded, decoded_sha))
+            }
+            _ => None,
         }
     }
 
@@ -3916,5 +4300,75 @@ mod upload_tests {
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn happy_eyeballs_interleaves_ipv6_and_ipv4_preserving_first_family() {
+        let v6_a: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let v6_b: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        let v4_a: SocketAddr = "198.51.100.1:443".parse().unwrap();
+        let v4_b: SocketAddr = "198.51.100.2:443".parse().unwrap();
+
+        let interleaved_v6_first = interleave_addrs_rfc8305(vec![v6_a, v6_a, v6_b, v4_a, v4_a, v4_b]);
+        assert_eq!(interleaved_v6_first, vec![v6_a, v4_a, v6_b, v4_b]);
+
+        let interleaved_v4_first = interleave_addrs_rfc8305(vec![v4_a, v4_b, v6_a, v4_b]);
+        assert_eq!(interleaved_v4_first, vec![v4_a, v6_a, v4_b]);
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_connect_falls_back_fast_when_first_addr_fails() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let good_addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        // Reserve and close a port so connecting to it refuses immediately.
+        let dead_addr = {
+            let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            l.local_addr().unwrap()
+        };
+
+        let t0 = Instant::now();
+        let stream = connect_tcp_happy_eyeballs(
+            vec![dead_addr, good_addr],
+            Duration::from_millis(250),
+        )
+        .await
+        .expect("Happy Eyeballs must connect via healthy fallback address");
+        assert_eq!(stream.peer_addr().unwrap(), good_addr);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "fast-fail fallback must not stall on dead address"
+        );
+        let _ = accept_task.await;
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_races_second_addr_after_stagger_when_first_addr_stalls() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let good_addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        // TEST-NET-1 / non-routable documentation IPv6 blackhole (or fast ENETUNREACH on v4-only hosts):
+        // either way, Happy Eyeballs MUST complete within < 1s via the healthy IPv4 loopback addr!
+        let blackhole_v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let t0 = Instant::now();
+        let stream = connect_tcp_happy_eyeballs(
+            vec![blackhole_v6, good_addr],
+            Duration::from_millis(80),
+        )
+        .await
+        .expect("Happy Eyeballs must race past stalled/unreachable IPv6 to healthy IPv4");
+        assert_eq!(stream.peer_addr().unwrap(), good_addr);
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "Happy Eyeballs took {:?} instead of racing IPv4 after 80ms stagger",
+            t0.elapsed()
+        );
+        let _ = accept_task.await;
     }
 }

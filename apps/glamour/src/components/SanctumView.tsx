@@ -32,6 +32,7 @@ const MORPH_MS = 360;
 interface SanctumViewProps {
   phase: PlayPhase;
   status: LiveRuntimeStatus | null;
+  appVersion?: string | null;
   wardrobe: WardrobeOverview | null;
   heroName: (slug: string) => string;
   isPreview: boolean;
@@ -467,7 +468,7 @@ function peerTone(peer: LivePeerEntry, hidden: boolean): PeerTone {
   if (hidden || peer.status === 'Hidden') return 'muted';
   if (peer.status === 'Loaded') return 'live';
   if (peer.status === 'Downloading' || peer.status === 'Verifying' || peer.status === 'Waiting') return 'pending';
-  if (peer.status.startsWith('Blocked')) return 'attention';
+  if (peer.status.startsWith('Blocked') || peer.status === 'Static Mode (Needs WinFsp)') return 'attention';
   return 'muted';
 }
 
@@ -479,6 +480,24 @@ function LiveBlock(props: SanctumViewProps & { chipRef: RefObject<HTMLDivElement
 
   const slug = status?.localHeroSlug ?? null;
   const title = slug ? heroName(slug) : status?.state === 'in_hideout' ? 'In hideout' : 'Deadlock is open';
+  const isDirectMode = Boolean(status?.agentRunning && status.mountMode === 'direct');
+  const liveAgentVersion = status?.agentVersion?.trim() || 'unknown';
+  const isStaleAgent = Boolean(
+    status?.agentRunning &&
+      props.appVersion &&
+      status.agentVersion !== null &&
+      status.agentVersion.trim() !== props.appVersion,
+  );
+  const liveChipTone = isDirectMode || isStaleAgent ? 'attention' : 'live';
+  const liveChipLabel = isDirectMode ? 'Local only' : isStaleAgent ? 'Restart needed' : 'Live';
+  const liveWarningText =
+    isDirectMode && isStaleAgent
+      ? `Running older agent v${liveAgentVersion} in static local-only mode. Open Health to fix.`
+      : isDirectMode
+        ? 'Static mode active \u2014 other players\u2019 mods cannot load. Open Health to fix.'
+        : isStaleAgent
+          ? `Running older agent v${liveAgentVersion} (app is v${props.appVersion}). Open Health and restart Deadlock.`
+          : null;
   const hero = slug ? wardrobe?.heroes.find((h) => h.slug === slug) : undefined;
   const skin = hero?.skins.find((m) => m.id === hero.activeSkinId)?.name ?? null;
   const audio = hero?.audios.find((m) => m.id === hero.activeAudioId)?.name ?? null;
@@ -545,8 +564,8 @@ function LiveBlock(props: SanctumViewProps & { chipRef: RefObject<HTMLDivElement
           <div ref={chipRef} className="live-chip" tabIndex={-1} data-live-chip="">
             <span className="chip-emerald" />
             <span className="chip-content">
-              <span className="status-dot" data-tone="live" />
-              Live
+              <span className="status-dot" data-tone={liveChipTone} />
+              {liveChipLabel}
             </span>
           </div>
           <h1 className="hero-name">{title}</h1>
@@ -570,6 +589,18 @@ function LiveBlock(props: SanctumViewProps & { chipRef: RefObject<HTMLDivElement
                 : 'No mods picked yet.'}
             </p>
           )}
+          {liveWarningText ? (
+            <button
+              type="button"
+              className="whisper-action"
+              style={{ marginTop: 10, textAlign: 'left' }}
+              onClick={props.onOpenHealth}
+              data-live-warning=""
+            >
+              <span className="status-dot" data-tone="attention" />
+              {liveWarningText}
+            </button>
+          ) : null}
           {props.isPreview ? (
             <button type="button" className="link preview-end" onClick={props.onEndPreview} data-end-preview="">
               End preview session

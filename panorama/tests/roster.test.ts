@@ -139,4 +139,57 @@ describe('roster reader and diffing', () => {
 
     watcher.stop();
   });
+
+  it('triggers immediate scan on Deadlock GameState* classes and fast-polls while inMatch with empty TopBar', () => {
+    const env = createMockPanoramaEnv();
+    const reports: Array<unknown> = [];
+    const watcher = new GlamourRosterWatcher({
+      api: env.api,
+      rootPanel: env.contextPanel,
+      pollIntervalSeconds: 1.5,
+      fastPollIntervalSeconds: 0.25,
+      onReport: (cmd) => reports.push(cmd),
+    });
+
+    watcher.start();
+    // Idle in Hideout: uses standard 1.5s poll interval.
+    const idleTimer = env.scheduled.find((j) => !j.cancelled);
+    expect(idleTimer?.delay).toBe(1.5);
+
+    // Entering match with empty TopBar switches immediately to 0.25s fast-poll.
+    watcher.setInMatch(true);
+    const activeFastTimers = env.scheduled.filter((j) => !j.cancelled);
+    expect(activeFastTimers).toHaveLength(1);
+    expect(activeFastTimers[0]?.delay).toBe(0.25);
+
+    // Populate TopBar and emit each Deadlock client.dll GameState* global class -> scans immediately!
+    const team = env.topBar.appendChild(new MockPanel('CitadelHudTopBarTeam'));
+    addTopBarPlayer(team, { heroId: 6, playerName: 'FastPlayer', isLocal: true });
+    env.emitGlobalClass('GameStateWaitingForPlayersToJoin');
+    expect(reports).toHaveLength(1);
+
+    addTopBarPlayer(team, { heroId: 16, playerName: 'AllyTwo' });
+    env.emitGlobalClass('GameStateHeroSelection');
+    expect(reports).toHaveLength(2);
+
+    addTopBarPlayer(team, { heroId: 13, playerName: 'AllyThree' });
+    env.emitGlobalClass('GameStateMatchIntro');
+    expect(reports).toHaveLength(3);
+
+    // Once TopBar has players, the next scheduled poll relaxes back to standard 1.5s interval.
+    env.flushScheduled();
+    const relaxedTimer = env.scheduled.find((j) => !j.cancelled);
+    expect(relaxedTimer?.delay).toBe(1.5);
+
+    // Match ends -> TopBar clears while in Hideout -> entering Match 2 with stale lastRoster
+    // rescans immediately and switches straight back to 0.25s fast-poll.
+    watcher.setInMatch(false);
+    team.children.length = 0;
+    watcher.setInMatch(true);
+    const match2FastTimers = env.scheduled.filter((j) => !j.cancelled);
+    expect(match2FastTimers).toHaveLength(1);
+    expect(match2FastTimers[0]?.delay).toBe(0.25);
+
+    watcher.stop();
+  });
 });

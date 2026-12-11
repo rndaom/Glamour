@@ -5,12 +5,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-#[cfg(any(not(target_os = "linux"), test))]
 use std::io::{Read, Write as IoWrite};
-#[cfg(any(not(target_os = "linux"), test))]
-use std::net::{SocketAddr, TcpStream};
-#[cfg(not(target_os = "linux"))]
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -352,9 +348,10 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     let citadel_dir = normalize_citadel_dir(opts.citadel_dir.clone());
     let discovered_panorama = discover_panorama_assets(opts.panorama_dir.as_deref());
 
+    let live_beacon = read_live_beacon_for(&citadel_dir);
     let (deadlock_check, stock_and_catalog) =
         check_deadlock_install(&citadel_dir, discovered_panorama.manifest_path.as_deref());
-    let mount_check = check_mount_backend(&citadel_dir);
+    let mount_check = check_mount_backend(&citadel_dir, live_beacon.as_ref());
     let gameinfo_check = check_gameinfo_gi(&citadel_dir);
     let panorama_check = check_panorama_ui(&discovered_panorama, stock_and_catalog.as_ref());
 
@@ -362,7 +359,7 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     // `doctor` remains strictly read-only and observes the true pre-existing cache state.
     let loaded_settings = read_settings_readonly(&opts.config_dir);
     let cache_check = check_cache_storage(&opts.cache_dir, loaded_settings.settings.cache_cap_mb);
-    let local_mods_check = check_local_mods(
+    let (local_mods_check, local_shareable_shas) = check_local_mods(
         &citadel_dir,
         opts,
         stock_and_catalog.as_ref(),
@@ -381,7 +378,11 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     let (bridge_check, server_check) = if opts.check_network {
         tokio::join!(
             probe_network_bridge(&effective_bridge_url),
-            probe_network_server(&effective_server_url)
+            probe_network_server_with_slices(
+                &effective_server_url,
+                live_beacon.as_ref(),
+                &local_shareable_shas,
+            )
         )
     } else {
         (
@@ -404,7 +405,7 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
         )
     };
 
-    let checks = vec![
+    let mut checks = vec![
         deadlock_check,
         mount_check,
         gameinfo_check,
@@ -414,6 +415,11 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
         bridge_check,
         server_check,
     ];
+    if let Some(live_check) =
+        check_live_runtime_beacon(live_beacon.as_ref(), env!("CARGO_PKG_VERSION"))
+    {
+        checks.push(live_check);
+    }
     let ok = !checks.iter().any(|c| c.status == DoctorStatus::Fail);
 
     DoctorReport {
@@ -866,7 +872,7 @@ fn check_deadlock_install(
 }
 
 #[cfg(target_os = "linux")]
-fn check_mount_backend(citadel_dir: &Path) -> DoctorCheck {
+fn check_mount_backend(citadel_dir: &Path, live_beacon: Option<&LiveBeaconInfo>) -> DoctorCheck {
     let fuse_dev = Path::new("/dev/fuse");
     let fuse_open = if !fuse_dev.exists() {
         Err("/dev/fuse does not exist".to_string())
@@ -985,6 +991,20 @@ fn check_mount_backend(citadel_dir: &Path) -> DoctorCheck {
         };
     }
 
+    if let Some(beacon) = live_beacon
+        && beacon.mount_mode.eq_ignore_ascii_case("direct")
+    {
+        detail_parts.push(format!("live_mount_mode={}", beacon.mount_mode));
+        return DoctorCheck {
+            id: "mount_backend".into(),
+            name: "Mount backend".into(),
+            status: DoctorStatus::Warn,
+            summary: "Live glamour-agent fell back to static DirectMaterialized mode; other players' mods cannot load mid-match".into(),
+            detail: Some(detail_parts.join(" | ")),
+            hint: Some("Check FUSE3 permissions and restart Deadlock so live mounting activates.".into()),
+        };
+    }
+
     let summary = if !glamour_mounts.is_empty() && agent_running {
         "FUSE3 ready (/dev/fuse rw, fusermount3 in PATH; active agent mount present)".into()
     } else {
@@ -1037,11 +1057,13 @@ fn parse_windows_dev_mode_reg_output(stdout: &str) -> Option<bool> {
 }
 
 #[cfg(target_os = "windows")]
-fn check_mount_backend(citadel_dir: &Path) -> DoctorCheck {
+fn check_mount_backend(citadel_dir: &Path, live_beacon: Option<&LiveBeaconInfo>) -> DoctorCheck {
     use std::os::windows::fs::MetadataExt;
+    use glamour_vfs::winfsp_fs::{WinFspDriverState, query_winfsp_driver_state};
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
     let winfsp_dll = glamour_vfs::winfsp_fs::find_winfsp_dll_path();
+    let winfsp_driver = winfsp_dll.as_ref().map(|_| query_winfsp_driver_state());
     let mountpoint = citadel_dir.join("glamour");
     let agent_running = is_glamour_agent_running_for(citadel_dir);
     let mp_meta = std::fs::symlink_metadata(&mountpoint).ok();
@@ -1071,9 +1093,35 @@ fn check_mount_backend(citadel_dir: &Path) -> DoctorCheck {
     let citadel_ready = citadel_exists && citadel_writable;
 
     let mut detail_parts = Vec::new();
-    match &winfsp_dll {
-        Some(path) => detail_parts.push(format!("winfsp=installed ({})", path.display())),
-        None => detail_parts.push("winfsp=missing".into()),
+    match (&winfsp_dll, winfsp_driver) {
+        (Some(path), Some(WinFspDriverState::Running)) => {
+            detail_parts.push(format!("winfsp=installed ({})", path.display()));
+            detail_parts.push("winfsp_driver=running".into());
+        }
+        (Some(path), Some(WinFspDriverState::OnDemandReady)) => {
+            detail_parts.push(format!("winfsp=installed ({})", path.display()));
+            detail_parts.push("winfsp_driver=on_demand".into());
+        }
+        (Some(path), Some(WinFspDriverState::Disabled)) => {
+            detail_parts.push(format!("winfsp=driver_disabled ({})", path.display()));
+            detail_parts.push("winfsp_driver=disabled".into());
+        }
+        (Some(path), Some(WinFspDriverState::NotRegistered)) => {
+            detail_parts.push(format!("winfsp=driver_missing ({})", path.display()));
+            detail_parts.push("winfsp_driver=not_registered".into());
+        }
+        (Some(path), Some(WinFspDriverState::LoadError(code))) => {
+            detail_parts.push(format!("winfsp=driver_error({code}) ({})", path.display()));
+            detail_parts.push(format!("winfsp_driver=error({code})"));
+        }
+        (Some(path), _) => {
+            detail_parts.push(format!("winfsp=installed ({})", path.display()));
+            detail_parts.push("winfsp_driver=unknown".into());
+        }
+        (None, _) => detail_parts.push("winfsp=missing".into()),
+    }
+    if let Some(beacon) = live_beacon {
+        detail_parts.push(format!("live_mount_mode={}", beacon.mount_mode));
     }
     detail_parts.push(format!(
         "direct_fallback={}",
@@ -1127,15 +1175,75 @@ fn check_mount_backend(citadel_dir: &Path) -> DoctorCheck {
         };
     }
 
-    if let Some(_dll) = winfsp_dll {
+    if let Some(beacon) = live_beacon
+        && beacon.mount_mode.eq_ignore_ascii_case("direct")
+    {
         return DoctorCheck {
             id: "mount_backend".into(),
             name: "Mount backend".into(),
-            status: DoctorStatus::Pass,
-            summary: "WinFsp live virtual filesystem ready (unprivileged directory mount)".into(),
+            status: DoctorStatus::Warn,
+            summary: "Live glamour-agent fell back to static DirectMaterialized mode; other players' mods cannot load mid-match".into(),
             detail: Some(detail_parts.join(" | ")),
-            hint: None,
+            hint: Some(
+                "Install or repair WinFsp in Glamour Health, reboot if prompted, and restart Deadlock."
+                    .into(),
+            ),
         };
+    }
+
+    if let Some(_dll) = winfsp_dll {
+        match winfsp_driver {
+            Some(WinFspDriverState::NotRegistered) => {
+                return DoctorCheck {
+                    id: "mount_backend".into(),
+                    name: "Mount backend".into(),
+                    status: DoctorStatus::Warn,
+                    summary: "WinFsp DLL found, but the WinFsp kernel driver service is not registered; other players' mods cannot load mid-match".into(),
+                    detail: Some(detail_parts.join(" | ")),
+                    hint: Some(
+                        "Click Install WinFsp in Glamour Health (or reboot Windows if WinFsp was just installed)."
+                            .into(),
+                    ),
+                };
+            }
+            Some(WinFspDriverState::Disabled) => {
+                return DoctorCheck {
+                    id: "mount_backend".into(),
+                    name: "Mount backend".into(),
+                    status: DoctorStatus::Warn,
+                    summary: "WinFsp kernel driver service is disabled; other players' mods cannot load mid-match".into(),
+                    detail: Some(detail_parts.join(" | ")),
+                    hint: Some(
+                        "Re-enable the WinFsp service or click Install WinFsp in Glamour Health."
+                            .into(),
+                    ),
+                };
+            }
+            Some(WinFspDriverState::LoadError(code)) => {
+                return DoctorCheck {
+                    id: "mount_backend".into(),
+                    name: "Mount backend".into(),
+                    status: DoctorStatus::Warn,
+                    summary: format!(
+                        "WinFsp kernel driver reported error {code}; other players' mods cannot load mid-match"
+                    ),
+                    detail: Some(detail_parts.join(" | ")),
+                    hint: Some(
+                        "Reboot Windows or reinstall WinFsp from Glamour Health.".into(),
+                    ),
+                };
+            }
+            _ => {
+                return DoctorCheck {
+                    id: "mount_backend".into(),
+                    name: "Mount backend".into(),
+                    status: DoctorStatus::Pass,
+                    summary: "WinFsp live virtual filesystem ready (unprivileged directory mount)".into(),
+                    detail: Some(detail_parts.join(" | ")),
+                    hint: None,
+                };
+            }
+        }
     }
 
     DoctorCheck {
@@ -1151,7 +1259,7 @@ fn check_mount_backend(citadel_dir: &Path) -> DoctorCheck {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn check_mount_backend(_citadel_dir: &Path) -> DoctorCheck {
+fn check_mount_backend(_citadel_dir: &Path, _live_beacon: Option<&LiveBeaconInfo>) -> DoctorCheck {
     DoctorCheck {
         id: "mount_backend".into(),
         name: "Mount backend".into(),
@@ -1711,7 +1819,7 @@ fn check_local_mods(
     opts: &DoctorOptions,
     stock_and_catalog: Option<&(Arc<VpkArchive>, Arc<HeroCatalog>)>,
     loaded: &LoadedSettingsReadonly,
-) -> DoctorCheck {
+) -> (DoctorCheck, Vec<String>) {
     let settings_path = opts.config_dir.join("settings.json");
     let mut warnings = loaded.warnings.clone();
     let mut hints = loaded.hints.clone();
@@ -1786,6 +1894,7 @@ fn check_local_mods(
     let mut heroes_covered = 0usize;
     let mut scan_skipped = false;
     let mut scan_stats: Option<crate::library::ScanStats> = None;
+    let mut shareable_raw_shas: Vec<String> = Vec::new();
 
     if let Some((stock, catalog)) = stock_and_catalog {
         let mut sound_plans = BTreeMap::new();
@@ -1830,6 +1939,12 @@ fn check_local_mods(
                             valid_hero_mods += 1;
                             if m.is_local_only() {
                                 local_only_mods += 1;
+                            } else if shareable_raw_shas.len() < 8
+                                && settings.is_hero_shared(slug)
+                                && !m.raw_vpk_sha256.is_empty()
+                                && !shareable_raw_shas.contains(&m.raw_vpk_sha256)
+                            {
+                                shareable_raw_shas.push(m.raw_vpk_sha256.clone());
                             }
                         }
                     }
@@ -1899,18 +2014,21 @@ fn check_local_mods(
         );
     }
 
-    DoctorCheck {
-        id: "local_mods".into(),
-        name: "Local mod library & config".into(),
-        status,
-        summary,
-        detail: Some(detail_parts.join(" | ")),
-        hint: if hints.is_empty() {
-            None
-        } else {
-            Some(hints.join(" "))
+    (
+        DoctorCheck {
+            id: "local_mods".into(),
+            name: "Local mod library & config".into(),
+            status,
+            summary,
+            detail: Some(detail_parts.join(" | ")),
+            hint: if hints.is_empty() {
+                None
+            } else {
+                Some(hints.join(" "))
+            },
         },
-    }
+        shareable_raw_shas,
+    )
 }
 
 fn check_cache_storage(cache_dir: &Path, cache_cap_mb: u64) -> DoctorCheck {
@@ -2113,7 +2231,181 @@ async fn probe_network_bridge(bridge_url: &str) -> DoctorCheck {
     }
 }
 
+#[cfg(test)]
 async fn probe_network_server(server_url: &str) -> DoctorCheck {
+    probe_network_server_with_slices(server_url, None, &[]).await
+}
+
+async fn collect_published_r2_slice_hashes(
+    client: &reqwest::Client,
+    base_url: &str,
+    live_beacon: Option<&LiveBeaconInfo>,
+    local_shareable_shas: &[String],
+) -> Vec<String> {
+    let mut hashes: Vec<String> = Vec::new();
+    if let Some(beacon) = live_beacon
+        && beacon.port > 0
+        && !beacon.token.is_empty()
+    {
+        let published_url = format!(
+            "http://127.0.0.1:{}/api/published?token={}",
+            beacon.port, beacon.token
+        );
+        if let Ok(resp) = client.get(&published_url).send().await
+            && resp.status().is_success()
+            && let Ok(val) = resp.json::<serde_json::Value>().await
+            && let Some(arr) = val.get("slices").and_then(|v| v.as_array())
+        {
+            for item in arr {
+                let source = item.get("source").and_then(|s| s.as_str()).unwrap_or("");
+                let sha = item
+                    .get("sliceSha256")
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let is_r2 = source == "r2"
+                    || item
+                        .get("downloadUrl")
+                        .and_then(|u| u.as_str())
+                        .is_some_and(|u| u.contains("/v1/slices/"));
+                if is_r2
+                    && sha.len() == 64
+                    && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !hashes.contains(&sha)
+                {
+                    hashes.push(sha);
+                    if hashes.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+            return hashes;
+        }
+    }
+
+    // Fallback when no live agent is running: probe active shareable raw VPK hashes against
+    // `/v1/resolve-hash` and verify any R2-indexed slice via `HEAD /v1/slices/<sha>`.
+    for raw_sha in local_shareable_shas.iter().take(8) {
+        let sha = raw_sha.trim().to_ascii_lowercase();
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        if let Ok(resp) = client
+            .post(format!("{base_url}/v1/resolve-hash"))
+            .json(&serde_json::json!({ "sha256": sha }))
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(val) = resp.json::<serde_json::Value>().await
+            && val.get("found").and_then(|b| b.as_bool()) == Some(true)
+            && let Some(entry) = val.get("entry")
+        {
+            let source = entry.get("source").and_then(|s| s.as_str()).unwrap_or("");
+            let blocked = entry.get("blocked").and_then(|b| b.as_bool()).unwrap_or(false);
+            if !blocked && source == "r2" && !hashes.contains(&sha) {
+                hashes.push(sha);
+            }
+        }
+    }
+    hashes
+}
+
+async fn verify_published_slices_head(
+    client: &reqwest::Client,
+    base_url: &str,
+    slice_shas: &[String],
+) -> (usize, Vec<(String, String)>) {
+    let mut checked = 0usize;
+    let mut missing = Vec::new();
+    for sha in slice_shas {
+        checked += 1;
+        let url = format!("{base_url}/v1/slices/{sha}");
+        match client.head(&url).send().await {
+            Ok(resp)
+                if resp.status().is_success()
+                    || resp.status() == reqwest::StatusCode::NOT_MODIFIED => {}
+            Ok(resp) => {
+                missing.push((
+                    short_prefix(sha, 12),
+                    format!("HTTP {}", resp.status().as_u16()),
+                ));
+            }
+            Err(e) => {
+                missing.push((short_prefix(sha, 12), format!("transport error ({e})")));
+            }
+        }
+    }
+    (checked, missing)
+}
+
+async fn finalize_healthy_server_check(
+    client: &reqwest::Client,
+    base_url: &str,
+    probed_url: &str,
+    elapsed_ms: u128,
+    live_beacon: Option<&LiveBeaconInfo>,
+    local_shareable_shas: &[String],
+) -> DoctorCheck {
+    let slice_shas =
+        collect_published_r2_slice_hashes(client, base_url, live_beacon, local_shareable_shas)
+            .await;
+    if slice_shas.is_empty() {
+        return DoctorCheck {
+            id: "network_server".into(),
+            name: "Sync server reachability".into(),
+            status: DoctorStatus::Pass,
+            summary: format!("HTTP 200 OK ({elapsed_ms} ms, glamour-server verified)"),
+            detail: Some(format!("url={probed_url}")),
+            hint: None,
+        };
+    }
+
+    let (checked, missing) = verify_published_slices_head(client, base_url, &slice_shas).await;
+    if missing.is_empty() {
+        return DoctorCheck {
+            id: "network_server".into(),
+            name: "Sync server reachability".into(),
+            status: DoctorStatus::Pass,
+            summary: format!(
+                "HTTP 200 OK ({elapsed_ms} ms, {checked}/{checked} published slice(s) verified)"
+            ),
+            detail: Some(format!(
+                "url={probed_url} | slices_verified={checked}/{checked}"
+            )),
+            hint: None,
+        };
+    }
+
+    let missing_desc: Vec<String> = missing
+        .iter()
+        .take(4)
+        .map(|(sha, status)| format!("{sha}:{status}"))
+        .collect();
+    DoctorCheck {
+        id: "network_server".into(),
+        name: "Sync server reachability".into(),
+        status: DoctorStatus::Warn,
+        summary: format!(
+            "Sync server responded ({elapsed_ms} ms), but {}/{checked} published mod slice(s) failed availability check",
+            missing.len()
+        ),
+        detail: Some(format!(
+            "url={probed_url} | slices_missing={}/{checked} | missing=[{}]",
+            missing.len(),
+            missing_desc.join(", ")
+        )),
+        hint: Some(
+            "Restart Deadlock (or click Rescan Mods) so Glamour re-uploads missing slices to the sync server."
+                .into(),
+        ),
+    }
+}
+
+async fn probe_network_server_with_slices(
+    server_url: &str,
+    live_beacon: Option<&LiveBeaconInfo>,
+    local_shareable_shas: &[String],
+) -> DoctorCheck {
     let client = match reqwest::Client::builder().timeout(NETWORK_TIMEOUT).build() {
         Ok(c) => c,
         Err(e) => {
@@ -2138,14 +2430,17 @@ async fn probe_network_server(server_url: &str) -> DoctorCheck {
             let elapsed_ms = t0.elapsed().as_millis();
             match read_bounded_body(resp, MAX_DOCTOR_HTTP_BODY_BYTES).await {
                 Ok((body, _)) => match validate_glamour_server_health_json(&body) {
-                    Ok(()) => DoctorCheck {
-                        id: "network_server".into(),
-                        name: "Sync server reachability".into(),
-                        status: DoctorStatus::Pass,
-                        summary: format!("HTTP 200 OK ({elapsed_ms} ms, glamour-server verified)"),
-                        detail: Some(format!("url={primary_url}")),
-                        hint: None,
-                    },
+                    Ok(()) => {
+                        finalize_healthy_server_check(
+                            &client,
+                            base,
+                            &primary_url,
+                            elapsed_ms,
+                            live_beacon,
+                            local_shareable_shas,
+                        )
+                        .await
+                    }
                     Err(reason) => DoctorCheck {
                         id: "network_server".into(),
                         name: "Sync server reachability".into(),
@@ -2178,16 +2473,17 @@ async fn probe_network_server(server_url: &str) -> DoctorCheck {
                     let elapsed_ms = t1.elapsed().as_millis();
                     match read_bounded_body(resp2, MAX_DOCTOR_HTTP_BODY_BYTES).await {
                         Ok((body, _)) => match validate_glamour_server_health_json(&body) {
-                            Ok(()) => DoctorCheck {
-                                id: "network_server".into(),
-                                name: "Sync server reachability".into(),
-                                status: DoctorStatus::Pass,
-                                summary: format!(
-                                    "HTTP 200 OK ({elapsed_ms} ms, glamour-server verified)"
-                                ),
-                                detail: Some(format!("url={fallback_url}")),
-                                hint: None,
-                            },
+                            Ok(()) => {
+                                finalize_healthy_server_check(
+                                    &client,
+                                    base,
+                                    &fallback_url,
+                                    elapsed_ms,
+                                    live_beacon,
+                                    local_shareable_shas,
+                                )
+                                .await
+                            }
                             Err(reason) => DoctorCheck {
                                 id: "network_server".into(),
                                 name: "Sync server reachability".into(),
@@ -2544,7 +2840,89 @@ fn is_glamour_agent_running_for(citadel_dir: &Path) -> bool {
     false
 }
 
-#[cfg(any(not(target_os = "linux"), test))]
+#[derive(Debug, Clone)]
+struct LiveBeaconInfo {
+    port: u16,
+    token: String,
+    mount_mode: String,
+    version: String,
+}
+
+fn check_live_runtime_beacon(
+    live_beacon: Option<&LiveBeaconInfo>,
+    expected_version: &str,
+) -> Option<DoctorCheck> {
+    let beacon = live_beacon?;
+    let is_direct = beacon.mount_mode.eq_ignore_ascii_case("direct");
+    let raw_version = beacon.version.trim();
+    let display_version = if raw_version.is_empty() {
+        "unknown"
+    } else {
+        raw_version
+    };
+    let is_stale_version = raw_version != expected_version;
+    let detail = format!(
+        "port={} | live_mount_mode={} | agent_version={display_version} | expected_version={expected_version}",
+        beacon.port, beacon.mount_mode
+    );
+
+    if is_direct && is_stale_version {
+        return Some(DoctorCheck {
+            id: "live_runtime".into(),
+            name: "Live session".into(),
+            status: DoctorStatus::Warn,
+            summary: format!(
+                "Live glamour-agent is running an older version (v{display_version} vs v{expected_version}) in static local-only mode; other players' mods cannot load"
+            ),
+            detail: Some(detail),
+            hint: Some(
+                "Sync Glamour's runtime files, install or repair WinFsp/FUSE3, and restart Deadlock."
+                    .into(),
+            ),
+        });
+    }
+    if is_direct {
+        return Some(DoctorCheck {
+            id: "live_runtime".into(),
+            name: "Live session".into(),
+            status: DoctorStatus::Warn,
+            summary: "Live glamour-agent is running in static local-only mode; other players' mods cannot load mid-match".into(),
+            detail: Some(detail),
+            hint: Some(
+                "Install or repair WinFsp (Windows) or check FUSE3 permissions (Linux), then restart Deadlock."
+                    .into(),
+            ),
+        });
+    }
+    if is_stale_version {
+        return Some(DoctorCheck {
+            id: "live_runtime".into(),
+            name: "Live session".into(),
+            status: DoctorStatus::Warn,
+            summary: format!(
+                "Live glamour-agent is running an older version (v{display_version} vs v{expected_version})"
+            ),
+            detail: Some(detail),
+            hint: Some(
+                "Sync Glamour's runtime files and restart Deadlock so the updated agent runs."
+                    .into(),
+            ),
+        });
+    }
+
+    Some(DoctorCheck {
+        id: "live_runtime".into(),
+        name: "Live session".into(),
+        status: DoctorStatus::Pass,
+        summary: format!(
+            "Live agent v{display_version} running ({})",
+            beacon.mount_mode
+        ),
+        detail: Some(detail),
+        hint: None,
+    })
+}
+
 fn probe_local_bridge_health(addr: SocketAddr) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
         return false;
@@ -2580,7 +2958,6 @@ fn probe_local_bridge_health(addr: SocketAddr) -> bool {
     })
 }
 
-#[cfg(not(target_os = "linux"))]
 fn runtime_beacon_path() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
@@ -2603,32 +2980,59 @@ fn runtime_beacon_path() -> PathBuf {
     std::env::temp_dir().join("glamour-state").join("runtime.json")
 }
 
-#[cfg(not(target_os = "linux"))]
-fn is_glamour_agent_running_for(citadel_dir: &Path) -> bool {
+fn read_live_beacon_for(citadel_dir: &Path) -> Option<LiveBeaconInfo> {
     let target_norm = normalize_citadel_dir(citadel_dir.to_path_buf());
     let target_canon = std::fs::canonicalize(&target_norm).unwrap_or(target_norm);
 
-    if let Ok(raw) = std::fs::read_to_string(runtime_beacon_path())
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-        && let Some(port) = val.get("port").and_then(|p| p.as_u64()).and_then(|p| u16::try_from(p).ok())
-        && port > 0
-    {
-        let citadel_matches = val
-            .get("citadelDir")
-            .and_then(|c| c.as_str())
-            .map(|c| {
-                let b_norm = normalize_citadel_dir(PathBuf::from(c));
-                let b_canon = std::fs::canonicalize(&b_norm).unwrap_or(b_norm);
-                b_canon == target_canon
-            })
-            .unwrap_or(true);
-        if citadel_matches
-            && probe_local_bridge_health(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
-        {
-            return true;
-        }
+    let raw = std::fs::read_to_string(runtime_beacon_path()).ok()?;
+    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    let port = val
+        .get("port")
+        .and_then(|p| p.as_u64())
+        .and_then(|p| u16::try_from(p).ok())?;
+    if port == 0 {
+        return None;
     }
+    let citadel_matches = val
+        .get("citadelDir")
+        .and_then(|c| c.as_str())
+        .map(|c| {
+            let b_norm = normalize_citadel_dir(PathBuf::from(c));
+            let b_canon = std::fs::canonicalize(&b_norm).unwrap_or(b_norm);
+            b_canon == target_canon
+        })
+        .unwrap_or(true);
+    if !citadel_matches {
+        return None;
+    }
+    if !probe_local_bridge_health(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)) {
+        return None;
+    }
+    Some(LiveBeaconInfo {
+        port,
+        token: val
+            .get("token")
+            .and_then(|t| t.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        mount_mode: val
+            .get("mountMode")
+            .and_then(|m| m.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        version: val
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+    })
+}
 
+#[cfg(not(target_os = "linux"))]
+fn is_glamour_agent_running_for(citadel_dir: &Path) -> bool {
+    if read_live_beacon_for(citadel_dir).is_some() {
+        return true;
+    }
     let port: u16 =
         crate::config::env_var_with_legacy("GLAMOUR_BRIDGE_PORT", "SYNCLOCK_BRIDGE_PORT")
             .and_then(|s| s.parse().ok())
@@ -2993,5 +3397,152 @@ glamour /mnt/games/Steam\\040Library/Deadlock/game/citadel/glamour fuse.glamour 
 
         ax_handle.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn network_server_probe_verifies_published_slice_head_availability() {
+        let present_sha = "a".repeat(64);
+        let missing_sha = "b".repeat(64);
+        let present_for_srv = present_sha.clone();
+
+        let srv_app = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async { r#"{"ok":true,"service":"glamour-server"}"# }),
+            )
+            .route(
+                "/v1/slices/{sha}",
+                axum::routing::head(move |axum::extract::Path(sha): axum::extract::Path<String>| {
+                    let ok_sha = present_for_srv.clone();
+                    async move {
+                        if sha == ok_sha {
+                            axum::http::StatusCode::OK
+                        } else {
+                            axum::http::StatusCode::NOT_FOUND
+                        }
+                    }
+                }),
+            );
+        let srv_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let srv_addr = srv_listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(srv_listener, srv_app).await;
+        });
+
+        let ok_sha_bridge = present_sha.clone();
+        let miss_sha_bridge = missing_sha.clone();
+        let bridge_app = axum::Router::new().route(
+            "/api/published",
+            axum::routing::get(
+                move |axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| {
+                    let ok_s = ok_sha_bridge.clone();
+                    let miss_s = miss_sha_bridge.clone();
+                    async move {
+                        if q.get("token").map(String::as_str) == Some("tok_ok") {
+                            axum::Json(serde_json::json!({
+                                "slices": [{ "source": "r2", "sliceSha256": ok_s }]
+                            }))
+                        } else {
+                            axum::Json(serde_json::json!({
+                                "slices": [
+                                    { "source": "r2", "sliceSha256": ok_s },
+                                    { "source": "r2", "sliceSha256": miss_s }
+                                ]
+                            }))
+                        }
+                    }
+                },
+            ),
+        );
+        let bridge_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let bridge_addr = bridge_listener.local_addr().unwrap();
+        let bridge_task = tokio::spawn(async move {
+            let _ = axum::serve(bridge_listener, bridge_app).await;
+        });
+
+        // 1. All published slices return 200 on HEAD -> Pass!
+        let ok_beacon = LiveBeaconInfo {
+            port: bridge_addr.port(),
+            token: "tok_ok".into(),
+            mount_mode: "fuse".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+        };
+        let pass_check = probe_network_server_with_slices(
+            &format!("http://{srv_addr}"),
+            Some(&ok_beacon),
+            &[],
+        )
+        .await;
+        assert_eq!(pass_check.status, DoctorStatus::Pass);
+        assert!(pass_check.summary.contains("1/1 published slice(s) verified"));
+
+        // 2. Missing R2 slice returns 404 on HEAD -> honest Warn (never fake green Pass!)
+        let warn_beacon = LiveBeaconInfo {
+            port: bridge_addr.port(),
+            token: "tok_missing".into(),
+            mount_mode: "fuse".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+        };
+        let warn_check = probe_network_server_with_slices(
+            &format!("http://{srv_addr}"),
+            Some(&warn_beacon),
+            &[],
+        )
+        .await;
+        assert_eq!(warn_check.status, DoctorStatus::Warn);
+        assert!(warn_check.summary.contains("1/2 published mod slice(s) failed"));
+        assert!(
+            warn_check
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("HTTP 404")
+        );
+
+        bridge_task.abort();
+        srv_task.abort();
+    }
+
+    #[test]
+    fn doctor_live_beacon_check_warns_on_stale_version_and_direct_mode() {
+        let stale = LiveBeaconInfo {
+            port: 38471,
+            token: "tok".into(),
+            mount_mode: "winfsp".into(),
+            version: "0.2.7".into(),
+        };
+        let c_stale = check_live_runtime_beacon(Some(&stale), "0.2.8").unwrap();
+        assert_eq!(c_stale.status, DoctorStatus::Warn);
+        assert!(c_stale.summary.contains("0.2.7") && c_stale.summary.contains("0.2.8"));
+
+        let direct = LiveBeaconInfo {
+            port: 38471,
+            token: "tok".into(),
+            mount_mode: "direct".into(),
+            version: "0.2.8".into(),
+        };
+        let c_direct = check_live_runtime_beacon(Some(&direct), "0.2.8").unwrap();
+        assert_eq!(c_direct.status, DoctorStatus::Warn);
+        assert!(c_direct.summary.contains("static local-only mode"));
+
+        let empty_ver = LiveBeaconInfo {
+            port: 38471,
+            token: "tok".into(),
+            mount_mode: "fuse".into(),
+            version: String::new(),
+        };
+        let c_empty = check_live_runtime_beacon(Some(&empty_ver), "0.2.8").unwrap();
+        assert_eq!(c_empty.status, DoctorStatus::Warn);
+        assert!(c_empty.summary.contains("unknown"));
+
+        let ok = LiveBeaconInfo {
+            port: 38471,
+            token: "tok".into(),
+            mount_mode: "fuse".into(),
+            version: "0.2.8".into(),
+        };
+        let c_ok = check_live_runtime_beacon(Some(&ok), "0.2.8").unwrap();
+        assert_eq!(c_ok.status, DoctorStatus::Pass);
+        assert!(check_live_runtime_beacon(None, "0.2.8").is_none());
     }
 }

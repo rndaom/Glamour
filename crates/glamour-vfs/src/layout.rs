@@ -273,6 +273,8 @@ impl VanillaLruCache {
     }
 }
 
+pub type HeroVisualReadCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct VirtualVpkBank {
     pub dir_vpk_bytes: Arc<Vec<u8>>,
     pub chunks: Vec<HeroChunkLayout>,
@@ -285,6 +287,8 @@ pub struct VirtualVpkBank {
     next_sync_token: AtomicU64,
     active_sync_count: AtomicUsize,
     visual_reads_since_reset: RwLock<HashSet<String>>,
+    audio_reads_since_reset: RwLock<HashSet<String>>,
+    on_hero_visual_read: RwLock<Option<HeroVisualReadCallback>>,
     state_version: AtomicU64,
     created_unix_secs: u64,
     last_modified_secs: AtomicU64,
@@ -569,6 +573,8 @@ impl VirtualVpkBank {
             next_sync_token: AtomicU64::new(0),
             active_sync_count: AtomicUsize::new(0),
             visual_reads_since_reset: RwLock::new(HashSet::new()),
+            audio_reads_since_reset: RwLock::new(HashSet::new()),
+            on_hero_visual_read: RwLock::new(None),
             state_version: AtomicU64::new(1),
             created_unix_secs: now_secs,
             last_modified_secs: AtomicU64::new(now_secs),
@@ -682,6 +688,14 @@ impl VirtualVpkBank {
         }
     }
 
+    /// Registers an optional non-blocking callback fired the first time Deadlock reads a hero's
+    /// `.vmdl_c` since the last `reset_visual_read_tracker()` call (e.g. to trigger safe
+    /// non-mounting background blob prefetching without blocking `read_chunk`).
+    pub fn set_hero_visual_read_callback(&self, cb: Option<HeroVisualReadCallback>) {
+        let mut guard = write_or_recover(&self.on_hero_visual_read);
+        *guard = cb;
+    }
+
     /// Resets the per-map visual model read tracker (called on match start, return to hideout,
     /// rejoin map load, and match end).
     pub fn reset_visual_read_tracker(&self) {
@@ -694,6 +708,21 @@ impl VirtualVpkBank {
     pub fn was_hero_visual_read(&self, slug: &str) -> bool {
         let norm = normalize_slug(slug);
         let reads = read_or_recover(&self.visual_reads_since_reset);
+        reads.contains(&norm)
+    }
+
+    /// Resets the audio slot read tracker (called on match start, `sound_gen` rotation, return to
+    /// hideout, and match end).
+    pub fn reset_audio_read_tracker(&self) {
+        let mut reads = write_or_recover(&self.audio_reads_since_reset);
+        reads.clear();
+    }
+
+    /// Returns `true` if Deadlock has already read any audio slot (`sounds/...`) for `slug`
+    /// since the last `reset_audio_read_tracker()` call.
+    pub fn was_hero_audio_read(&self, slug: &str) -> bool {
+        let norm = normalize_slug(slug);
+        let reads = read_or_recover(&self.audio_reads_since_reset);
         reads.contains(&norm)
     }
 
@@ -1435,7 +1464,20 @@ impl VirtualVpkBank {
                     let already_recorded = read_or_recover(&self.visual_reads_since_reset)
                         .contains(&chunk.slug);
                     if !already_recorded {
-                        write_or_recover(&self.visual_reads_since_reset).insert(chunk.slug.clone());
+                        let first_insert = write_or_recover(&self.visual_reads_since_reset)
+                            .insert(chunk.slug.clone());
+                        if first_insert {
+                            let cb = read_or_recover(&self.on_hero_visual_read).clone();
+                            if let Some(cb) = cb {
+                                cb(&chunk.slug);
+                            }
+                        }
+                    }
+                } else if slot.path.starts_with("sounds/") {
+                    let already_recorded = read_or_recover(&self.audio_reads_since_reset)
+                        .contains(&chunk.slug);
+                    if !already_recorded {
+                        write_or_recover(&self.audio_reads_since_reset).insert(chunk.slug.clone());
                     }
                 }
                 let entry = ReadLogEntry {

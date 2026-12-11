@@ -14,6 +14,8 @@ import { Disclosure, Switch, useNotice } from './ui';
 
 interface HealthViewProps {
   report: HealthCheckReport | null;
+  status?: LiveRuntimeStatus | null;
+  appVersion?: string | null;
   onReport: (report: HealthCheckReport) => void;
   onStatusRefresh: () => Promise<LiveRuntimeStatus | null>;
   onWardrobeRefresh: () => void;
@@ -21,7 +23,14 @@ interface HealthViewProps {
 
 const ORDER: Record<string, number> = { fail: 0, warn: 1, pass: 2 };
 
-export function HealthView({ report, onReport, onStatusRefresh, onWardrobeRefresh }: HealthViewProps) {
+export function HealthView({
+  report,
+  status,
+  appVersion,
+  onReport,
+  onStatusRefresh,
+  onWardrobeRefresh,
+}: HealthViewProps) {
   const [running, setRunning] = useState(false);
   const [includeServer, setIncludeServer] = useState(false);
   const [fixing, setFixing] = useState<string | null>(null);
@@ -107,7 +116,17 @@ export function HealthView({ report, onReport, onStatusRefresh, onWardrobeRefres
   };
 
   const checks = report ? [...report.checks].sort((a, b) => ORDER[a.status] - ORDER[b.status]) : [];
-  const problems = checks.filter((c) => c.status !== 'pass').length;
+  const liveDirectMode = Boolean(status?.agentRunning && status.mountMode === 'direct');
+  const liveAgentVersion = status?.agentVersion?.trim() || 'unknown';
+  const liveStaleAgent = Boolean(
+    status?.agentRunning &&
+      appVersion &&
+      status.agentVersion !== null &&
+      status.agentVersion.trim() !== appVersion,
+  );
+  const hasLiveRuntimeCheck = checks.some((c) => c.id === 'live_runtime' && c.status !== 'pass');
+  const liveAlertCount = !hasLiveRuntimeCheck && (liveDirectMode || liveStaleAgent) ? 1 : 0;
+  const problems = checks.filter((c) => c.status !== 'pass').length + liveAlertCount;
   const verdict = !report
     ? 'Checking\u2026'
     : problems === 0
@@ -115,6 +134,15 @@ export function HealthView({ report, onReport, onStatusRefresh, onWardrobeRefres
       : problems === 1
         ? '1 item needs attention'
         : `${problems} items need attention`;
+
+  const liveBannerText =
+    liveDirectMode && liveStaleAgent
+      ? `Deadlock is running an older Glamour agent (v${liveAgentVersion} vs v${appVersion}) in static local-only mode. Update game files, install or repair WinFsp, and restart Deadlock.`
+      : liveDirectMode
+        ? 'Deadlock is running in static local-only mode. Other players\u2019 mods cannot load until WinFsp (or FUSE3) live mounting is active.'
+        : liveStaleAgent
+          ? `Deadlock is running an older Glamour agent (v${liveAgentVersion} vs v${appVersion}). Sync game files and restart Deadlock.`
+          : null;
 
   return (
     <div className="screen" data-view="health">
@@ -161,6 +189,11 @@ export function HealthView({ report, onReport, onStatusRefresh, onWardrobeRefres
             </span>
           </div>
         </section>
+        {liveBannerText && !hasLiveRuntimeCheck ? (
+          <p className="notice" style={{ marginTop: 14 }} role="status" data-live-runtime-warning="">
+            {liveBannerText}
+          </p>
+        ) : null}
         {notice ? (
           <p className="notice" style={{ marginTop: 14 }} role="status">
             {notice}

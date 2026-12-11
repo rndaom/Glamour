@@ -1006,6 +1006,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         short_prefix(&engine.identity.device_id, 12)
     );
 
+    // Wire safe non-mounting background blob prefetch when Deadlock reads a hero's `.vmdl_c`
+    // during `Map: "start"` while an unconfirmed remote peer has a policy-allowed mod for it.
+    let sc_prefetch = sync_client.clone();
+    let rt_handle = tokio::runtime::Handle::current();
+    engine
+        .bank
+        .set_hero_visual_read_callback(Some(Arc::new(move |hero_slug: &str| {
+            let sc = sc_prefetch.clone();
+            let slug = hero_slug.to_string();
+            rt_handle.spawn(async move {
+                sc.prefetch_unconfirmed_hero_mods(&slug).await;
+            });
+        })));
+
     // Kick off background registry hash lookup & personal slice upload.
     let bg_sync = sync_client.clone();
     tokio::spawn(async move {

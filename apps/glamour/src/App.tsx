@@ -374,12 +374,31 @@ export default function App() {
     return (slug: string) => map.get(slug) ?? heroNameFromSlug(slug);
   }, [wardrobe]);
 
-  const attention = attentionCount(health?.checks);
+  const liveDirectMode = Boolean(effective?.agentRunning && effective.mountMode === 'direct');
+  const liveStaleAgent = Boolean(
+    effective?.agentRunning &&
+      appInfo?.version &&
+      effective.agentVersion !== null &&
+      effective.agentVersion.trim() !== appInfo.version,
+  );
+  const hasLiveCheckWarn = Boolean(
+    health?.checks.some((c) => c.id === 'live_runtime' && c.status !== 'pass'),
+  );
+  const attention =
+    attentionCount(health?.checks) + (!hasLiveCheckWarn && (liveDirectMode || liveStaleAgent) ? 1 : 0);
   let tone: StatusTone = 'ready';
   let statusText = 'Ready to play';
   if (live) {
-    tone = 'live';
-    statusText = 'Deadlock is live';
+    if (liveDirectMode) {
+      tone = 'attention';
+      statusText = 'Local only (static mode)';
+    } else if (liveStaleAgent) {
+      tone = 'attention';
+      statusText = 'Restart needed (older agent)';
+    } else {
+      tone = 'live';
+      statusText = 'Deadlock is live';
+    }
   } else if (phase === 'setup') {
     tone = 'attention';
     statusText = 'Needs a quick setup';
@@ -408,6 +427,7 @@ export default function App() {
               <SanctumView
                 phase={phase}
                 status={effective}
+                appVersion={appInfo?.version ?? null}
                 wardrobe={wardrobe}
                 heroName={heroNames}
                 isPreview={!tauri}
@@ -438,6 +458,8 @@ export default function App() {
               <HealthView
                 key="health"
                 report={health}
+                status={effective}
+                appVersion={appInfo?.version ?? null}
                 onReport={setHealth}
                 onStatusRefresh={refreshStatus}
                 onWardrobeRefresh={() => void refreshWardrobe(false).catch(() => undefined)}

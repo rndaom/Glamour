@@ -592,7 +592,9 @@ export class MatchRoom implements DurableObject {
     this.joinSeqByDevice.set(auth.deviceId, joinSeq);
 
     const enrichedList = await Promise.all(
-      parsedMods.map((descriptor) => enrichHeroModDescriptor(this.env.MOD_INDEX, descriptor)),
+      parsedMods.map((descriptor) =>
+        enrichHeroModDescriptor(this.env.MOD_INDEX, descriptor, this.env.MOD_SLICES),
+      ),
     );
     const enrichedMods: Record<string, HeroModDescriptor> = {};
     for (const enriched of enrichedList) {

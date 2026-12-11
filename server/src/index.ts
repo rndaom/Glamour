@@ -36,6 +36,7 @@ import {
   MAX_SINGLE_PUT_BYTES,
   MAX_SLICE_BYTES,
   MIN_MULTIPART_PART_BYTES,
+  type ModIndexEntry,
   type MultipartAbortResponse,
   type MultipartCompletePart,
   type MultipartInitResponse,
@@ -54,6 +55,7 @@ import {
   isValidMatchId,
   isValidSha256,
   sanitizeDisplayName,
+  sliceDownloadRoute,
 } from "./protocol";
 
 export { MatchRoom };
@@ -564,18 +566,34 @@ async function handleResolveHash(request: Request, env: Env): Promise<Response> 
     return jsonResponse<ResolveHashResponse>({ found: false }, 200);
   }
 
-  // Guard against phantom/unbacked "r2" KV records blocking honest uploads.
-  if (record.source === "r2" && !record.r2Stored) {
+  // Always verify the R2 object actually exists for R2-sourced records (even when KV says
+  // r2Stored=true, e.g. orphaned pre-rename records) and for avPending GameBanana records so
+  // clients immediately self-heal by uploading missing slices instead of skipping upload.
+  // Blocked records still return found:true with blocked:true so clients never waste upload bandwidth.
+  const requiresR2Verification =
+    !record.blocked &&
+    (record.source === "r2" || (record.source === "gamebanana" && record.avPending === true));
+  if (requiresR2Verification) {
     const head = await env.MOD_SLICES.head(r2SliceKey(normalizedSha256));
     if (!head) {
       return jsonResponse<ResolveHashResponse>({ found: false }, 200);
     }
   }
 
+  const publicEntry: ModIndexEntry =
+    !record.blocked && record.source === "gamebanana" && record.avPending === true
+      ? {
+          ...toPublicModIndexEntry(record),
+          source: "r2",
+          downloadUrl: sliceDownloadRoute(normalizedSha256),
+          verifiedSfw: false,
+        }
+      : toPublicModIndexEntry(record);
+
   return jsonResponse<ResolveHashResponse>(
     {
       found: true,
-      entry: toPublicModIndexEntry(record),
+      entry: publicEntry,
     },
     200,
   );

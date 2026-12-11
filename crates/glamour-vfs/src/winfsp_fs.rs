@@ -779,6 +779,136 @@ pub fn is_winfsp_installed() -> bool {
     find_winfsp_dll_path().is_some()
 }
 
+/// Runtime registration and health state of the Windows `WinFsp` kernel filesystem driver service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinFspDriverState {
+    /// `WinFsp` kernel driver service is currently loaded (`STATE : 4 RUNNING`).
+    Running,
+    /// `WinFsp` kernel driver service is registered as `DEMAND_START` or `AUTO_START` and ready
+    /// to load on first mount (normal when no virtual volume is currently mounted).
+    OnDemandReady,
+    /// `WinFsp` kernel driver service is registered, but its `START_TYPE` is `DISABLED`.
+    Disabled,
+    /// `WinFsp` kernel driver service is not registered in the Windows Service Control Manager.
+    NotRegistered,
+    /// `WinFsp` kernel driver service is stopped with a non-trivial Win32 exit code (e.g. driver
+    /// signature failure or pending reboot).
+    LoadError(u32),
+    /// Could not query Windows Service Control Manager (e.g. `sc.exe` unavailable or ambiguous output).
+    Unknown,
+}
+
+impl WinFspDriverState {
+    /// Returns `true` if the WinFsp kernel driver service is healthy and capable of mounting.
+    pub fn is_usable(self) -> bool {
+        matches!(self, Self::Running | Self::OnDemandReady)
+    }
+}
+
+/// Parses `sc.exe query WinFsp` (and optional `sc.exe qc WinFsp`) stdout into [`WinFspDriverState`].
+pub fn parse_winfsp_sc_output(
+    query_exit_ok: bool,
+    query_stdout: &str,
+    qc_stdout: Option<&str>,
+) -> WinFspDriverState {
+    let q_upper = query_stdout.to_ascii_uppercase();
+    if !query_exit_ok {
+        if q_upper.contains("1060") || q_upper.contains("DOES NOT EXIST") {
+            return WinFspDriverState::NotRegistered;
+        }
+        return WinFspDriverState::Unknown;
+    }
+
+    if let Some(qc) = qc_stdout {
+        let qc_upper = qc.to_ascii_uppercase();
+        if qc_upper.lines().any(|l| {
+            let t = l.trim();
+            t.starts_with("START_TYPE") && t.contains("DISABLED")
+        }) {
+            return WinFspDriverState::Disabled;
+        }
+    }
+
+    let mut state_running = false;
+    let mut state_stopped = false;
+    let mut win32_exit_code: Option<u32> = None;
+
+    for line in q_upper.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("STATE") {
+            if trimmed.contains("RUNNING") || trimmed.contains(": 4 ") {
+                state_running = true;
+            } else if trimmed.contains("STOPPED") || trimmed.contains(": 1 ") {
+                state_stopped = true;
+            }
+        } else if trimmed.starts_with("WIN32_EXIT_CODE")
+            && let Some((_, rhs)) = trimmed.split_once(':')
+            && let Some(first_tok) = rhs.split_whitespace().next()
+            && let Ok(code) = first_tok.parse::<u32>()
+        {
+            win32_exit_code = Some(code);
+        }
+    }
+
+    if state_running {
+        return WinFspDriverState::Running;
+    }
+    if state_stopped {
+        // 0 = clean stop; 1077 = ERROR_SERVICE_NEVER_STARTED (normal for DEMAND_START kernel drivers).
+        if let Some(code) = win32_exit_code
+            && code != 0
+            && code != 1077
+        {
+            return WinFspDriverState::LoadError(code);
+        }
+        return WinFspDriverState::OnDemandReady;
+    }
+
+    WinFspDriverState::Unknown
+}
+
+/// Win32 `SERVICE_STATUS.dwCurrentState` / `QUERY_SERVICE_CONFIGW.dwStartType` classification
+/// used by the locale-independent Win32 Service Control Manager query on Windows.
+pub fn classify_winfsp_service_status(
+    current_state: u32,
+    win32_exit_code: u32,
+    start_type: Option<u32>,
+) -> WinFspDriverState {
+    const SERVICE_STOPPED: u32 = 1;
+    const SERVICE_START_PENDING: u32 = 2;
+    const SERVICE_RUNNING: u32 = 4;
+    const SERVICE_DISABLED: u32 = 4;
+    const ERROR_SERVICE_NEVER_STARTED: u32 = 1077;
+
+    if current_state == SERVICE_RUNNING || current_state == SERVICE_START_PENDING {
+        return WinFspDriverState::Running;
+    }
+    if start_type == Some(SERVICE_DISABLED) {
+        return WinFspDriverState::Disabled;
+    }
+    if current_state == SERVICE_STOPPED {
+        if win32_exit_code != 0 && win32_exit_code != ERROR_SERVICE_NEVER_STARTED {
+            return WinFspDriverState::LoadError(win32_exit_code);
+        }
+        return WinFspDriverState::OnDemandReady;
+    }
+    WinFspDriverState::Unknown
+}
+
+/// Queries the Windows `WinFsp` kernel driver service directly via the Win32 Service Control
+/// Manager (`OpenSCManagerW` / `OpenServiceW` / `QueryServiceStatus` / `QueryServiceConfigW`,
+/// locale-independent and requiring no UAC or child process).
+pub fn query_winfsp_driver_state() -> WinFspDriverState {
+    #[cfg(windows)]
+    {
+        win32::query_winfsp_driver_state_scm()
+    }
+    #[cfg(not(windows))]
+    {
+        WinFspDriverState::NotRegistered
+    }
+}
+
 /// Live WinFsp mount handle with RAII teardown (`stop()` / `Drop`).
 #[cfg(windows)]
 pub struct WinFspMountHandle {
@@ -905,6 +1035,31 @@ mod win32 {
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
         fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        fn GetLastError() -> u32;
+    }
+
+    #[repr(C)]
+    struct ServiceStatus {
+        dw_service_type: u32,
+        dw_current_state: u32,
+        dw_controls_accepted: u32,
+        dw_win32_exit_code: u32,
+        dw_service_specific_exit_code: u32,
+        dw_check_point: u32,
+        dw_wait_hint: u32,
+    }
+
+    #[repr(C)]
+    struct QueryServiceConfigW {
+        dw_service_type: u32,
+        dw_start_type: u32,
+        dw_error_control: u32,
+        lp_binary_path_name: *mut u16,
+        lp_load_order_group: *mut u16,
+        dw_tag_id: u32,
+        lp_dependencies: *mut u16,
+        lp_service_start_name: *mut u16,
+        lp_display_name: *mut u16,
     }
 
     #[link(name = "advapi32")]
@@ -925,6 +1080,121 @@ mod win32 {
             security_descriptor: *mut *mut c_void,
             security_descriptor_size: *mut u32,
         ) -> i32;
+
+        fn OpenSCManagerW(
+            lp_machine_name: *const u16,
+            lp_database_name: *const u16,
+            dw_desired_access: u32,
+        ) -> *mut c_void;
+
+        fn OpenServiceW(
+            h_sc_manager: *mut c_void,
+            lp_service_name: *const u16,
+            dw_desired_access: u32,
+        ) -> *mut c_void;
+
+        fn QueryServiceStatus(
+            h_service: *mut c_void,
+            lp_service_status: *mut ServiceStatus,
+        ) -> i32;
+
+        fn QueryServiceConfigW(
+            h_service: *mut c_void,
+            lp_service_config: *mut c_void,
+            cb_buf_size: u32,
+            pcb_bytes_needed: *mut u32,
+        ) -> i32;
+
+        fn CloseServiceHandle(h_sc_object: *mut c_void) -> i32;
+    }
+
+    pub(super) fn query_winfsp_driver_state_scm() -> super::WinFspDriverState {
+        const SC_MANAGER_CONNECT: u32 = 0x0001;
+        const SERVICE_QUERY_CONFIG: u32 = 0x0001;
+        const SERVICE_QUERY_STATUS: u32 = 0x0004;
+        const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+        const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060;
+        const MAX_SERVICE_CONFIG_BYTES: usize = 64 * 1024;
+
+        unsafe {
+            let scm = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
+            if scm.is_null() {
+                return super::WinFspDriverState::Unknown;
+            }
+            let svc_name: Vec<u16> = "WinFsp\0".encode_utf16().collect();
+            let mut svc = OpenServiceW(
+                scm,
+                svc_name.as_ptr(),
+                SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG,
+            );
+            let mut can_query_config = true;
+            if svc.is_null() {
+                let err = GetLastError();
+                if err == ERROR_SERVICE_DOES_NOT_EXIST {
+                    CloseServiceHandle(scm);
+                    return super::WinFspDriverState::NotRegistered;
+                }
+                // Retry with status-only access in case hardened ACLs restrict config queries.
+                svc = OpenServiceW(scm, svc_name.as_ptr(), SERVICE_QUERY_STATUS);
+                can_query_config = false;
+                if svc.is_null() {
+                    let err2 = GetLastError();
+                    CloseServiceHandle(scm);
+                    return if err2 == ERROR_SERVICE_DOES_NOT_EXIST {
+                        super::WinFspDriverState::NotRegistered
+                    } else {
+                        super::WinFspDriverState::Unknown
+                    };
+                }
+            }
+
+            let mut start_type: Option<u32> = None;
+            if can_query_config {
+                let mut needed: u32 = 0;
+                let ok_probe = QueryServiceConfigW(svc, ptr::null_mut(), 0, &mut needed);
+                if ok_probe == 0
+                    && GetLastError() == ERROR_INSUFFICIENT_BUFFER
+                    && needed as usize >= std::mem::size_of::<QueryServiceConfigW>()
+                    && (needed as usize) <= MAX_SERVICE_CONFIG_BYTES
+                {
+                    let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+                    let mut buf = vec![0u64; words];
+                    let mut needed2: u32 = 0;
+                    if QueryServiceConfigW(
+                        svc,
+                        buf.as_mut_ptr().cast::<c_void>(),
+                        (buf.len() * std::mem::size_of::<u64>()) as u32,
+                        &mut needed2,
+                    ) != 0
+                    {
+                        let cfg = &*(buf.as_ptr().cast::<QueryServiceConfigW>());
+                        start_type = Some(cfg.dw_start_type);
+                    }
+                }
+            }
+
+            let mut status = ServiceStatus {
+                dw_service_type: 0,
+                dw_current_state: 0,
+                dw_controls_accepted: 0,
+                dw_win32_exit_code: 0,
+                dw_service_specific_exit_code: 0,
+                dw_check_point: 0,
+                dw_wait_hint: 0,
+            };
+            let ok_status = QueryServiceStatus(svc, &mut status);
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+
+            if ok_status == 0 {
+                return super::WinFspDriverState::Unknown;
+            }
+            super::classify_winfsp_service_status(
+                status.dw_current_state,
+                status.dw_win32_exit_code,
+                start_type,
+            )
+        }
     }
 
     type FspFileSystemCreateFn = unsafe extern "C" fn(
@@ -1772,5 +2042,92 @@ mod win32 {
             #[cfg(target_pointer_width = "64")]
             assert_eq!(HKEY_LOCAL_MACHINE as u64, 0xFFFF_FFFF_8000_0002u64);
         }
+    }
+}
+
+#[cfg(test)]
+mod winfsp_driver_state_tests {
+    use super::{WinFspDriverState, classify_winfsp_service_status, parse_winfsp_sc_output};
+
+    #[test]
+    fn classifies_win32_scm_service_status_locale_independently() {
+        assert_eq!(
+            classify_winfsp_service_status(4, 0, Some(3)),
+            WinFspDriverState::Running
+        );
+        assert_eq!(
+            classify_winfsp_service_status(2, 0, Some(3)),
+            WinFspDriverState::Running
+        );
+        assert_eq!(
+            classify_winfsp_service_status(1, 0, Some(3)),
+            WinFspDriverState::OnDemandReady
+        );
+        assert_eq!(
+            classify_winfsp_service_status(1, 1077, Some(3)),
+            WinFspDriverState::OnDemandReady
+        );
+        assert_eq!(
+            classify_winfsp_service_status(1, 1077, Some(4)),
+            WinFspDriverState::Disabled
+        );
+        assert_eq!(
+            classify_winfsp_service_status(1, 577, Some(3)),
+            WinFspDriverState::LoadError(577)
+        );
+        assert_eq!(
+            classify_winfsp_service_status(1, 0, None),
+            WinFspDriverState::OnDemandReady
+        );
+    }
+
+    #[test]
+    fn parses_running_on_demand_disabled_missing_and_error_states() {
+        let running = "\
+SERVICE_NAME: WinFsp
+        TYPE               : 2  FILE_SYSTEM_DRIVER
+        STATE              : 4  RUNNING
+        WIN32_EXIT_CODE    : 0  (0x0)
+";
+        assert_eq!(
+            parse_winfsp_sc_output(true, running, Some("START_TYPE : 3 DEMAND_START")),
+            WinFspDriverState::Running
+        );
+
+        let never_started = "\
+SERVICE_NAME: WinFsp
+        TYPE               : 2  FILE_SYSTEM_DRIVER
+        STATE              : 1  STOPPED
+        WIN32_EXIT_CODE    : 1077  (0x435)
+";
+        assert_eq!(
+            parse_winfsp_sc_output(true, never_started, Some("START_TYPE : 3 DEMAND_START")),
+            WinFspDriverState::OnDemandReady
+        );
+        assert!(WinFspDriverState::OnDemandReady.is_usable());
+
+        assert_eq!(
+            parse_winfsp_sc_output(true, never_started, Some("START_TYPE : 4 DISABLED")),
+            WinFspDriverState::Disabled
+        );
+        assert!(!WinFspDriverState::Disabled.is_usable());
+
+        let missing = "[SC] EnumQueryServicesStatus:OpenService FAILED 1060:\nThe specified service does not exist as an installed service.";
+        assert_eq!(
+            parse_winfsp_sc_output(false, missing, None),
+            WinFspDriverState::NotRegistered
+        );
+
+        let failed_driver = "\
+SERVICE_NAME: WinFsp
+        TYPE               : 2  FILE_SYSTEM_DRIVER
+        STATE              : 1  STOPPED
+        WIN32_EXIT_CODE    : 577  (0x241)
+";
+        assert_eq!(
+            parse_winfsp_sc_output(true, failed_driver, Some("START_TYPE : 3 DEMAND_START")),
+            WinFspDriverState::LoadError(577)
+        );
+        assert!(!WinFspDriverState::LoadError(577).is_usable());
     }
 }

@@ -113,7 +113,7 @@ export function bootstrapGlamour(): {
   const triggerMatchRosterRescan = (): void => {
     clearMatchRescanTimers();
     roster.scanNow(true);
-    for (const delay of [2.0, 5.0]) {
+    for (const delay of [0.3, 0.8, 2.0, 5.0]) {
       try {
         matchRescanTimers.push(
           $.Schedule(delay, () => {
@@ -139,6 +139,7 @@ export function bootstrapGlamour(): {
     const enteredMatch = inMatch && (!lastInMatch || (matchId !== null && matchId !== lastMatchId));
     lastInMatch = inMatch;
     lastMatchId = matchId;
+    roster.setInMatch(inMatch);
     if (enteredMatch) {
       if (!wasConnected && snap.connected) {
         forcedRosterDuringConnect = true;

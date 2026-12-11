@@ -11,7 +11,7 @@ use glamour_agent::identity::unix_now_secs;
 
 use crate::branding::{
     APP_NAME, APP_VERSION, agent_binary_filename, canonical_runtime_prefix,
-    expected_launcher_path, non_empty_env,
+    expected_launcher_path, non_empty_env, runtime_beacon_path,
 };
 #[cfg(target_os = "windows")]
 use crate::branding::strip_windows_verbatim_prefix;
@@ -20,7 +20,9 @@ use crate::installer_sync::{
     runtime_prefix_needs_sync, setup_steam_one_click, sync_runtime_prefix,
 };
 use crate::mod_overview::clear_all_quarantined;
-use crate::runtime_status::redact_log_line;
+use crate::runtime_status::{
+    RuntimeBeacon, is_glamour_agent_pid, read_live_beacon_at, redact_log_line,
+};
 use crate::steam_vdf::{
     SteamDiscovery, detect_chained_wrappers, discover_steam_root, discover_steam_with_root,
     launcher_matches_expected, resolve_existing_citadel_dir,
@@ -150,6 +152,9 @@ pub async fn run_health_check(opts: HealthCheckOptions) -> HealthCheckReport {
     checks.push(check_steam_launch_options(&steam));
     checks.push(check_runtime_bundle(&prefix, opts.resource_dir.as_deref()));
 
+    let live_beacon = read_live_beacon_at(&runtime_beacon_path(), is_glamour_agent_pid);
+    apply_live_runtime_beacon_checks(&mut checks, live_beacon.as_ref(), APP_VERSION);
+
     let mut summary = HealthSummaryCounts::default();
     for check in &checks {
         match check.status {
@@ -182,10 +187,13 @@ fn map_doctor_check(check: DoctorCheck, has_quarantine: bool) -> HealthCheckItem
             Some("repair_gameinfo".to_string())
         }
         ("mount_backend", DoctorStatus::Warn | DoctorStatus::Fail)
-            if check
-                .detail
-                .as_deref()
-                .is_some_and(|d| d.contains("winfsp=missing")) =>
+            if check.detail.as_deref().is_some_and(|d| {
+                d.contains("winfsp=missing")
+                    || d.contains("winfsp=driver_missing")
+                    || d.contains("winfsp=driver_disabled")
+                    || d.contains("winfsp=driver_error")
+                    || (cfg!(target_os = "windows") && d.contains("live_mount_mode=direct"))
+            }) =>
         {
             Some("install_winfsp".to_string())
         }
@@ -474,6 +482,141 @@ fn check_runtime_bundle(prefix: &Path, resource_dir: Option<&Path>) -> HealthChe
     }
 }
 
+/// Evaluates the currently running `glamour-agent` beacon (`runtime.json`) so Health NEVER
+/// reports "all green" while the live agent is stuck in static `direct` mode or running a stale
+/// version from before an upgrade.
+pub(crate) fn check_live_runtime_beacon(
+    beacon: Option<&RuntimeBeacon>,
+    app_version: &str,
+) -> Option<HealthCheckItem> {
+    let beacon = beacon?;
+    let is_direct = beacon.mount_mode.eq_ignore_ascii_case("direct");
+    let raw_version = beacon.version.trim();
+    let display_version = if raw_version.is_empty() {
+        "unknown"
+    } else {
+        raw_version
+    };
+    let is_stale_version = raw_version != app_version;
+    let detail = format!(
+        "pid={} | live_mount_mode={} | agent_version={display_version} | app_version={app_version}",
+        beacon.pid, beacon.mount_mode
+    );
+
+    if is_direct && is_stale_version {
+        return Some(HealthCheckItem {
+            id: "live_runtime".into(),
+            name: "Live session".into(),
+            status: DoctorStatus::Warn,
+            summary: format!(
+                "Deadlock is running an older Glamour agent (v{display_version} vs v{app_version}) in static local-only mode; other players' mods cannot load",
+            ),
+            detail: Some(detail),
+            hint: Some(if cfg!(target_os = "windows") {
+                "Install or repair WinFsp, sync Glamour's game files, and restart Deadlock."
+                    .into()
+            } else {
+                "Sync Glamour's game files, check FUSE3 permissions, and restart Deadlock.".into()
+            }),
+            fix_action: Some(if cfg!(target_os = "windows") {
+                "install_winfsp".into()
+            } else {
+                "sync_bundle".into()
+            }),
+        });
+    }
+
+    if is_direct {
+        return Some(HealthCheckItem {
+            id: "live_runtime".into(),
+            name: "Live session".into(),
+            status: DoctorStatus::Warn,
+            summary: "Deadlock is running in static local-only mode; other players' mods cannot load mid-match".into(),
+            detail: Some(detail),
+            hint: Some(if cfg!(target_os = "windows") {
+                "Install or repair WinFsp in Glamour Health, reboot if prompted, and restart Deadlock."
+                    .into()
+            } else {
+                "Check FUSE3 permissions (/dev/fuse and fusermount3) and restart Deadlock.".into()
+            }),
+            fix_action: if cfg!(target_os = "windows") {
+                Some("install_winfsp".into())
+            } else {
+                None
+            },
+        });
+    }
+
+    if is_stale_version {
+        return Some(HealthCheckItem {
+            id: "live_runtime".into(),
+            name: "Live session".into(),
+            status: DoctorStatus::Warn,
+            summary: format!(
+                "Deadlock is running an older Glamour agent (v{display_version} vs v{app_version})",
+            ),
+            detail: Some(detail),
+            hint: Some(
+                "Click Update to sync Glamour's game files, then restart Deadlock so the new agent runs."
+                    .into(),
+            ),
+            fix_action: Some("sync_bundle".into()),
+        });
+    }
+
+    Some(HealthCheckItem {
+        id: "live_runtime".into(),
+        name: "Live session".into(),
+        status: DoctorStatus::Pass,
+        summary: format!(
+            "Live agent v{display_version} running ({})",
+            beacon.mount_mode
+        ),
+        detail: Some(detail),
+        hint: None,
+        fix_action: None,
+    })
+}
+
+pub(crate) fn apply_live_runtime_beacon_checks(
+    checks: &mut Vec<HealthCheckItem>,
+    beacon: Option<&RuntimeBeacon>,
+    app_version: &str,
+) {
+    if let Some(b) = beacon
+        && b.mount_mode.eq_ignore_ascii_case("direct")
+        && let Some(mb) = checks.iter_mut().find(|c| c.id == "mount_backend")
+        && mb.status == DoctorStatus::Pass
+    {
+        mb.status = DoctorStatus::Warn;
+        mb.summary = "Live glamour-agent fell back to static local-only mode; other players' mods cannot load mid-match".into();
+        let next_detail = match &mb.detail {
+            Some(prev) if !prev.contains("live_mount_mode=") => {
+                format!("{prev} | live_mount_mode={}", b.mount_mode)
+            }
+            Some(prev) => prev.clone(),
+            None => format!("live_mount_mode={}", b.mount_mode),
+        };
+        mb.detail = Some(next_detail);
+        mb.hint = Some(if cfg!(target_os = "windows") {
+            "Install or repair WinFsp in Glamour Health, reboot if prompted, and restart Deadlock."
+                .into()
+        } else {
+            "Check FUSE3 permissions and restart Deadlock so live mounting activates.".into()
+        });
+        if cfg!(target_os = "windows") && mb.fix_action.is_none() {
+            mb.fix_action = Some("install_winfsp".into());
+        }
+    }
+    if let Some(live_check) = check_live_runtime_beacon(beacon, app_version) {
+        if let Some(existing) = checks.iter_mut().find(|c| c.id == "live_runtime") {
+            *existing = live_check;
+        } else {
+            checks.push(live_check);
+        }
+    }
+}
+
 /// Returns `true` if a stamped `glamour-launch.ps1` contains a Windows verbatim `\\?\` prefix
 /// in any `$Installed*` assignment.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -716,12 +859,14 @@ fn download_verified_winfsp_msi() -> Result<(PathBuf, PathBuf)> {
 
 #[cfg(target_os = "windows")]
 fn install_winfsp_remediation(resource_dir: Option<&Path>) -> Result<RemediationResult> {
-    if glamour_vfs::winfsp_fs::is_winfsp_installed() {
+    let dll_present = glamour_vfs::winfsp_fs::is_winfsp_installed();
+    let driver_usable = glamour_vfs::winfsp_fs::query_winfsp_driver_state().is_usable();
+    if dll_present && driver_usable {
         return Ok(RemediationResult {
             action_id: "install_winfsp".into(),
             ok: true,
             needs_steam_restart: false,
-            message: "WinFsp is already installed.".into(),
+            message: "WinFsp is already installed and its kernel driver service is ready.".into(),
         });
     }
 
@@ -738,12 +883,17 @@ fn install_winfsp_remediation(resource_dir: Option<&Path>) -> Result<Remediation
         .filter(|p| p.is_file())
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\msiexec.exe"));
 
-    let status = std::process::Command::new(&msiexec)
-        .arg("/i")
+    let mut cmd = std::process::Command::new(&msiexec);
+    cmd.arg("/i")
         .arg(&msi_path)
         .arg("/qb")
-        .arg("/norestart")
-        .status();
+        .arg("/norestart");
+    // When `winfsp-x64.dll` is already on disk but its kernel driver service is missing/disabled/
+    // broken, force Windows Installer to repair/re-register the driver instead of no-oping.
+    if dll_present {
+        cmd.arg("REINSTALL=ALL").arg("REINSTALLMODE=vomus");
+    }
+    let status = cmd.status();
 
     if let Some(dir) = cleanup_dir {
         let _ = std::fs::remove_dir_all(&dir);
@@ -751,12 +901,31 @@ fn install_winfsp_remediation(resource_dir: Option<&Path>) -> Result<Remediation
 
     let exit = status.map_err(Error::Io)?;
     let code = exit.code().unwrap_or(-1);
-    if (code == 0 || code == 3010) && glamour_vfs::winfsp_fs::is_winfsp_installed() {
+    if code == 3010 {
         return Ok(RemediationResult {
             action_id: "install_winfsp".into(),
             ok: true,
             needs_steam_restart: false,
-            message: "WinFsp installed. Live multiplayer mod sync is ready.".into(),
+            message: "WinFsp installed, but Windows requires a reboot before live multiplayer mod sync can activate.".into(),
+        });
+    }
+    if code == 0 && glamour_vfs::winfsp_fs::is_winfsp_installed() {
+        let post_driver = glamour_vfs::winfsp_fs::query_winfsp_driver_state();
+        if post_driver.is_usable() {
+            return Ok(RemediationResult {
+                action_id: "install_winfsp".into(),
+                ok: true,
+                needs_steam_restart: false,
+                message: "WinFsp installed. Live multiplayer mod sync is ready.".into(),
+            });
+        }
+        return Ok(RemediationResult {
+            action_id: "install_winfsp".into(),
+            ok: false,
+            needs_steam_restart: false,
+            message: format!(
+                "WinFsp files are present, but its kernel driver service is not ready yet ({post_driver:?}). Reboot Windows and re-check Glamour Health."
+            ),
         });
     }
     if code == 1602 || code == 1223 {
@@ -870,4 +1039,88 @@ fn replace_path_prefix(input: &str, needle: &str, replacement: &str, case_insens
         }
     }
     out
+}
+
+#[cfg(test)]
+mod live_beacon_health_tests {
+    use super::*;
+
+    fn mk_beacon(mount_mode: &str, version: &str) -> RuntimeBeacon {
+        RuntimeBeacon {
+            pid: 4242,
+            port: 38471,
+            token: "tok".into(),
+            started_at_epoch_s: 1_700_000_000,
+            version: version.into(),
+            mount_mode: mount_mode.into(),
+            citadel_dir: "/games/deadlock/game/citadel".into(),
+            config_dir: "/home/u/.config/glamour".into(),
+            server_url: "https://glamour.rndaom.com".into(),
+        }
+    }
+
+    #[test]
+    fn direct_mount_mode_warns_and_downgrades_mount_backend_never_all_green() {
+        let beacon = mk_beacon("direct", APP_VERSION);
+        let mut checks = vec![HealthCheckItem {
+            id: "mount_backend".into(),
+            name: "Mount backend".into(),
+            status: DoctorStatus::Pass,
+            summary: "WinFsp ready".into(),
+            detail: Some("winfsp=installed".into()),
+            hint: None,
+            fix_action: None,
+        }];
+
+        apply_live_runtime_beacon_checks(&mut checks, Some(&beacon), APP_VERSION);
+        let mb = checks.iter().find(|c| c.id == "mount_backend").unwrap();
+        assert_eq!(mb.status, DoctorStatus::Warn);
+        assert!(mb.detail.as_deref().unwrap_or("").contains("live_mount_mode=direct"));
+
+        let lr = checks.iter().find(|c| c.id == "live_runtime").unwrap();
+        assert_eq!(lr.status, DoctorStatus::Warn);
+        assert!(lr.summary.contains("static local-only mode"));
+    }
+
+    #[test]
+    fn stale_agent_version_warns_with_sync_bundle_action() {
+        let beacon = mk_beacon("winfsp", "0.2.7");
+        let item = check_live_runtime_beacon(Some(&beacon), "0.2.8").expect("live check");
+        assert_eq!(item.status, DoctorStatus::Warn);
+        assert!(item.summary.contains("0.2.7") && item.summary.contains("0.2.8"));
+        assert_eq!(item.fix_action.as_deref(), Some("sync_bundle"));
+
+        // Empty version in legacy runtime.json must also warn, never pass as "v running".
+        let legacy_beacon = mk_beacon("winfsp", "");
+        let legacy_item =
+            check_live_runtime_beacon(Some(&legacy_beacon), "0.2.8").expect("legacy live check");
+        assert_eq!(legacy_item.status, DoctorStatus::Warn);
+        assert!(legacy_item.summary.contains("unknown"));
+    }
+
+    #[test]
+    fn apply_live_runtime_beacon_replaces_doctor_live_runtime_without_duplicating() {
+        let beacon = mk_beacon("winfsp", "0.2.7");
+        let mut checks = vec![HealthCheckItem {
+            id: "live_runtime".into(),
+            name: "Live session".into(),
+            status: DoctorStatus::Warn,
+            summary: "from doctor".into(),
+            detail: None,
+            hint: None,
+            fix_action: None,
+        }];
+        apply_live_runtime_beacon_checks(&mut checks, Some(&beacon), "0.2.8");
+        let live_rows: Vec<_> = checks.iter().filter(|c| c.id == "live_runtime").collect();
+        assert_eq!(live_rows.len(), 1);
+        assert_eq!(live_rows[0].fix_action.as_deref(), Some("sync_bundle"));
+    }
+
+    #[test]
+    fn healthy_live_beacon_passes_cleanly() {
+        let beacon = mk_beacon("fuse", APP_VERSION);
+        let item = check_live_runtime_beacon(Some(&beacon), APP_VERSION).expect("live check");
+        assert_eq!(item.status, DoctorStatus::Pass);
+        assert!(check_live_runtime_beacon(None, APP_VERSION).is_none());
+    }
 }

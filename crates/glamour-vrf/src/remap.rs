@@ -220,7 +220,7 @@ pub fn remap_hero_mod(
 }
 
 /// Maximum zero padding inserted before streaming data by `align_vrf_file_size_256` (<= 255 bytes).
-const VRF_ALIGN_HEADROOM: usize = 256;
+pub const VRF_ALIGN_HEADROOM: usize = 256;
 
 fn allocate_tex_slot(
     slug: &str,
@@ -372,9 +372,10 @@ impl<'a> VisualSlotAlloc<'a> {
             );
             self.next_mat += 1;
             let mat_bytes = mat_vrf.serialize()?;
-            if mat_bytes.len() > SLOT_MAT_SIZE as usize {
+            let max_mat_bytes = (SLOT_MAT_SIZE as usize).saturating_sub(VRF_ALIGN_HEADROOM);
+            if mat_bytes.len() > max_mat_bytes {
                 return Err(Error::InvalidVpk(format!(
-                    "material {mat_c} ({} bytes) exceeds {SLOT_MAT_SIZE}-byte slot",
+                    "material {mat_c} ({} bytes) exceeds {max_mat_bytes}-byte aligned slot cap ({SLOT_MAT_SIZE}-byte slot)",
                     mat_bytes.len()
                 )));
             }
@@ -448,9 +449,10 @@ impl<'a> VisualSlotAlloc<'a> {
             );
             self.next_mesh += 1;
             let mesh_bytes = mesh_vrf.serialize()?;
-            if mesh_bytes.len() > SLOT_MESH_SIZE as usize {
+            let max_mesh_bytes = (SLOT_MESH_SIZE as usize).saturating_sub(VRF_ALIGN_HEADROOM);
+            if mesh_bytes.len() > max_mesh_bytes {
                 return Err(Error::InvalidVpk(format!(
-                    "external mesh {mesh_c} ({} bytes) exceeds {SLOT_MESH_SIZE}-byte slot",
+                    "external mesh {mesh_c} ({} bytes) exceeds {max_mesh_bytes}-byte aligned slot cap ({SLOT_MESH_SIZE}-byte slot)",
                     mesh_bytes.len()
                 )));
             }
@@ -530,9 +532,10 @@ fn remap_hero_model_tree(
         let max_root_model_slot = stock_model_len
             .saturating_add(4 * 1024 * 1024)
             .max(SLOT_ROOT_MODEL_MIN_SIZE as usize);
-        if final_model.len() > max_root_model_slot {
+        let max_root_model_aligned = max_root_model_slot.saturating_sub(VRF_ALIGN_HEADROOM);
+        if final_model.len() > max_root_model_aligned {
             return Err(Error::InvalidVpk(format!(
-                "remapped root model '{model_norm_c}' ({} bytes) exceeds declared slot capacity {max_root_model_slot} bytes",
+                "remapped root model '{model_norm_c}' ({} bytes) exceeds aligned slot capacity {max_root_model_aligned} bytes",
                 final_model.len()
             )));
         }
@@ -590,11 +593,12 @@ fn remap_hero_soundevents(
         let vsnd_bytes = mod_vpk.read_entry(&vsnd_c)?;
         candidate_cues.push((norm, vsnd_c, vsnd_bytes));
     }
-    let sm_cap = if is_vo {
+    let sm_cap = (if is_vo {
         SLOT_VO_SM_SIZE as usize
     } else {
         SLOT_SFX_SM_SIZE as usize
-    };
+    })
+    .saturating_sub(VRF_ALIGN_HEADROOM);
     let (mut must_large, small_cues): (Vec<_>, Vec<_>) = candidate_cues
         .into_iter()
         .partition(|(_, _, bytes)| bytes.len() > sm_cap);
@@ -635,9 +639,10 @@ fn remap_hero_soundevents(
             SLOT_ROOT_SE_SIZE as usize
         };
         let max_root_se_slot = stock_se_len.saturating_add(64 * 1024).max(min_se_slot);
-        if final_se.len() > max_root_se_slot {
+        let max_root_se_aligned = max_root_se_slot.saturating_sub(VRF_ALIGN_HEADROOM);
+        if final_se.len() > max_root_se_aligned {
             return Err(Error::InvalidVpk(format!(
-                "remapped soundevent '{se_norm_c}' ({} bytes) exceeds declared slot capacity {max_root_se_slot} bytes",
+                "remapped soundevent '{se_norm_c}' ({} bytes) exceeds aligned slot capacity {max_root_se_aligned} bytes",
                 final_se.len()
             )));
         }
@@ -790,5 +795,91 @@ mod tests {
                 .contains_key("sounds/glamour/atlas/r3/sfx_sm_000.vsnd_c")
         );
         assert_eq!(bundle.slot_stock_fallbacks.len(), 2);
+    }
+
+    #[test]
+    fn remap_material_enforces_vrf_256_byte_alignment_headroom() {
+        use crate::hash::resource_id_hash;
+        use crate::vrf::{RerEntry, align_vrf_file_size_256, serialize_rerl};
+
+        let mat_logical = "models/heroes_staging/atlas/materials/atlas_body.vmat";
+        let mdl_rerl = serialize_rerl(&[RerEntry {
+            resource_id: resource_id_hash(mat_logical),
+            path: mat_logical.to_string(),
+            flags: 0,
+        }])
+        .unwrap();
+        let stock_mdl = VrfResource {
+            header_version: RESOURCE_HEADER_VERSION,
+            resource_version: 1,
+            blocks: vec![
+                VrfBlock {
+                    tag: *b"RERL",
+                    data: mdl_rerl,
+                },
+                VrfBlock {
+                    tag: *b"DATA",
+                    data: mk_kv3(Kv3Node::object(vec![("m_name".into(), Kv3Node::string("atlas"))])),
+                },
+            ],
+            trailing_data: Vec::new(),
+        }
+        .serialize()
+        .unwrap();
+
+        let mk_mat_with_len = |target_len: usize| -> Vec<u8> {
+            let mut vrf = VrfResource {
+                header_version: RESOURCE_HEADER_VERSION,
+                resource_version: 1,
+                blocks: vec![VrfBlock {
+                    tag: *b"DATA",
+                    data: vec![0x41u8; 64],
+                }],
+                trailing_data: Vec::new(),
+            };
+            let base_len = vrf.serialize().unwrap().len();
+            let extra = target_len.saturating_sub(base_len);
+            vrf.blocks[0].data.resize(64 + extra, 0x41);
+            let bytes = vrf.serialize().unwrap();
+            assert_eq!(bytes.len(), target_len);
+            bytes
+        };
+
+        let stock_mat = mk_mat_with_len(1024);
+        let stock = mk_vpk(&[
+            ("models/heroes_staging/atlas/atlas.vmdl_c", &stock_mdl),
+            ("models/heroes_staging/atlas/materials/atlas_body.vmat_c", &stock_mat),
+        ]);
+        let roots = HeroRootPaths {
+            slug: "atlas".into(),
+            model_vmdl_c: Some("models/heroes_staging/atlas/atlas.vmdl_c".into()),
+            hero_soundevents_c: None,
+            vo_soundevents_c: None,
+        };
+
+        // 1. Within 255 bytes of SLOT_MAT_SIZE (would overflow SLOT_MAT_SIZE after 256B alignment) -> rejected!
+        let near_cap_mat = mk_mat_with_len(SLOT_MAT_SIZE as usize - 100);
+        let mod_near = mk_vpk(&[(
+            "models/heroes_staging/atlas/materials/atlas_body.vmat_c",
+            &near_cap_mat,
+        )]);
+        assert!(
+            remap_hero_mod(&stock, &mod_near, &roots, 0).is_err(),
+            "material within 255B of SLOT_MAT_SIZE must be rejected for VRF alignment headroom"
+        );
+
+        // 2. Exactly SLOT_MAT_SIZE - VRF_ALIGN_HEADROOM -> accepted and aligns <= SLOT_MAT_SIZE!
+        let safe_mat = mk_mat_with_len(SLOT_MAT_SIZE as usize - VRF_ALIGN_HEADROOM);
+        let mod_safe = mk_vpk(&[(
+            "models/heroes_staging/atlas/materials/atlas_body.vmat_c",
+            &safe_mat,
+        )]);
+        let bundle = remap_hero_mod(&stock, &mod_safe, &roots, 0).unwrap();
+        let mat_slot = bundle
+            .files
+            .get("models/glamour/atlas/r0/mat_00.vmat_c")
+            .expect("slotted mat");
+        let aligned = align_vrf_file_size_256(mat_slot).unwrap();
+        assert!(aligned.len() <= SLOT_MAT_SIZE as usize);
     }
 }

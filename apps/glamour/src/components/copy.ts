@@ -54,6 +54,8 @@ export function peerStatusText(peer: LivePeerEntry, hiddenByYou: boolean): strin
       return 'Waiting';
     case 'Vanilla fallback':
       return 'No mod';
+    case 'Static Mode (Needs WinFsp)':
+      return 'Needs WinFsp (static mode)';
     case 'Prefer Local':
       return 'Using yours';
     case 'Blocked: NSFW':
@@ -116,6 +118,7 @@ const CHECK_COPY: Readonly<Record<string, CheckCopy>> = {
   steam_install: { name: 'Steam', ok: 'Found.' },
   steam_launch_options: { name: 'Steam launch option', ok: 'Glamour starts with Deadlock.' },
   runtime_bundle: { name: 'Glamour game files', ok: 'Up to date.' },
+  live_runtime: { name: 'Live session', ok: 'Running the current version with live mod loading.' },
   network_bridge: { name: 'Local bridge', ok: 'Reachable on this computer.' },
   network_server: { name: 'Sync server', ok: 'Reachable.' },
   sync_relay: { name: 'Sync server', ok: 'Reachable.' },
@@ -162,6 +165,16 @@ export function checkSentence(check: HealthCheckItem): string {
   const lowerSummary = check.summary.toLowerCase();
   if (isSteamLauncherUpdate(check)) {
     return 'Deadlock\u2019s Steam launch option points to an older path. Update puts the current one in place.';
+  }
+  if (
+    check.id === 'live_runtime' ||
+    check.id === 'network_server' ||
+    (check.id === 'mount_backend' &&
+      (lowerSummary.includes('directmaterialized') ||
+        lowerSummary.includes('static local-only') ||
+        lowerSummary.includes('kernel driver')))
+  ) {
+    return check.summary;
   }
   if (check.fixAction && FIX_COPY[check.fixAction]) {
     if (check.fixAction === 'clear_quarantine' && !lowerSummary.includes('quarantin')) {

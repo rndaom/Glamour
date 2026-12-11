@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use glamour_agent::config::{
-    BridgeStateSnapshot, GlamourSettings, RosterPlayerReport, UiCommand,
+    BridgeStateSnapshot, GlamourSettings, HeroModDescriptor, RosterPlayerReport, UiCommand,
 };
 use glamour_vrf::hash::resource_id_hash;
 use glamour_vrf::kv3_ast::{Kv3Document, Kv3Node, Kv3Value};
@@ -598,6 +598,10 @@ impl Drop for WranglerServer {
 }
 
 async fn try_start_real_wrangler(base_dir: &Path) -> Option<WranglerServer> {
+    try_start_real_wrangler_at(base_dir.join("wrangler_state")).await
+}
+
+async fn try_start_real_wrangler_at(persist_dir: PathBuf) -> Option<WranglerServer> {
     let server_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../server");
     #[cfg(windows)]
     let wrangler_bin = server_dir.join("node_modules/.bin/wrangler.cmd");
@@ -617,7 +621,6 @@ async fn try_start_real_wrangler(base_dir: &Path) -> Option<WranglerServer> {
         return None;
     }
 
-    let persist_dir = base_dir.join("wrangler_state");
     std::fs::create_dir_all(&persist_dir).unwrap();
     let port = pick_free_port();
     let insp_port = pick_free_port();
@@ -715,6 +718,7 @@ impl RealAgentHandle {
         cfg.save(&cfg_dir.join("settings.json")).unwrap();
 
         let ready_file = player_root.join("ready.json");
+        let _ = std::fs::remove_file(&ready_file);
         let log_path = player_root.join("glamour-agent.log");
         let log_file = File::create(&log_path).expect("create agent log");
         let out_file = File::create(player_root.join("glamour-agent-out.log")).unwrap();
@@ -791,6 +795,30 @@ impl RealAgentHandle {
         resp.json::<BridgeStateSnapshot>()
             .await
             .expect("parse BridgeStateSnapshot")
+    }
+
+    async fn published(&self) -> BTreeMap<String, HeroModDescriptor> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/api/published?token={}",
+                self.bridge_url, self.token
+            ))
+            .send()
+            .await
+            .expect("GET /api/published");
+        assert!(
+            resp.status().is_success(),
+            "GET /api/published failed: {}",
+            resp.status()
+        );
+        let body: serde_json::Value = resp.json().await.expect("parse /api/published JSON");
+        let slices: Vec<HeroModDescriptor> =
+            serde_json::from_value(body["slices"].clone()).expect("parse published slices");
+        slices
+            .into_iter()
+            .map(|d| (d.hero_slug.clone(), d))
+            .collect()
     }
 
     async fn send_cmd(&self, cmd: &UiCommand) {
@@ -1036,6 +1064,57 @@ impl Source2EngineSimulator {
         (mat_logical, variant, tex_fill)
     }
 
+    /// Reads `soundevents/hero/{slug}.vsndevts_c` from the mounted VPK, resolves the rotating
+    /// `vsnd_files_r{sound_gen}` slot path for `Hero_{slug}.Cast`, reads the `.vsnd_c` VRF on the
+    /// held OS chunk handle, and returns the first PCM16 LE `i16` sample amplitude.
+    fn inspect_hero_audio_sample(&mut self, slug: &str, sound_gen: u8) -> i16 {
+        let se_path = format!("soundevents/hero/{slug}.vsndevts_c");
+        let se_entry = self
+            .dir_vpk
+            .get(&se_path)
+            .unwrap_or_else(|| panic!("missing virtual soundevent entry '{se_path}'"))
+            .clone();
+        let se_vrf = if se_entry.archive_index == VPK_INLINE_ARCHIVE {
+            let raw = self
+                .dir_vpk
+                .read_entry(&se_path)
+                .unwrap_or_else(|e| panic!("read inline soundevent '{se_path}': {e}"));
+            VrfResource::parse(&raw)
+                .unwrap_or_else(|e| panic!("parse inline soundevent '{se_path}': {e}"))
+        } else {
+            self.read_vrf_on_held_handle(&se_path)
+        };
+        let data_blk = se_vrf
+            .blocks
+            .iter()
+            .find(|b| &b.tag == b"DATA")
+            .unwrap_or_else(|| panic!("soundevent '{se_path}' missing DATA block"));
+        let doc = Kv3Document::parse(&data_blk.data)
+            .unwrap_or_else(|e| panic!("parse soundevent KV3 '{se_path}': {e}"));
+        let ev_key = format!("Hero_{slug}.Cast");
+        let field_key = format!("vsnd_files_r{sound_gen}");
+        let vsnd_logical = doc
+            .root
+            .get(&ev_key)
+            .and_then(|ev| ev.get(&field_key))
+            .and_then(|n| match &n.value {
+                Kv3Value::String(s) => Some(s.clone()),
+                Kv3Value::Array(items) => items.first().and_then(Kv3Node::as_str).map(str::to_string),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!("soundevent '{se_path}' missing '{ev_key}.{field_key}'")
+            });
+        let vsnd_c = format!("{vsnd_logical}_c");
+        let vsnd_vrf = self.read_vrf_on_held_handle(&vsnd_c);
+        assert!(
+            vsnd_vrf.trailing_data.len() >= 2,
+            "expected PCM16 trailing data in '{vsnd_c}', got {} bytes",
+            vsnd_vrf.trailing_data.len()
+        );
+        i16::from_le_bytes([vsnd_vrf.trailing_data[0], vsnd_vrf.trailing_data[1]])
+    }
+
     fn close_all_handles(&mut self) {
         self.held_chunks.clear();
     }
@@ -1250,6 +1329,42 @@ async fn e2e_real_agents_many_mods_late_confirm_honest_reload_and_match2_isolati
         "before >8-mod hero confirmation, Player B's initial load reads vanilla drifter"
     );
 
+    // Safe non-mounting background pre-download: reading `drifter.vmdl_c` while Player A is
+    // unconfirmed caches the verified blob on disk WITHOUT mounting it onto `drifter`!
+    let cached_blobs_dir = {
+        #[cfg(target_os = "windows")]
+        {
+            dir_b.join("localappdata/Glamour/cache/blobs")
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            dir_b.join("cache/glamour/blobs")
+        }
+    };
+    let mut saw_prefetched_blob = false;
+    for _ in 0..50 {
+        if let Ok(rd) = std::fs::read_dir(&cached_blobs_dir)
+            && rd
+                .flatten()
+                .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("vpk"))
+        {
+            saw_prefetched_blob = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(
+        saw_prefetched_blob,
+        "reading unconfirmed drifter.vmdl_c during Map: start must pre-download blob to {}\nLogs B:\n{}",
+        cached_blobs_dir.display(),
+        agent_b.read_logs()
+    );
+    let (still_vanilla_mat, _, _) = s2_b.inspect_hero_visual_chain("drifter");
+    assert!(
+        !still_vanilla_mat.starts_with("models/glamour/"),
+        "background prefetch MUST NOT mount onto unconfirmed drifter before hero confirmation"
+    );
+
     // Now Player A's Panorama `#TopBar` reports local hero `drifter` (just like Match 1 at T+16s!).
     agent_a
         .send_cmd(&UiCommand::ReportRoster {
@@ -1289,9 +1404,17 @@ async fn e2e_real_agents_many_mods_late_confirm_honest_reload_and_match2_isolati
         agent_b.read_logs()
     );
 
-    // Player B clicks "Disconnect & Reload Skins": visits `dl_hideout` then rejoins `start`!
+    // Player B clicks "Disconnect & Reload Skins": visits `dl_hideout`, reconnects to the
+    // dedicated match server (`ConnectToAddress` + `CL: Connected to`), then loads `Map: "start"`!
     agent_b.append_console_line("12/10 19:15:20 Loading map \"dl_hideout\"");
     tokio::time::sleep(Duration::from_millis(250)).await;
+    agent_b.append_console_line(
+        "12/10 19:15:21 CCitadelClientGCSystem::ConnectToAddress( =[A:1:83559427:52896] )",
+    );
+    agent_b.append_console_line(
+        "12/10 19:15:21 [Client] CL:  Connected to '=[A:1:83559427:52896]'",
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
     agent_b.append_console_line("12/10 19:15:22 [Client] Map: \"start\"");
 
     // Wait for rejoin promotion (`missedWindow -> false`, `status -> Loaded`).
@@ -1439,8 +1562,16 @@ async fn e2e_real_agents_mid_match_allow_honest_late_and_rejoin() {
     }
     assert!(saw_late_after_allow);
 
-    // Disconnect & Rejoin -> promotes to `Loaded` and serves Pudgy Paige on held handle!
+    // Disconnect & Rejoin (with real `ConnectToAddress` + `CL: Connected to` lines before
+    // `[Client] Map: "start"`) -> promotes to `Loaded` and serves Pudgy Paige on held handle!
     agent_b.append_console_line("12/10 19:20:20 Loading map \"dl_hideout\"");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    agent_b.append_console_line(
+        "12/10 19:20:21 CCitadelClientGCSystem::ConnectToAddress( =[A:1:83559427:52896] )",
+    );
+    agent_b.append_console_line(
+        "12/10 19:20:21 [Client] CL:  Connected to '=[A:1:83559427:52896]'",
+    );
     tokio::time::sleep(Duration::from_millis(200)).await;
     agent_b.append_console_line("12/10 19:20:22 [Client] Map: \"start\"");
     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1807,6 +1938,314 @@ async fn e2e_real_deadlock_46_heroes_and_real_local_mod_two_binaries_through_wra
             "real Deadlock hero '{hero_slug}' mounted via live VFS must serve remapped peer skin!"
         );
     }
+
+    s2_b.close_all_handles();
+    let _ = agent_a.shutdown_clean().await;
+    let _ = agent_b.shutdown_clean().await;
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 7: Orphaned KV `r2Stored: true` with Missing R2 Object Self-Heals & Syncs
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn e2e_real_agents_orphaned_kv_r2_stored_self_heals_and_syncs_to_peer() {
+    if !live_vfs_supported() {
+        eprintln!("[real_e2e] skipping: live VFS (FUSE3/WinFsp) unavailable on this host");
+        return;
+    }
+
+    let base = unique_e2e_dir("orphan_kv_r2");
+    let persist_dir = base.join("wrangler_state");
+    let Some(srv1) = try_start_real_wrangler_at(persist_dir.clone()).await else {
+        eprintln!("[real_e2e] skipping: server/node_modules/.bin/wrangler unavailable");
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    };
+
+    let dir_a = base.join("player_a");
+    let dir_b = base.join("player_b");
+    let cit_a = build_synthetic_citadel_dir(&dir_a, SYNTHETIC_HEROES);
+    let cit_b = build_synthetic_citadel_dir(&dir_b, SYNTHETIC_HEROES);
+
+    std::fs::write(
+        cit_a.join("addons/pak01_dir.vpk"),
+        build_hero_mod_vpk("nano", "mod_orphan_self_heal", 0xC4, None),
+    )
+    .unwrap();
+
+    let trusted_settings = GlamourSettings {
+        allow_stranger_uploads: true,
+        max_download_wait_ms: 4000,
+        ..Default::default()
+    };
+
+    // Phase 1: Player A uploads `nano` slice into local R2 + KV (`r2Stored: true`).
+    let agent_a1 =
+        RealAgentHandle::spawn(&dir_a, cit_a.clone(), &srv1.base_url, trusted_settings.clone())
+            .await;
+    agent_a1.wait_for_upload_idle(Duration::from_secs(20)).await;
+
+    let published = agent_a1.published().await;
+    let nano_desc = published
+        .get("nano")
+        .expect("Player A should have published nano descriptor");
+    let slice_sha = nano_desc.slice_sha256.clone();
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let head1 = http
+        .head(format!("{}/v1/slices/{slice_sha}", srv1.base_url))
+        .send()
+        .await
+        .expect("HEAD slice before wipe");
+    assert_eq!(
+        head1.status(),
+        reqwest::StatusCode::OK,
+        "slice must exist in R2 after initial upload"
+    );
+
+    let _ = agent_a1.shutdown_clean().await;
+    drop(srv1);
+
+    // Phase 2: Delete ONLY local R2 persistence (`v3/r2`) while keeping KV (`v3/kv`) intact!
+    // This reproduces the exact orphaned KV (`r2Stored: true`) state after a bucket rename.
+    let kv_dir = persist_dir.join("v3/kv");
+    let r2_dir = persist_dir.join("v3/r2");
+    assert!(
+        kv_dir.exists(),
+        "expected Miniflare KV persistence at {}",
+        kv_dir.display()
+    );
+    assert!(
+        r2_dir.exists(),
+        "expected Miniflare R2 persistence at {}",
+        r2_dir.display()
+    );
+    std::fs::remove_dir_all(&r2_dir).expect("remove local R2 persistence directory");
+
+    let srv2 = try_start_real_wrangler_at(persist_dir.clone())
+        .await
+        .expect("restart wrangler with preserved KV and wiped R2");
+
+    // Confirm R2 returns 404 AND `/v1/resolve-hash` verifies R2 existence -> `{ found: false }`!
+    let head_missing = http
+        .head(format!("{}/v1/slices/{slice_sha}", srv2.base_url))
+        .send()
+        .await
+        .expect("HEAD slice after R2 wipe");
+    assert_eq!(
+        head_missing.status(),
+        reqwest::StatusCode::NOT_FOUND,
+        "wiped R2 slice must return 404 before re-upload"
+    );
+    let resolve_resp = http
+        .post(format!("{}/v1/resolve-hash", srv2.base_url))
+        .json(&serde_json::json!({ "sha256": slice_sha }))
+        .send()
+        .await
+        .expect("POST /v1/resolve-hash on orphaned KV");
+    assert!(resolve_resp.status().is_success());
+    let resolve_json: serde_json::Value = resolve_resp.json().await.unwrap();
+    assert_eq!(
+        resolve_json["found"], false,
+        "orphaned KV r2Stored=true record with missing R2 object MUST return found=false, got: {resolve_json}"
+    );
+
+    // Phase 3: Restart Player A + spawn Player B against restarted server.
+    // Player A must self-heal by re-uploading to R2, and Player B must load the modded VRF!
+    let agent_a2 =
+        RealAgentHandle::spawn(&dir_a, cit_a.clone(), &srv2.base_url, trusted_settings.clone())
+            .await;
+    let agent_b =
+        RealAgentHandle::spawn(&dir_b, cit_b.clone(), &srv2.base_url, trusted_settings).await;
+
+    agent_a2.wait_for_upload_idle(Duration::from_secs(20)).await;
+    agent_b.wait_for_upload_idle(Duration::from_secs(15)).await;
+
+    let head_healed = http
+        .head(format!("{}/v1/slices/{slice_sha}", srv2.base_url))
+        .send()
+        .await
+        .expect("HEAD slice after self-heal");
+    assert_eq!(
+        head_healed.status(),
+        reqwest::StatusCode::OK,
+        "Player A must self-heal missing R2 object via re-upload\nLogs A:\n{}",
+        agent_a2.read_logs()
+    );
+
+    let mut s2_b = Source2EngineSimulator::attach(&cit_b);
+    agent_a2.append_console_line("12/10 19:40:00 Lobby 911000111 for Match 990007 created");
+    agent_b.append_console_line("12/10 19:40:00 Lobby 911000111 for Match 990007 created");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    agent_a2.append_console_line("12/10 19:40:01 [Client] Map: \"start\"");
+    agent_b.append_console_line("12/10 19:40:01 [Client] Map: \"start\"");
+
+    let (b_mat, b_var, b_tex) = s2_b.inspect_hero_visual_chain("nano");
+    assert!(
+        b_mat.starts_with("models/glamour/nano/r"),
+        "Player B must load self-healed nano skin! got mat={b_mat}\nLogs A:\n{}\nLogs B:\n{}",
+        agent_a2.read_logs(),
+        agent_b.read_logs()
+    );
+    assert_eq!(b_var, "mod_orphan_self_heal");
+    assert_eq!(b_tex, Some(0xC4));
+
+    let snap_b = agent_b.state().await;
+    let peer_nano = snap_b
+        .match_state
+        .peers
+        .iter()
+        .find(|p| p.hero_slug == "nano")
+        .expect("nano peer record");
+    assert_eq!(peer_nano.status, "Loaded");
+    assert!(!peer_nano.missed_window);
+
+    s2_b.close_all_handles();
+    let _ = agent_a2.shutdown_clean().await;
+    let _ = agent_b.shutdown_clean().await;
+    drop(srv2);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 8: Late-Mounted Peer Audio Rotates `sound_gen` & Serves Modded Audio Live
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn e2e_real_agents_late_peer_audio_rotates_sound_gen_and_serves_modded_audio() {
+    if !live_vfs_supported() {
+        eprintln!("[real_e2e] skipping: live VFS (FUSE3/WinFsp) unavailable on this host");
+        return;
+    }
+
+    let base = unique_e2e_dir("late_audio_gen");
+    let Some(srv) = try_start_real_wrangler(&base).await else {
+        eprintln!("[real_e2e] skipping: server/node_modules/.bin/wrangler unavailable");
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    };
+
+    let dir_a = base.join("player_a");
+    let dir_b = base.join("player_b");
+    let cit_a = build_synthetic_citadel_dir(&dir_a, SYNTHETIC_HEROES);
+    let cit_b = build_synthetic_citadel_dir(&dir_b, SYNTHETIC_HEROES);
+
+    // Player A installs a `nano` visual + audio mod (distinct PCM16 amplitude 4400 vs stock 1100).
+    std::fs::write(
+        cit_a.join("addons/pak01_dir.vpk"),
+        build_hero_mod_vpk("nano", "mod_late_audio_calico", 0xAE, Some(4400)),
+    )
+    .unwrap();
+
+    // Player B starts in Public Safe Mode so Player A's mod mounts LATE mid-match after Allow!
+    let safe_settings = GlamourSettings {
+        allow_stranger_uploads: false,
+        max_download_wait_ms: 3000,
+        ..Default::default()
+    };
+    let agent_a =
+        RealAgentHandle::spawn(&dir_a, cit_a.clone(), &srv.base_url, safe_settings.clone()).await;
+    let agent_b =
+        RealAgentHandle::spawn(&dir_b, cit_b.clone(), &srv.base_url, safe_settings).await;
+
+    agent_a.wait_for_upload_idle(Duration::from_secs(20)).await;
+    agent_b.wait_for_upload_idle(Duration::from_secs(15)).await;
+
+    let mut s2_b = Source2EngineSimulator::attach(&cit_b);
+
+    agent_a.append_console_line("12/10 19:50:00 Lobby 922000111 for Match 990008 created");
+    agent_b.append_console_line("12/10 19:50:00 Lobby 922000111 for Match 990008 created");
+
+    let mut peer_a_id = None;
+    for _ in 0..80 {
+        let snap = agent_b.state().await;
+        if let Some(p) = snap
+            .match_state
+            .peers
+            .iter()
+            .find(|p| p.hero_slug == "nano" && p.status == "Blocked: Unverified Upload")
+        {
+            peer_a_id = Some(p.peer_id.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let peer_a_id = peer_a_id.unwrap_or_else(|| {
+        panic!(
+            "Player B did not see nano Blocked: Unverified Upload\nLogs B:\n{}",
+            agent_b.read_logs()
+        )
+    });
+
+    // Deadlock loads match map (`sound_gen == 1`) and `soundsystem.dll` plays vanilla `r1` audio!
+    agent_b.append_console_line("12/10 19:50:02 [Client] Map: \"start\"");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let snap_before = agent_b.state().await;
+    let gen_before = snap_before.sound_gen;
+    assert_eq!(gen_before, 1, "expected initial match sound_gen == 1");
+
+    let r1_sample = s2_b.inspect_hero_audio_sample("nano", gen_before);
+    assert_eq!(
+        r1_sample, 1100,
+        "before allowing peer, r{gen_before} nano audio must serve vanilla PCM16 (1100)"
+    );
+
+    // Mid-match, Player B clicks Allow on Player A -> downloads & mounts late peer audio!
+    agent_b
+        .send_cmd(&UiCommand::SetPeerOverride {
+            peer_id: peer_a_id,
+            hidden: None,
+            muted: None,
+            trusted: Some(true),
+        })
+        .await;
+
+    let mut gen_after = gen_before;
+    for _ in 0..100 {
+        let snap = agent_b.state().await;
+        if let Some(p) = snap.match_state.peers.iter().find(|p| p.hero_slug == "nano")
+            && p.trusted
+            && (p.status == "Loaded" || p.status == "Vanilla fallback")
+            && snap.sound_gen != gen_before
+        {
+            gen_after = snap.sound_gen;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_ne!(
+        gen_after,
+        gen_before,
+        "late peer audio mount MUST rotate sound_gen so soundsystem.dll switches off cached r{gen_before}!\nLogs B:\n{}",
+        agent_b.read_logs()
+    );
+    assert_eq!(
+        gen_after,
+        (gen_before + 1) % 4,
+        "sound_gen should advance cleanly by 1"
+    );
+
+    // Reading `nano` audio at the NEW generation on the EXACT SAME HELD OS HANDLE must immediately
+    // serve Player A's modded PCM16 audio (4400) with ZERO rejoin!
+    let new_gen_sample = s2_b.inspect_hero_audio_sample("nano", gen_after);
+    assert_eq!(
+        new_gen_sample, 4400,
+        "late-mounted peer audio MUST serve modded PCM16 (4400) on rotated r{gen_after} immediately!"
+    );
+
+    // Unmodded heroes (e.g. `atlas`) must still serve clean vanilla audio (1100) on rotated `r{gen_after}`!
+    let atlas_sample = s2_b.inspect_hero_audio_sample("atlas", gen_after);
+    assert_eq!(
+        atlas_sample, 1100,
+        "unmodded hero audio on rotated r{gen_after} must still serve vanilla PCM16 (1100)"
+    );
 
     s2_b.close_all_handles();
     let _ = agent_a.shutdown_clean().await;

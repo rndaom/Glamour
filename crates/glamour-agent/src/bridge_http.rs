@@ -165,6 +165,10 @@ pub fn start_bridge_server_on_listener(
         .route("/health", get(handle_health))
         .route("/bridge.html", get(handle_bridge_html))
         .route("/api/state", get(handle_get_state).options(handle_preflight))
+        .route(
+            "/api/published",
+            get(handle_get_published).options(handle_preflight),
+        )
         .route("/api/cmd", post(handle_post_cmd).options(handle_preflight))
         .route(
             "/api/shutdown",
@@ -385,6 +389,30 @@ async fn handle_get_state(
         &headers,
         &st.allowed_origins,
         Json(st.engine.snapshot()).into_response(),
+    )
+}
+
+async fn handle_get_published(
+    State(st): State<BridgeState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(resp) = guard_host_and_origin(&headers, &st.allowed_origins) {
+        return resp;
+    }
+    if !is_authenticated(&headers, q.token.as_deref(), &st.token) {
+        return with_cors(
+            &headers,
+            &st.allowed_origins,
+            StatusCode::UNAUTHORIZED.into_response(),
+        );
+    }
+    let (_roster, mods) = st.engine.shareable_local_mods();
+    let slices: Vec<_> = mods.into_values().collect();
+    with_cors(
+        &headers,
+        &st.allowed_origins,
+        Json(serde_json::json!({ "slices": slices })).into_response(),
     )
 }
 

@@ -46,6 +46,7 @@ const MAX_LOCAL_FONT_BYTES: u64 = 4 * 1024 * 1024;
 
 static GLAMOUR_SET_DMABUF_DISABLE: AtomicBool = AtomicBool::new(false);
 static PORTRAIT_EXTRACT_LOCK: Mutex<()> = Mutex::new(());
+static RUNTIME_SYNC_LOCK: Mutex<()> = Mutex::new(());
 
 /// Records that Glamour itself injected `WEBKIT_DISABLE_DMABUF_RENDERER=1` at startup so spawned
 /// child tools (e.g. `xdg-open` launching a browser) do not inherit our WebKitGTK workaround.
@@ -59,6 +60,33 @@ fn scrub_glamour_child_env(cmd: &mut Command) {
     if GLAMOUR_SET_DMABUF_DISABLE.load(Ordering::Relaxed) {
         cmd.env_remove("WEBKIT_DISABLE_DMABUF_RENDERER");
     }
+}
+
+/// Synchronizes an already-installed runtime prefix with bundled `glamour-agent`, launcher
+/// scripts, and Panorama UI assets, serialized against concurrent startup/launch syncs.
+fn sync_runtime_prefix_serialized(resource_dir: Option<&Path>) {
+    let _guard = RUNTIME_SYNC_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prefix = branding::canonical_runtime_prefix();
+    let _ = installer_sync::record_desktop_binary_path(&prefix);
+    let _ = installer_sync::sync_installed_runtime_if_needed(resource_dir, Some(&prefix), None);
+}
+
+/// Runs headless post-install runtime sync (used by the Windows NSIS `POSTINSTALL` hook via
+/// `Glamour.exe --sync-runtime`) so upgrades immediately refresh `%LOCALAPPDATA%\Glamour` even if
+/// the user launches Deadlock directly from Steam without opening the desktop app.
+pub fn run_headless_sync_runtime() {
+    let resource_dir = std::env::current_exe().ok().and_then(|exe| {
+        let dir = branding::strip_windows_verbatim_prefix(exe.parent()?);
+        let runtime = dir.join("runtime");
+        if runtime.is_dir() {
+            Some(runtime)
+        } else {
+            Some(dir)
+        }
+    });
+    sync_runtime_prefix_serialized(resource_dir.as_deref());
 }
 
 /// Runs headless uninstall cleanup (used by the Windows NSIS `PREUNINSTALL` hook via
@@ -652,8 +680,12 @@ async fn uninstall_one_click(req: UninstallRequest) -> Result<UninstallResult, S
 }
 
 #[tauri::command]
-async fn launch_deadlock() -> Result<(), String> {
-    tokio::task::spawn_blocking(|| {
+async fn launch_deadlock(app: tauri::AppHandle) -> Result<(), String> {
+    let resource_dir = bundled_runtime_dir(&app);
+    tokio::task::spawn_blocking(move || {
+        // Ensure any upgraded agent binary, launcher script, or Panorama UI bundle is synced
+        // synchronously BEFORE Steam starts Deadlock so a stale agent can never launch.
+        sync_runtime_prefix_serialized(resource_dir.as_deref());
         steam_vdf::launch_deadlock().map_err(|e| format!("failed to launch Deadlock: {e}"))
     })
     .await
@@ -1459,18 +1491,13 @@ pub fn run() {
         })
         .setup(move |app| {
             // Keep installed runtime prefix pointing at this executable (handles moved AppImages/upgrades)
-            // and silently refresh an already-installed runtime prefix when bundled agent or Panorama UI files change.
-            let prefix = branding::canonical_runtime_prefix();
-            let _ = installer_sync::record_desktop_binary_path(&prefix);
+            // and silently refresh an already-installed runtime prefix when bundled agent, launcher
+            // scripts, or Panorama UI files change.
             let startup_resource_dir = bundled_runtime_dir(app.handle());
             let _ = std::thread::Builder::new()
                 .name("glamour-runtime-sync".into())
                 .spawn(move || {
-                    let _ = installer_sync::sync_installed_runtime_if_needed(
-                        startup_resource_dir.as_deref(),
-                        Some(&prefix),
-                        None,
-                    );
+                    sync_runtime_prefix_serialized(startup_resource_dir.as_deref());
                 });
 
             let tray_ok = setup_system_tray(app, launch_mode.steam_session);
