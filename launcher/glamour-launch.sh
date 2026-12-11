@@ -76,9 +76,10 @@ parse_libraryfolders_vdf() {
 }
 
 detect_citadel_dir() {
-  if [[ -n "${DEADLOCK_CITADEL_DIR:-}" ]]; then
+  local env_citadel="${GLAMOUR_CITADEL_DIR:-${DEADLOCK_CITADEL_DIR:-}}"
+  if [[ -n "$env_citadel" ]]; then
     local env_dir
-    env_dir="$(normalize_citadel_dir "$DEADLOCK_CITADEL_DIR")"
+    env_dir="$(normalize_citadel_dir "$env_citadel")"
     if [[ -d "$env_dir" ]]; then
       printf '%s\n' "$env_dir"
       return 0
@@ -187,7 +188,7 @@ cleanup() {
       kill -KILL "$AGENT_PID" 2>/dev/null || true
     fi
   fi
-  if [[ -n "$CITADEL_DIR" ]]; then
+  if [[ "${AGENT_OWNED_MOUNT:-0}" -eq 1 && -n "$CITADEL_DIR" ]]; then
     if [[ -x "$AGENT_BIN" ]]; then
       LD_PRELOAD= env -u LD_LIBRARY_PATH -u LD_PRELOAD "$AGENT_BIN" --citadel-dir "$CITADEL_DIR" --cleanup-gameinfo >/dev/null 2>&1 || true
     fi
@@ -237,10 +238,12 @@ if [[ -n "$CITADEL_DIR" && -x "$AGENT_BIN" ]]; then
 
   LD_PRELOAD= env -u LD_LIBRARY_PATH -u LD_PRELOAD "$AGENT_BIN" "${AGENT_ARGS[@]}" >"$AGENT_LOG" 2>&1 &
   AGENT_PID=$!
+  AGENT_OWNED_MOUNT=0
 
-  # Wait up to 12 seconds for FUSE mount readiness; never block Deadlock launch on failure.
-  for _ in $(seq 1 240); do
+  # Wait up to 30 seconds for FUSE mount readiness; never block Deadlock launch on failure.
+  for _ in $(seq 1 600); do
     if [[ -s "$READY_FILE" ]]; then
+      AGENT_OWNED_MOUNT=1
       break
     fi
     kill -0 "$AGENT_PID" 2>/dev/null || break

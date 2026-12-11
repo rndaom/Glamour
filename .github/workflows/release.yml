@@ -254,8 +254,22 @@ jobs:
           }
           Write-Host "WinFsp v2.2 installed and verified: $dll"
 
-      - name: Run live Windows VFS tests (WinFsp)
-        run: cargo test -p glamour-vfs -- --nocapture
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+
+      - name: Install Cloudflare Worker dependencies (for live Windows wrangler E2E)
+        working-directory: server
+        run: npm ci
+
+      - name: Run live Windows VFS & two-agent WinFsp + wrangler E2E gate
+        env:
+          GLAMOUR_E2E_REQUIRE_WRANGLER: "1"
+        run: |
+          cargo test -p glamour-vfs -- --nocapture
+          cargo test -p glamour-agent --test real_e2e_harness -- --nocapture
 
       - name: Build glamour-agent.exe (Windows)
         run: cargo build --release -p glamour-agent --bin glamour-agent

@@ -135,7 +135,8 @@ export class MatchTabView {
       peer.status === 'Waiting' ||
       peer.status === 'Downloading' ||
       peer.status === 'Verifying' ||
-      peer.status === 'Prefer Local'
+      peer.status === 'Prefer Local' ||
+      peer.status === 'Static Mode (Needs WinFsp)'
     ) {
       return false;
     }
@@ -170,6 +171,7 @@ export class MatchTabView {
       status === 'Blocked: NSFW' ||
       status === 'Blocked: Streamer SFW' ||
       status === 'Blocked: Unverified Upload' ||
+      status === 'Static Mode (Needs WinFsp)' ||
       status === 'Downloading' ||
       status === 'Verifying'
     ) {

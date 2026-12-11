@@ -26,7 +26,7 @@ export const SUB_BASE = 94;
 export const SUB_GAP = 16;
 export const QUIT_GAP = 10;
 export const DIRECT_MOUNT_BANNER_TEXT =
-  'Static mount mode (Windows Developer Mode off): live hot-swap & mid-match peer mods require enabling Settings -> System -> For developers -> Developer Mode.';
+  'Static mount mode (WinFsp driver inactive): live hot-swap & peer mods require WinFsp. Re-run the Glamour Windows installer (-setup.exe) or install WinFsp from Glamour Health.';
 
 export interface UiHostContext {
   readonly api: PanoramaDollar;
@@ -174,6 +174,8 @@ export function friendlyPeerStatus(status: string): string {
       return 'Using Your Mod';
     case 'Vanilla fallback':
       return 'Default Look';
+    case 'Static Mode (Needs WinFsp)':
+      return 'Needs WinFsp';
     case 'Blocked: Unverified Upload':
       return 'Needs Approval';
     case 'Blocked: NSFW':

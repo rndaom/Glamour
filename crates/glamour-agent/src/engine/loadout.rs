@@ -516,7 +516,8 @@ impl GlamourEngine {
                 disarmed.insert(slot_path, raw_bytes);
                 continue;
             }
-            let max_slot = if slot_path.contains("sfx_lg_") {
+            // Reserve 256 bytes for VRF `file_size` 256-byte preload alignment headroom.
+            let max_slot = (if slot_path.contains("sfx_lg_") {
                 SLOT_SFX_LG_SIZE as usize
             } else if slot_path.contains("vo_lg_") {
                 SLOT_VO_LG_SIZE as usize
@@ -524,7 +525,8 @@ impl GlamourEngine {
                 SLOT_VO_SM_SIZE as usize
             } else {
                 SLOT_SFX_SM_SIZE as usize
-            };
+            })
+            .saturating_sub(256);
             match disarm_vsnd_bytes(&raw_bytes, max_slot, cdr_max_dur) {
                 Ok(clean_snd) if clean_snd.len() <= max_slot => {
                     disarmed.insert(slot_path, clean_snd);

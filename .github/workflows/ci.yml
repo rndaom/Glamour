@@ -30,12 +30,24 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+
+      - name: Install Cloudflare Worker dependencies (for live wrangler E2E)
+        working-directory: server
+        run: npm ci
+
       - name: Lint workspace with clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       # Deadlock-dependent integration tests guard on Path::new(DEADLOCK_STOCK_VPK).exists(),
       # so all unit and synthetic tests run automatically without proprietary Steam VPKs.
-      - name: Run workspace tests
+      - name: Run workspace tests & live wrangler E2E (Linux FUSE3)
+        env:
+          GLAMOUR_E2E_REQUIRE_WRANGLER: "1"
         run: cargo test --workspace
 
   panorama:
@@ -179,8 +191,23 @@ jobs:
           }
           Write-Host "WinFsp v2.2 installed and verified: $dll"
 
-      - name: Run workspace tests (Windows)
-        run: cargo test --workspace
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+
+      - name: Install Cloudflare Worker dependencies (for live Windows wrangler E2E)
+        working-directory: server
+        run: npm ci
+
+      - name: Run workspace tests & real Windows WinFsp + wrangler E2E
+        env:
+          GLAMOUR_E2E_REQUIRE_WRANGLER: "1"
+        run: |
+          cargo test --workspace
+          cargo test -p glamour-vfs -- winfsp --nocapture
+          cargo test -p glamour-agent --test real_e2e_harness -- --nocapture
 
       - name: Lint and test Glamour Tauri backend (Windows)
         shell: pwsh

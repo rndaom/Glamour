@@ -219,6 +219,9 @@ pub fn remap_hero_mod(
     Ok(bundle)
 }
 
+/// Maximum zero padding inserted before streaming data by `align_vrf_file_size_256` (<= 255 bytes).
+const VRF_ALIGN_HEADROOM: usize = 256;
+
 fn allocate_tex_slot(
     slug: &str,
     gen_idx: u8,
@@ -227,17 +230,18 @@ fn allocate_tex_slot(
     next_lg: &mut usize,
     next_xl: &mut usize,
 ) -> Result<String> {
-    if size <= SLOT_TEX_SM_SIZE as usize && *next_sm < SLOT_TEX_SM_COUNT {
+    let padded_size = size.saturating_add(VRF_ALIGN_HEADROOM);
+    if padded_size <= SLOT_TEX_SM_SIZE as usize && *next_sm < SLOT_TEX_SM_COUNT {
         let s = format!("models/glamour/{slug}/r{gen_idx}/tex_sm_{:02}.vtex", *next_sm);
         *next_sm += 1;
         return Ok(s);
     }
-    if size <= SLOT_TEX_LG_SIZE as usize && *next_lg < SLOT_TEX_LG_COUNT {
+    if padded_size <= SLOT_TEX_LG_SIZE as usize && *next_lg < SLOT_TEX_LG_COUNT {
         let s = format!("models/glamour/{slug}/r{gen_idx}/tex_lg_{:02}.vtex", *next_lg);
         *next_lg += 1;
         return Ok(s);
     }
-    if size <= SLOT_TEX_XL_SIZE as usize && *next_xl < SLOT_TEX_XL_COUNT {
+    if padded_size <= SLOT_TEX_XL_SIZE as usize && *next_xl < SLOT_TEX_XL_COUNT {
         let s = format!("models/glamour/{slug}/r{gen_idx}/tex_xl_{:02}.vtex", *next_xl);
         *next_xl += 1;
         return Ok(s);
@@ -255,14 +259,15 @@ fn allocate_sfx_slot(
     next_sm: &mut usize,
     next_lg: &mut usize,
 ) -> Option<String> {
+    let padded_size = size.saturating_add(VRF_ALIGN_HEADROOM);
     if is_vo {
         let eff_gen = gen_idx % NUM_VO_ROTATING_GENS;
-        if size <= SLOT_VO_SM_SIZE as usize && *next_sm < SLOT_VO_SM_COUNT {
+        if padded_size <= SLOT_VO_SM_SIZE as usize && *next_sm < SLOT_VO_SM_COUNT {
             let s = format!("sounds/glamour/{slug}/r{eff_gen}/vo_sm_{:03}.vsnd", *next_sm);
             *next_sm += 1;
             return Some(s);
         }
-        if size <= SLOT_VO_LG_SIZE as usize && *next_lg < SLOT_VO_LG_COUNT {
+        if padded_size <= SLOT_VO_LG_SIZE as usize && *next_lg < SLOT_VO_LG_COUNT {
             let s = format!("sounds/glamour/{slug}/r{eff_gen}/vo_lg_{:02}.vsnd", *next_lg);
             *next_lg += 1;
             return Some(s);
@@ -270,12 +275,12 @@ fn allocate_sfx_slot(
         return None;
     }
     let eff_gen = gen_idx % NUM_SFX_ROTATING_GENS;
-    if size <= SLOT_SFX_SM_SIZE as usize && *next_sm < SLOT_SFX_SM_COUNT {
+    if padded_size <= SLOT_SFX_SM_SIZE as usize && *next_sm < SLOT_SFX_SM_COUNT {
         let s = format!("sounds/glamour/{slug}/r{eff_gen}/sfx_sm_{:03}.vsnd", *next_sm);
         *next_sm += 1;
         return Some(s);
     }
-    if size <= SLOT_SFX_LG_SIZE as usize && *next_lg < SLOT_SFX_LG_COUNT {
+    if padded_size <= SLOT_SFX_LG_SIZE as usize && *next_lg < SLOT_SFX_LG_COUNT {
         let s = format!("sounds/glamour/{slug}/r{eff_gen}/sfx_lg_{:02}.vsnd", *next_lg);
         *next_lg += 1;
         return Some(s);

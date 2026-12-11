@@ -179,13 +179,13 @@ fn verify_chunk_readback(
                 panic!("active file '{slot_path}' not found in chunk layout for '{hero_slug}'")
             });
         assert!(
-            expected_bytes.len() <= slot.length as usize,
+            expected_bytes.len() <= slot.logical_capacity(),
             "active file '{slot_path}' ({} B) exceeds slot length ({} B)",
             expected_bytes.len(),
-            slot.length
+            slot.logical_capacity()
         );
         let probe_len = expected_bytes.len().min(64 * 1024);
-        let read_back = receiver.bank.read_chunk(chunk_idx, slot.offset, probe_len);
+        let read_back = receiver.bank.read_logical_slot(chunk_idx, slot, probe_len);
         assert_eq!(
             read_back.len(),
             probe_len,
@@ -318,7 +318,8 @@ fn run_receiver_roundtrip(
         "SHA-256 mismatch after SYNC zstd round-trip for '{hero_slug}' ({display_name})"
     );
 
-    // 2. Register trusted peer in receiver's active match room.
+    // 2. Register trusted peer in receiver's active match room (fresh map load per slice case).
+    receiver.bank.reset_visual_read_tracker();
     let desc = HeroModDescriptor {
         hero_slug: hero_slug.to_string(),
         slice_sha256: decoded_sha.clone(),

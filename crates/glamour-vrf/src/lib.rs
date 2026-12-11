@@ -1500,4 +1500,100 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn align_vrf_file_size_256_and_vpk_external_preload_round_trip() {
+        use crate::hash::resource_id_hash;
+        use crate::vpk::{
+            VPK_INLINE_ARCHIVE, VpkArchive, VpkDirSpec, build_vpk_v2_dir_with_external_preload,
+            crc32,
+        };
+        use crate::vrf::{
+            RESOURCE_HEADER_VERSION, RerEntry, VrfBlock, VrfResource, align_vrf_file_size_256,
+            is_vrf_v12, serialize_rerl,
+        };
+
+        // 1. VRF resource with RERL + DATA + streaming trailing_data (e.g., .vtex_c / .vsnd_c).
+        let trailing: Vec<u8> = (0u8..=255).cycle().take(1337).collect();
+        let vrf = VrfResource {
+            header_version: RESOURCE_HEADER_VERSION,
+            resource_version: 1,
+            blocks: vec![
+                VrfBlock {
+                    tag: *b"RERL",
+                    data: serialize_rerl(&[RerEntry {
+                        resource_id: resource_id_hash("models/glamour/nano/r0/mat_00.vmat"),
+                        path: "models/glamour/nano/r0/mat_00.vmat".into(),
+                        flags: 0,
+                    }])
+                    .unwrap(),
+                },
+                VrfBlock {
+                    tag: *b"DATA",
+                    data: vec![0xAB; 77],
+                },
+            ],
+            trailing_data: trailing.clone(),
+        };
+        let raw = vrf.serialize().unwrap();
+        assert!(is_vrf_v12(&raw));
+        assert_ne!(raw[0], 0, "fixture should start unaligned so padding is exercised");
+
+        let aligned = align_vrf_file_size_256(&raw).unwrap();
+        assert_eq!(aligned[0], 0, "aligned VRF byte 0 must be 0x00");
+        assert_eq!(
+            align_vrf_file_size_256(&aligned).unwrap(),
+            aligned,
+            "alignment must be idempotent"
+        );
+        let parsed = VrfResource::parse(&aligned).unwrap();
+        assert_eq!(parsed.blocks.len(), 2);
+        assert_eq!(parsed.blocks[0].data, vrf.blocks[0].data);
+        assert_eq!(parsed.blocks[1].data, vrf.blocks[1].data);
+        assert_eq!(parsed.trailing_data, trailing);
+        assert_eq!(
+            parsed.rerl_entries().unwrap()[0].path,
+            "models/glamour/nano/r0/mat_00.vmat"
+        );
+
+        // 2. VPK v2 external preload attaches [0x00] ONLY to external chunk entries (never 0x7FFF).
+        let inline_payload = b"STATIC_INLINE_UI_XML".to_vec();
+        let dir_bytes = build_vpk_v2_dir_with_external_preload(
+            &[
+                VpkDirSpec {
+                    path: "panorama/layout/glamour_drawer.vxml_c".into(),
+                    crc32: crc32(&inline_payload),
+                    archive_index: VPK_INLINE_ARCHIVE,
+                    entry_offset: 0,
+                    entry_length: inline_payload.len() as u32,
+                },
+                VpkDirSpec {
+                    path: "models/heroes/nano/nano.vmdl_c".into(),
+                    crc32: 0,
+                    archive_index: 1,
+                    entry_offset: 0,
+                    entry_length: (aligned.len() - 1) as u32,
+                },
+            ],
+            &inline_payload,
+            &[0x00],
+        )
+        .unwrap();
+
+        let dir = VpkArchive::from_bytes(dir_bytes).unwrap();
+        let ui_entry = dir.get("panorama/layout/glamour_drawer.vxml_c").unwrap();
+        assert_eq!(ui_entry.archive_index, VPK_INLINE_ARCHIVE);
+        assert_eq!(dir.read_entry("panorama/layout/glamour_drawer.vxml_c").unwrap(), inline_payload);
+
+        let mdl_entry = dir.get("models/heroes/nano/nano.vmdl_c").unwrap();
+        assert_eq!(mdl_entry.archive_index, 1);
+        assert_eq!(mdl_entry.preload, vec![0x00]);
+        assert_eq!(mdl_entry.entry_length as usize, aligned.len() - 1);
+
+        // Reconstruct exactly as Source 2 CPackedStore::ReadData does: preload + chunk bytes.
+        let mut reconstructed = mdl_entry.preload.clone();
+        reconstructed.extend_from_slice(&aligned[1..]);
+        assert_eq!(reconstructed, aligned);
+        assert_eq!(VrfResource::parse(&reconstructed).unwrap().trailing_data, trailing);
+    }
 }

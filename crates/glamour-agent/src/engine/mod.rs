@@ -271,13 +271,14 @@ impl GlamourEngine {
             hero_roots.push(info.roots.clone());
         }
 
-        let bank = Arc::new(VirtualVpkBank::build_with_options(
+        let bank = Arc::new(VirtualVpkBank::build_with_options_and_mmap_guard(
             Arc::clone(&stock),
             &hero_roots,
             &static_inline_files,
             &extra_vanilla_fallbacks,
             NUM_ROTATING_GENS,
             verbose_reads,
+            true,
         )?);
 
         std::fs::create_dir_all(&cache_dir)?;
@@ -290,12 +291,27 @@ impl GlamourEngine {
             &policy,
             Some(&cache_dir),
         )?;
+        let shareable_heroes = library
+            .by_hero
+            .values()
+            .filter(|mods| mods.iter().any(|m| !m.corrupt && m.safety_ok))
+            .count();
+        let total_mods: usize = library.by_hero.values().map(Vec::len).sum();
+        let unsafe_or_corrupt_mods: usize = library
+            .by_hero
+            .values()
+            .flat_map(|v| v.iter())
+            .filter(|m| m.corrupt || !m.safety_ok)
+            .count();
         eprintln!(
-            "[glamour-scan] scanned {} VPK(s) in {}ms (cache hits={}, misses={})",
+            "[glamour-scan] scanned {} VPK(s) in {}ms (cache hits={}, misses={}, mods={}, shareable_heroes={}, local_only_or_corrupt={})",
             scan_stats.total_vpks,
             scan_stats.elapsed_ms,
             scan_stats.cache_hits,
-            scan_stats.cache_misses
+            scan_stats.cache_misses,
+            total_mods,
+            shareable_heroes,
+            unsafe_or_corrupt_mods
         );
         let (ui_tx, _) = broadcast::channel(64);
         let (hero_confirmed_tx, _) = broadcast::channel(32);

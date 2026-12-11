@@ -873,7 +873,9 @@ mod win32 {
         normalize_winfsp_mountpoint, validate_open_options,
     };
 
-    const DISPATCHER_THREAD_COUNT: u32 = 16;
+    // 32 dispatcher threads ensure even 12 simultaneous gated hero model reads on match load
+    // leave 20 threads free to serve `pak01_dir.vpk`, metadata, and unblocked heroes.
+    const DISPATCHER_THREAD_COUNT: u32 = 32;
     const RRF_RT_REG_SZ: u32 = 0x0000_0002;
     const ERROR_SUCCESS: i32 = 0;
     const ERROR_MORE_DATA: i32 = 234;

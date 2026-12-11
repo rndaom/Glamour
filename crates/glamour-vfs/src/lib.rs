@@ -2347,4 +2347,330 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&citadel_dir);
     }
+
+    fn make_synthetic_vrf_bytes(rerl_path: &str, trailing_byte: u8, trailing_len: usize) -> Vec<u8> {
+        use glamour_vrf::hash::resource_id_hash;
+        use glamour_vrf::vrf::{
+            RESOURCE_HEADER_VERSION, RerEntry, VrfBlock, VrfResource, serialize_rerl,
+        };
+        VrfResource {
+            header_version: RESOURCE_HEADER_VERSION,
+            resource_version: 1,
+            blocks: vec![VrfBlock {
+                tag: *b"RERL",
+                data: serialize_rerl(&[RerEntry {
+                    resource_id: resource_id_hash(rerl_path),
+                    path: rerl_path.into(),
+                    flags: 0,
+                }])
+                .unwrap(),
+            }],
+            trailing_data: vec![trailing_byte; trailing_len],
+        }
+        .serialize()
+        .unwrap()
+    }
+
+    #[test]
+    fn vrf_preload_guard_handshake_gate_and_visual_read_tracker() {
+        use std::collections::{BTreeMap, HashMap};
+        use std::time::{Duration, Instant};
+
+        let vanilla_mdl = make_synthetic_vrf_bytes("models/heroes/nano/vanilla.vmat", 0x11, 333);
+        let mod_a_mdl = make_synthetic_vrf_bytes("models/glamour/nano/r0/mat_00.vmat", 0x22, 517);
+        let mod_b_mdl = make_synthetic_vrf_bytes("models/glamour/nano/r1/mat_00.vmat", 0x33, 709);
+        let stock_snd = make_synthetic_vrf_bytes("sounds/vanilla_cast.vsnd", 0x44, 256);
+
+        let stock = Arc::new(build_synthetic_in_memory_vpk(&[
+            ("models/heroes/nano/nano.vmdl_c", &vanilla_mdl),
+            ("sounds/heroes/nano/cast.vsnd_c", &stock_snd),
+        ]));
+        let mut static_inline = BTreeMap::new();
+        static_inline.insert(
+            "panorama/layout/glamour_drawer.vxml_c".to_string(),
+            b"<root/>".to_vec(),
+        );
+        let mut extra_fb = HashMap::new();
+        let mut nano_fb = HashMap::new();
+        nano_fb.insert(
+            "sounds/glamour/nano/r0/sfx_sm_000.vsnd_c".to_string(),
+            "sounds/heroes/nano/cast.vsnd_c".to_string(),
+        );
+        extra_fb.insert("nano".to_string(), nano_fb);
+
+        let hero = HeroRootPaths {
+            slug: "nano".into(),
+            model_vmdl_c: Some("models/heroes/nano/nano.vmdl_c".into()),
+            hero_soundevents_c: None,
+            vo_soundevents_c: None,
+        };
+        let bank = Arc::new(
+            VirtualVpkBank::build_with_options_and_mmap_guard(
+                stock,
+                &[hero],
+                &static_inline,
+                &extra_fb,
+                2,
+                false,
+                true,
+            )
+            .unwrap(),
+        );
+        assert!(bank.has_vrf_preload_guard());
+
+        // Every external hero chunk entry in pak01_dir.vpk MUST have preload = [0x00] (disabling
+        // Source 2 CPackedStore::MapFile), while static 0x7FFF inline entries have empty preload.
+        let dir = VpkArchive::from_bytes((*bank.dir_vpk_bytes).clone()).unwrap();
+        let mdl_entry = dir.get("models/heroes/nano/nano.vmdl_c").unwrap();
+        assert_eq!(mdl_entry.archive_index, 1);
+        assert_eq!(mdl_entry.preload, vec![0x00]);
+        let ui_entry = dir.get("panorama/layout/glamour_drawer.vxml_c").unwrap();
+        assert_eq!(ui_entry.archive_index, glamour_vrf::vpk::VPK_INLINE_ARCHIVE);
+        assert_eq!(dir.read_entry("panorama/layout/glamour_drawer.vxml_c").unwrap(), b"<root/>");
+
+        let mdl_slot = bank.chunks[0]
+            .slots
+            .iter()
+            .find(|s| s.path == "models/heroes/nano/nano.vmdl_c")
+            .unwrap()
+            .clone();
+        let sfx_slot = bank.chunks[0]
+            .slots
+            .iter()
+            .find(|s| s.path == "sounds/glamour/nano/r0/sfx_sm_000.vsnd_c")
+            .unwrap()
+            .clone();
+
+        // 1. Visual read tracker starts false, turns true after reading .vmdl_c, resets cleanly.
+        assert!(!bank.was_hero_visual_read("nano"));
+        let raw_vanilla = bank.read_logical_slot(0, &mdl_slot, mdl_slot.logical_capacity());
+        let parsed_vanilla = VrfResource::parse(&raw_vanilla).unwrap();
+        assert_eq!(
+            parsed_vanilla.rerl_entries().unwrap()[0].path,
+            "models/heroes/nano/vanilla.vmat"
+        );
+        assert!(bank.was_hero_visual_read("nano"));
+        bank.reset_visual_read_tracker();
+        assert!(!bank.was_hero_visual_read("nano"));
+
+        // 2. Match handshake barrier holds ONLY visual reads (NOT audio reads) and transitions
+        //    atomically into per-hero HeroSyncGate with zero race gap!
+        bank.begin_match_handshake(Instant::now() + Duration::from_secs(2));
+        // Audio read must NOT block while handshake is active.
+        let t_audio = Instant::now();
+        let raw_sfx = bank.read_logical_slot(0, &sfx_slot, 4096);
+        assert!(
+            t_audio.elapsed() < Duration::from_millis(200),
+            "audio read must bypass match handshake barrier"
+        );
+        assert_eq!(
+            VrfResource::parse(&raw_sfx).unwrap().rerl_entries().unwrap()[0].path,
+            "sounds/vanilla_cast.vsnd"
+        );
+        assert!(
+            !bank.was_hero_visual_read("nano"),
+            "audio read must not mark visual read tracker"
+        );
+
+        let bank_reader = Arc::clone(&bank);
+        let slot_reader = mdl_slot.clone();
+        let reader = std::thread::spawn(move || {
+            bank_reader.read_logical_slot(0, &slot_reader, 4096)
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        // Arm per-hero gate BEFORE releasing handshake (exact process_room_state ordering).
+        bank.begin_hero_sync("nano", Instant::now() + Duration::from_secs(2));
+        bank.release_match_handshake();
+        std::thread::sleep(Duration::from_millis(40));
+        // Now mount Mod A and complete per-hero gate; reader must see Mod A without timing out!
+        let mut mod_a_files = BTreeMap::new();
+        mod_a_files.insert("models/heroes/nano/nano.vmdl_c".into(), mod_a_mdl);
+        bank.set_hero_state("nano", HeroActiveState::from_files("mod_a", 0, mod_a_files))
+            .unwrap();
+        assert!(!bank.complete_hero_sync("nano"));
+
+        let read_a = reader.join().unwrap();
+        assert_eq!(
+            VrfResource::parse(&read_a).unwrap().rerl_entries().unwrap()[0].path,
+            "models/glamour/nano/r0/mat_00.vmat"
+        );
+        assert!(bank.was_hero_visual_read("nano"));
+
+        // 3. Hot-swap to Mod B and verify logical read immediately returns Mod B.
+        let mut mod_b_files = BTreeMap::new();
+        mod_b_files.insert("models/heroes/nano/nano.vmdl_c".into(), mod_b_mdl);
+        bank.set_hero_state("nano", HeroActiveState::from_files("mod_b", 1, mod_b_files))
+            .unwrap();
+        let read_b = bank.read_logical_slot(0, &mdl_slot, 4096);
+        assert_eq!(
+            VrfResource::parse(&read_b).unwrap().rerl_entries().unwrap()[0].path,
+            "models/glamour/nano/r1/mat_00.vmat"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn winfsp_vrf_preload_guard_bypasses_stale_mmap_and_hotswaps_vrf_on_held_handle() {
+        use std::collections::{BTreeMap, HashMap};
+        use std::ffi::c_void;
+        use std::fs::{File, OpenOptions};
+        use std::io::{Seek, SeekFrom};
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+
+        use crate::windows_mount::{WindowsMountMode, WindowsMountSession};
+
+        if !crate::winfsp_fs::is_winfsp_installed() {
+            eprintln!(
+                "[glamour-vfs] skipping winfsp_vrf_preload_guard_bypasses_stale_mmap_and_hotswaps_vrf_on_held_handle: WinFsp is not installed"
+            );
+            return;
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileMappingW(
+                h_file: *mut c_void,
+                lp_attrs: *const c_void,
+                fl_protect: u32,
+                max_high: u32,
+                max_low: u32,
+                lp_name: *const u16,
+            ) -> *mut c_void;
+            fn MapViewOfFile(
+                h_map: *mut c_void,
+                dw_access: u32,
+                off_high: u32,
+                off_low: u32,
+                num_bytes: usize,
+            ) -> *const u8;
+            fn UnmapViewOfFile(lp_base: *const c_void) -> i32;
+            fn CloseHandle(h_obj: *mut c_void) -> i32;
+        }
+        const PAGE_READONLY: u32 = 0x02;
+        const FILE_MAP_READ: u32 = 0x0004;
+
+        let vanilla_mdl = make_synthetic_vrf_bytes("models/heroes/nano/vanilla.vmat", 0x11, 1024);
+        let mod_a_mdl = make_synthetic_vrf_bytes("models/glamour/nano/r0/mat_00.vmat", 0x22, 1024);
+        let mod_b_mdl = make_synthetic_vrf_bytes("models/glamour/nano/r1/mat_00.vmat", 0x33, 1024);
+
+        let stock = Arc::new(build_synthetic_in_memory_vpk(&[(
+            "models/heroes/nano/nano.vmdl_c",
+            &vanilla_mdl,
+        )]));
+        let hero = HeroRootPaths {
+            slug: "nano".into(),
+            model_vmdl_c: Some("models/heroes/nano/nano.vmdl_c".into()),
+            hero_soundevents_c: None,
+            vo_soundevents_c: None,
+        };
+        let bank = Arc::new(
+            VirtualVpkBank::build_with_options_and_mmap_guard(
+                stock,
+                &[hero],
+                &BTreeMap::new(),
+                &HashMap::new(),
+                2,
+                false,
+                true,
+            )
+            .unwrap(),
+        );
+
+        let citadel_dir = unique_test_dir("winfsp_preload_mmap_guard");
+        let mountpoint = citadel_dir.join("glamour");
+        {
+            let session = WindowsMountSession::mount(Arc::clone(&bank), &citadel_dir).unwrap();
+            assert_eq!(session.mode(), &WindowsMountMode::WinFsp);
+
+            let mounted_vpk = VpkArchive::open(mountpoint.join("pak01_dir.vpk")).unwrap();
+            let entry = mounted_vpk
+                .get("models/heroes/nano/nano.vmdl_c")
+                .expect("nano model entry in WinFsp pak01_dir.vpk");
+            // CRITICAL: preload.len() == 1 guarantees Deadlock's CPackedStore::MapFile
+            // (`cmpw $0x0, 0x18(%rdx); jne return_null`) NEVER calls CreateFileMappingA/MapViewOfFile!
+            assert_eq!(
+                entry.preload,
+                vec![0x00],
+                "hero chunk entry must carry 1-byte [0x00] preload to disable Source 2 VPK mmap"
+            );
+
+            // Simulate exact Deadlock CPackedStore::ReadData on a held FILE_SHARE_READ handle.
+            let mut held = OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(mountpoint.join("pak01_001.vpk"))
+                .unwrap();
+
+            let read_cpackedstore = |f: &mut File| -> String {
+                assert!(
+                    !entry.preload.is_empty(),
+                    "CPackedStore::MapFile must take ReadData fallback when preload_bytes != 0"
+                );
+                let mut out = entry.preload.clone();
+                let mut tail = vec![0u8; 4095];
+                f.seek(SeekFrom::Start(entry.entry_offset as u64)).unwrap();
+                f.read_exact(&mut tail).unwrap();
+                out.extend_from_slice(&tail);
+                VrfResource::parse(&out)
+                    .unwrap()
+                    .rerl_entries()
+                    .unwrap()[0]
+                    .path
+                    .clone()
+            };
+
+            assert_eq!(read_cpackedstore(&mut held), "models/heroes/nano/vanilla.vmat");
+
+            let mut mod_a = BTreeMap::new();
+            mod_a.insert("models/heroes/nano/nano.vmdl_c".into(), mod_a_mdl);
+            bank.set_hero_state("nano", HeroActiveState::from_files("mod_a", 0, mod_a))
+                .unwrap();
+            assert_eq!(
+                read_cpackedstore(&mut held),
+                "models/glamour/nano/r0/mat_00.vmat",
+                "held WinFsp handle MUST see Mod A immediately with zero stale mmap pages"
+            );
+
+            let mut mod_b = BTreeMap::new();
+            mod_b.insert("models/heroes/nano/nano.vmdl_c".into(), mod_b_mdl);
+            bank.set_hero_state("nano", HeroActiveState::from_files("mod_b", 1, mod_b))
+                .unwrap();
+            assert_eq!(
+                read_cpackedstore(&mut held),
+                "models/glamour/nano/r1/mat_00.vmat",
+                "held WinFsp handle MUST see Mod B immediately"
+            );
+
+            bank.set_hero_state("nano", HeroActiveState::vanilla()).unwrap();
+            assert_eq!(
+                read_cpackedstore(&mut held),
+                "models/heroes/nano/vanilla.vmat",
+                "held WinFsp handle MUST revert cleanly to vanilla"
+            );
+
+            // Also confirm why the preload guard is mandatory on Windows: if a caller ignores
+            // preload_bytes and explicitly creates a Win32 section mapping on WinFsp, verify the
+            // Win32 mapping API works cleanly without crashing WinFsp and unmaps cleanly.
+            unsafe {
+                let h_map = CreateFileMappingW(
+                    held.as_raw_handle(),
+                    std::ptr::null(),
+                    PAGE_READONLY,
+                    0,
+                    0,
+                    std::ptr::null(),
+                );
+                if !h_map.is_null() {
+                    let view = MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, 4096);
+                    if !view.is_null() {
+                        let _ = UnmapViewOfFile(view as *const c_void);
+                    }
+                    let _ = CloseHandle(h_map);
+                }
+            }
+            drop(held);
+        }
+        let _ = std::fs::remove_dir_all(&citadel_dir);
+    }
 }

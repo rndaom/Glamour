@@ -2366,6 +2366,7 @@ impl SyncClient {
                     stream
                 }
                 Ok(Err(e)) => {
+                    self.engine.bank.release_match_handshake();
                     eprintln!(
                         "[glamour-sync] match={match_id} WS connect failed ({e}); retrying in {backoff_secs}s"
                     );
@@ -2377,6 +2378,7 @@ impl SyncClient {
                     continue 'reconnect;
                 }
                 Err(_) => {
+                    self.engine.bank.release_match_handshake();
                     eprintln!(
                         "[glamour-sync] match={match_id} WS connect timed out after {}s; retrying in {backoff_secs}s",
                         WS_CONNECT_TIMEOUT.as_secs()
@@ -2995,6 +2997,7 @@ impl SyncClient {
         if *cancel_watch.borrow() {
             return;
         }
+        let dl_started = Instant::now();
         tokio::select! {
             _ = async {
                 while cancel_watch.changed().await.is_ok() {
@@ -3003,13 +3006,39 @@ impl SyncClient {
                     }
                 }
             } => {}
-            _ = self.fetch_and_apply_peer_mod_scoped(
+            res = self.fetch_and_apply_peer_mod_scoped(
                 base_url,
                 req_epoch,
                 peer_id.as_deref(),
                 hero_slug,
                 desc,
-            ) => {}
+            ) => {
+                match res {
+                    Ok(outcome) => {
+                        eprintln!(
+                            "[glamour-dl] ok hero={hero_slug} peer={} sha={} source={:?} elapsed_ms={}",
+                            peer_id
+                                .as_deref()
+                                .map(|s| short_prefix(s, 6))
+                                .unwrap_or_else(|| "?".to_string()),
+                            short_prefix(&outcome.applied_sha256, 8),
+                            outcome.source,
+                            dl_started.elapsed().as_millis()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[glamour-dl] failed hero={hero_slug} peer={} sha={} elapsed_ms={} err={e}",
+                            peer_id
+                                .as_deref()
+                                .map(|s| short_prefix(s, 6))
+                                .unwrap_or_else(|| "?".to_string()),
+                            short_prefix(&desc.slice_sha256, 8),
+                            dl_started.elapsed().as_millis()
+                        );
+                    }
+                }
+            }
         }
     }
 

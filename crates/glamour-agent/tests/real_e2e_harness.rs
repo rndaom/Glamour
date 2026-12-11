@@ -1,0 +1,1816 @@
+//! Cross-platform real-process End-to-End (E2E) test suite for Glamour.
+//!
+//! Spawns REAL compiled `glamour-agent` child processes (and real platform launchers)
+//! mounted over REAL FUSE3 (`FOPEN_DIRECT_IO` on Linux) or REAL WinFsp v2.2 (on Windows),
+//! talking to the REAL local Cloudflare Worker (`wrangler dev --local`: `workerd`, Durable
+//! Object `MatchRoom`, local R2, local KV, and WebCrypto Ed25519 verification).
+//!
+//! Implements a `Source2EngineSimulator` matching Deadlock's `filesystem_stdio.dll`
+//! (`CPackedStore::MapFile` + `CPackedStore::ReadData` + `gameinfo.gi` SearchPaths +
+//! `console.log` lifecycle + held `FILE_SHARE_READ` chunk file handles across matches).
+
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use glamour_agent::config::{
+    BridgeStateSnapshot, GlamourSettings, RosterPlayerReport, UiCommand,
+};
+use glamour_vrf::hash::resource_id_hash;
+use glamour_vrf::kv3_ast::{Kv3Document, Kv3Node, Kv3Value};
+use glamour_vrf::vpk::{
+    VPK_INLINE_ARCHIVE, VpkArchive, VpkDirSpec, build_vpk_v2_dir, crc32,
+};
+use glamour_vrf::vrf::{
+    RESOURCE_HEADER_VERSION, RerEntry, VrfBlock, VrfResource, serialize_rerl,
+};
+
+static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const SYNTHETIC_HEROES: &[&str] = &[
+    "atlas",
+    "nano",
+    "drifter",
+    "bookworm",
+    "forge",
+    "haze",
+    "kelvin",
+    "lash",
+    "mirage",
+    "shiv",
+    "warden",
+    "wraith",
+];
+
+const SAMPLE_GAMEINFO_GI: &str = r#""GameInfo"
+{
+	game 		"citadel"
+	title 		"Citadel"
+	FileSystem
+	{
+		SearchPaths
+		{
+			Game				citadel/addons
+			Mod					citadel
+			Write				citadel
+			Game				citadel
+			Game				core
+		}
+	}
+}
+"#;
+
+fn unique_e2e_dir(tag: &str) -> PathBuf {
+    let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "glamour_real_e2e_{tag}_{}_{}_{}",
+        std::process::id(),
+        seq,
+        nanos
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp e2e dir");
+    dir
+}
+
+fn pick_free_port() -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+    listener.local_addr().unwrap().port()
+}
+
+fn live_vfs_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/dev/fuse").exists()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        glamour_vfs::winfsp_fs::is_winfsp_installed()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+fn expected_live_mount_mode() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "fuse"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "winfsp"
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        "direct"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic Source 2 VRF + VPK fixture builders (zero Steam files needed)
+// ---------------------------------------------------------------------------
+
+fn serialize_kv3(root: Kv3Node) -> Vec<u8> {
+    Kv3Document {
+        format_guid: [0u8; 16],
+        comp_method: 0,
+        root,
+    }
+    .serialize(false)
+    .expect("serialize KV3")
+}
+
+fn build_vpk_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut specs = Vec::with_capacity(entries.len());
+    let mut inline_data = Vec::new();
+    for (path, bytes) in entries {
+        specs.push(VpkDirSpec {
+            path: (*path).to_string(),
+            crc32: crc32(bytes),
+            archive_index: VPK_INLINE_ARCHIVE,
+            entry_offset: inline_data.len() as u32,
+            entry_length: bytes.len() as u32,
+        });
+        inline_data.extend_from_slice(bytes);
+    }
+    build_vpk_v2_dir(&specs, &inline_data).expect("build synthetic VPK")
+}
+
+fn make_soundstack_bytes() -> Vec<u8> {
+    let root = Kv3Node::object(vec![(
+        "citadel_8track_parameters".into(),
+        Kv3Node::object(vec![(
+            "operators".into(),
+            Kv3Node::array(vec![
+                Kv3Node::object(vec![
+                    ("name".into(), Kv3Node::string("public")),
+                    ("operator".into(), Kv3Node::string("util_null")),
+                    (
+                        "operator_variables".into(),
+                        Kv3Node::object(vec![(
+                            "vsnd_files_field_name_track_1".into(),
+                            Kv3Node::object(vec![
+                                ("data_type".into(), Kv3Node::string("string")),
+                                ("value".into(), Kv3Node::string("vsnd_files")),
+                            ]),
+                        )]),
+                    ),
+                ]),
+                Kv3Node::object(vec![
+                    ("name".into(), Kv3Node::string("track1_parameters")),
+                    ("operator".into(), Kv3Node::string("soundevent_param")),
+                    ("vsnd_files_field_name".into(), Kv3Node::string("vsnd_files")),
+                ]),
+            ]),
+        )]),
+    )]);
+    VrfResource {
+        header_version: RESOURCE_HEADER_VERSION,
+        resource_version: 1,
+        blocks: vec![VrfBlock {
+            tag: *b"DATA",
+            data: serialize_kv3(root),
+        }],
+        trailing_data: Vec::new(),
+    }
+    .serialize()
+    .expect("serialize soundstack")
+}
+
+fn make_heroes_vdata_bytes(slugs: &[&str]) -> Vec<u8> {
+    let mut entries = Vec::with_capacity(slugs.len());
+    for (idx, slug) in slugs.iter().enumerate() {
+        let hero_id = (idx + 1) as i32;
+        entries.push((
+            format!("hero_{slug}"),
+            Kv3Node::object(vec![
+                (
+                    "m_HeroID".into(),
+                    Kv3Node {
+                        flag: 0,
+                        value: Kv3Value::Int32(hero_id),
+                    },
+                ),
+                ("m_bDisabled".into(), Kv3Node::bool(false)),
+                (
+                    "m_eHeroDevelopmentState".into(),
+                    Kv3Node::string("k_eHeroDevelopmentState_Released"),
+                ),
+                (
+                    "m_strModelName".into(),
+                    Kv3Node::string(format!("models/heroes_staging/{slug}/{slug}.vmdl")),
+                ),
+                (
+                    "m_hGameSoundEventScript".into(),
+                    Kv3Node::string(format!("soundevents/hero/{slug}.vsndevts")),
+                ),
+            ]),
+        ));
+    }
+    VrfResource {
+        header_version: RESOURCE_HEADER_VERSION,
+        resource_version: 1,
+        blocks: vec![VrfBlock {
+            tag: *b"DATA",
+            data: serialize_kv3(Kv3Node::object(entries)),
+        }],
+        trailing_data: Vec::new(),
+    }
+    .serialize()
+    .expect("serialize heroes.vdata_c")
+}
+
+fn make_vtex_bytes(fill_byte: u8) -> Vec<u8> {
+    // Valid VTex DATA header: version=1, flags=0, reflectivity=[1,1,1,1], width=4, height=4,
+    // depth=1, format=RGBA8888 (4), num_mip_levels=1, picmip0_res=4, extra_data_offset=0, count=0.
+    let mut data = Vec::with_capacity(40);
+    data.extend_from_slice(&1u16.to_le_bytes()); // version
+    data.extend_from_slice(&0u16.to_le_bytes()); // flags
+    for _ in 0..4 {
+        data.extend_from_slice(&1.0f32.to_le_bytes());
+    }
+    data.extend_from_slice(&4u16.to_le_bytes()); // width
+    data.extend_from_slice(&4u16.to_le_bytes()); // height
+    data.extend_from_slice(&1u16.to_le_bytes()); // depth
+    data.push(4u8); // RGBA8888
+    data.push(1u8); // num_mip_levels
+    data.extend_from_slice(&4u32.to_le_bytes()); // picmip0_res
+    data.extend_from_slice(&0u32.to_le_bytes()); // extra_data_offset
+    data.extend_from_slice(&0u32.to_le_bytes()); // extra_data_count
+    VrfResource {
+        header_version: RESOURCE_HEADER_VERSION,
+        resource_version: 1,
+        blocks: vec![VrfBlock {
+            tag: *b"DATA",
+            data,
+        }],
+        trailing_data: vec![fill_byte; 4 * 4 * 4],
+    }
+    .serialize()
+    .expect("serialize vtex")
+}
+
+fn make_material_bytes(slug: &str, variant: &str, tex_logical: &str) -> Vec<u8> {
+    let rerl = serialize_rerl(&[RerEntry {
+        resource_id: resource_id_hash(tex_logical),
+        path: tex_logical.to_string(),
+        flags: 0,
+    }])
+    .expect("serialize mat RERL");
+    let data_root = Kv3Node::object(vec![
+        ("m_shaderName".into(), Kv3Node::string("citadel_character.vfx")),
+        ("glamour_hero".into(), Kv3Node::string(slug)),
+        ("glamour_variant".into(), Kv3Node::string(variant)),
+        (
+            "m_intParams".into(),
+            Kv3Node::array(vec![Kv3Node::object(vec![
+                ("m_name".into(), Kv3Node::string("F_TRANSLUCENT")),
+                (
+                    "m_nValue".into(),
+                    Kv3Node {
+                        flag: 0,
+                        value: Kv3Value::Int32(0),
+                    },
+                ),
+            ])]),
+        ),
+        (
+            "m_floatParams".into(),
+            Kv3Node::array(vec![Kv3Node::object(vec![
+                ("m_name".into(), Kv3Node::string("g_flOpacityScale1")),
+                ("m_flValue".into(), Kv3Node::double(1.0)),
+            ])]),
+        ),
+    ]);
+    VrfResource {
+        header_version: RESOURCE_HEADER_VERSION,
+        resource_version: 1,
+        blocks: vec![
+            VrfBlock {
+                tag: *b"RERL",
+                data: rerl,
+            },
+            VrfBlock {
+                tag: *b"DATA",
+                data: serialize_kv3(data_root),
+            },
+        ],
+        trailing_data: Vec::new(),
+    }
+    .serialize()
+    .expect("serialize vmat")
+}
+
+fn make_model_bytes(slug: &str, variant: &str) -> Vec<u8> {
+    let mat_logical = format!("models/heroes_staging/{slug}/materials/{slug}_body.vmat");
+    let rerl = serialize_rerl(&[RerEntry {
+        resource_id: resource_id_hash(&mat_logical),
+        path: mat_logical.clone(),
+        flags: 0,
+    }])
+    .expect("serialize model RERL");
+    let mdat_root = Kv3Node::object(vec![(
+        "m_sceneObjects".into(),
+        Kv3Node::array(vec![Kv3Node::object(vec![
+            (
+                "m_vMinBounds".into(),
+                Kv3Node::array(vec![
+                    Kv3Node::double(-20.0),
+                    Kv3Node::double(-20.0),
+                    Kv3Node::double(0.0),
+                ]),
+            ),
+            (
+                "m_vMaxBounds".into(),
+                Kv3Node::array(vec![
+                    Kv3Node::double(20.0),
+                    Kv3Node::double(20.0),
+                    Kv3Node::double(72.0),
+                ]),
+            ),
+            (
+                "m_drawCalls".into(),
+                Kv3Node::array(vec![Kv3Node::object(vec![
+                    (
+                        "m_nVertexCount".into(),
+                        Kv3Node {
+                            flag: 0,
+                            value: Kv3Value::Int64(256),
+                        },
+                    ),
+                    (
+                        "m_nIndexCount".into(),
+                        Kv3Node {
+                            flag: 0,
+                            value: Kv3Value::Int64(384),
+                        },
+                    ),
+                    (
+                        "m_nStartIndex".into(),
+                        Kv3Node {
+                            flag: 0,
+                            value: Kv3Value::Int64(0),
+                        },
+                    ),
+                    (
+                        "m_nBaseVertex".into(),
+                        Kv3Node {
+                            flag: 0,
+                            value: Kv3Value::Int64(0),
+                        },
+                    ),
+                    ("m_material".into(), Kv3Node::string(mat_logical)),
+                ])]),
+            ),
+        ])]),
+    )]);
+    let data_root = Kv3Node::object(vec![
+        ("m_name".into(), Kv3Node::string(slug)),
+        ("glamour_variant".into(), Kv3Node::string(variant)),
+    ]);
+    VrfResource {
+        header_version: RESOURCE_HEADER_VERSION,
+        resource_version: 1,
+        blocks: vec![
+            VrfBlock {
+                tag: *b"RERL",
+                data: rerl,
+            },
+            VrfBlock {
+                tag: *b"DATA",
+                data: serialize_kv3(data_root),
+            },
+            VrfBlock {
+                tag: *b"MDAT",
+                data: serialize_kv3(mdat_root),
+            },
+        ],
+        trailing_data: Vec::new(),
+    }
+    .serialize()
+    .expect("serialize vmdl")
+}
+
+fn make_soundevent_bytes(slug: &str) -> Vec<u8> {
+    let root = Kv3Node::object(vec![(
+        format!("Hero_{slug}.Cast"),
+        Kv3Node::object(vec![
+            ("type".into(), Kv3Node::string("citadel_default_3d")),
+            (
+                "vsnd_files".into(),
+                Kv3Node::string(format!("sounds/abilities/{slug}/cast.vsnd")),
+            ),
+        ]),
+    )]);
+    VrfResource {
+        header_version: RESOURCE_HEADER_VERSION,
+        resource_version: 1,
+        blocks: vec![VrfBlock {
+            tag: *b"DATA",
+            data: serialize_kv3(root),
+        }],
+        trailing_data: Vec::new(),
+    }
+    .serialize()
+    .expect("serialize vsndevts")
+}
+
+fn make_pcm16_vsnd_bytes(amplitude: i16) -> Vec<u8> {
+    let sample_rate: u32 = 22050;
+    let sample_count: u32 = 2205;
+    let mut pcm = Vec::with_capacity((sample_count as usize) * 2);
+    for i in 0..sample_count {
+        let s = if i % 2 == 0 { amplitude } else { -amplitude };
+        pcm.extend_from_slice(&s.to_le_bytes());
+    }
+    let ctrl_root = Kv3Node::object(vec![
+        ("_class".into(), Kv3Node::string("CVoiceContainerDefault")),
+        (
+            "m_vSound".into(),
+            Kv3Node::object(vec![
+                ("m_nFormat".into(), Kv3Node::string("PCM16")),
+                (
+                    "m_nBits".into(),
+                    Kv3Node {
+                        flag: 0,
+                        value: Kv3Value::UInt32(16),
+                    },
+                ),
+                (
+                    "m_nRate".into(),
+                    Kv3Node {
+                        flag: 0,
+                        value: Kv3Value::UInt32(sample_rate),
+                    },
+                ),
+                (
+                    "m_nChannels".into(),
+                    Kv3Node {
+                        flag: 0,
+                        value: Kv3Value::UInt32(1),
+                    },
+                ),
+                (
+                    "m_nLoopStart".into(),
+                    Kv3Node {
+                        flag: 0,
+                        value: Kv3Value::Int32(-1),
+                    },
+                ),
+                ("m_flDuration".into(), Kv3Node::double(0.10)),
+                (
+                    "m_nSampleCount".into(),
+                    Kv3Node {
+                        flag: 0,
+                        value: Kv3Value::UInt32(sample_count),
+                    },
+                ),
+                (
+                    "m_nStreamingSize".into(),
+                    Kv3Node {
+                        flag: 0,
+                        value: Kv3Value::UInt32(pcm.len() as u32),
+                    },
+                ),
+            ]),
+        ),
+    ]);
+    VrfResource {
+        header_version: RESOURCE_HEADER_VERSION,
+        resource_version: 1,
+        blocks: vec![VrfBlock {
+            tag: *b"CTRL",
+            data: serialize_kv3(ctrl_root),
+        }],
+        trailing_data: pcm,
+    }
+    .serialize()
+    .expect("serialize vsnd")
+}
+
+fn build_synthetic_citadel_dir(root: &Path, heroes: &[&str]) -> PathBuf {
+    let citadel = root.join("citadel");
+    std::fs::create_dir_all(citadel.join("addons")).unwrap();
+    std::fs::write(citadel.join("gameinfo.gi"), SAMPLE_GAMEINFO_GI).unwrap();
+    std::fs::write(citadel.join("console.log"), "12/10 19:00:00 [Engine] Boot\n").unwrap();
+
+    let mut owned: Vec<(String, Vec<u8>)> = vec![
+        ("scripts/heroes.vdata_c".into(), make_heroes_vdata_bytes(heroes)),
+        (
+            "soundstacks/soundstack_citadel_8track_parameters.vsndstck_c".into(),
+            make_soundstack_bytes(),
+        ),
+    ];
+    for &slug in heroes {
+        let tex_logical = format!("models/heroes_staging/{slug}/materials/{slug}_color.vtex");
+        owned.push((
+            format!("models/heroes_staging/{slug}/{slug}.vmdl_c"),
+            make_model_bytes(slug, "vanilla"),
+        ));
+        owned.push((
+            format!("models/heroes_staging/{slug}/materials/{slug}_body.vmat_c"),
+            make_material_bytes(slug, "vanilla", &tex_logical),
+        ));
+        owned.push((format!("{tex_logical}_c"), make_vtex_bytes(0x10)));
+        owned.push((
+            format!("soundevents/hero/{slug}.vsndevts_c"),
+            make_soundevent_bytes(slug),
+        ));
+        owned.push((
+            format!("sounds/abilities/{slug}/cast.vsnd_c"),
+            make_pcm16_vsnd_bytes(1100),
+        ));
+    }
+    let refs: Vec<(&str, &[u8])> = owned.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    std::fs::write(citadel.join("pak01_dir.vpk"), build_vpk_bytes(&refs)).unwrap();
+    citadel
+}
+
+fn build_hero_mod_vpk(slug: &str, variant: &str, tex_fill: u8, audio_amp: Option<i16>) -> Vec<u8> {
+    let tex_logical = format!("models/heroes_staging/{slug}/materials/{slug}_color.vtex");
+    let mut owned = vec![
+        (
+            format!("models/heroes_staging/{slug}/{slug}.vmdl_c"),
+            make_model_bytes(slug, variant),
+        ),
+        (
+            format!("models/heroes_staging/{slug}/materials/{slug}_body.vmat_c"),
+            make_material_bytes(slug, variant, &tex_logical),
+        ),
+        (format!("{tex_logical}_c"), make_vtex_bytes(tex_fill)),
+    ];
+    if let Some(amp) = audio_amp {
+        owned.push((
+            format!("sounds/abilities/{slug}/cast.vsnd_c"),
+            make_pcm16_vsnd_bytes(amp),
+        ));
+    }
+    let refs: Vec<(&str, &[u8])> = owned.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    build_vpk_bytes(&refs)
+}
+
+// ---------------------------------------------------------------------------
+// Real local Cloudflare Worker (`wrangler dev --local`) or fallback harness
+// ---------------------------------------------------------------------------
+
+struct WranglerServer {
+    child: Child,
+    base_url: String,
+    _persist_dir: PathBuf,
+}
+
+impl Drop for WranglerServer {
+    fn drop(&mut self) {
+        let pid = self.child.id();
+        #[cfg(unix)]
+        {
+            let _ = Command::new("kill")
+                .args(["-TERM", &format!("-{pid}")])
+                .status();
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = Command::new("kill")
+                .args(["-KILL", &format!("-{pid}")])
+                .status();
+        }
+        #[cfg(windows)]
+        {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn try_start_real_wrangler(base_dir: &Path) -> Option<WranglerServer> {
+    let server_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../server");
+    #[cfg(windows)]
+    let wrangler_bin = server_dir.join("node_modules/.bin/wrangler.cmd");
+    #[cfg(not(windows))]
+    let wrangler_bin = server_dir.join("node_modules/.bin/wrangler");
+
+    let require_wrangler = std::env::var("GLAMOUR_E2E_REQUIRE_WRANGLER")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+    if !wrangler_bin.exists() {
+        assert!(
+            !require_wrangler,
+            "GLAMOUR_E2E_REQUIRE_WRANGLER=1 set, but {} is missing (run `cd server && npm ci`)",
+            wrangler_bin.display()
+        );
+        return None;
+    }
+
+    let persist_dir = base_dir.join("wrangler_state");
+    std::fs::create_dir_all(&persist_dir).unwrap();
+    let port = pick_free_port();
+    let insp_port = pick_free_port();
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    let mut cmd = Command::new(&wrangler_bin);
+    cmd.current_dir(&server_dir)
+        .args([
+            "dev",
+            "--local",
+            "--ip",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--inspector-port",
+            &insp_port.to_string(),
+            "--persist-to",
+            &persist_dir.to_string_lossy(),
+            "--show-interactive-dev-session=false",
+            "--log-level",
+            "warn",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let child = cmd.spawn().expect("spawn wrangler dev");
+    let srv = WranglerServer {
+        child,
+        base_url: base_url.clone(),
+        _persist_dir: persist_dir,
+    };
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let mut ok = false;
+    for _ in 0..100 {
+        if let Ok(resp) = http.get(format!("{base_url}/health")).send().await
+            && resp.status().is_success()
+            && let Ok(val) = resp.json::<serde_json::Value>().await
+            && val["ok"] == true
+            && val["service"] == "glamour-server"
+        {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        ok,
+        "real wrangler dev did not become healthy at {base_url}/health within 25s"
+    );
+    Some(srv)
+}
+
+// ---------------------------------------------------------------------------
+// Real `glamour-agent` child process + Source2EngineSimulator
+// ---------------------------------------------------------------------------
+
+struct RealAgentHandle {
+    child: Child,
+    citadel_dir: PathBuf,
+    bridge_url: String,
+    token: String,
+    log_path: PathBuf,
+    http: reqwest::Client,
+}
+
+impl RealAgentHandle {
+    async fn spawn(
+        player_root: &Path,
+        citadel_dir: PathBuf,
+        server_url: &str,
+        settings: GlamourSettings,
+    ) -> Self {
+        let cfg_dir = player_root.join("config");
+        let state_dir = player_root.join("state");
+        let cache_dir = player_root.join("cache");
+        let local_app_data = player_root.join("localappdata");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&local_app_data).unwrap();
+
+        let mut cfg = settings;
+        cfg.server_url = server_url.to_string();
+        cfg.save(&cfg_dir.join("settings.json")).unwrap();
+
+        let ready_file = player_root.join("ready.json");
+        let log_path = player_root.join("glamour-agent.log");
+        let log_file = File::create(&log_path).expect("create agent log");
+        let out_file = File::create(player_root.join("glamour-agent-out.log")).unwrap();
+
+        let bin = PathBuf::from(env!("CARGO_BIN_EXE_glamour-agent"));
+        let mut cmd = Command::new(&bin);
+        cmd.args([
+            "--citadel-dir",
+            &citadel_dir.to_string_lossy(),
+            "--config-dir",
+            &cfg_dir.to_string_lossy(),
+            "--server-url",
+            server_url,
+            "--bridge-port",
+            "0",
+            "--ready-file",
+            &ready_file.to_string_lossy(),
+        ])
+        .env("XDG_STATE_HOME", &state_dir)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .env("LOCALAPPDATA", &local_app_data)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(log_file));
+
+        let mut child = cmd.spawn().expect("spawn real glamour-agent binary");
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut ready_json: Option<serde_json::Value> = None;
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = child.try_wait() {
+                let logs = std::fs::read_to_string(&log_path).unwrap_or_default();
+                panic!("glamour-agent exited early ({status}) before writing ready file!\nLogs:\n{logs}");
+            }
+            if let Ok(raw) = std::fs::read_to_string(&ready_file)
+                && !raw.trim().is_empty()
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            {
+                ready_json = Some(val);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let val = ready_json.unwrap_or_else(|| {
+            let logs = std::fs::read_to_string(&log_path).unwrap_or_default();
+            panic!("glamour-agent did not become ready within 30s!\nLogs:\n{logs}");
+        });
+
+        let port = val["port"].as_u64().expect("ready port") as u16;
+        let token = val["token"].as_str().expect("ready token").to_string();
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+
+        Self {
+            child,
+            citadel_dir,
+            bridge_url: format!("http://127.0.0.1:{port}"),
+            token,
+            log_path,
+            http,
+        }
+    }
+
+    async fn state(&self) -> BridgeStateSnapshot {
+        let resp = self
+            .http
+            .get(format!("{}/api/state?token={}", self.bridge_url, self.token))
+            .send()
+            .await
+            .expect("GET /api/state");
+        assert!(resp.status().is_success(), "GET /api/state failed: {}", resp.status());
+        resp.json::<BridgeStateSnapshot>()
+            .await
+            .expect("parse BridgeStateSnapshot")
+    }
+
+    async fn send_cmd(&self, cmd: &UiCommand) {
+        let resp = self
+            .http
+            .post(format!("{}/api/cmd?token={}", self.bridge_url, self.token))
+            .json(cmd)
+            .send()
+            .await
+            .expect("POST /api/cmd");
+        assert!(resp.status().is_success(), "POST /api/cmd failed: {}", resp.status());
+    }
+
+    fn append_console_line(&self, line: &str) {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.citadel_dir.join("console.log"))
+            .expect("open console.log");
+        writeln!(f, "{line}").expect("write console.log");
+        f.flush().expect("flush console.log");
+    }
+
+    async fn wait_for_upload_idle(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        // Brief pause so background `sync_local_loadout_to_registry` starts if mods exist.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        while Instant::now() < deadline {
+            let st = self.state().await;
+            let active = st.sync_progress.as_ref().is_some_and(|p| p.active);
+            if !active {
+                let logs = self.read_logs();
+                if logs.contains("[glamour-sync] loadout sync complete")
+                    || logs.contains("shareable_heroes=0")
+                {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!(
+            "timed out waiting for local loadout sync to finish!\nLogs:\n{}",
+            self.read_logs()
+        );
+    }
+
+    fn read_logs(&self) -> String {
+        std::fs::read_to_string(&self.log_path).unwrap_or_default()
+    }
+
+    async fn shutdown_clean(mut self) -> String {
+        let _ = self
+            .http
+            .post(format!(
+                "{}/api/shutdown?clean=true&token={}",
+                self.bridge_url, self.token
+            ))
+            .send()
+            .await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.read_logs()
+    }
+}
+
+impl Drop for RealAgentHandle {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            #[cfg(unix)]
+            {
+                let pid = self.child.id();
+                let _ = Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .status();
+                for _ in 0..40 {
+                    if self.child.try_wait().ok().flatten().is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            if self.child.try_wait().ok().flatten().is_none() {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mp = self.citadel_dir.join("glamour");
+            let _ = Command::new("fusermount3")
+                .args(["-uz"])
+                .arg(&mp)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// Simulates Deadlock's `filesystem_stdio.dll` (`CPackedStore`) mounted on `<citadel_dir>/glamour/`.
+///
+/// Opens and HOLDS OPEN OS file handles to `pak01_XXX.vpk` with `FILE_SHARE_READ` across
+/// Hideout -> Match 1 -> Disconnect & Rejoin -> Match 2, and strictly enforces the VPK v2
+/// `preload_bytes == 1` (`[0x00]`) invariant that disables Windows `CreateFileMappingA`/`MapViewOfFile`.
+struct Source2EngineSimulator {
+    mount_dir: PathBuf,
+    dir_vpk: VpkArchive,
+    held_chunks: BTreeMap<u16, File>,
+}
+
+impl Source2EngineSimulator {
+    fn attach(citadel_dir: &Path) -> Self {
+        // 1. Verify gameinfo.gi places `Game citadel/glamour` strictly above `citadel/addons` and `citadel`.
+        let gi = std::fs::read_to_string(citadel_dir.join("gameinfo.gi"))
+            .expect("read patched gameinfo.gi");
+        let idx_glamour = gi
+            .find("citadel/glamour")
+            .expect("gameinfo.gi must include citadel/glamour");
+        let idx_addons = gi
+            .find("citadel/addons")
+            .expect("gameinfo.gi must include citadel/addons");
+        assert!(
+            idx_glamour < idx_addons,
+            "citadel/glamour must have higher priority than citadel/addons in gameinfo.gi"
+        );
+
+        let mount_dir = citadel_dir.join("glamour");
+        let dir_vpk = VpkArchive::open(mount_dir.join("pak01_dir.vpk"))
+            .expect("Source2 must parse mounted glamour/pak01_dir.vpk");
+
+        Self {
+            mount_dir,
+            dir_vpk,
+            held_chunks: BTreeMap::new(),
+        }
+    }
+
+    fn open_chunk_held(&mut self, archive_index: u16) -> &mut File {
+        self.held_chunks.entry(archive_index).or_insert_with(|| {
+            let chunk_path = self.mount_dir.join(format!("pak01_{archive_index:03}.vpk"));
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                OpenOptions::new()
+                    .read(true)
+                    .share_mode(1) // FILE_SHARE_READ (exact deadlock.exe flag)
+                    .open(&chunk_path)
+                    .unwrap_or_else(|e| panic!("open WinFsp chunk {}: {e}", chunk_path.display()))
+            }
+            #[cfg(not(windows))]
+            {
+                OpenOptions::new()
+                    .read(true)
+                    .open(&chunk_path)
+                    .unwrap_or_else(|e| panic!("open FUSE3 chunk {}: {e}", chunk_path.display()))
+            }
+        })
+    }
+
+    /// Exact `CPackedStore::MapFile` + `CPackedStore::ReadData` read on a held chunk handle.
+    fn read_vrf_on_held_handle(&mut self, vpk_path: &str) -> VrfResource {
+        let entry = self
+            .dir_vpk
+            .get(vpk_path)
+            .unwrap_or_else(|| panic!("missing virtual VPK entry '{vpk_path}'"))
+            .clone();
+        assert_ne!(
+            entry.archive_index, VPK_INLINE_ARCHIVE,
+            "expected hero chunk slot for '{vpk_path}'"
+        );
+        // CRITICAL WINDOWS INVARIANT: every hero chunk slot MUST carry `preload == [0x00]` so
+        // Deadlock's `CPackedStore::MapFile` (`cmpw $0x0, 0x18(%rdx); jne return_null`) NEVER
+        // calls `CreateFileMappingA` / `MapViewOfFile` on WinFsp!
+        assert_eq!(
+            entry.preload,
+            vec![0x00],
+            "hero chunk slot '{vpk_path}' MUST have 1-byte [0x00] preload to prevent stale Windows mmap"
+        );
+
+        let f = self.open_chunk_held(entry.archive_index);
+        f.seek(SeekFrom::Start(entry.entry_offset as u64))
+            .expect("seek chunk");
+        // Read VRF 16-byte header first (byte 0 from preload, bytes 1..16 from chunk), then exact resource!
+        let mut hdr_tail = [0u8; 15];
+        f.read_exact(&mut hdr_tail).expect("read VRF header tail");
+        let mut hdr = [0u8; 16];
+        hdr[0] = entry.preload[0];
+        hdr[1..16].copy_from_slice(&hdr_tail);
+        let file_size = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+        let header_ver = u16::from_le_bytes(hdr[4..6].try_into().unwrap());
+        assert_eq!(header_ver, RESOURCE_HEADER_VERSION, "bad VRF header on {vpk_path}");
+        assert!(file_size >= 16 && file_size <= entry.entry_length as usize + 1);
+
+        // Read enough to cover header + blocks + reasonable streaming tail (synthetic assets < 256 KiB).
+        let read_total = (file_size + 65536).min(entry.entry_length as usize + 1);
+        let mut full = vec![0u8; read_total];
+        full[0] = entry.preload[0];
+        f.seek(SeekFrom::Start(entry.entry_offset as u64)).unwrap();
+        f.read_exact(&mut full[1..]).expect("read VRF body");
+        VrfResource::parse(&full)
+            .unwrap_or_else(|e| panic!("VrfResource::parse failed for '{vpk_path}': {e}"))
+    }
+
+    /// Reads a hero's `.vmdl_c`, resolves its `RERL` material, and reads the material + texture
+    /// chain on held chunk handles, returning `(model_rerl_mat_path, mat_variant_str, tex_fill_byte)`.
+    fn inspect_hero_visual_chain(&mut self, slug: &str) -> (String, String, Option<u8>) {
+        let model_path = format!("models/heroes_staging/{slug}/{slug}.vmdl_c");
+        let mdl = self.read_vrf_on_held_handle(&model_path);
+        let mat_logical = mdl.rerl_entries().unwrap()[0].path.clone();
+        if !mat_logical.starts_with("models/glamour/") {
+            // Vanilla material lives in stock pak01_dir.vpk, not glamour chunk.
+            let mdl_strings = mdl.kv3_strings_in(b"DATA").unwrap_or_default();
+            let variant = mdl_strings
+                .into_iter()
+                .find(|s| s != slug)
+                .unwrap_or_else(|| "vanilla".into());
+            return (mat_logical, variant, None);
+        }
+        let mat_c = format!("{mat_logical}_c");
+        let mat = self.read_vrf_on_held_handle(&mat_c);
+        let mat_strings = mat.kv3_strings_in(b"DATA").unwrap_or_default();
+        let variant = mat_strings
+            .iter()
+            .find(|s| s.starts_with("mod_"))
+            .cloned()
+            .unwrap_or_else(|| "unknown".into());
+        let tex_fill = mat.rerl_entries().ok().and_then(|refs| {
+            let tex_logical = refs.first()?.path.as_str();
+            if tex_logical.starts_with("models/glamour/") {
+                let tex = self.read_vrf_on_held_handle(&format!("{tex_logical}_c"));
+                tex.trailing_data.first().copied()
+            } else {
+                None
+            }
+        });
+        (mat_logical, variant, tex_fill)
+    }
+
+    fn close_all_handles(&mut self) {
+        self.held_chunks.clear();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 1: Bidirectional Pre-Load Sync + Match Handshake Race (2 real agents + real workerd)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn e2e_real_agents_bidirectional_preload_and_handshake_race() {
+    if !live_vfs_supported() {
+        eprintln!("[real_e2e] skipping: live VFS (FUSE3/WinFsp) unavailable on this host");
+        return;
+    }
+
+    let base = unique_e2e_dir("bidir_race");
+    let Some(srv) = try_start_real_wrangler(&base).await else {
+        eprintln!("[real_e2e] skipping: server/node_modules/.bin/wrangler unavailable");
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    };
+
+    // Player A has a custom `nano` skin + audio mod; Player B has a custom `atlas` skin mod.
+    let dir_a = base.join("player_a");
+    let dir_b = base.join("player_b");
+    let cit_a = build_synthetic_citadel_dir(&dir_a, SYNTHETIC_HEROES);
+    let cit_b = build_synthetic_citadel_dir(&dir_b, SYNTHETIC_HEROES);
+
+    std::fs::write(
+        cit_a.join("addons/pak01_dir.vpk"),
+        build_hero_mod_vpk("nano", "mod_player_a_calico", 0xAA, Some(3200)),
+    )
+    .unwrap();
+    std::fs::write(
+        cit_b.join("addons/pak01_dir.vpk"),
+        build_hero_mod_vpk("atlas", "mod_player_b_abrams", 0xBB, None),
+    )
+    .unwrap();
+
+    let trusted_settings = GlamourSettings {
+        allow_stranger_uploads: true,
+        max_download_wait_ms: 4000,
+        ..Default::default()
+    };
+
+    let agent_a = RealAgentHandle::spawn(&dir_a, cit_a.clone(), &srv.base_url, trusted_settings.clone()).await;
+    let agent_b = RealAgentHandle::spawn(&dir_b, cit_b.clone(), &srv.base_url, trusted_settings).await;
+
+    let st_a = agent_a.state().await;
+    let st_b = agent_b.state().await;
+    assert_eq!(st_a.mount_mode.as_deref(), Some(expected_live_mount_mode()));
+    assert_eq!(st_b.mount_mode.as_deref(), Some(expected_live_mount_mode()));
+
+    // Wait for BOTH real agents to upload their slices to real Cloudflare Worker R2 + KV!
+    agent_a.wait_for_upload_idle(Duration::from_secs(20)).await;
+    agent_b.wait_for_upload_idle(Duration::from_secs(20)).await;
+
+    // Attach Source2 simulators and hold open chunk handles in Hideout before Match 1!
+    let mut s2_a = Source2EngineSimulator::attach(&cit_a);
+    let mut s2_b = Source2EngineSimulator::attach(&cit_b);
+
+    // Pre-match Hideout check: Player A sees own nano mod & vanilla atlas; Player B sees own atlas mod & vanilla nano.
+    let (a_pre_atlas_mat, _, _) = s2_a.inspect_hero_visual_chain("atlas");
+    assert!(!a_pre_atlas_mat.starts_with("models/glamour/"));
+    let (b_pre_nano_mat, _, _) = s2_b.inspect_hero_visual_chain("nano");
+    assert!(!b_pre_nano_mat.starts_with("models/glamour/"));
+
+    // RACE TEST: Player A receives `Lobby created` FIRST and starts loading `Map: "start"` (reading
+    // `atlas.vmdl_c` on a background thread) 350ms BEFORE Player B even writes `Lobby created`!
+    agent_a.append_console_line("12/10 19:10:00 Lobby 555000111 for Match 990001 created");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    agent_a.append_console_line("12/10 19:10:00 [Client] Map: \"start\"");
+
+    // Start Player A's blocking Deadlock resource load of `atlas` BEFORE Player B joins!
+    let a_load_task = tokio::task::spawn_blocking(move || {
+        let res = s2_a.inspect_hero_visual_chain("atlas");
+        (s2_a, res)
+    });
+
+    // Simulate real-world cross-machine log/network skew: Player B joins 350ms AFTER Player A's map load began!
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    agent_b.append_console_line("12/10 19:10:01 Lobby 555000111 for Match 990001 created");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    agent_b.append_console_line("12/10 19:10:01 [Client] Map: \"start\"");
+
+    // Player B also loads `nano` right as `Map: "start"` fires!
+    let b_load_task = tokio::task::spawn_blocking(move || {
+        let res = s2_b.inspect_hero_visual_chain("nano");
+        (s2_b, res)
+    });
+
+    let (mut s2_a, (a_atlas_mat, a_atlas_var, a_atlas_tex)) = a_load_task.await.unwrap();
+    let (mut s2_b, (b_nano_mat, b_nano_var, b_nano_tex)) = b_load_task.await.unwrap();
+
+    // BOTH PLAYERS MUST SEE EACH OTHER'S EXACT REMAPPED SKINS + TEXTURES ON THE VERY FIRST LOAD!
+    assert!(
+        a_atlas_mat.starts_with("models/glamour/atlas/r"),
+        "Player A must see Player B's atlas skin on FIRST map load despite 350ms join skew! got mat={a_atlas_mat}\nLogs A:\n{}\nLogs B:\n{}",
+        agent_a.read_logs(),
+        agent_b.read_logs()
+    );
+    assert_eq!(a_atlas_var, "mod_player_b_abrams");
+    assert_eq!(a_atlas_tex, Some(0xBB));
+
+    assert!(
+        b_nano_mat.starts_with("models/glamour/nano/r"),
+        "Player B must see Player A's nano skin on FIRST map load! got mat={b_nano_mat}\nLogs B:\n{}",
+        agent_b.read_logs()
+    );
+    assert_eq!(b_nano_var, "mod_player_a_calico");
+    assert_eq!(b_nano_tex, Some(0xAA));
+
+    // Verify both agents report green `Loaded` with `missedWindow == false`!
+    let snap_a = agent_a.state().await;
+    let peer_b_on_a = snap_a
+        .match_state
+        .peers
+        .iter()
+        .find(|p| p.hero_slug == "atlas")
+        .expect("Player B atlas record on A");
+    assert_eq!(peer_b_on_a.status, "Loaded");
+    assert!(!peer_b_on_a.missed_window);
+
+    let snap_b = agent_b.state().await;
+    let peer_a_on_b = snap_b
+        .match_state
+        .peers
+        .iter()
+        .find(|p| p.hero_slug == "nano")
+        .expect("Player A nano record on B");
+    assert_eq!(peer_a_on_b.status, "Loaded");
+    assert!(!peer_a_on_b.missed_window);
+
+    // Clean teardown: close held handles, shut down both agents cleanly, verify gameinfo.gi restored!
+    s2_a.close_all_handles();
+    s2_b.close_all_handles();
+    let _ = agent_a.shutdown_clean().await;
+    let _ = agent_b.shutdown_clean().await;
+    assert!(
+        !std::fs::read_to_string(cit_a.join("gameinfo.gi"))
+            .unwrap()
+            .contains("citadel/glamour"),
+        "Player A gameinfo.gi must be cleanly restored on exit"
+    );
+    assert!(
+        !std::fs::read_to_string(cit_b.join("gameinfo.gi"))
+            .unwrap()
+            .contains("citadel/glamour"),
+        "Player B gameinfo.gi must be cleanly restored on exit"
+    );
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 2: Exact Dec 10 Match 1 Repro (>8 mods, late confirm -> honest LATE -> Rejoin -> Match 2 isolation)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn e2e_real_agents_many_mods_late_confirm_honest_reload_and_match2_isolation() {
+    if !live_vfs_supported() {
+        eprintln!("[real_e2e] skipping: live VFS (FUSE3/WinFsp) unavailable on this host");
+        return;
+    }
+
+    let base = unique_e2e_dir("many_mods_late");
+    let Some(srv) = try_start_real_wrangler(&base).await else {
+        eprintln!("[real_e2e] skipping: server/node_modules/.bin/wrangler unavailable");
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    };
+
+    let dir_a = base.join("player_a");
+    let dir_b = base.join("player_b");
+    let cit_a = build_synthetic_citadel_dir(&dir_a, SYNTHETIC_HEROES);
+    let cit_b = build_synthetic_citadel_dir(&dir_b, SYNTHETIC_HEROES);
+
+    // Player A installs 10 hero mods (> MAX_SPECULATIVE_PRE_ROSTER_MODS = 8), reproducing rndaom's Match 1!
+    for (idx, &slug) in SYNTHETIC_HEROES.iter().take(10).enumerate() {
+        let vpk_name = format!("pak{:02}_dir.vpk", idx + 1);
+        std::fs::write(
+            cit_a.join("addons").join(vpk_name),
+            build_hero_mod_vpk(slug, &format!("mod_multi_{slug}"), (0x30 + idx) as u8, None),
+        )
+        .unwrap();
+    }
+
+    let trusted_settings = GlamourSettings {
+        allow_stranger_uploads: true,
+        max_download_wait_ms: 2500,
+        ..Default::default()
+    };
+    let agent_a = RealAgentHandle::spawn(&dir_a, cit_a.clone(), &srv.base_url, trusted_settings.clone()).await;
+    let agent_b = RealAgentHandle::spawn(&dir_b, cit_b.clone(), &srv.base_url, trusted_settings).await;
+
+    agent_a.wait_for_upload_idle(Duration::from_secs(30)).await;
+    agent_b.wait_for_upload_idle(Duration::from_secs(15)).await;
+
+    let mut s2_b = Source2EngineSimulator::attach(&cit_b);
+
+    // Match 1 begins: both join room. Player A has 10 mods and has NOT confirmed hero yet.
+    agent_a.append_console_line("12/10 19:15:00 Lobby 666000111 for Match 990002 created");
+    agent_b.append_console_line("12/10 19:15:00 Lobby 666000111 for Match 990002 created");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    // Deadlock loads `Map: "start"` and reads `drifter.vmdl_c` BEFORE `ReportRoster` confirms Drifter!
+    agent_b.append_console_line("12/10 19:15:01 [Client] Map: \"start\"");
+    let (pre_mat, _, _) = s2_b.inspect_hero_visual_chain("drifter");
+    assert!(
+        !pre_mat.starts_with("models/glamour/"),
+        "before >8-mod hero confirmation, Player B's initial load reads vanilla drifter"
+    );
+
+    // Now Player A's Panorama `#TopBar` reports local hero `drifter` (just like Match 1 at T+16s!).
+    agent_a
+        .send_cmd(&UiCommand::ReportRoster {
+            local_hero_slug: Some("drifter".into()),
+            players: vec![RosterPlayerReport {
+                hero_slug: "drifter".into(),
+                player_name: "rndaom".into(),
+                is_local: true,
+                team: "ally".into(),
+            }],
+        })
+        .await;
+
+    // Wait for Player B to download & mount Player A's Drifter skin.
+    let mut saw_late = false;
+    for _ in 0..100 {
+        let snap = agent_b.state().await;
+        if let Some(p) = snap.match_state.peers.iter().find(|p| p.hero_slug == "drifter")
+            && (p.status == "Vanilla fallback" || p.status == "Loaded")
+        {
+            // CRITICAL ASSERTION: MUST report `missedWindow == true` + `Vanilla fallback` (NEVER fake green `Loaded`!)
+            assert!(
+                p.missed_window,
+                "Player B MUST honestly report missedWindow=true after drifter.vmdl_c was already read! status={}\nLogs B:\n{}",
+                p.status,
+                agent_b.read_logs()
+            );
+            assert_eq!(p.status, "Vanilla fallback");
+            saw_late = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        saw_late,
+        "Player B did not finish late drifter download\nLogs B:\n{}",
+        agent_b.read_logs()
+    );
+
+    // Player B clicks "Disconnect & Reload Skins": visits `dl_hideout` then rejoins `start`!
+    agent_b.append_console_line("12/10 19:15:20 Loading map \"dl_hideout\"");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    agent_b.append_console_line("12/10 19:15:22 [Client] Map: \"start\"");
+
+    // Wait for rejoin promotion (`missedWindow -> false`, `status -> Loaded`).
+    let mut promoted = false;
+    for _ in 0..40 {
+        let snap = agent_b.state().await;
+        if let Some(p) = snap.match_state.peers.iter().find(|p| p.hero_slug == "drifter")
+            && p.status == "Loaded"
+            && !p.missed_window
+        {
+            promoted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        promoted,
+        "rejoining match map must promote late peer to Loaded with missedWindow=false\nLogs B:\n{}",
+        agent_b.read_logs()
+    );
+
+    // Reading `drifter` on the EXACT SAME HELD OS HANDLE must now serve Player A's Drifter skin + texture!
+    let (rejoin_mat, rejoin_var, rejoin_tex) = s2_b.inspect_hero_visual_chain("drifter");
+    assert!(rejoin_mat.starts_with("models/glamour/drifter/r"));
+    assert_eq!(rejoin_var, "mod_multi_drifter");
+    assert_eq!(rejoin_tex, Some(0x32)); // drifter is index 2 in SYNTHETIC_HEROES
+
+    // Match 1 ends -> Match 2 starts -> drifter MUST revert cleanly to vanilla on the SAME held handle!
+    agent_b.append_console_line("12/10 19:30:00 Lobby 666000111 for Match 990002 destroyed");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (post_mat, _, _) = s2_b.inspect_hero_visual_chain("drifter");
+    assert!(
+        !post_mat.starts_with("models/glamour/"),
+        "Match 1 peer drifter skin must cleanly revert to vanilla after Lobby destroyed!"
+    );
+
+    s2_b.close_all_handles();
+    let _ = agent_a.shutdown_clean().await;
+    let _ = agent_b.shutdown_clean().await;
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 3: Mid-Match Default Public Safe Mode -> Click Allow -> Honest LATE -> Rejoin
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn e2e_real_agents_mid_match_allow_honest_late_and_rejoin() {
+    if !live_vfs_supported() {
+        eprintln!("[real_e2e] skipping: live VFS (FUSE3/WinFsp) unavailable on this host");
+        return;
+    }
+
+    let base = unique_e2e_dir("mid_match_allow");
+    let Some(srv) = try_start_real_wrangler(&base).await else {
+        eprintln!("[real_e2e] skipping: server/node_modules/.bin/wrangler unavailable");
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    };
+
+    let dir_a = base.join("player_a");
+    let dir_b = base.join("player_b");
+    let cit_a = build_synthetic_citadel_dir(&dir_a, SYNTHETIC_HEROES);
+    let cit_b = build_synthetic_citadel_dir(&dir_b, SYNTHETIC_HEROES);
+
+    std::fs::write(
+        cit_a.join("addons/pak01_dir.vpk"),
+        build_hero_mod_vpk("bookworm", "mod_pudgy_paige", 0xDD, None),
+    )
+    .unwrap();
+
+    // Default safe mode (`allow_stranger_uploads = false`)!
+    let safe_settings = GlamourSettings {
+        allow_stranger_uploads: false,
+        max_download_wait_ms: 3000,
+        ..Default::default()
+    };
+    let agent_a = RealAgentHandle::spawn(&dir_a, cit_a.clone(), &srv.base_url, safe_settings.clone()).await;
+    let agent_b = RealAgentHandle::spawn(&dir_b, cit_b.clone(), &srv.base_url, safe_settings).await;
+
+    agent_a.wait_for_upload_idle(Duration::from_secs(20)).await;
+    agent_b.wait_for_upload_idle(Duration::from_secs(15)).await;
+
+    let mut s2_b = Source2EngineSimulator::attach(&cit_b);
+
+    agent_a.append_console_line("12/10 19:20:00 Lobby 777000111 for Match 990003 created");
+    agent_b.append_console_line("12/10 19:20:00 Lobby 777000111 for Match 990003 created");
+
+    // Wait for Player B to see Player A blocked under Public Safe Mode.
+    let mut peer_a_id = None;
+    for _ in 0..80 {
+        let snap = agent_b.state().await;
+        if let Some(p) = snap
+            .match_state
+            .peers
+            .iter()
+            .find(|p| p.hero_slug == "bookworm" && p.status == "Blocked: Unverified Upload")
+        {
+            peer_a_id = Some(p.peer_id.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let peer_a_id = peer_a_id.unwrap_or_else(|| {
+        panic!(
+            "Player B did not see bookworm Blocked: Unverified Upload\nLogs B:\n{}",
+            agent_b.read_logs()
+        )
+    });
+
+    // Deadlock loads map and reads vanilla bookworm while Player A is still untrusted.
+    agent_b.append_console_line("12/10 19:20:02 [Client] Map: \"start\"");
+    let (pre_mat, _, _) = s2_b.inspect_hero_visual_chain("bookworm");
+    assert!(!pre_mat.starts_with("models/glamour/"));
+
+    // Mid-match, Player B clicks Allow in Escape menu!
+    agent_b
+        .send_cmd(&UiCommand::SetPeerOverride {
+            peer_id: peer_a_id,
+            hidden: None,
+            muted: None,
+            trusted: Some(true),
+        })
+        .await;
+
+    // Must download, mount, and HONESTLY report `missedWindow = true` + `Vanilla fallback`!
+    let mut saw_late_after_allow = false;
+    for _ in 0..80 {
+        let snap = agent_b.state().await;
+        if let Some(p) = snap.match_state.peers.iter().find(|p| p.hero_slug == "bookworm")
+            && p.trusted
+            && (p.status == "Vanilla fallback" || p.status == "Loaded")
+        {
+            assert!(
+                p.missed_window && p.status == "Vanilla fallback",
+                "mid-match Allow after bookworm.vmdl_c was already read MUST trigger LATE/Vanilla fallback! got status={} missed={}",
+                p.status,
+                p.missed_window
+            );
+            saw_late_after_allow = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(saw_late_after_allow);
+
+    // Disconnect & Rejoin -> promotes to `Loaded` and serves Pudgy Paige on held handle!
+    agent_b.append_console_line("12/10 19:20:20 Loading map \"dl_hideout\"");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    agent_b.append_console_line("12/10 19:20:22 [Client] Map: \"start\"");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let snap_rejoin = agent_b.state().await;
+    let p_rejoin = snap_rejoin
+        .match_state
+        .peers
+        .iter()
+        .find(|p| p.hero_slug == "bookworm")
+        .unwrap();
+    assert_eq!(p_rejoin.status, "Loaded");
+    assert!(!p_rejoin.missed_window);
+
+    let (rejoin_mat, rejoin_var, rejoin_tex) = s2_b.inspect_hero_visual_chain("bookworm");
+    assert!(rejoin_mat.starts_with("models/glamour/bookworm/r"));
+    assert_eq!(rejoin_var, "mod_pudgy_paige");
+    assert_eq!(rejoin_tex, Some(0xDD));
+
+    s2_b.close_all_handles();
+    let _ = agent_a.shutdown_clean().await;
+    let _ = agent_b.shutdown_clean().await;
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 4: Real Platform Launcher Lifecycle (`glamour-launch.sh` / `glamour-launch.ps1`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn e2e_real_platform_launcher_mounts_verifies_vpk_and_cleans_up() {
+    if !live_vfs_supported() {
+        eprintln!("[real_e2e] skipping launcher lifecycle test: live VFS unavailable");
+        return;
+    }
+
+    let base = unique_e2e_dir("launcher_lifecycle");
+    let cit = build_synthetic_citadel_dir(&base, &["atlas", "nano"]);
+    let cfg = base.join("config");
+    let state_dir = base.join("state");
+    let cache_dir = base.join("cache");
+    let local_app_data = base.join("localappdata");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::create_dir_all(&local_app_data).unwrap();
+
+    let agent_bin = PathBuf::from(env!("CARGO_BIN_EXE_glamour-agent"));
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let marker_file = base.join("mock_game_verified.txt");
+    let free_port = pick_free_port();
+
+    #[cfg(target_os = "linux")]
+    {
+        let launcher = repo_root.join("launcher/glamour-launch.sh");
+        let mock_game = base.join("mock_deadlock.sh");
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             grep -q 'citadel/glamour' '{}'\n\
+             test -s '{}'\n\
+             test -s '{}'\n\
+             printf '%s\\n' \"$*\" > '{}'\n",
+            cit.join("gameinfo.gi").display(),
+            cit.join("glamour/pak01_dir.vpk").display(),
+            cit.join("glamour/pak01_001.vpk").display(),
+            marker_file.display(),
+        );
+        std::fs::write(&mock_game, script).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mock_game, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let status = Command::new(&launcher)
+            .arg(&mock_game)
+            .arg("-novid")
+            .env("DEADLOCK_CITADEL_DIR", &cit)
+            .env("GLAMOUR_CONFIG_DIR", &cfg)
+            .env("GLAMOUR_AGENT_BIN", &agent_bin)
+            .env("GLAMOUR_BRIDGE_PORT", free_port.to_string())
+            .env("GLAMOUR_NO_DESKTOP", "1")
+            .env("XDG_STATE_HOME", &state_dir)
+            .env("XDG_CACHE_HOME", &cache_dir)
+            .status()
+            .expect("run glamour-launch.sh");
+        assert!(status.success(), "glamour-launch.sh failed: {status}");
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let launcher_cmd = repo_root.join("launcher/glamour-launch.cmd");
+        let mock_game = base.join("mock_deadlock.cmd");
+        let script = format!(
+            "@echo off\r\n\
+             findstr /C:\"citadel/glamour\" \"{}\" >nul || exit /b 11\r\n\
+             if not exist \"{}\" exit /b 12\r\n\
+             if not exist \"{}\" exit /b 13\r\n\
+             echo %* > \"{}\"\r\n",
+            cit.join("gameinfo.gi").display(),
+            cit.join("glamour\\pak01_dir.vpk").display(),
+            cit.join("glamour\\pak01_001.vpk").display(),
+            marker_file.display(),
+        );
+        std::fs::write(&mock_game, script).unwrap();
+        let status = Command::new("cmd.exe")
+            .args(["/d", "/c", &launcher_cmd.to_string_lossy(), &mock_game.to_string_lossy(), "-novid"])
+            .env("DEADLOCK_CITADEL_DIR", &cit)
+            .env("GLAMOUR_CONFIG_DIR", &cfg)
+            .env("GLAMOUR_AGENT_BIN", &agent_bin)
+            .env("GLAMOUR_BRIDGE_PORT", free_port.to_string())
+            .env("GLAMOUR_NO_DESKTOP", "1")
+            .env("LOCALAPPDATA", &local_app_data)
+            .status()
+            .expect("run glamour-launch.cmd");
+        assert!(status.success(), "glamour-launch.cmd failed: {status}");
+    }
+
+    let args_seen = std::fs::read_to_string(&marker_file)
+        .expect("mock game must have verified mounted VPKs and written marker");
+    assert!(
+        args_seen.contains("-condebug") && args_seen.contains("-novid"),
+        "launcher must pass -condebug and preserve user flags; got: {args_seen:?}"
+    );
+    let restored_gi = std::fs::read_to_string(cit.join("gameinfo.gi")).unwrap();
+    assert!(
+        !restored_gi.contains("citadel/glamour"),
+        "launcher must cleanly restore gameinfo.gi on game exit"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 5: Windows DirectMaterialized Static Mode Honesty (cross-platform engine test)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn e2e_direct_materialized_mode_never_lies_with_loaded_status() {
+    let base = unique_e2e_dir("direct_honesty");
+    let cit = build_synthetic_citadel_dir(&base, &["atlas", "nano"]);
+    let stock = Arc::new(VpkArchive::open(cit.join("pak01_dir.vpk")).unwrap());
+    let settings = GlamourSettings {
+        allow_stranger_uploads: true,
+        ..Default::default()
+    };
+    let cfg_path = base.join("settings.json");
+    settings.save(&cfg_path).unwrap();
+
+    let engine = glamour_agent::engine::GlamourEngine::initialize(
+        glamour_agent::identity::DeviceIdentity::generate(),
+        stock,
+        &cit.join("addons"),
+        &base.join("library"),
+        cfg_path,
+        base.join("cache"),
+        BTreeMap::new(),
+        false,
+    )
+    .unwrap();
+    engine.set_mount_mode("direct");
+
+    let _ = engine.on_match_found("direct_match_1".into());
+    let mod_vpk = build_hero_mod_vpk("nano", "mod_direct_test", 0xEE, None);
+    let sha = glamour_agent::identity::sha256_hex(&mod_vpk);
+    let mut mods = BTreeMap::new();
+    mods.insert(
+        "nano".into(),
+        glamour_agent::config::HeroModDescriptor {
+            hero_slug: "nano".into(),
+            slice_sha256: sha.clone(),
+            source: "r2".into(),
+            gb_mod_id: None,
+            gb_file_id: None,
+            download_url: Some(format!("/v1/slices/{sha}")),
+            display_name: "Direct Mode Test Skin".into(),
+            byte_size: mod_vpk.len() as u64,
+            has_visuals: true,
+            has_audio: false,
+            nsfw: false,
+            verified_sfw: true,
+        },
+    );
+    let _ = engine.process_room_state(
+        &[glamour_agent::config::PeerStateWire {
+            device_id: "peer_direct_test".into(),
+            roster_heroes: vec!["nano".into()],
+            confirmed_hero: Some("nano".into()),
+            mods,
+        }],
+        Instant::now() + Duration::from_secs(3),
+    );
+    assert!(engine.apply_downloaded_peer_mod("nano", &sha, &mod_vpk).unwrap());
+
+    let snap = engine.snapshot();
+    let peer = snap
+        .match_state
+        .peers
+        .iter()
+        .find(|p| p.hero_slug == "nano")
+        .expect("nano peer entry");
+    assert_eq!(
+        peer.status, "Static Mode (Needs WinFsp)",
+        "DirectMaterialized fallback must NEVER lie with green 'Loaded'"
+    );
+    assert!(!peer.missed_window);
+
+    engine.clear_crash_sentinel();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 6: Real Deadlock Stock VPK (46 Heroes) + Real Local Mod via Real `workerd`
+// (Runs automatically when local Deadlock install + wrangler exist; skipped in Steam-less CI)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn e2e_real_deadlock_46_heroes_and_real_local_mod_two_binaries_through_wrangler() {
+    if !live_vfs_supported() {
+        return;
+    }
+    let Some(real_stock_dir_vpk) = glamour_vrf::discover_stock_vpk_path() else {
+        eprintln!("[real_e2e] skipping real Deadlock 46-hero E2E: local Deadlock install not found");
+        return;
+    };
+    let real_citadel = real_stock_dir_vpk.parent().unwrap();
+    let real_addons = real_citadel.join("addons");
+    // Pick a real safe single-hero mod VPK from local addons if available (e.g., pak02_dir.vpk or similar).
+    let candidate_mod: Option<PathBuf> = std::fs::read_dir(&real_addons)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.ends_with(".vpk") && !n.contains("_0"))
+        })
+        .find(|p| {
+            std::fs::metadata(p)
+                .map(|m| m.len() > 100_000 && m.len() < 25 * 1024 * 1024)
+                .unwrap_or(false)
+        });
+    let Some(real_mod_vpk) = candidate_mod else {
+        eprintln!("[real_e2e] skipping real Deadlock 46-hero E2E: no compact local addon VPK found");
+        return;
+    };
+
+    let base = unique_e2e_dir("real_deadlock_46");
+    let Some(srv) = try_start_real_wrangler(&base).await else {
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    };
+
+    // Build TWO isolated temp citadel dirs that symlink (read-only!) the real stock pak01_*.vpk
+    // so we NEVER touch the user's live Deadlock gameinfo.gi, console.log, or glamour mount!
+    let setup_isolated_real_citadel = |player_dir: &Path, with_mod: bool| -> PathBuf {
+        let cit = player_dir.join("citadel");
+        std::fs::create_dir_all(cit.join("addons")).unwrap();
+        std::fs::write(cit.join("gameinfo.gi"), SAMPLE_GAMEINFO_GI).unwrap();
+        std::fs::write(cit.join("console.log"), "12/10 19:00:00 boot\n").unwrap();
+        for entry in std::fs::read_dir(real_citadel).unwrap().flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with("pak01_") && name_str.ends_with(".vpk") {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(entry.path(), cit.join(name_str)).unwrap();
+                #[cfg(windows)]
+                std::fs::hard_link(entry.path(), cit.join(name_str))
+                    .or_else(|_| std::fs::copy(entry.path(), cit.join(name_str)).map(|_| ()))
+                    .unwrap();
+            }
+        }
+        if with_mod {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&real_mod_vpk, cit.join("addons/pak01_dir.vpk")).unwrap();
+            #[cfg(windows)]
+            std::fs::copy(&real_mod_vpk, cit.join("addons/pak01_dir.vpk")).unwrap();
+        }
+        cit
+    };
+
+    let dir_a = base.join("player_a");
+    let dir_b = base.join("player_b");
+    let cit_a = setup_isolated_real_citadel(&dir_a, true);
+    let cit_b = setup_isolated_real_citadel(&dir_b, false);
+
+    let trusted = GlamourSettings {
+        allow_stranger_uploads: true,
+        max_download_wait_ms: 6000,
+        ..Default::default()
+    };
+    let agent_a = RealAgentHandle::spawn(&dir_a, cit_a.clone(), &srv.base_url, trusted.clone()).await;
+    let agent_b = RealAgentHandle::spawn(&dir_b, cit_b.clone(), &srv.base_url, trusted).await;
+
+    let snap_a0 = agent_a.state().await;
+    assert!(
+        snap_a0.local_heroes.len() >= 20,
+        "real Deadlock install should expose full hero catalog (got {})",
+        snap_a0.local_heroes.len()
+    );
+    let modded_hero = snap_a0
+        .local_heroes
+        .iter()
+        .find(|h| h.active_skin_mod_id.is_some())
+        .map(|h| h.slug.clone());
+
+    agent_a.wait_for_upload_idle(Duration::from_secs(45)).await;
+    agent_b.wait_for_upload_idle(Duration::from_secs(15)).await;
+
+    let mut s2_b = Source2EngineSimulator::attach(&cit_b);
+
+    if let Some(hero_slug) = modded_hero {
+        agent_a.append_console_line("12/10 19:25:00 Lobby 888000111 for Match 990004 created");
+        agent_b.append_console_line("12/10 19:25:00 Lobby 888000111 for Match 990004 created");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        agent_a
+            .send_cmd(&UiCommand::ReportRoster {
+                local_hero_slug: Some(hero_slug.clone()),
+                players: vec![RosterPlayerReport {
+                    hero_slug: hero_slug.clone(),
+                    player_name: "RealDeadlockPeer".into(),
+                    is_local: true,
+                    team: "ally".into(),
+                }],
+            })
+            .await;
+
+        let mut synced = false;
+        for _ in 0..160 {
+            let snap = agent_b.state().await;
+            if let Some(p) = snap.match_state.peers.iter().find(|p| p.hero_slug == hero_slug)
+                && p.status == "Loaded"
+            {
+                synced = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            synced,
+            "Player B failed to sync real Deadlock mod for '{hero_slug}' ({}) through real wrangler!\nLogs A:\n{}\nLogs B:\n{}",
+            real_mod_vpk.display(),
+            agent_a.read_logs(),
+            agent_b.read_logs()
+        );
+
+        // Verify Player B's real mounted pak01_dir.vpk entry for this real Deadlock hero has
+        // preload == [0x00] and reads back a valid remapped VrfResource pointing into models/glamour/<hero>/!
+        let real_stock = VpkArchive::open(&real_stock_dir_vpk).unwrap();
+        let catalog = glamour_vrf::hero_catalog::HeroCatalog::from_stock_vpk(&real_stock).unwrap();
+        let model_vmdl_c = catalog
+            .get(&hero_slug)
+            .and_then(|h| h.roots.model_vmdl_c.clone())
+            .expect("hero model path");
+        let vrf = s2_b.read_vrf_on_held_handle(&model_vmdl_c);
+        assert!(
+            vrf.rerl_entries()
+                .unwrap()
+                .iter()
+                .any(|e| e.path.starts_with(&format!("models/glamour/{hero_slug}/r"))),
+            "real Deadlock hero '{hero_slug}' mounted via live VFS must serve remapped peer skin!"
+        );
+    }
+
+    s2_b.close_all_handles();
+    let _ = agent_a.shutdown_clean().await;
+    let _ = agent_b.shutdown_clean().await;
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&base);
+}

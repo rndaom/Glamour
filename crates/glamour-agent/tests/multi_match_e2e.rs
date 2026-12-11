@@ -487,7 +487,7 @@ fn read_bank_slot_bytes(engine: &GlamourEngine, slug: &str, slot_path: &str, len
         .iter()
         .find(|s| s.path == slot_path)
         .expect("expected virtual slot in hero chunk");
-    engine.bank.read_chunk(chunk_idx, slot.offset, len)
+    engine.bank.read_logical_slot(chunk_idx, slot, len)
 }
 
 fn make_descriptor(
@@ -550,11 +550,13 @@ fn multi_match_audio_gen_rotation_state_isolation_and_windows_direct_pin() {
     let library = base.join("library");
     std::fs::create_dir_all(&library).unwrap();
 
-    let (atlas_audio_vpk, expected_mod_snd) = build_hero_audio_vpk_bytes("atlas", 2400);
+    let (atlas_audio_vpk, raw_expected_mod_snd) = build_hero_audio_vpk_bytes("atlas", 2400);
+    let expected_mod_snd =
+        glamour_vrf::vrf::align_vrf_file_size_256(&raw_expected_mod_snd).unwrap();
     std::fs::write(library.join("atlas_custom_sfx.vpk"), &atlas_audio_vpk).unwrap();
 
     let stock_snd = stock.read_entry("sounds/abilities/atlas/cast.vsnd_c").unwrap();
-    assert_ne!(expected_mod_snd, stock_snd);
+    assert_ne!(raw_expected_mod_snd, stock_snd);
 
     let engine = init_engine(&base, Arc::clone(&stock), None);
     let plan = engine.sound_plans.get("atlas").expect("atlas sound plan");

@@ -154,7 +154,8 @@ function Normalize-CitadelDir {
     return $trimmed
 }
 
-$CitadelDir = Normalize-CitadelDir $env:DEADLOCK_CITADEL_DIR
+$EnvCitadelRaw = if ($env:GLAMOUR_CITADEL_DIR) { $env:GLAMOUR_CITADEL_DIR } else { $env:DEADLOCK_CITADEL_DIR }
+$CitadelDir = Normalize-CitadelDir $EnvCitadelRaw
 if (-not $CitadelDir -or -not (Test-Path -LiteralPath (Join-Path $CitadelDir "pak01_dir.vpk"))) {
     $CitadelDir = $null
     $NormInstalledCitadel = Normalize-CitadelDir $InstalledCitadelDir
@@ -192,6 +193,7 @@ $AgentOutLog = Join-Path $LogDir "glamour-agent-out.log"
 $LauncherLog = Join-Path $LogDir "glamour-launcher.log"
 $ReadyFile = Join-Path $env:TEMP ("glamour-ready-" + $PID + ".json")
 $AgentProc = $null
+$AgentOwnedMount = $false
 $ExitCode = 0
 
 function Write-LauncherLog([string]$Message) {
@@ -232,14 +234,26 @@ try {
                 $AgentArgs += @("--bridge-url", $EffectiveBridgeUrl)
             }
             $AgentArgLine = ($AgentArgs | ForEach-Object { Format-WinArg $_ }) -join " "
+            $AgentStartWatch = [System.Diagnostics.Stopwatch]::StartNew()
             $AgentProc = Start-Process -FilePath $AgentBin -ArgumentList $AgentArgLine -RedirectStandardOutput $AgentOutLog -RedirectStandardError $AgentLog -NoNewWindow -PassThru -ErrorAction Stop
-            for ($i = 0; $i -lt 300; $i++) {
-                if ((Test-Path -LiteralPath $ReadyFile) -and ((Get-Item -LiteralPath $ReadyFile).Length -gt 0)) { break }
-                if (-not $AgentProc -or $AgentProc.HasExited) { break }
+            # Allow up to 60s on Windows for cold VPK scans + Defender checks + WinFsp mount probe.
+            $ReadyTimedOut = $true
+            for ($i = 0; $i -lt 1200; $i++) {
+                if ((Test-Path -LiteralPath $ReadyFile) -and ((Get-Item -LiteralPath $ReadyFile).Length -gt 0)) {
+                    $ReadyTimedOut = $false
+                    break
+                }
+                if (-not $AgentProc -or $AgentProc.HasExited) {
+                    $ReadyTimedOut = $false
+                    break
+                }
                 Start-Sleep -Milliseconds 50
             }
+            $AgentStartWatch.Stop()
             if ($AgentProc) {
-                Write-LauncherLog ("agent_started | pid={0} | exited={1} | ready={2}" -f $AgentProc.Id, $AgentProc.HasExited, (Test-Path -LiteralPath $ReadyFile))
+                $isReady = (Test-Path -LiteralPath $ReadyFile) -and ((Get-Item -LiteralPath $ReadyFile).Length -gt 0)
+                if ($isReady) { $AgentOwnedMount = $true }
+                Write-LauncherLog ("agent_started | pid={0} | exited={1} | ready={2} | timed_out={3} | wait_ms={4}" -f $AgentProc.Id, $AgentProc.HasExited, $isReady, $ReadyTimedOut, $AgentStartWatch.ElapsedMilliseconds)
                 if ($env:GLAMOUR_NO_DESKTOP -ne "1" -and -not $AgentProc.HasExited) {
                     $DesktopBin = ""
                     if ($env:GLAMOUR_DESKTOP_BIN) {
@@ -299,8 +313,8 @@ try {
                 $readyInfo = Get-Content -Raw -LiteralPath $ReadyFile | ConvertFrom-Json
                 if ($readyInfo -and $readyInfo.port -and $readyInfo.token) {
                     $shutdownUrl = "http://127.0.0.1:$($readyInfo.port)/api/shutdown?clean=$cleanFlag"
-                    Invoke-WebRequest -UseBasicParsing -Method Post -Uri $shutdownUrl -Headers @{ "X-Glamour-Token" = [string]$readyInfo.token } -TimeoutSec 2 | Out-Null
-                    $null = $AgentProc.WaitForExit(3000)
+                    Invoke-WebRequest -UseBasicParsing -Method Post -Uri $shutdownUrl -Headers @{ "X-Glamour-Token" = [string]$readyInfo.token } -TimeoutSec 3 | Out-Null
+                    $null = $AgentProc.WaitForExit(8000)
                 }
             } catch {}
         }
@@ -308,7 +322,7 @@ try {
             Stop-Process -Id $AgentProc.Id -Force
         }
     }
-    if ($CitadelDir -and (Test-Path -LiteralPath $AgentBin)) {
+    if ($AgentOwnedMount -and $CitadelDir -and (Test-Path -LiteralPath $AgentBin)) {
         $CleanupArgLine = (@("--citadel-dir", $CitadelDir, "--cleanup-gameinfo") | ForEach-Object { Format-WinArg $_ }) -join " "
         Start-Process -FilePath $AgentBin -ArgumentList $CleanupArgLine -NoNewWindow -Wait
     }

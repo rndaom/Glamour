@@ -1537,7 +1537,7 @@ describe('GlamourEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     expect(foot.BHasClass('GlamourFootSyncing')).toBe(true);
     expect(directBanner.style.visibility).toBe('visible');
     expect(directText.text).toBe(
-      'Static mount mode (Windows Developer Mode off): live hot-swap & mid-match peer mods require enabling Settings -> System -> For developers -> Developer Mode.',
+      'Static mount mode (WinFsp driver inactive): live hot-swap & peer mods require WinFsp. Re-run the Glamour Windows installer (-setup.exe) or install WinFsp from Glamour Health.',
     );
 
     // Active sync progress without label + fuse hides direct banner

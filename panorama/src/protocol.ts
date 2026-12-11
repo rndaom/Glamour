@@ -31,6 +31,7 @@ export type PeerModStatus =
   | 'Waiting'
   | 'Prefer Local'
   | 'Vanilla fallback'
+  | 'Static Mode (Needs WinFsp)'
   | 'Blocked: NSFW'
   | 'Blocked: Streamer SFW'
   | 'Blocked: Safety'
@@ -51,6 +52,7 @@ const VALID_PEER_STATUSES: ReadonlySet<string> = new Set<PeerModStatus>([
   'Waiting',
   'Prefer Local',
   'Vanilla fallback',
+  'Static Mode (Needs WinFsp)',
   'Blocked: NSFW',
   'Blocked: Streamer SFW',
   'Blocked: Safety',

@@ -22,7 +22,7 @@ const TTL_ZERO: Duration = Duration::ZERO;
 pub(crate) const ROOT_INO: u64 = 1;
 pub(crate) const DIR_VPK_INO: u64 = 2;
 pub(crate) const FIRST_CHUNK_INO: u64 = 3;
-const SYNC_READ_POOL_SIZE: usize = 8;
+const SYNC_READ_POOL_SIZE: usize = 16;
 
 struct SyncReadJob {
     chunk_idx: usize,

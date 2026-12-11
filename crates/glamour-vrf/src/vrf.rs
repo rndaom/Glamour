@@ -411,6 +411,62 @@ pub fn serialize_rerl(entries: &[RerEntry]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Returns `true` when `raw` begins with a valid Source 2 VRF v12 16-byte header
+/// whose `file_size` lies within `[16 ..= raw.len()]`.
+pub fn is_vrf_v12(raw: &[u8]) -> bool {
+    if raw.len() < 16 {
+        return false;
+    }
+    let file_size = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+    let header_version = u16::from_le_bytes(raw[4..6].try_into().unwrap());
+    header_version == RESOURCE_HEADER_VERSION && file_size >= 16 && file_size <= raw.len()
+}
+
+/// Pads a Source 2 VRF v12 resource's `file_size` header (`bytes[0..4]`) up to a 256-byte
+/// boundary by inserting `0..=255` zero bytes immediately before any streaming `trailing_data`
+/// (e.g. `.vtex_c` GPU mips or `.vsnd_c` audio payload).
+///
+/// Guarantees `out[0] == 0x00` while preserving every internal VRF block descriptor offset/size
+/// and keeping `trailing_data` positioned at exact byte offset `header.file_size`. This enables
+/// VPK v2 `preload_bytes = 1` (`[0x00]`) on virtual hero chunk slots, which causes Deadlock's
+/// `CPackedStore::MapFile` to bypass `CreateFileMappingA`/`MapViewOfFile` and use direct
+/// non-cached `ReadFile` on Windows WinFsp (preventing permanent stale page-table mappings).
+pub fn align_vrf_file_size_256(raw: &[u8]) -> Result<Vec<u8>> {
+    if raw.len() < 16 {
+        return Err(Error::InvalidVrf("file shorter than 16-byte header".into()));
+    }
+    let file_size = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+    let header_version = u16::from_le_bytes(raw[4..6].try_into().unwrap());
+    if header_version != RESOURCE_HEADER_VERSION {
+        return Err(Error::InvalidVrf(format!(
+            "unsupported header version {header_version}, expected {RESOURCE_HEADER_VERSION}"
+        )));
+    }
+    if file_size < 16 || file_size > raw.len() {
+        return Err(Error::InvalidVrf(format!(
+            "invalid VRF file_size {file_size} for buffer length {}",
+            raw.len()
+        )));
+    }
+    let rem = file_size & 0xFF;
+    if rem == 0 {
+        return Ok(raw.to_vec());
+    }
+    let pad = 256 - rem;
+    let new_file_size = file_size
+        .checked_add(pad)
+        .ok_or_else(|| Error::InvalidVrf("aligned file_size overflow".into()))?;
+    let new_file_size_u32 = u32::try_from(new_file_size)
+        .map_err(|_| Error::InvalidVrf("aligned file_size exceeds u32".into()))?;
+    let mut out = Vec::with_capacity(raw.len() + pad);
+    out.extend_from_slice(&new_file_size_u32.to_le_bytes());
+    out.extend_from_slice(&raw[4..file_size]);
+    out.resize(new_file_size, 0);
+    out.extend_from_slice(&raw[file_size..]);
+    debug_assert_eq!(out[0], 0);
+    Ok(out)
+}
+
 fn align_up(n: usize, align: usize) -> usize {
     (n + (align - 1)) & !(align - 1)
 }

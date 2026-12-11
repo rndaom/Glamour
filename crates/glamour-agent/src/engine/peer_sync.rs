@@ -18,7 +18,8 @@ use crate::identity::{sha256_hex, short_prefix};
 
 use super::{ActivePeerRecord, MutableState, GlamourEngine, advance_sound_gen, normalize_hero_slug};
 
-const MAX_SPECULATIVE_PRE_ROSTER_MODS: usize = 6;
+const MAX_SPECULATIVE_PRE_ROSTER_MODS: usize = 8;
+const STATIC_MODE_NEEDS_WINFSP: &str = "Static Mode (Needs WinFsp)";
 static PEER_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// RAII guard guaranteeing an armed `HeroSyncGate` is always released using its exact token
@@ -106,6 +107,7 @@ fn is_terminal_or_inflight_peer_status(status: &str) -> bool {
             | "Downloading"
             | "Verifying"
             | "Vanilla fallback"
+            | "Static Mode (Needs WinFsp)"
             | "Blocked: Safety"
             | "Blocked: Corrupt VPK"
             | "Blocked: Hash Mismatch"
@@ -165,6 +167,9 @@ impl GlamourEngine {
             let quarantined = st.settings.quarantined_hashes.clone();
             let prefer_local_map = st.settings.per_hero_prefer_local.clone();
 
+            let is_direct_mode = st.mount_mode.as_deref() == Some("direct");
+            let wait_ms = st.settings.max_download_wait_ms;
+
             for (slug, peer) in &mut st.peers_by_hero {
                 if peer.peer_id == peer_id {
                     let allowed_src = is_trusted_gamebanana_descriptor(&peer.descriptor)
@@ -176,23 +181,47 @@ impl GlamourEngine {
                         || (hide_nsfw && peer.descriptor.nsfw);
                     if is_hidden {
                         peer.status = "Hidden".into();
+                        peer.missed_window = false;
                     } else if !allowed_src {
                         peer.status = "Blocked: Unverified Upload".into();
+                        peer.missed_window = false;
                     } else if !blocked_other {
                         if peer.verified
                             && peer.cached_vpk_path.as_ref().is_some_and(|p| p.exists())
                         {
-                            peer.status = "Loaded".into();
+                            let already_read = peer.descriptor.has_visuals
+                                && self.bank.was_hero_visual_read(slug);
+                            peer.missed_window = !is_direct_mode && already_read;
+                            peer.status = if is_direct_mode {
+                                STATIC_MODE_NEEDS_WINFSP.into()
+                            } else if already_read {
+                                "Vanilla fallback".into()
+                            } else {
+                                "Loaded".into()
+                            };
                         } else if (trusted == Some(true) || hidden == Some(false))
                             && !is_terminal_or_inflight_peer_status(&peer.status)
                         {
                             peer.status = "Downloading".into();
+                            peer.missed_window = false;
+                            if !is_direct_mode && !self.bank.was_hero_visual_read(slug) {
+                                self.bank.begin_hero_sync(
+                                    slug,
+                                    Instant::now() + Duration::from_millis(wait_ms),
+                                );
+                            }
                             to_fetch.push((slug.clone(), peer.descriptor.clone()));
                         }
                     }
                     affected_heroes.push(slug.clone());
                 }
             }
+            eprintln!(
+                "[glamour-peer] override peer={} hidden={hidden:?} muted={muted:?} trusted={trusted:?} affected={} queued={}",
+                short_prefix(peer_id, 8),
+                affected_heroes.len(),
+                to_fetch.len()
+            );
             (bumped, st.sound_gen)
         };
 
@@ -323,8 +352,9 @@ impl GlamourEngine {
     /// Called when `console.log` prints `Lobby <lid> for Match <mid> created`.
     pub fn on_match_found(&self, match_id: String) -> Duration {
         self.bank.clear_all_sync_gates();
+        self.bank.reset_visual_read_tracker();
         self.clear_crash_sentinel();
-        let wait_ms = {
+        let (wait_ms, epoch, arm_handshake) = {
             let mut st = self.state.write().unwrap();
             st.match_epoch = st.match_epoch.wrapping_add(1);
             // Bump `model_gen` for any previously mounted peer heroes so back-to-back matches
@@ -338,7 +368,7 @@ impl GlamourEngine {
             st.in_hideout_during_match = false;
             st.is_local_server = false;
             st.pending_skin_reload = false;
-            st.match_id = Some(match_id);
+            st.match_id = Some(match_id.clone());
             st.local_hero_slug = None;
             st.peers_by_hero.clear();
             st.roster_names_by_hero.clear();
@@ -347,24 +377,58 @@ impl GlamourEngine {
             // Rotate sound generation once per match so every hero starts on fresh uncached audio
             // slots (except Windows direct-materialized mode, which remains pinned to r0).
             advance_sound_gen(&mut st);
-            st.settings.max_download_wait_ms
+            let can_hs = st.settings.enabled && st.mount_mode.as_deref() != Some("direct");
+            (st.settings.max_download_wait_ms, st.match_epoch, can_hs)
         };
         // Reset ALL heroes cleanly to local/vanilla (both 3D models and audio on the new sound_gen)
         // BEFORE broadcasting so Match 1 peer skins can never leak into Match 2.
         self.reapply_all_local_loadouts();
+        let hs_ms = if arm_handshake {
+            let ms = (wait_ms / 2).clamp(500, 1500);
+            self.bank
+                .begin_match_handshake(Instant::now() + Duration::from_millis(ms));
+            ms
+        } else {
+            0
+        };
+        eprintln!(
+            "[glamour-match] match_found id={match_id} epoch={epoch} handshake_ms={hs_ms} wait_ms={wait_ms}"
+        );
         self.broadcast_snapshot();
         Duration::from_millis(wait_ms)
     }
 
     /// Called when `console.log` reports a map load (`Loading map "..."` or `[Client] Map: "..."`).
     pub fn on_map_loading(&self, map_name: &str) {
+        let mut promoted = 0usize;
         {
             let mut st = self.state.write().unwrap();
+            let was_in_hideout_rejoin = st.in_match && st.in_hideout_during_match;
+            let is_direct = st.mount_mode.as_deref() == Some("direct");
             st.current_map = Some(map_name.to_string());
             if map_name != "dl_hideout" {
                 st.in_hideout_during_match = false;
+                if was_in_hideout_rejoin {
+                    self.bank.reset_visual_read_tracker();
+                    if !is_direct {
+                        for peer in st.peers_by_hero.values_mut() {
+                            if peer.mounted_in_bank && peer.missed_window {
+                                peer.missed_window = false;
+                                if peer.status == "Vanilla fallback" {
+                                    peer.status = "Loaded".into();
+                                }
+                                promoted += 1;
+                            }
+                        }
+                    }
+                }
             }
             st.pending_skin_reload = false;
+        }
+        if promoted > 0 {
+            eprintln!(
+                "[glamour-match] rejoin map={map_name} promoted_late_peers={promoted}"
+            );
         }
         self.broadcast_snapshot();
     }
@@ -375,6 +439,7 @@ impl GlamourEngine {
     /// "Disconnect & Reload Skins" to rejoin with late peer skins), keeps `in_match`,
     /// `peers_by_hero`, and mounted `VirtualVpkBank` peer skins intact for instant Rejoin!
     pub fn on_returned_to_hideout(&self) {
+        self.bank.reset_visual_read_tracker();
         {
             let mut st = self.state.write().unwrap();
             st.current_map = Some("dl_hideout".to_string());
@@ -414,7 +479,9 @@ impl GlamourEngine {
     /// Called when match ends (`Lobby ... destroyed`) or user leaves a match for a solo sandbox.
     pub fn on_match_ended(&self) {
         self.bank.clear_all_sync_gates();
+        self.bank.reset_visual_read_tracker();
         self.clear_crash_sentinel();
+        eprintln!("[glamour-match] match_ended");
         {
             let mut st = self.state.write().unwrap();
             st.match_epoch = st.match_epoch.wrapping_add(1);
@@ -538,9 +605,36 @@ impl GlamourEngine {
             st.last_room_peers = peers.to_vec();
             let sg = st.sound_gen;
             if !st.settings.enabled {
+                self.bank.release_match_handshake();
                 return Vec::new();
             }
             let fetched = self.evaluate_room_peers_locked(&mut st, deadline, &mut reapply_stale);
+            let remote_peers: Vec<&PeerStateWire> = peers
+                .iter()
+                .filter(|p| p.device_id != self.identity.device_id)
+                .collect();
+            // Arm per-hero HeroSyncGates BEFORE releasing the match handshake barrier so any
+            // blocked hero visual read transitions straight into its per-hero download gate.
+            if !remote_peers.is_empty() {
+                self.bank.release_match_handshake();
+                let summary: Vec<String> = remote_peers
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "{}(hero={} mods={})",
+                            short_prefix(&p.device_id, 6),
+                            p.confirmed_hero.as_deref().unwrap_or("?"),
+                            p.mods.len()
+                        )
+                    })
+                    .collect();
+                eprintln!(
+                    "[glamour-room] remote_peers=[{}] queued_downloads={} active_records={}",
+                    summary.join(", "),
+                    fetched.len(),
+                    st.peers_by_hero.len()
+                );
+            }
             (fetched, sg)
         };
         if !reapply_stale.is_empty() {
@@ -758,9 +852,18 @@ impl GlamourEngine {
                     if existing.verified
                         && existing.cached_vpk_path.as_ref().is_some_and(|p| p.exists())
                     {
+                        let is_direct = st.mount_mode.as_deref() == Some("direct");
+                        let already_read =
+                            desc.has_visuals && self.bank.was_hero_visual_read(slug);
                         existing.player_name = player_name;
-                        existing.status = "Loaded".into();
-                        existing.missed_window = false;
+                        existing.missed_window = !is_direct && already_read;
+                        existing.status = if is_direct {
+                            STATIC_MODE_NEEDS_WINFSP.into()
+                        } else if already_read {
+                            "Vanilla fallback".into()
+                        } else {
+                            "Loaded".into()
+                        };
                         reapply_stale.push(slug.clone());
                         continue;
                     }
@@ -899,6 +1002,11 @@ impl GlamourEngine {
 
         let actual = sha256_hex(raw_vpk_bytes);
         if actual != expected_sha256 {
+            eprintln!(
+                "[glamour-peer] blocked hero={hero_slug} reason=hash_mismatch expected={} actual={}",
+                short_prefix(expected_sha256, 8),
+                short_prefix(&actual, 8)
+            );
             self.mark_peer_status_guarded(
                 req_epoch,
                 peer_id,
@@ -918,7 +1026,11 @@ impl GlamourEngine {
             MAX_UNTRUSTED_VPK_BYTES,
         ) {
             Ok(v) => v,
-            Err(_) => {
+            Err(e) => {
+                eprintln!(
+                    "[glamour-peer] blocked hero={hero_slug} sha={} reason=corrupt_vpk err={e}",
+                    short_prefix(expected_sha256, 8)
+                );
                 let _ = std::fs::remove_file(self.cached_blob_path(expected_sha256));
                 self.mark_peer_status_guarded(
                     req_epoch,
@@ -1041,6 +1153,11 @@ impl GlamourEngine {
         );
 
         if !report.passed {
+            eprintln!(
+                "[glamour-peer] blocked hero={hero_slug} sha={} reason=safety violations={:?}",
+                short_prefix(expected_sha256, 8),
+                report.violations
+            );
             let _ = std::fs::remove_file(self.cached_blob_path(expected_sha256));
             self.mark_peer_status_guarded(
                 req_epoch,
@@ -1263,20 +1380,30 @@ impl GlamourEngine {
                         return Err(e.into());
                     }
 
-                    let missed = gate_guard.complete();
+                    let gate_missed = gate_guard.complete();
+                    let already_read = allow_vis && self.bank.was_hero_visual_read(hero_slug);
+                    let is_direct = st.mount_mode.as_deref() == Some("direct");
+                    let missed = !is_direct && (gate_missed || already_read);
+                    let final_status = if is_hidden {
+                        "Hidden"
+                    } else if is_direct {
+                        STATIC_MODE_NEEDS_WINFSP
+                    } else if missed {
+                        "Vanilla fallback"
+                    } else {
+                        "Loaded"
+                    };
                     if let Some(peer) = st.peers_by_hero.get_mut(hero_slug) {
                         peer.cached_vpk_path = Some(blob_path);
                         peer.verified = true;
                         peer.mounted_in_bank = true;
                         peer.missed_window = missed;
-                        peer.status = if is_hidden {
-                            "Hidden".into()
-                        } else if missed {
-                            "Vanilla fallback".into()
-                        } else {
-                            "Loaded".into()
-                        };
+                        peer.status = final_status.into();
                     }
+                    eprintln!(
+                        "[glamour-peer] mounted hero={hero_slug} sha={} vis={allow_vis} aud={allow_aud} missed={missed} (gate_missed={gate_missed} already_read={already_read}) direct={is_direct} status={final_status:?}",
+                        short_prefix(expected_sha256, 8)
+                    );
                     drop(st);
                     self.notify_bank_mutated();
                     self.update_crash_sentinel();

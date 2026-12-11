@@ -517,7 +517,9 @@ fn read_hero_audio_slot_bytes(engine: &GlamourEngine, slug: &str, sound_gen: u8)
         .unwrap();
     let slot_path = format!("sounds/glamour/{slug}/r{sound_gen}/{stem}_c");
     let slot = chunk.slots.iter().find(|s| s.path == slot_path).unwrap();
-    engine.bank.read_chunk(chunk_idx, slot.offset, slot.length as usize)
+    engine
+        .bank
+        .read_logical_slot(chunk_idx, slot, slot.logical_capacity())
 }
 
 fn read_hero_model_rerl_paths(engine: &GlamourEngine, slug: &str) -> Vec<String> {
@@ -530,7 +532,9 @@ fn read_hero_model_rerl_paths(engine: &GlamourEngine, slug: &str) -> Vec<String>
         .unwrap();
     let model_path = format!("models/heroes_staging/{slug}/{slug}.vmdl_c");
     let slot = chunk.slots.iter().find(|s| s.path == model_path).unwrap();
-    let bytes = engine.bank.read_chunk(chunk_idx, slot.offset, slot.length as usize);
+    let bytes = engine
+        .bank
+        .read_logical_slot(chunk_idx, slot, slot.logical_capacity());
     let vrf = VrfResource::parse(&bytes).unwrap();
     vrf.rerl_entries()
         .unwrap()

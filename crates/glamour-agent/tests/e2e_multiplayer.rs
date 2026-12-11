@@ -335,8 +335,11 @@ async fn two_peer_e2e_panorama_vrf_console_log_ws_fuse_hotswap() {
     let read_nano_rerl = |fd: &mut File| -> Vec<String> {
         fd.seek(SeekFrom::Start(nano_entry.entry_offset as u64))
             .unwrap();
-        let mut buf = vec![0u8; nano_entry.entry_length as usize];
-        fd.read_exact(&mut buf).unwrap();
+        let mut buf = Vec::with_capacity(nano_entry.preload.len() + nano_entry.entry_length as usize);
+        buf.extend_from_slice(&nano_entry.preload);
+        let pre = buf.len();
+        buf.resize(pre + nano_entry.entry_length as usize, 0);
+        fd.read_exact(&mut buf[pre..]).unwrap();
         let vrf = VrfResource::parse(&buf).unwrap();
         vrf.rerl_entries()
             .unwrap()

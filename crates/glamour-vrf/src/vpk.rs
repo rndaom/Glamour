@@ -344,6 +344,27 @@ type DirTree<'a> = BTreeMap<String, BTreeMap<String, Vec<(String, &'a VpkDirSpec
 /// Builds a VPK v2 `_dir.vpk` binary with `ArchiveMD5SectionSize = 0`, `PreloadBytes = 0`,
 /// and optional inline payload (`archive_index == 0x7FFF`).
 pub fn build_vpk_v2_dir(entries: &[VpkDirSpec], inline_data: &[u8]) -> Result<Vec<u8>> {
+    build_vpk_v2_dir_with_external_preload(entries, inline_data, &[])
+}
+
+/// Builds a VPK v2 `_dir.vpk` binary with `ArchiveMD5SectionSize = 0`, optional inline payload
+/// (`archive_index == 0x7FFF`, zero preload), and a uniform `external_preload` prefix attached to
+/// every external chunk entry (`archive_index != 0x7FFF`).
+///
+/// Passing `external_preload = &[0x00]` writes `preload_bytes = 1` on every virtual hero chunk
+/// slot so Source 2's `CPackedStore::MapFile` cleanly skips `CreateFileMappingA`/`MapViewOfFile`
+/// and uses direct non-cached `ReadFile` on Windows WinFsp.
+pub fn build_vpk_v2_dir_with_external_preload(
+    entries: &[VpkDirSpec],
+    inline_data: &[u8],
+    external_preload: &[u8],
+) -> Result<Vec<u8>> {
+    let ext_preload_len = u16::try_from(external_preload.len()).map_err(|_| {
+        Error::InvalidVpk(format!(
+            "external preload length {} exceeds u16::MAX",
+            external_preload.len()
+        ))
+    })?;
     // Group by ext -> dir -> list of (name, spec)
     let mut tree_map: DirTree<'_> = BTreeMap::new();
     let mut seen_paths: HashSet<String> = HashSet::with_capacity(entries.len());
@@ -403,14 +424,19 @@ pub fn build_vpk_v2_dir(entries: &[VpkDirSpec], inline_data: &[u8]) -> Result<Ve
             tree.extend_from_slice(dir.as_bytes());
             tree.push(0);
             for (name, spec) in files {
+                let use_preload = spec.archive_index != VPK_INLINE_ARCHIVE && ext_preload_len > 0;
+                let preload_len = if use_preload { ext_preload_len } else { 0 };
                 tree.extend_from_slice(name.as_bytes());
                 tree.push(0);
                 tree.extend_from_slice(&spec.crc32.to_le_bytes());
-                tree.extend_from_slice(&0u16.to_le_bytes()); // preload_bytes = 0
+                tree.extend_from_slice(&preload_len.to_le_bytes());
                 tree.extend_from_slice(&spec.archive_index.to_le_bytes());
                 tree.extend_from_slice(&spec.entry_offset.to_le_bytes());
                 tree.extend_from_slice(&spec.entry_length.to_le_bytes());
                 tree.extend_from_slice(&VPK_TERMINATOR.to_le_bytes());
+                if use_preload {
+                    tree.extend_from_slice(external_preload);
+                }
             }
             tree.push(0);
         }
