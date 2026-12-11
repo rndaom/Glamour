@@ -895,6 +895,43 @@ pub fn classify_winfsp_service_status(
     WinFspDriverState::Unknown
 }
 
+// Match WinFsp's FspSxsIdent lookup. The MSI's bin junction can point at a
+// different instance after an upgrade, so a leftover service isn't sufficient.
+#[cfg(any(windows, test))]
+fn winfsp_service_name(dll: &Path) -> String {
+    use std::io::Read;
+
+    let mut buf = [0; 32];
+    if let Ok(n) = std::fs::File::open(dll.with_file_name("winfsp.sxs"))
+        .and_then(|mut file| file.read(&mut buf))
+    {
+        let id = buf[..n]
+            .split(|b| matches!(b, b'\r' | b'\n'))
+            .next()
+            .unwrap_or_default();
+        if let Ok(id) = std::str::from_utf8(id)
+            && !id.is_empty()
+            && !id.contains('\0')
+        {
+            return format!("WinFsp+{id}");
+        }
+    }
+
+    let resolved = dll.canonicalize().unwrap_or_else(|_| dll.to_owned());
+    for dir in resolved.ancestors().skip(1) {
+        if let Some(parent) = dir.parent().and_then(Path::file_name)
+            && parent.eq_ignore_ascii_case("SxS")
+            && let Some(name) = dir.file_name().and_then(|n| n.to_str())
+            && let Some((prefix, id)) = name.split_at_checked(4)
+            && prefix.eq_ignore_ascii_case("sxs.")
+            && !id.is_empty()
+        {
+            return format!("WinFsp+{id}");
+        }
+    }
+    "WinFsp".into()
+}
+
 /// Queries the Windows `WinFsp` kernel driver service directly via the Win32 Service Control
 /// Manager (`OpenSCManagerW` / `OpenServiceW` / `QueryServiceStatus` / `QueryServiceConfigW`,
 /// locale-independent and requiring no UAC or child process).
@@ -1116,12 +1153,18 @@ mod win32 {
         const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060;
         const MAX_SERVICE_CONFIG_BYTES: usize = 64 * 1024;
 
+        let Some(dll) = find_winfsp_dll_path_windows() else {
+            return super::WinFspDriverState::NotRegistered;
+        };
+        let svc_name: Vec<u16> = super::winfsp_service_name(&dll)
+            .encode_utf16()
+            .chain([0])
+            .collect();
         unsafe {
             let scm = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
             if scm.is_null() {
                 return super::WinFspDriverState::Unknown;
             }
-            let svc_name: Vec<u16> = "WinFsp\0".encode_utf16().collect();
             let mut svc = OpenServiceW(
                 scm,
                 svc_name.as_ptr(),
@@ -2051,6 +2094,43 @@ mod win32 {
 #[cfg(test)]
 mod winfsp_driver_state_tests {
     use super::{WinFspDriverState, classify_winfsp_service_status, parse_winfsp_sc_output};
+
+    #[test]
+    fn selects_the_active_winfsp_instance_or_legacy_service() {
+        use super::winfsp_service_name;
+        use std::path::Path;
+
+        assert_eq!(
+            winfsp_service_name(Path::new("WinFsp/SxS/sxs.123ABC/bin/winfsp-x64.dll")),
+            "WinFsp+123ABC"
+        );
+        assert_eq!(
+            winfsp_service_name(Path::new("WinFsp/bin/winfsp-x64.dll")),
+            "WinFsp"
+        );
+        assert_eq!(
+            winfsp_service_name(Path::new("other/sxs.old/bin/winfsp-x64.dll")),
+            "WinFsp"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_bin_link_and_prefers_winfsp_sxs_file() {
+        use std::fs;
+
+        let root = std::env::temp_dir().join(format!("glamour-sxs-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let bin = root.join("SxS/sxs.123ABC/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("winfsp-x64.dll"), []).unwrap();
+        std::os::unix::fs::symlink(&bin, root.join("bin")).unwrap();
+        let dll = root.join("bin/winfsp-x64.dll");
+        assert_eq!(super::winfsp_service_name(&dll), "WinFsp+123ABC");
+        fs::write(bin.join("winfsp.sxs"), "456DEF\r\n").unwrap();
+        assert_eq!(super::winfsp_service_name(&dll), "WinFsp+456DEF");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn classifies_win32_scm_service_status_locale_independently() {
