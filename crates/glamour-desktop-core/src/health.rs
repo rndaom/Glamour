@@ -657,23 +657,12 @@ pub fn run_remediation(action_id: &str, opts: RemediationOptions) -> Result<Reme
             let steam_root = opts.steam_root.or_else(discover_steam_root);
             let citadel =
                 resolve_existing_citadel_dir(opts.citadel_dir.as_deref(), steam_root.as_deref());
-            let persisted_server_url = opts.server_url.or_else(|| {
-                let s = GlamourSettings::load_or_default(&config_dir.join("settings.json"));
-                let trimmed = s.server_url.trim().trim_end_matches('/');
-                if !trimmed.is_empty()
-                    && !trimmed.eq_ignore_ascii_case(glamour_agent::config::DEFAULT_SERVER_URL)
-                {
-                    Some(s.server_url)
-                } else {
-                    None
-                }
-            });
             let sync = sync_runtime_prefix(
                 &bundle,
                 &prefix,
                 citadel.as_deref(),
                 &config_dir,
-                persisted_server_url.as_deref(),
+                opts.server_url.as_deref(),
                 opts.bridge_url.as_deref(),
             )?;
             Ok(RemediationResult {
@@ -883,17 +872,25 @@ fn install_winfsp_remediation(resource_dir: Option<&Path>) -> Result<Remediation
         .filter(|p| p.is_file())
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\msiexec.exe"));
 
-    let mut cmd = std::process::Command::new(&msiexec);
-    cmd.arg("/i")
-        .arg(&msi_path)
-        .arg("/qb")
-        .arg("/norestart");
-    // When `winfsp-x64.dll` is already on disk but its kernel driver service is missing/disabled/
-    // broken, force Windows Installer to repair/re-register the driver instead of no-oping.
-    if dll_present {
-        cmd.arg("REINSTALL=ALL").arg("REINSTALLMODE=vomus");
+    let run_msi = |repair: bool| -> std::io::Result<std::process::ExitStatus> {
+        let mut cmd = std::process::Command::new(&msiexec);
+        cmd.arg("/i").arg(&msi_path).arg("/qb").arg("/norestart");
+        if repair {
+            cmd.arg("REINSTALL=ALL").arg("REINSTALLMODE=vomus");
+        }
+        cmd.status()
+    };
+
+    // Always run a standard `/i` first so fresh installs, Major Upgrades from WinFsp 2.0/2.1,
+    // and orphaned DLLs work properly; only follow up with a same-version repair pass when the
+    // first install succeeded without activating the driver (e.g. broken 2.2 service registration).
+    let mut status = run_msi(false);
+    if dll_present
+        && status.as_ref().is_ok_and(|s| s.code() == Some(0))
+        && !glamour_vfs::winfsp_fs::query_winfsp_driver_state().is_usable()
+    {
+        status = run_msi(true);
     }
-    let status = cmd.status();
 
     if let Some(dir) = cleanup_dir {
         let _ = std::fs::remove_dir_all(&dir);

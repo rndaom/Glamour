@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -96,12 +96,15 @@ pub fn run_headless_sync_runtime() {
 /// restores `gameinfo.gi`, and unmounts/removes any virtual mountpoint while preserving the
 /// user's local mod library and settings.
 pub fn run_headless_uninstall_cleanup() {
+    let _guard = RUNTIME_SYNC_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let prefix = branding::canonical_runtime_prefix();
     let config_dir = default_config_dir();
     let cache_dir = default_cache_dir();
-    let _ = installer_sync::uninstall_one_click(CoreUninstallRequest {
+    let res = installer_sync::uninstall_one_click(CoreUninstallRequest {
         steam_root: None,
-        prefix: Some(prefix),
+        prefix: Some(prefix.clone()),
         citadel_dir: None,
         config_dir: Some(config_dir),
         cache_dir: Some(cache_dir),
@@ -111,6 +114,13 @@ pub fn run_headless_uninstall_cleanup() {
         remove_runtime_prefix: true,
         purge_user_data: false,
     });
+    // Even if Steam is running (preventing localconfig.vdf edits without closing Steam),
+    // still clean `gameinfo.gi`, virtual mountpoints, and runtime-owned artifacts in `$INSTDIR`.
+    if let Ok(outcome) = res
+        && outcome.status == CoreUninstallStatus::SteamRunning
+    {
+        let _ = installer_sync::cleanup_non_steam_uninstall_artifacts(&prefix, None, true);
+    }
 }
 
 fn is_valid_external_https_url(raw: &str) -> bool {
@@ -370,15 +380,27 @@ fn bundled_runtime_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
         }
     }
 
-    let res_dir = branding::strip_windows_verbatim_prefix(&app.path().resource_dir().ok()?);
-    let runtime = res_dir.join("runtime");
-    if runtime.is_dir() {
-        Some(runtime)
-    } else if res_dir.is_dir() {
-        Some(res_dir)
-    } else {
-        None
+    if let Ok(raw_res) = app.path().resource_dir() {
+        let res_dir = branding::strip_windows_verbatim_prefix(&raw_res);
+        let runtime = res_dir.join("runtime");
+        if runtime.is_dir() {
+            return Some(runtime);
+        }
+        if res_dir.is_dir() {
+            return Some(res_dir);
+        }
     }
+
+    // Portable Linux tarballs store bundled assets at `<pkg>/resources/runtime` relative to `<pkg>/bin/glamour`.
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent().and_then(Path::parent)
+    {
+        let portable_runtime = parent.join("resources").join("runtime");
+        if portable_runtime.is_dir() {
+            return Some(portable_runtime);
+        }
+    }
+    None
 }
 
 fn resolve_citadel_dir() -> Option<PathBuf> {
@@ -558,6 +580,9 @@ async fn setup_steam_one_click(
 ) -> Result<SetupResult, String> {
     let resource_dir = bundled_runtime_dir(&app);
     tokio::task::spawn_blocking(move || {
+        let _guard = RUNTIME_SYNC_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let core_req = CoreSetupRequest {
             resource_dir,
             steam_root: None,
@@ -631,6 +656,9 @@ async fn setup_steam_one_click(
 #[tauri::command]
 async fn uninstall_one_click(req: UninstallRequest) -> Result<UninstallResult, String> {
     tokio::task::spawn_blocking(move || {
+        let _guard = RUNTIME_SYNC_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prefix = branding::canonical_runtime_prefix();
         let config_dir = default_config_dir();
         let cache_dir = default_cache_dir();
@@ -853,6 +881,7 @@ async fn update_settings(patch: GlamourSettingsPatch) -> Result<GlamourSettings,
         cache_cap_mb: patch.cache_cap_mb,
         per_hero_share: patch.per_hero_share,
         per_hero_prefer_local: patch.per_hero_prefer_local,
+        server_url: validated_server_url.clone(),
     };
 
     let patch_for_disk = core_patch.clone();
@@ -954,7 +983,8 @@ async fn clear_peer_cache() -> Result<ClearPeerCacheResponse, String> {
 
 #[tauri::command]
 async fn unquarantine_hash(hash: String) -> Result<GlamourSettings, String> {
-    tokio::task::spawn_blocking(move || {
+    let hash_for_live = hash.clone();
+    let updated = tokio::task::spawn_blocking(move || -> Result<GlamourSettings, String> {
         let config_dir = default_config_dir();
         mod_overview::unquarantine_hash(&config_dir, &hash)
             .map_err(|e| format!("failed to unquarantine hash: {e}"))?;
@@ -963,7 +993,15 @@ async fn unquarantine_hash(hash: String) -> Result<GlamourSettings, String> {
         ))
     })
     .await
-    .map_err(|e| format!("unquarantine_hash task failed: {e}"))?
+    .map_err(|e| format!("unquarantine_hash task failed: {e}"))??;
+
+    if let Ok(cmd) = serde_json::to_value(UiCommand::UnquarantineHash {
+        hash: Some(hash_for_live),
+    }) {
+        let _ = runtime_status::forward_live_command(&cmd).await;
+    }
+
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -1015,6 +1053,9 @@ async fn run_health_remediation(
     let net_check = check_network.unwrap_or(true);
 
     let outcome = tokio::task::spawn_blocking(move || {
+        let _guard = RUNTIME_SYNC_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         health::run_remediation(
             &action_for_task,
             RemediationOptions {
@@ -1027,6 +1068,13 @@ async fn run_health_remediation(
     .await
     .map_err(|e| format!("run_health_remediation task failed: {e}"))?
     .map_err(|e| e.to_string())?;
+
+    if action_id == "clear_quarantine"
+        && outcome.ok
+        && let Ok(cmd) = serde_json::to_value(UiCommand::UnquarantineHash { hash: None })
+    {
+        let _ = runtime_status::forward_live_command(&cmd).await;
+    }
 
     let health_resource_dir = bundled_runtime_dir(&app);
     let report = health::run_health_check(HealthCheckOptions {
@@ -1261,6 +1309,7 @@ fn is_window_visible(window: tauri::WebviewWindow) -> bool {
 async fn step_aside_for_game(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("main")
         && window.minimize().is_ok()
+        && window.is_minimized().unwrap_or(false)
     {
         emit_window_visible(&window, false);
     }
@@ -1317,6 +1366,7 @@ struct LifecycleState {
     steam_session: AtomicBool,
     tray_available: AtomicBool,
     exiting: AtomicBool,
+    agent_pid: AtomicU32,
 }
 
 fn show_and_focus_main(app: &tauri::AppHandle) {
@@ -1400,31 +1450,36 @@ fn setup_system_tray(app: &tauri::App, steam_session: bool) -> bool {
     builder.build(app).is_ok()
 }
 
-fn spawn_steam_session_watcher(app: tauri::AppHandle, agent_pid: Option<u32>) {
+fn spawn_steam_session_watcher(app: tauri::AppHandle, initial_agent_pid: Option<u32>) {
     tauri::async_runtime::spawn(async move {
         // Brief startup grace so glamour-agent and runtime.json finish initializing.
         tokio::time::sleep(Duration::from_secs(3)).await;
 
-        let mut saw_beacon = agent_pid.is_some();
+        let mut saw_beacon = initial_agent_pid.is_some();
         let mut ticks_without_beacon: u32 = 0;
 
         loop {
-            if let Some(state) = app.try_state::<LifecycleState>()
-                && (state.exiting.load(Ordering::Relaxed)
-                    || !state.steam_session.load(Ordering::Relaxed))
-            {
-                return;
-            }
+            let watched_pid = if let Some(state) = app.try_state::<LifecycleState>() {
+                if state.exiting.load(Ordering::Relaxed)
+                    || !state.steam_session.load(Ordering::Relaxed)
+                {
+                    return;
+                }
+                let p = state.agent_pid.load(Ordering::Relaxed);
+                if p > 0 { Some(p) } else { initial_agent_pid }
+            } else {
+                initial_agent_pid
+            };
 
             let session_alive = tokio::task::spawn_blocking(move || {
-                if let Some(pid) = agent_pid {
-                    if runtime_status::is_pid_alive(pid) {
+                if let Some(pid) = watched_pid {
+                    if runtime_status::is_glamour_agent_pid(pid) {
                         return (true, true);
                     }
                     // Original agent exited; check if another live agent took over immediately.
                     if let Some(beacon) = runtime_status::read_live_beacon()
                         && beacon.pid != pid
-                        && runtime_status::is_pid_alive(beacon.pid)
+                        && runtime_status::is_glamour_agent_pid(beacon.pid)
                     {
                         return (true, true);
                     }
@@ -1443,9 +1498,14 @@ fn spawn_steam_session_watcher(app: tauri::AppHandle, agent_pid: Option<u32>) {
             if saw_beacon && !session_alive.0 {
                 // Confirm after a 1-second settle before exiting so rapid restarts aren't cut short.
                 tokio::time::sleep(Duration::from_secs(1)).await;
+                let settle_pid = app
+                    .try_state::<LifecycleState>()
+                    .map(|s| s.agent_pid.load(Ordering::Relaxed))
+                    .filter(|&p| p > 0)
+                    .or(watched_pid);
                 let still_dead = tokio::task::spawn_blocking(move || {
-                    if let Some(pid) = agent_pid
-                        && runtime_status::is_pid_alive(pid)
+                    if let Some(pid) = settle_pid
+                        && runtime_status::is_glamour_agent_pid(pid)
                     {
                         return false;
                     }
@@ -1498,6 +1558,12 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             let incoming = LaunchMode::from_args(argv);
+            if incoming.steam_session
+                && let Some(pid) = incoming.agent_pid
+                && let Some(state) = app.try_state::<LifecycleState>()
+            {
+                state.agent_pid.store(pid, Ordering::Relaxed);
+            }
             // If Steam launches Glamour while it's already running, never steal focus over Deadlock.
             if !incoming.steam_session && !incoming.start_minimized {
                 // User manually launched Glamour: promote out of auto-closing Steam session mode.
@@ -1513,6 +1579,7 @@ pub fn run() {
             steam_session: AtomicBool::new(launch_mode.steam_session),
             tray_available: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
+            agent_pid: AtomicU32::new(launch_mode.agent_pid.unwrap_or(0)),
         })
         .setup(move |app| {
             // Keep installed runtime prefix pointing at this executable (handles moved AppImages/upgrades)
@@ -1554,9 +1621,9 @@ pub fn run() {
                 let _ = window.emit(WINDOW_VISIBLE_EVENT, true);
             }
             tauri::WindowEvent::Resized(_) => {
-                if window.is_minimized().unwrap_or(false) {
-                    let _ = window.emit(WINDOW_VISIBLE_EVENT, false);
-                }
+                let visible = window.is_visible().unwrap_or(true)
+                    && !window.is_minimized().unwrap_or(false);
+                let _ = window.emit(WINDOW_VISIBLE_EVENT, visible);
             }
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 if let Some(state) = window.app_handle().try_state::<LifecycleState>()

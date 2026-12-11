@@ -531,7 +531,7 @@ export function parseHeroModDescriptor(value: unknown): HeroModDescriptor | null
   }
 
   let gbModId: number | undefined;
-  if (raw.gbModId !== undefined) {
+  if (raw.gbModId !== undefined && raw.gbModId !== null) {
     if (typeof raw.gbModId !== "number" || !Number.isInteger(raw.gbModId) || raw.gbModId <= 0) {
       return null;
     }
@@ -539,7 +539,7 @@ export function parseHeroModDescriptor(value: unknown): HeroModDescriptor | null
   }
 
   let gbFileId: number | undefined;
-  if (raw.gbFileId !== undefined) {
+  if (raw.gbFileId !== undefined && raw.gbFileId !== null) {
     if (typeof raw.gbFileId !== "number" || !Number.isInteger(raw.gbFileId) || raw.gbFileId <= 0) {
       return null;
     }
@@ -547,7 +547,7 @@ export function parseHeroModDescriptor(value: unknown): HeroModDescriptor | null
   }
 
   let downloadUrl: string | undefined;
-  if (raw.downloadUrl !== undefined) {
+  if (raw.downloadUrl !== undefined && raw.downloadUrl !== null) {
     if (typeof raw.downloadUrl !== "string" || raw.downloadUrl.length > 512) {
       return null;
     }

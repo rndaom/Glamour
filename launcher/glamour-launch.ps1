@@ -191,7 +191,7 @@ if (-not (Test-Path -LiteralPath $LogDir)) {
 $AgentLog = Join-Path $LogDir "glamour-agent.log"
 $AgentOutLog = Join-Path $LogDir "glamour-agent-out.log"
 $LauncherLog = Join-Path $LogDir "glamour-launcher.log"
-$ReadyFile = Join-Path $env:TEMP ("glamour-ready-" + $PID + ".json")
+$ReadyFile = Join-Path $env:TEMP ("glamour-ready-" + $PID + "-" + [guid]::NewGuid().ToString("N") + ".json")
 $AgentProc = $null
 $AgentOwnedMount = $false
 $ExitCode = 0
@@ -234,6 +234,9 @@ try {
                 $AgentArgs += @("--bridge-url", $EffectiveBridgeUrl)
             }
             $AgentArgLine = ($AgentArgs | ForEach-Object { Format-WinArg $_ }) -join " "
+            if (Test-Path -LiteralPath $ReadyFile) {
+                Remove-Item -LiteralPath $ReadyFile -Force -ErrorAction SilentlyContinue
+            }
             $AgentStartWatch = [System.Diagnostics.Stopwatch]::StartNew()
             $AgentProc = Start-Process -FilePath $AgentBin -ArgumentList $AgentArgLine -RedirectStandardOutput $AgentOutLog -RedirectStandardError $AgentLog -NoNewWindow -PassThru -ErrorAction Stop
             # Allow up to 60s on Windows for cold VPK scans + Defender checks + WinFsp mount probe.
@@ -299,7 +302,7 @@ try {
         } else {
             $GameProc = Start-Process -FilePath $Exe -NoNewWindow -PassThru -Wait -ErrorAction Stop
         }
-        $ExitCode = if ($GameProc) { $GameProc.ExitCode } else { 0 }
+        $ExitCode = if ($GameProc -and $null -ne $GameProc.ExitCode) { [int]$GameProc.ExitCode } else { 0 }
         Write-LauncherLog ("game_exited | code={0}" -f $ExitCode)
     } catch {
         Write-LauncherLog ("game_start_error | target={0} | err={1}" -f $Exe, $_.Exception.Message)
@@ -319,10 +322,12 @@ try {
             } catch {}
         }
         if (-not $AgentProc.HasExited) {
-            Stop-Process -Id $AgentProc.Id -Force
+            Stop-Process -Id $AgentProc.Id -Force -ErrorAction SilentlyContinue
+            try { $null = $AgentProc.WaitForExit(5000) } catch {}
         }
     }
-    if ($AgentOwnedMount -and $CitadelDir -and (Test-Path -LiteralPath $AgentBin)) {
+    $ReadyFilePopulated = (Test-Path -LiteralPath $ReadyFile) -and ((Get-Item -LiteralPath $ReadyFile).Length -gt 0)
+    if (($AgentOwnedMount -or $ReadyFilePopulated) -and $CitadelDir -and (Test-Path -LiteralPath $AgentBin)) {
         $CleanupArgLine = (@("--citadel-dir", $CitadelDir, "--cleanup-gameinfo") | ForEach-Object { Format-WinArg $_ }) -join " "
         Start-Process -FilePath $AgentBin -ArgumentList $CleanupArgLine -NoNewWindow -Wait
     }

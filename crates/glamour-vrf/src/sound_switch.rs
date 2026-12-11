@@ -48,6 +48,14 @@ pub fn build_convar_8track_soundstack(stock: &VpkArchive) -> Result<Vec<u8>> {
         .and_then(Kv3Node::as_array_mut)
         .ok_or_else(|| Error::InvalidKv3("missing operators array".into()))?;
 
+    // Idempotency guard: if ConVar switching operators were already injected, return as-is.
+    if operators
+        .iter()
+        .any(|op| op.get("name").and_then(Kv3Node::as_str) == Some("get_gen_convar"))
+    {
+        return vrf.serialize();
+    }
+
     // 1. Extend `public.operator_variables` with `vsnd_convar_enable` and `vsnd_files_r0..r3`.
     let public_op = operators
         .iter_mut()
@@ -76,14 +84,6 @@ pub fn build_convar_8track_soundstack(stock: &VpkArchive) -> Result<Vec<u8>> {
                 ),
             ]),
         )?;
-    }
-
-    // Idempotency guard: if ConVar switching operators were already injected, return as-is.
-    if operators
-        .iter()
-        .any(|op| op.get("name").and_then(Kv3Node::as_str) == Some("get_gen_convar"))
-    {
-        return vrf.serialize();
     }
 
     // 2. Locate `track1_parameters` and redirect its `vsnd_files_field_name` to `@final_track1_field_name.output`.
@@ -278,7 +278,8 @@ impl HeroSoundSlotPlan {
         let mut unique_cues: Vec<(String, String, usize)> = Vec::new();
         let mut seen_cues: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut collect_cue = |logical_vsnd: &str| {
-            let norm = normalize_path(logical_vsnd);
+            let raw_norm = normalize_path(logical_vsnd);
+            let norm = raw_norm.strip_suffix("_c").unwrap_or(&raw_norm).to_string();
             if !norm.ends_with(".vsnd") || !seen_cues.insert(norm.clone()) {
                 return;
             }
@@ -399,8 +400,9 @@ impl HeroSoundSlotPlan {
                     let slot_g = g % num_gens;
                     let mapped_node = match &vsnd_field.value {
                         Kv3Value::String(s) => {
-                            let norm = normalize_path(s);
-                            let val = if let Some(stem) = stock_to_slot_stem.get(&norm) {
+                            let raw_norm = normalize_path(s);
+                            let norm = raw_norm.strip_suffix("_c").unwrap_or(&raw_norm);
+                            let val = if let Some(stem) = stock_to_slot_stem.get(norm) {
                                 any_mapped = true;
                                 format!("sounds/glamour/{slug}/r{slot_g}/{stem}")
                             } else {
@@ -415,8 +417,9 @@ impl HeroSoundSlotPlan {
                             let mut out_items = Vec::with_capacity(items.len());
                             for item in items {
                                 if let Some(s) = item.as_str() {
-                                    let norm = normalize_path(s);
-                                    if let Some(stem) = stock_to_slot_stem.get(&norm) {
+                                    let raw_norm = normalize_path(s);
+                                    let norm = raw_norm.strip_suffix("_c").unwrap_or(&raw_norm);
+                                    if let Some(stem) = stock_to_slot_stem.get(norm) {
                                         any_mapped = true;
                                         out_items.push(Kv3Node {
                                             flag: item.flag,
@@ -873,5 +876,45 @@ mod tests {
         let detailed_fit = plan.materialize_mod_overrides_detailed(0, &fit_mod).unwrap();
         assert_eq!(detailed_fit.modded_count, 1);
         assert!(detailed_fit.skipped_oversized.is_empty());
+    }
+
+    #[test]
+    fn sound_slot_plan_normalizes_compiled_vsnd_c_paths() {
+        let se_doc = Kv3Document {
+            format_guid: [0u8; 16],
+            comp_method: 0,
+            root: Kv3Node::object(vec![(
+                "Hero.Cast".into(),
+                Kv3Node::object(vec![(
+                    "vsnd_files".into(),
+                    Kv3Node::string("sounds/abilities/atlas/cast.vsnd_c"),
+                )]),
+            )]),
+        };
+        let se_vrf = VrfResource {
+            header_version: RESOURCE_HEADER_VERSION,
+            resource_version: 1,
+            blocks: vec![VrfBlock {
+                tag: *b"DATA",
+                data: se_doc.serialize(false).unwrap(),
+            }],
+            trailing_data: Vec::new(),
+        }
+        .serialize()
+        .unwrap();
+        let stock = mk_vpk(&[
+            ("soundevents/hero/abrams.vsndevts_c", &se_vrf),
+            ("sounds/abilities/atlas/cast.vsnd_c", &[0x11u8; 256]),
+        ]);
+        let plan =
+            HeroSoundSlotPlan::build(&stock, "atlas", "soundevents/hero/abrams.vsndevts_c", 2)
+                .unwrap();
+        assert!(
+            plan.stock_to_slot_stem
+                .contains_key("sounds/abilities/atlas/cast.vsnd")
+        );
+        let mod_vpk = mk_vpk(&[("sounds/abilities/atlas/cast.vsnd_c", &[0x22u8; 256])]);
+        let detailed = plan.materialize_mod_overrides_detailed(0, &mod_vpk).unwrap();
+        assert_eq!(detailed.modded_count, 1);
     }
 }

@@ -817,14 +817,22 @@ fn tokenize_launch_options(input: &str) -> Vec<ShellToken> {
                 Some('"') => {
                     if ch == '\\' && i + 1 < n {
                         let next = chars[i + 1].1;
-                        if matches!(next, '"' | '$' | '`') {
+                        // Preserve literal backslashes inside Windows drive (`C:\...`) and UNC
+                        // (`\\server\...`) paths so `\$` or `` \` `` in Windows paths aren't eaten,
+                        // while honoring standard POSIX double-quote escapes (`\\`, `\"`, `\$`, `` \` ``).
+                        let looks_windows_path = unquoted.contains(":\\")
+                            || unquoted.starts_with("\\\\")
+                            || (unquoted.is_empty() && next == '\\');
+                        if looks_windows_path {
+                            if next == '"' {
+                                unquoted.push('"');
+                                i += 2;
+                            } else {
+                                unquoted.push('\\');
+                                i += 1;
+                            }
+                        } else if matches!(next, '"' | '$' | '`' | '\\') {
                             unquoted.push(next);
-                            i += 2;
-                        } else if next == '\\'
-                            && i + 2 < n
-                            && matches!(chars[i + 2].1, '"' | '$' | '`' | '\\')
-                        {
-                            unquoted.push('\\');
                             i += 2;
                         } else {
                             unquoted.push('\\');

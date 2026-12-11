@@ -2203,3 +2203,455 @@ async fn decoupled_publishing_keeps_gamebanana_skin_and_uploads_audio_layer() {
     engine.clear_crash_sentinel();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn decoupled_audio_first_survives_primary_mount_and_primary_failure_rotates_on_match_end() {
+    let base = unique_temp_dir("decoupled_audio_first_race");
+    let stock = build_synthetic_stock_vpk(&base);
+
+    let skin_vpk = build_hero_skin_vpk_bytes("nano", "skin_arrives_second");
+    let skin_sha = sha256_hex(&skin_vpk);
+    let audio_vpk = build_hero_audio_vpk_with_trailing_marker("nano", 3800, b"MARKER");
+    let audio_sha = sha256_hex(&audio_vpk);
+
+    let rx_settings = GlamourSettings {
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
+        allow_stranger_uploads: true,
+        ..Default::default()
+    };
+    let engine = init_engine(&base, Arc::clone(&stock), Some(rx_settings));
+
+    // Match 1: decoupled audio_layer finishes BEFORE primary skin -> primary skin mount must
+    // preserve the already-mounted audio atomically (no vanilla-audio gap).
+    let _ = engine.on_match_found("match_audio_first_1".into());
+    let epoch1 = engine.match_epoch();
+    engine.on_map_loading("start");
+    let desc = HeroModDescriptor {
+        hero_slug: "nano".into(),
+        slice_sha256: skin_sha.clone(),
+        source: "gamebanana".into(),
+        gb_mod_id: Some(7701),
+        gb_file_id: Some(8801),
+        download_url: Some("https://files.gamebanana.com/mods/skin.vpk".into()),
+        display_name: "Skin Second".into(),
+        byte_size: skin_vpk.len() as u64,
+        has_visuals: true,
+        has_audio: true,
+        nsfw: false,
+        verified_sfw: true,
+        audio_layer: Some(AudioLayerDescriptor {
+            slice_sha256: audio_sha.clone(),
+            source: "r2".into(),
+            gb_mod_id: None,
+            gb_file_id: None,
+            download_url: Some(format!("/v1/slices/{audio_sha}")),
+            display_name: "Audio First".into(),
+            byte_size: audio_vpk.len() as u64,
+            nsfw: false,
+            verified_sfw: false,
+            report_count: None,
+        }),
+        report_count: None,
+    };
+    let mut mods = BTreeMap::new();
+    mods.insert("nano".into(), desc.clone());
+    let _ = engine.process_room_state(
+        &[PeerStateWire {
+            device_id: "peer_audio_first".into(),
+            roster_heroes: vec!["nano".into()],
+            confirmed_hero: Some("nano".into()),
+            mods: mods.clone(),
+        }],
+        Instant::now() + Duration::from_secs(3),
+    );
+
+    // Mount audio_layer FIRST, then primary skin SECOND.
+    let audio_ok = engine
+        .apply_downloaded_peer_audio_layer_for_epoch(
+            epoch1,
+            Some("peer_audio_first"),
+            Some(&skin_sha),
+            "nano",
+            &audio_sha,
+            &audio_vpk,
+        )
+        .unwrap();
+    assert!(audio_ok);
+    let sg_after_audio = engine.snapshot().sound_gen;
+    let plan = engine.sound_plans.get("nano").unwrap();
+    let stem = plan
+        .stock_to_slot_stem
+        .get("sounds/abilities/nano/cast.vsnd")
+        .unwrap();
+    let audio_slot = format!("sounds/glamour/nano/r{sg_after_audio}/{stem}_c");
+    assert!(engine.bank.has_active_file("nano", &audio_slot));
+
+    let skin_ok = engine
+        .apply_downloaded_peer_mod_for_epoch(
+            epoch1,
+            Some("peer_audio_first"),
+            Some(&skin_sha),
+            "nano",
+            &skin_sha,
+            &skin_vpk,
+        )
+        .unwrap();
+    assert!(skin_ok);
+    let (_, mounted_files) = engine.bank.active_hero_files("nano").unwrap();
+    assert!(mounted_files.keys().any(|k| k.ends_with(".vmdl_c")));
+    assert!(
+        engine.bank.has_active_file("nano", &audio_slot),
+        "primary skin mount must atomically preserve already-mounted decoupled audio_layer"
+    );
+
+    // Match 2: decoupled audio_layer mounts first, then primary skin FAILS ->
+    // `mounted_in_bank` must stay true so `on_match_ended()` rotates `sound_gen` cleanly!
+    engine.on_match_ended();
+    let _ = engine.on_match_found("match_audio_first_2".into());
+    let epoch2 = engine.match_epoch();
+    engine.on_map_loading("start");
+    let _ = engine.process_room_state(
+        &[PeerStateWire {
+            device_id: "peer_audio_first".into(),
+            roster_heroes: vec!["nano".into()],
+            confirmed_hero: Some("nano".into()),
+            mods,
+        }],
+        Instant::now() + Duration::from_secs(3),
+    );
+    assert!(
+        engine
+            .apply_downloaded_peer_audio_layer_for_epoch(
+                epoch2,
+                Some("peer_audio_first"),
+                Some(&skin_sha),
+                "nano",
+                &audio_sha,
+                &audio_vpk,
+            )
+            .unwrap()
+    );
+    // Simulate primary download failure after audio_layer succeeded.
+    engine.mark_peer_download_failed_for_epoch(
+        epoch2,
+        Some("peer_audio_first"),
+        Some(&skin_sha),
+        "nano",
+        "Download error",
+    );
+    let sg_before_end = engine.snapshot().sound_gen;
+    engine.on_match_ended();
+    let sg_after_end = engine.snapshot().sound_gen;
+    assert_eq!(
+        sg_after_end,
+        (sg_before_end + 1) % 4,
+        "on_match_ended must rotate sound_gen when decoupled audio_layer was mounted even if primary skin failed"
+    );
+
+    engine.clear_crash_sentinel();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn round2_agent_hide_audio_vanilla_local_confirmed_eviction_muted_unquarantine_and_server_url() {
+    let base = unique_temp_dir("round2_agent_regressions");
+    let stock = build_synthetic_stock_vpk(&base);
+    let skin_vpk = build_hero_skin_vpk_bytes("nano", "peer_skin");
+    let skin_sha = sha256_hex(&skin_vpk);
+    let audio_vpk = build_hero_audio_vpk_with_trailing_marker("nano", 3800, b"R2AUD");
+    let audio_sha = sha256_hex(&audio_vpk);
+    let local_atlas_vpk = build_hero_skin_vpk_bytes("atlas", "local_atlas_skin");
+    let addons_dir = base.join("addons");
+    std::fs::create_dir_all(&addons_dir).unwrap();
+    std::fs::write(addons_dir.join("pak01_dir.vpk"), &local_atlas_vpk).unwrap();
+
+    let mut settings = GlamourSettings {
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
+        allow_stranger_uploads: true,
+        vanilla_when_peer_unmodded: true,
+        ..Default::default()
+    };
+    let q_hash = "e".repeat(64);
+    settings.quarantined_hashes.insert(q_hash.clone());
+    let engine = init_engine(&base, Arc::clone(&stock), Some(settings));
+
+    // 1. SettingsPatch.server_url change must trigger SyncAllLocalLoadouts!
+    let url_eff = engine
+        .handle_ui_command(UiCommand::UpdateSettings {
+            patch: SettingsPatch {
+                server_url: Some("http://127.0.0.1:41999".into()),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    assert!(matches!(url_eff, UiCommandEffect::SyncAllLocalLoadouts));
+
+    // 2. Hiding a peer with mounted decoupled audio must unmount audio & rotate sound_gen!
+    let _ = engine.on_match_found("round2_match_1".into());
+    let epoch = engine.match_epoch();
+    engine.on_map_loading("start");
+
+    // 2a. With vanilla_when_peer_unmodded=true, atlas starts vanilla before local hero is confirmed,
+    //     and ReportRoster confirming local_hero_slug="atlas" MUST restore local atlas skin!
+    assert!(
+        !engine
+            .bank
+            .active_hero_files("atlas")
+            .map(|(_, f)| f.keys().any(|k| k.ends_with(".vmdl_c")))
+            .unwrap_or(false),
+        "atlas should be vanilla before local hero confirmation under vanilla_when_peer_unmodded"
+    );
+    let _ = engine
+        .handle_ui_command(UiCommand::ReportRoster {
+            local_hero_slug: Some("atlas".into()),
+            players: vec![RosterPlayerReport {
+                hero_slug: "atlas".into(),
+                player_name: "Me".into(),
+                is_local: true,
+                team: "friendly".into(),
+            }],
+        })
+        .unwrap();
+    assert!(
+        engine
+            .bank
+            .active_hero_files("atlas")
+            .map(|(_, f)| f.keys().any(|k| k.ends_with(".vmdl_c")))
+            .unwrap_or(false),
+        "confirming local_hero_slug=atlas via ReportRoster must restore local atlas skin"
+    );
+
+    // 2b. Mount peer skin + decoupled audio on nano, then hide peer -> sound_gen rotates & audio unmounts!
+    let desc_with_audio = HeroModDescriptor {
+        hero_slug: "nano".into(),
+        slice_sha256: skin_sha.clone(),
+        source: "gamebanana".into(),
+        gb_mod_id: Some(7901),
+        gb_file_id: Some(8901),
+        download_url: Some("https://files.gamebanana.com/mods/nano.vpk".into()),
+        display_name: "Peer Nano".into(),
+        byte_size: skin_vpk.len() as u64,
+        has_visuals: true,
+        has_audio: true,
+        nsfw: false,
+        verified_sfw: true,
+        audio_layer: Some(AudioLayerDescriptor {
+            slice_sha256: audio_sha.clone(),
+            source: "r2".into(),
+            gb_mod_id: None,
+            gb_file_id: None,
+            download_url: Some(format!("/v1/slices/{audio_sha}")),
+            display_name: "Peer Audio".into(),
+            byte_size: audio_vpk.len() as u64,
+            nsfw: false,
+            verified_sfw: false,
+            report_count: None,
+        }),
+        report_count: None,
+    };
+    let mut p1_mods = BTreeMap::new();
+    p1_mods.insert("nano".into(), desc_with_audio.clone());
+    let _ = engine.process_room_state(
+        &[PeerStateWire {
+            device_id: "peer_hide_audio".into(),
+            roster_heroes: vec!["nano".into()],
+            confirmed_hero: Some("nano".into()),
+            mods: p1_mods.clone(),
+        }],
+        Instant::now() + Duration::from_secs(3),
+    );
+    assert!(
+        engine
+            .apply_downloaded_peer_mod_for_epoch(
+                epoch,
+                Some("peer_hide_audio"),
+                Some(&skin_sha),
+                "nano",
+                &skin_sha,
+                &skin_vpk,
+            )
+            .unwrap()
+    );
+    assert!(
+        engine
+            .apply_downloaded_peer_audio_layer_for_epoch(
+                epoch,
+                Some("peer_hide_audio"),
+                Some(&skin_sha),
+                "nano",
+                &audio_sha,
+                &audio_vpk,
+            )
+            .unwrap()
+    );
+    let sg_before_hide = engine.snapshot().sound_gen;
+    let _ = engine
+        .handle_ui_command(UiCommand::SetPeerOverride {
+            peer_id: "peer_hide_audio".into(),
+            hidden: Some(true),
+            muted: None,
+            trusted: None,
+        })
+        .unwrap();
+    let sg_after_hide = engine.snapshot().sound_gen;
+    assert_eq!(
+        sg_after_hide,
+        (sg_before_hide + 1) % 4,
+        "hiding peer with mounted audio must rotate sound_gen"
+    );
+    assert!(
+        !engine
+            .bank
+            .active_hero_files("nano")
+            .map(|(_, f)| f.keys().any(|k| k.ends_with(".vsnd_c")))
+            .unwrap_or(false),
+        "hiding peer must unmount peer audio files"
+    );
+
+    // 3. Confirmed vanilla peer on `nano` must evict a prior speculative peer claiming `nano`!
+    let _ = engine.process_room_state(
+        &[
+            PeerStateWire {
+                device_id: "speculative_peer".into(),
+                roster_heroes: vec!["nano".into(), "haze".into()],
+                confirmed_hero: None,
+                mods: p1_mods,
+            },
+            PeerStateWire {
+                device_id: "confirmed_vanilla_peer".into(),
+                roster_heroes: vec!["nano".into()],
+                confirmed_hero: Some("nano".into()),
+                mods: BTreeMap::new(),
+            },
+        ],
+        Instant::now() + Duration::from_secs(3),
+    );
+    assert!(
+        !engine
+            .snapshot()
+            .match_state
+            .peers
+            .iter()
+            .any(|p| p.peer_id == "speculative_peer" && p.hero_slug == "nano"),
+        "confirmed vanilla peer must evict speculative peer from nano"
+    );
+
+    // 4. Muted peer with blocked primary + decoupled audio_layer must NOT stay at "Downloading",
+    //    and UnquarantineHash must re-evaluate active match peers and return FetchTrustedPeers!
+    let mut blocked_mods = BTreeMap::new();
+    blocked_mods.insert(
+        "haze".into(),
+        HeroModDescriptor {
+            hero_slug: "haze".into(),
+            slice_sha256: q_hash.clone(),
+            source: "r2".into(),
+            gb_mod_id: None,
+            gb_file_id: None,
+            download_url: Some(format!("/v1/slices/{q_hash}")),
+            display_name: "Quarantined Primary".into(),
+            byte_size: 4096,
+            has_visuals: true,
+            has_audio: true,
+            nsfw: false,
+            verified_sfw: false,
+            audio_layer: Some(AudioLayerDescriptor {
+                slice_sha256: audio_sha.clone(),
+                source: "r2".into(),
+                gb_mod_id: None,
+                gb_file_id: None,
+                download_url: Some(format!("/v1/slices/{audio_sha}")),
+                display_name: "Decoupled Audio".into(),
+                byte_size: audio_vpk.len() as u64,
+                nsfw: false,
+                verified_sfw: false,
+                report_count: None,
+            }),
+            report_count: None,
+        },
+    );
+    let _ = engine
+        .handle_ui_command(UiCommand::SetPeerOverride {
+            peer_id: "peer_muted_blocked".into(),
+            hidden: None,
+            muted: Some(true),
+            trusted: None,
+        })
+        .unwrap();
+    let _ = engine.process_room_state(
+        &[PeerStateWire {
+            device_id: "peer_muted_blocked".into(),
+            roster_heroes: vec!["haze".into()],
+            confirmed_hero: Some("haze".into()),
+            mods: blocked_mods,
+        }],
+        Instant::now() + Duration::from_secs(3),
+    );
+    let muted_peer = engine
+        .snapshot()
+        .match_state
+        .peers
+        .into_iter()
+        .find(|p| p.peer_id == "peer_muted_blocked")
+        .expect("muted peer present");
+    assert_ne!(
+        muted_peer.status, "Downloading",
+        "muted peer with blocked primary + decoupled audio_layer must not stick in Downloading"
+    );
+
+    let unq_eff = engine
+        .handle_ui_command(UiCommand::UnquarantineHash {
+            hash: Some(q_hash),
+        })
+        .unwrap();
+    assert!(
+        matches!(unq_eff, UiCommandEffect::FetchTrustedPeers(_)),
+        "UnquarantineHash during active match must return FetchTrustedPeers"
+    );
+
+    // 5. Downgrading a GameBanana descriptor to R2 after GB 404 enforces granular stranger policy!
+    let _ = engine
+        .handle_ui_command(UiCommand::UpdateSettings {
+            patch: SettingsPatch {
+                allow_stranger_custom_skins: Some(true),
+                allow_stranger_custom_audio: Some(false),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    let mut gb_mods = BTreeMap::new();
+    gb_mods.insert("nano".into(), desc_with_audio);
+    let _ = engine.process_room_state(
+        &[PeerStateWire {
+            device_id: "peer_gb_404".into(),
+            roster_heroes: vec!["nano".into()],
+            confirmed_hero: Some("nano".into()),
+            mods: gb_mods,
+        }],
+        Instant::now() + Duration::from_secs(3),
+    );
+    engine.downgrade_peer_descriptor_to_r2(epoch, Some("peer_gb_404"), &skin_sha, "nano");
+    assert_eq!(
+        engine
+            .snapshot()
+            .match_state
+            .peers
+            .iter()
+            .find(|p| p.peer_id == "peer_gb_404")
+            .map(|p| p.source.as_str()),
+        Some("r2"),
+        "downgrade_peer_descriptor_to_r2 must flip active peer descriptor source to r2"
+    );
+    assert!(
+        !engine.is_r2_fully_allowed_for_descriptor(Some("peer_gb_404"), true, true),
+        "combined skin+audio R2 fallback from untrusted stranger must be denied when stranger custom audio is disabled"
+    );
+    assert!(
+        engine.is_r2_fully_allowed_for_descriptor(Some("peer_gb_404"), true, false),
+        "skin-only R2 fallback from untrusted stranger must be allowed when stranger custom skins are enabled"
+    );
+
+    engine.clear_crash_sentinel();
+    let _ = std::fs::remove_dir_all(&base);
+}

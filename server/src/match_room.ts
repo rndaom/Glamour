@@ -233,7 +233,12 @@ export class MatchRoom implements DurableObject {
   }
 
   async webSocketMessage(ws: WebSocket, rawMessage: string | ArrayBuffer): Promise<void> {
-    if (!this.checkSocketRateLimit(ws)) {
+    const rl = this.checkSocketRateLimit(ws);
+    if (rl === "disconnect") {
+      await this.cleanupDisconnectedSocket(ws);
+      return;
+    }
+    if (rl === "drop") {
       return;
     }
     const rawLen = typeof rawMessage === "string" ? rawMessage.length : rawMessage.byteLength;
@@ -244,6 +249,7 @@ export class MatchRoom implements DurableObject {
       } catch {
         // Ignore already-closed socket.
       }
+      await this.cleanupDisconnectedSocket(ws);
       return;
     }
     const text =
@@ -290,10 +296,19 @@ export class MatchRoom implements DurableObject {
 
   async webSocketClose(
     ws: WebSocket,
-    _code: number,
-    _reason: string,
+    code: number,
+    reason: string,
     _wasClean: boolean,
   ): Promise<void> {
+    // Under compatibility_date < 2026-04-07 (web_socket_auto_reply_to_close disabled),
+    // hibernatable DO sockets stay in CLOSING until the DO reciprocates ws.close().
+    const replyCode =
+      code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000;
+    try {
+      ws.close(replyCode, reason.slice(0, 120));
+    } catch {
+      // Ignore already-closed socket.
+    }
     await this.cleanupDisconnectedSocket(ws);
   }
 
@@ -343,12 +358,12 @@ export class MatchRoom implements DurableObject {
     }
   }
 
-  private checkSocketRateLimit(ws: WebSocket): boolean {
+  private checkSocketRateLimit(ws: WebSocket): "allow" | "drop" | "disconnect" {
     const now = Date.now();
     const existing = this.socketRateState.get(ws);
     if (!existing || now - existing.windowStartMs >= WS_RATE_WINDOW_MS) {
       this.socketRateState.set(ws, { windowStartMs: now, count: 1 });
-      return true;
+      return "allow";
     }
     existing.count++;
     if (existing.count > WS_RATE_DISCONNECT_THRESHOLD) {
@@ -358,13 +373,13 @@ export class MatchRoom implements DurableObject {
       } catch {
         // Ignore close errors.
       }
-      return false;
+      return "disconnect";
     }
     if (existing.count > WS_RATE_MAX_MESSAGES) {
       sendJson(ws, { type: "error", message: "Rate limit exceeded" });
-      return false;
+      return "drop";
     }
-    return true;
+    return "allow";
   }
 
   private async scheduleAlarmIfEarlier(targetTimeMs: number): Promise<void> {
@@ -520,6 +535,7 @@ export class MatchRoom implements DurableObject {
       } catch {
         // Ignore close errors.
       }
+      await this.cleanupDisconnectedSocket(ws);
       return;
     }
 
@@ -574,6 +590,7 @@ export class MatchRoom implements DurableObject {
       } catch {
         // Ignore close errors.
       }
+      await this.cleanupDisconnectedSocket(ws);
       return;
     }
 
@@ -585,6 +602,7 @@ export class MatchRoom implements DurableObject {
       } catch {
         // Ignore close errors.
       }
+      await this.cleanupDisconnectedSocket(ws);
       return;
     }
 
@@ -643,6 +661,7 @@ export class MatchRoom implements DurableObject {
       } catch {
         // Ignore close errors.
       }
+      await this.cleanupDisconnectedSocket(ws);
       return;
     }
 
@@ -668,6 +687,13 @@ export class MatchRoom implements DurableObject {
       joinedAt: latestPrior?.joinedAt ?? new Date().toISOString(),
     };
 
+    const prevDeviceId =
+      existingAttachment?.authenticated &&
+      existingAttachment.deviceId &&
+      existingAttachment.deviceId !== auth.deviceId
+        ? existingAttachment.deviceId
+        : undefined;
+
     const attached = writeAttachmentSafely(ws, {
       authenticated: true,
       matchId,
@@ -675,6 +701,10 @@ export class MatchRoom implements DurableObject {
     });
     if (!attached) {
       return;
+    }
+
+    if (prevDeviceId) {
+      await this.deletePeerStateIfUnreferenced(prevDeviceId, ws);
     }
 
     await this.setPeerState(peer);

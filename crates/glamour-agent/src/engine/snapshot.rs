@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use crate::config::{
     BridgeStateSnapshot, HeroModDescriptor, MAX_CACHE_CAP_MB, MAX_DOWNLOAD_WAIT_MS,
     MIN_CACHE_CAP_MB, MIN_DOWNLOAD_WAIT_MS, SettingsPatch, UiCommand, UiGlobalPackEntry,
-    UiLocalHeroEntry, UiMatchState, UiPeerEntry,
+    UiLocalHeroEntry, UiMatchState, UiPeerEntry, is_valid_server_url,
 };
 use crate::identity::short_prefix;
 use crate::{Error, Result};
@@ -66,8 +66,8 @@ impl GlamourEngine {
                     slice_sha256: p.descriptor.slice_sha256.clone(),
                     gb_mod_id: p.descriptor.gb_mod_id,
                     status: p.status.clone(),
-                    hidden: st.settings.hidden_peers.contains(&p.peer_id),
-                    muted: st.settings.muted_peers.contains(&p.peer_id),
+                    hidden: super::peer_sync::is_peer_hidden(&st.settings, &p.peer_id),
+                    muted: super::peer_sync::is_peer_muted(&st.settings, &p.peer_id),
                     trusted: super::peer_sync::is_peer_trusted(&st.settings, &p.peer_id),
                     nsfw: p.descriptor.nsfw,
                     missed_window: p.missed_window,
@@ -112,7 +112,7 @@ impl GlamourEngine {
                         .cloned()
                 })
                 .unwrap_or_else(|| format!("Player {}", short_prefix(&rp.device_id, 6)));
-                let hidden = st.settings.hidden_peers.contains(&rp.device_id);
+                let hidden = super::peer_sync::is_peer_hidden(&st.settings, &rp.device_id);
                 let status = if hidden {
                     "Hidden"
                 } else if rp.confirmed_hero.is_some() {
@@ -129,7 +129,7 @@ impl GlamourEngine {
                     gb_mod_id: None,
                     status: status.into(),
                     hidden,
-                    muted: st.settings.muted_peers.contains(&rp.device_id),
+                    muted: super::peer_sync::is_peer_muted(&st.settings, &rp.device_id),
                     trusted: super::peer_sync::is_peer_trusted(&st.settings, &rp.device_id),
                     nsfw: false,
                     missed_window: false,
@@ -332,6 +332,73 @@ impl GlamourEngine {
                 self.broadcast_snapshot();
                 Ok(effect)
             }
+            UiCommand::UnquarantineHash { hash } => {
+                let mut to_fetch: Vec<(String, HeroModDescriptor)> = Vec::new();
+                let mut reapply_stale: Vec<String> = Vec::new();
+                let (sound_gen, rotated_audio) = {
+                    let mut st = self.state.write().unwrap();
+                    let changed = match hash {
+                        Some(raw) => {
+                            let norm = raw.trim().to_ascii_lowercase();
+                            let before = st.settings.quarantined_hashes.len();
+                            st.settings
+                                .quarantined_hashes
+                                .retain(|h| !h.eq_ignore_ascii_case(&norm));
+                            st.settings.quarantined_hashes.len() < before
+                        }
+                        None => {
+                            let had = !st.settings.quarantined_hashes.is_empty();
+                            st.settings.quarantined_hashes.clear();
+                            had
+                        }
+                    };
+                    if changed {
+                        let _ = self.save_settings_preserving_disk_names(&mut st);
+                        if st.in_match && st.settings.enabled && !st.last_room_peers.is_empty() {
+                            let deadline = Instant::now()
+                                + Duration::from_millis(st.settings.max_download_wait_ms);
+                            let fetched = self.evaluate_room_peers_locked(
+                                &mut st,
+                                deadline,
+                                &mut reapply_stale,
+                            );
+                            for (slug, _peer_id, desc) in fetched {
+                                to_fetch.push((slug, desc));
+                            }
+                        }
+                    }
+                    let rotated = if !reapply_stale.is_empty()
+                        && st.mount_mode.as_deref() != Some("direct")
+                    {
+                        advance_sound_gen(&mut st);
+                        true
+                    } else {
+                        false
+                    };
+                    (st.sound_gen, rotated)
+                };
+                if !reapply_stale.is_empty() {
+                    let unique: HashSet<String> = reapply_stale.into_iter().collect();
+                    for slug in &unique {
+                        let _ = self.reapply_hero_effective_state(slug, sound_gen);
+                    }
+                    if rotated_audio {
+                        self.bank.reset_audio_read_tracker();
+                        for other_slug in self.catalog.heroes.keys() {
+                            if !unique.contains(other_slug) {
+                                let _ = self.reapply_hero_audio_only(other_slug, sound_gen);
+                            }
+                        }
+                    }
+                    self.update_crash_sentinel();
+                }
+                self.broadcast_snapshot();
+                if to_fetch.is_empty() {
+                    Ok(UiCommandEffect::None)
+                } else {
+                    Ok(UiCommandEffect::FetchTrustedPeers(to_fetch))
+                }
+            }
             UiCommand::ReportRoster {
                 local_hero_slug,
                 players,
@@ -353,6 +420,7 @@ impl GlamourEngine {
         let (
             enabled_changed,
             share_changed,
+            server_url_changed,
             cache_cap_decreased,
             bump_all_audio,
             new_sound_gen,
@@ -410,7 +478,19 @@ impl GlamourEngine {
                 }
             }
 
-            let _ = st.settings.save(&self.config_path);
+            let mut server_url_changed = false;
+            if let Some(raw_url) = patch.server_url {
+                let trimmed = raw_url.trim().trim_end_matches('/').to_string();
+                if is_valid_server_url(&trimmed) && st.settings.server_url != trimmed {
+                    st.settings.server_url = trimmed;
+                    if st.server_url_override.is_none() {
+                        st.published_local_descriptors.clear();
+                        server_url_changed = true;
+                    }
+                }
+            }
+
+            let _ = self.save_settings_preserving_disk_names(&mut st);
 
             let enabled_changed = st.settings.enabled != prev_enabled;
             let enabled_now = st.settings.enabled;
@@ -482,6 +562,7 @@ impl GlamourEngine {
             (
                 enabled_changed,
                 share_changed,
+                server_url_changed,
                 cache_cap_decreased,
                 bump_all_audio,
                 st.sound_gen,
@@ -497,6 +578,7 @@ impl GlamourEngine {
                 let _ = self.reapply_hero_effective_state(slug, new_sound_gen);
             }
             if bump_all_audio {
+                self.bank.reset_audio_read_tracker();
                 for slug in self.catalog.heroes.keys() {
                     if !full_set.contains(slug) {
                         let _ = self.reapply_hero_audio_only(slug, new_sound_gen);
@@ -505,7 +587,7 @@ impl GlamourEngine {
             }
             self.update_crash_sentinel();
         }
-        if enabled_changed || share_changed {
+        if enabled_changed || share_changed || server_url_changed {
             let _ = self.loadout_updated_tx.send(());
         }
 
@@ -513,7 +595,7 @@ impl GlamourEngine {
         if !to_fetch.is_empty() {
             effects.push(UiCommandEffect::FetchTrustedPeers(to_fetch));
         }
-        if share_changed || enabled_changed {
+        if share_changed || enabled_changed || server_url_changed {
             effects.push(UiCommandEffect::SyncAllLocalLoadouts);
         }
         Ok(UiCommandEffect::from_vec(effects))

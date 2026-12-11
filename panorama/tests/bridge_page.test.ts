@@ -120,12 +120,14 @@ describe('bridge-page/bridge.html runtime relay', () => {
       expect(titles.some((t) => t.includes('"transport":"ws"'))).toBe(true);
       expect(wsSent).not.toContain('{"cmd":"request_state"}');
 
-      // Send command via hashchange -> forwarded over WS
+      // Send command via hashchange -> forwarded over WS with cmdSeq attached for cmd_ack correlation
       location.hash =
         '#port=38471&token=secret99&seq=2&cmd=' +
         encodeURIComponent(JSON.stringify({ cmd: 'select_local_mod', heroSlug: 'atlas', modId: null }));
       for (const fn of hashListeners) fn();
-      expect(wsSent).toContain('{"cmd":"select_local_mod","heroSlug":"atlas","modId":null}');
+      expect(wsSent).toContain(
+        '{"cmd":"select_local_mod","heroSlug":"atlas","modId":null,"seq":2}',
+      );
 
       // Drop WS -> triggers HTTP GET /api/state fallback with X-Glamour-Token header (never ?token= in URL)
       lastWs!.readyState = 3;
@@ -434,7 +436,19 @@ describe('bridge-page/bridge.html runtime relay', () => {
       for (const fn of hashListeners) fn();
       await vi.advanceTimersByTimeAsync(64);
       const after400 = titleEvents.slice(titlesBefore400).map((e) => e.value);
-      expect(after400.some((t) => t.includes('"type":"cmd_ack"') && t.includes('Unknown pack: bad_id'))).toBe(true);
+      expect(
+        after400.some((t) => {
+          if (!t.startsWith('GLAMOUR:1:')) return false;
+          const idx = t.indexOf(':', 'GLAMOUR:1:'.length);
+          if (idx < 0) return false;
+          try {
+            const parsed = JSON.parse(t.slice(idx + 1)) as { type?: string; error?: string };
+            return parsed.type === 'cmd_ack' && parsed.error === 'Unknown pack: bad_id';
+          } catch {
+            return false;
+          }
+        }),
+      ).toBe(true);
       expect(after400.some((t) => t.includes('"transport":"offline"'))).toBe(false);
 
       // 4. Genuine transport error while offline DOES queue for WS replay once WS opens.
@@ -464,7 +478,94 @@ describe('bridge-page/bridge.html runtime relay', () => {
 
       lastWs!.readyState = 1;
       lastWs!.onopen?.();
-      expect(wsSent).toEqual(['{"cmd":"rescan_library"}']);
+      expect(wsSent).toEqual(['{"cmd":"rescan_library","seq":5}']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('escapes spaces and non-ASCII surrogates in document.title frames so Blink CanonicalizedTitle cannot corrupt chunked JSON', () => {
+    vi.useFakeTimers();
+    try {
+      const titles: string[] = [];
+      let lastWs: {
+        readyState: number;
+        onopen: (() => void) | null;
+        onmessage: ((ev: { data: string }) => void) | null;
+      } | null = null;
+      const location = { hash: '#port=38471&token=tok3' };
+      const document = {
+        get title() {
+          return titles[titles.length - 1] ?? '';
+        },
+        set title(v: string) {
+          // Simulate Blink Document::CanonicalizedTitle: trim + collapse ASCII whitespace.
+          titles.push(v.replace(/[ \t\r\n\f]+/g, ' ').trim());
+        },
+      };
+      const ctx = vm.createContext({
+        window: { addEventListener: () => {} },
+        document,
+        location,
+        WebSocket: class {
+          readyState = 0;
+          onopen: (() => void) | null = null;
+          onmessage: ((ev: { data: string }) => void) | null = null;
+          onerror: (() => void) | null = null;
+          onclose: (() => void) | null = null;
+          constructor() {
+            lastWs = this;
+          }
+          send() {}
+          close() {}
+        },
+        fetch: () => Promise.reject(new Error('offline')),
+        setTimeout,
+        clearTimeout,
+        encodeURIComponent,
+        decodeURIComponent,
+        JSON,
+        Math,
+        Number,
+        Object,
+        String,
+        AbortController,
+      });
+
+      vm.runInContext(extractBridgeScript(), ctx);
+      lastWs!.readyState = 1;
+      lastWs!.onopen?.();
+      vi.advanceTimersByTime(64);
+
+      const bigSnap = JSON.stringify({
+        type: 'state_snapshot',
+        data: {
+          padding: 'x'.repeat(2950),
+          status: 'Blocked: Unverified Upload',
+          player: '  🔥  Grey  Talon  ',
+        },
+      });
+      lastWs!.onmessage?.({ data: bigSnap });
+      vi.advanceTimersByTime(2000);
+
+      const parts = new Map<number, string>();
+      let total = 0;
+      for (const t of titles) {
+        if (!t.startsWith('GLAMOUR:C:')) continue;
+        // Every chunk must be pure printable non-whitespace ASCII (no spaces or surrogates).
+        expect(/^[!-~]+$/.test(t)).toBe(true);
+        const body = t.slice('GLAMOUR:C:'.length);
+        const c1 = body.indexOf(':');
+        const c2 = body.indexOf(':', c1 + 1);
+        const [idxStr, totStr] = body.slice(c1 + 1, c2).split('/');
+        total = Number(totStr);
+        parts.set(Number(idxStr), body.slice(c2 + 1));
+      }
+      expect(total).toBeGreaterThanOrEqual(2);
+      const assembled = Array.from({ length: total }, (_, i) => parts.get(i) ?? '').join('');
+      const decoded = JSON.parse(assembled) as { data: { status: string; player: string } };
+      expect(decoded.data.status).toBe('Blocked: Unverified Upload');
+      expect(decoded.data.player).toBe('  🔥  Grey  Talon  ');
     } finally {
       vi.useRealTimers();
     }

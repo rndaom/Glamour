@@ -201,12 +201,26 @@ impl GlamourSettings {
             .map(|h| h.trim().to_ascii_lowercase())
             .filter(|h| !h.is_empty())
             .collect();
-
-        let trusted_lower: BTreeSet<String> = self
+        self.hidden_peers = self
+            .hidden_peers
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+        self.muted_peers = self
+            .muted_peers
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+        self.trusted_peers = self
             .trusted_peers
             .iter()
             .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
             .collect();
+
+        let trusted_lower: BTreeSet<String> = self.trusted_peers.clone();
         let mut clean_names = BTreeMap::new();
         for (raw_key, raw_name) in &self.trusted_peer_names {
             let key = raw_key.trim().to_ascii_lowercase();
@@ -258,7 +272,25 @@ impl GlamourSettings {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.into());
         }
-        if let Err(e) = std::fs::rename(&tmp, path) {
+        let mut last_err = None;
+        for attempt in 0..5u8 {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    let retryable = cfg!(windows)
+                        || e.kind() == std::io::ErrorKind::PermissionDenied;
+                    last_err = Some(e);
+                    if !retryable || attempt == 4 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+        }
+        if let Some(e) = last_err {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.into());
         }
@@ -291,6 +323,8 @@ pub struct SettingsPatch {
     pub cache_cap_mb: Option<u64>,
     pub per_hero_share: Option<BTreeMap<String, bool>>,
     pub per_hero_prefer_local: Option<BTreeMap<String, bool>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
 }
 
 /// Derives an unguessable 64-char hex match room key from `match_id` and private `lobby_id`
@@ -551,6 +585,11 @@ pub enum UiCommand {
     },
     UpdateSettings {
         patch: SettingsPatch,
+    },
+    /// Removes a single quarantined hash (`Some(sha256)`) or clears all quarantined hashes (`None`).
+    UnquarantineHash {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hash: Option<String>,
     },
     ReportRoster {
         #[serde(rename = "localHeroSlug")]
@@ -1066,5 +1105,28 @@ mod migration_tests {
         assert_eq!(v["audioLayer"]["byteSize"], 2048);
         assert_eq!(v["audioLayer"]["verifiedSfw"], false);
         assert_eq!(v["audioLayer"]["reportCount"], 1);
+    }
+
+    #[test]
+    fn sanitize_normalizes_peer_sets_to_lowercase_and_strips_empty() {
+        let mut s = GlamourSettings::default();
+        let peer_upper = "AABB".repeat(16);
+        let peer_lower = peer_upper.to_ascii_lowercase();
+        s.trusted_peers.insert(format!("  {peer_upper}  "));
+        s.trusted_peers.insert("   ".into());
+        s.hidden_peers.insert("PEER_HIDDEN_UPPER".into());
+        s.muted_peers.insert("  Peer_Muted_Mixed ".into());
+        s.trusted_peer_names.insert(peer_upper.clone(), "Alice".into());
+        s.sanitize_in_place();
+
+        assert!(s.trusted_peers.contains(&peer_lower));
+        assert_eq!(s.trusted_peers.len(), 1);
+        assert!(s.hidden_peers.contains("peer_hidden_upper"));
+        assert!(!s.hidden_peers.contains("PEER_HIDDEN_UPPER"));
+        assert!(s.muted_peers.contains("peer_muted_mixed"));
+        assert_eq!(
+            s.trusted_peer_names.get(&peer_lower).map(String::as_str),
+            Some("Alice")
+        );
     }
 }

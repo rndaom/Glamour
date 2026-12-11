@@ -340,7 +340,7 @@ impl GlamourEngine {
                 advance_sound_gen(&mut st);
             }
             if !changed_heroes.is_empty() {
-                let _ = st.settings.save(&self.config_path);
+                let _ = self.save_settings_preserving_disk_names(&mut st);
             }
             (
                 skin_affected,
@@ -355,6 +355,7 @@ impl GlamourEngine {
             let _ = self.reapply_hero_effective_state(hero_slug, new_sound_gen);
         }
         if any_audio_changed {
+            self.bank.reset_audio_read_tracker();
             for slug in self.catalog.heroes.keys() {
                 if !skin_set.contains(slug.as_str()) {
                     let _ = self.reapply_hero_audio_only(slug, new_sound_gen);
@@ -446,7 +447,7 @@ impl GlamourEngine {
                     .local_selected_mod
                     .insert(hero_slug.to_string(), mod_id.clone());
             }
-            let _ = st.settings.save(&self.config_path);
+            let _ = self.save_settings_preserving_disk_names(&mut st);
 
             let new_skin_id = resolve_selected_skin_id(&st, hero_slug);
             if touch_skin && prev_skin_id != new_skin_id {
@@ -480,6 +481,7 @@ impl GlamourEngine {
         // When global `sound_gen` rotates (0..3), also populate `new_sound_gen` audio slots for
         // all other heroes without re-remapping any 3D models.
         if bumped_sound {
+            self.bank.reset_audio_read_tracker();
             for other in self.catalog.heroes.keys() {
                 if other.as_str() != hero_slug {
                     let _ = self.reapply_hero_audio_only(other, new_sound_gen);
@@ -589,8 +591,12 @@ impl GlamourEngine {
         let Some(hero_info) = self.catalog.get(hero_slug) else {
             return Ok(());
         };
-        let (enabled, peer_audio, peer_visuals_active, local_audio_vpk, local_label) = {
+        let (enabled, peer_audio, peer_visuals_active, local_audio_vpk, local_label, expected_epoch) = {
             let st = self.state.read().unwrap();
+            if st.sound_gen != sound_gen {
+                // A newer sound_gen rotation has already superseded this refresh loop.
+                return Ok(());
+            }
             let mut peer_visuals_active: Option<String> = None;
             let p_audio = st.peers_by_hero.get(hero_slug).and_then(|p| {
                 let policy = super::peer_sync::peer_layer_trust_policy(
@@ -649,7 +655,14 @@ impl GlamourEngine {
                 audio: audio_mod,
             }
             .display_name();
-            (st.settings.enabled, p_audio, peer_visuals_active, a_vpk, l_lbl)
+            (
+                st.settings.enabled,
+                p_audio,
+                peer_visuals_active,
+                a_vpk,
+                l_lbl,
+                st.sound_gen_epoch,
+            )
         };
 
         if !enabled {
@@ -715,14 +728,23 @@ impl GlamourEngine {
             (local_files, local_label)
         };
 
-        if let Err(e) = self.bank.replace_hero_audio_gen(
-            hero_slug,
-            format!("{label}@r{sound_gen}"),
-            sound_gen,
-            audio_files,
-        ) {
-            eprintln!("[glamour-engine] replace_hero_audio_gen({hero_slug}) failed: {e}");
-            return Err(e.into());
+        // Re-verify under `self.state.read()` that `sound_gen` has not advanced while we were
+        // running VPK/CDR I/O; holding the read lock across `replace_hero_audio_layer` serializes
+        // against any concurrent `advance_sound_gen` (which requires `self.state.write()`).
+        {
+            let st = self.state.read().unwrap();
+            if st.sound_gen != sound_gen || st.sound_gen_epoch != expected_epoch {
+                return Ok(());
+            }
+            if let Err(e) = self.bank.replace_hero_audio_layer(
+                hero_slug,
+                format!("{label}@r{sound_gen}"),
+                sound_gen,
+                audio_files,
+            ) {
+                eprintln!("[glamour-engine] replace_hero_audio_layer({hero_slug}) failed: {e}");
+                return Err(e.into());
+            }
         }
         self.notify_bank_mutated();
         Ok(())
@@ -733,134 +755,168 @@ impl GlamourEngine {
         hero_slug: &str,
         sound_gen: u8,
     ) -> Result<()> {
-        let (enabled, peer_info, local_skin_vpk, local_audio_vpk, local_label, model_gen) = {
-            let st = self.state.read().unwrap();
-            let mg = *st.model_gen.get(hero_slug).unwrap_or(&0);
-            let p_info = st.peers_by_hero.get(hero_slug).and_then(|p| {
-                let policy = super::peer_sync::peer_layer_trust_policy(
-                    &st.settings,
-                    hero_slug,
-                    &p.peer_id,
-                    &p.descriptor,
-                );
-                let skin_path = if policy.visuals_allowed && p.verified {
-                    p.cached_vpk_path.clone()
-                } else {
-                    None
-                };
-                let audio_path = if !policy.audio_allowed {
-                    None
-                } else if p.descriptor.audio_layer.is_some() {
-                    if p.audio_verified {
-                        p.cached_audio_vpk_path.clone()
+        let _ = sound_gen;
+        for attempt in 0..4usize {
+            let (
+                enabled,
+                peer_info,
+                local_skin_vpk,
+                local_audio_vpk,
+                local_label,
+                model_gen,
+                cur_sg,
+                expected_epoch,
+            ) = {
+                let st = self.state.read().unwrap();
+                let mg = *st.model_gen.get(hero_slug).unwrap_or(&0);
+                let p_info = st.peers_by_hero.get(hero_slug).and_then(|p| {
+                    let policy = super::peer_sync::peer_layer_trust_policy(
+                        &st.settings,
+                        hero_slug,
+                        &p.peer_id,
+                        &p.descriptor,
+                    );
+                    let skin_path = if policy.visuals_allowed && p.verified {
+                        p.cached_vpk_path.clone()
                     } else {
                         None
+                    };
+                    let audio_path = if !policy.audio_allowed {
+                        None
+                    } else if p.descriptor.audio_layer.is_some() {
+                        if p.audio_verified {
+                            p.cached_audio_vpk_path.clone()
+                        } else {
+                            None
+                        }
+                    } else if p.verified {
+                        p.cached_vpk_path.clone()
+                    } else {
+                        None
+                    };
+                    if skin_path.is_none() && audio_path.is_none() {
+                        return None;
                     }
-                } else if p.verified {
-                    p.cached_vpk_path.clone()
+                    Some((skin_path, audio_path, p.descriptor.display_name.clone()))
+                });
+
+                let allow_local = !st.in_match
+                    || !st.settings.vanilla_when_peer_unmodded
+                    || st.local_hero_slug.as_deref() == Some(hero_slug);
+                let skin_mod = if allow_local {
+                    resolve_selected_skin_id(&st, hero_slug)
+                        .as_deref()
+                        .and_then(|id| st.library.find_mod(hero_slug, id).cloned())
+                        .filter(|m| !m.corrupt && m.has_visuals)
                 } else {
                     None
                 };
-                if skin_path.is_none() && audio_path.is_none() {
-                    return None;
+                let audio_mod = if allow_local {
+                    resolve_selected_audio_id(&st, hero_slug)
+                        .as_deref()
+                        .and_then(|id| st.library.find_mod(hero_slug, id).cloned())
+                        .filter(|m| !m.corrupt && m.has_audio)
+                } else {
+                    None
+                };
+                let s_vpk = skin_mod
+                    .as_ref()
+                    .and_then(|m| st.library.archives.get(&m.source_vpk_path).cloned());
+                let a_vpk = audio_mod
+                    .as_ref()
+                    .and_then(|m| st.library.archives.get(&m.source_vpk_path).cloned());
+                let l_lbl = ActiveLocalHeroLoadout {
+                    skin: skin_mod,
+                    audio: audio_mod,
                 }
-                Some((skin_path, audio_path, p.descriptor.display_name.clone()))
-            });
+                .display_name();
+                (
+                    st.settings.enabled,
+                    p_info,
+                    s_vpk,
+                    a_vpk,
+                    l_lbl,
+                    mg,
+                    st.sound_gen,
+                    st.sound_gen_epoch,
+                )
+            };
 
-            let allow_local = !st.in_match
-                || !st.settings.vanilla_when_peer_unmodded
-                || st.local_hero_slug.as_deref() == Some(hero_slug);
-            let skin_mod = if allow_local {
-                resolve_selected_skin_id(&st, hero_slug)
-                    .as_deref()
-                    .and_then(|id| st.library.find_mod(hero_slug, id).cloned())
-                    .filter(|m| !m.corrupt && m.has_visuals)
-            } else {
-                None
-            };
-            let audio_mod = if allow_local {
-                resolve_selected_audio_id(&st, hero_slug)
-                    .as_deref()
-                    .and_then(|id| st.library.find_mod(hero_slug, id).cloned())
-                    .filter(|m| !m.corrupt && m.has_audio)
-            } else {
-                None
-            };
-            let s_vpk = skin_mod
-                .as_ref()
-                .and_then(|m| st.library.archives.get(&m.source_vpk_path).cloned());
-            let a_vpk = audio_mod
-                .as_ref()
-                .and_then(|m| st.library.archives.get(&m.source_vpk_path).cloned());
-            let l_lbl = ActiveLocalHeroLoadout {
-                skin: skin_mod,
-                audio: audio_mod,
+            if !enabled {
+                self.bank
+                    .set_hero_state(hero_slug, HeroActiveState::vanilla())?;
+                self.set_peer_mounted_flag(hero_slug, false);
+                self.notify_bank_mutated();
+                return Ok(());
             }
-            .display_name();
-            (st.settings.enabled, p_info, s_vpk, a_vpk, l_lbl, mg)
-        };
 
-        if !enabled {
-            self.bank
-                .set_hero_state(hero_slug, HeroActiveState::vanilla())?;
-            self.set_peer_mounted_flag(hero_slug, false);
-            self.notify_bank_mutated();
-            return Ok(());
-        }
-
-        if let Some((skin_path, audio_path, label)) = peer_info {
-            let skin_vpk = skin_path
-                .as_deref()
-                .and_then(|p| VpkArchive::open_untrusted_inline(p, MAX_UNTRUSTED_VPK_BYTES).ok());
-            let same_path = skin_path.is_some() && skin_path == audio_path;
-            let separate_audio_vpk = if same_path {
-                None
-            } else {
-                audio_path.as_deref().and_then(|p| {
-                    VpkArchive::open_untrusted_inline(p, MAX_UNTRUSTED_VPK_BYTES).ok()
-                })
-            };
-            let audio_vpk_ref = if same_path {
-                skin_vpk.as_ref()
-            } else {
-                separate_audio_vpk.as_ref()
-            };
-            if skin_vpk.is_some() || audio_vpk_ref.is_some() {
-                match self.apply_hero_vpks(
-                    hero_slug,
-                    skin_vpk.as_ref(),
-                    audio_vpk_ref,
-                    &label,
-                    model_gen,
-                    sound_gen,
-                    true,
-                ) {
-                    Ok(true) => {
-                        self.set_peer_mounted_flag(hero_slug, true);
-                        return Ok(());
-                    }
-                    Ok(false) => {
-                        // Peer VPK yielded no effective files for allowed slots; fall through to local/vanilla.
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "[glamour-engine] refusing to mount peer VPK for {hero_slug} after safety/CDR error: {e}"
-                        );
+            if let Some((skin_path, audio_path, label)) = peer_info {
+                let skin_vpk = skin_path
+                    .as_deref()
+                    .and_then(|p| VpkArchive::open_untrusted_inline(p, MAX_UNTRUSTED_VPK_BYTES).ok());
+                let same_path = skin_path.is_some() && skin_path == audio_path;
+                let separate_audio_vpk = if same_path {
+                    None
+                } else {
+                    audio_path.as_deref().and_then(|p| {
+                        VpkArchive::open_untrusted_inline(p, MAX_UNTRUSTED_VPK_BYTES).ok()
+                    })
+                };
+                let audio_vpk_ref = if same_path {
+                    skin_vpk.as_ref()
+                } else {
+                    separate_audio_vpk.as_ref()
+                };
+                if skin_vpk.is_some() || audio_vpk_ref.is_some() {
+                    match self.apply_hero_vpks(
+                        hero_slug,
+                        skin_vpk.as_ref(),
+                        audio_vpk_ref,
+                        &label,
+                        model_gen,
+                        cur_sg,
+                        Some(expected_epoch),
+                        true,
+                    ) {
+                        Ok(ApplyHeroVpkOutcome::Applied) => {
+                            self.set_peer_mounted_flag(hero_slug, true);
+                            return Ok(());
+                        }
+                        Ok(ApplyHeroVpkOutcome::StaleSoundGen) => {
+                            if attempt + 1 < 4 {
+                                continue;
+                            }
+                            return Ok(());
+                        }
+                        Ok(ApplyHeroVpkOutcome::Empty) => {
+                            // Peer VPK yielded no effective files for allowed slots; fall through to local/vanilla.
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[glamour-engine] refusing to mount peer VPK for {hero_slug} after safety/CDR error: {e}"
+                            );
+                        }
                     }
                 }
             }
-        }
 
-        self.set_peer_mounted_flag(hero_slug, false);
-        let _ = self.apply_hero_vpks(
-            hero_slug,
-            local_skin_vpk.as_deref(),
-            local_audio_vpk.as_deref(),
-            &local_label,
-            model_gen,
-            sound_gen,
-            false,
-        )?;
+            match self.apply_hero_vpks(
+                hero_slug,
+                local_skin_vpk.as_deref(),
+                local_audio_vpk.as_deref(),
+                &local_label,
+                model_gen,
+                cur_sg,
+                Some(expected_epoch),
+                false,
+            )? {
+                ApplyHeroVpkOutcome::StaleSoundGen if attempt + 1 < 4 => continue,
+                _ => {
+                    self.set_peer_mounted_flag(hero_slug, false);
+                    return Ok(());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -902,16 +958,23 @@ impl GlamourEngine {
         label: &str,
         model_gen: u8,
         sound_gen: u8,
+        expected_sound_epoch: Option<u64>,
         disarm_audio_for_peer: bool,
-    ) -> Result<bool> {
+    ) -> Result<ApplyHeroVpkOutcome> {
         let Some(hero_info) = self.catalog.get(hero_slug) else {
-            return Ok(false);
+            return Ok(ApplyHeroVpkOutcome::Empty);
         };
         if skin_vpk.is_none() && audio_vpk.is_none() {
-            self.bank
-                .set_hero_state(hero_slug, HeroActiveState::vanilla())?;
+            {
+                let st = self.state.read().unwrap();
+                if expected_sound_epoch.is_some_and(|ep| st.sound_gen_epoch != ep) {
+                    return Ok(ApplyHeroVpkOutcome::StaleSoundGen);
+                }
+                self.bank
+                    .set_hero_state(hero_slug, HeroActiveState::vanilla())?;
+            }
             self.notify_bank_mutated();
-            return Ok(false);
+            return Ok(ApplyHeroVpkOutcome::Empty);
         }
 
         let mut files = BTreeMap::new();
@@ -936,22 +999,40 @@ impl GlamourEngine {
 
         if files.is_empty() {
             if !disarm_audio_for_peer {
-                self.bank
-                    .set_hero_state(hero_slug, HeroActiveState::vanilla())?;
+                {
+                    let st = self.state.read().unwrap();
+                    if expected_sound_epoch.is_some_and(|ep| st.sound_gen_epoch != ep) {
+                        return Ok(ApplyHeroVpkOutcome::StaleSoundGen);
+                    }
+                    self.bank
+                        .set_hero_state(hero_slug, HeroActiveState::vanilla())?;
+                }
                 self.notify_bank_mutated();
             }
-            return Ok(false);
+            return Ok(ApplyHeroVpkOutcome::Empty);
         }
-        if let Err(e) = self.bank.set_hero_state(
-            hero_slug,
-            HeroActiveState::from_files(format!("{label}@r{sound_gen}"), sound_gen, files),
-        ) {
-            eprintln!("[glamour-engine] set_hero_state({hero_slug}) failed: {e}");
-            return Err(e.into());
+        {
+            let st = self.state.read().unwrap();
+            if expected_sound_epoch.is_some_and(|ep| st.sound_gen_epoch != ep) {
+                return Ok(ApplyHeroVpkOutcome::StaleSoundGen);
+            }
+            if let Err(e) = self.bank.set_hero_state(
+                hero_slug,
+                HeroActiveState::from_files(format!("{label}@r{sound_gen}"), sound_gen, files),
+            ) {
+                eprintln!("[glamour-engine] set_hero_state({hero_slug}) failed: {e}");
+                return Err(e.into());
+            }
         }
         self.notify_bank_mutated();
-        Ok(true)
+        Ok(ApplyHeroVpkOutcome::Applied)
     }
+}
+
+enum ApplyHeroVpkOutcome {
+    Applied,
+    Empty,
+    StaleSoundGen,
 }
 
 fn normalize_slot_arg(slot: Option<&str>) -> Result<&'static str> {

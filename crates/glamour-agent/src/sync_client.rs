@@ -210,11 +210,22 @@ impl<T: Eq + std::hash::Hash> Drop for InFlightKeyGuard<T> {
     }
 }
 
-struct MatchCancelOnDrop(watch::Sender<bool>);
+struct MatchCancelOnDrop {
+    tx: watch::Sender<bool>,
+    active_match_cancel: Arc<Mutex<ActiveMatchCancelState>>,
+    match_epoch: u64,
+}
 
 impl Drop for MatchCancelOnDrop {
     fn drop(&mut self) {
-        let _ = self.0.send(true);
+        let _ = self.tx.send(true);
+        let mut g = self
+            .active_match_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|(ep, _)| *ep == self.match_epoch) {
+            *g = None;
+        }
     }
 }
 
@@ -582,6 +593,7 @@ enum AudioLayerPublishOutcome {
 
 struct InFlightHeroUpload {
     token: u64,
+    base_url: String,
     slice_key: String,
     cancel_tx: watch::Sender<bool>,
 }
@@ -930,10 +942,27 @@ impl SyncClient {
             .sign_request_at(self.current_auth_ts(), action, payload_sha256)
     }
 
+    fn sign_request_with_offset(&self, action: &str, payload_sha256: &str) -> (u64, String, i64) {
+        let local = unix_now_secs() as i64;
+        let offset = self.clock_offset_secs.load(Ordering::Acquire);
+        let ts = local.saturating_add(offset).max(1) as u64;
+        let (signed_ts, sig) = self
+            .engine
+            .identity
+            .sign_request_at(ts, action, payload_sha256);
+        (signed_ts, sig, offset)
+    }
+
     /// Inspects `X-Glamour-Server-Time` (preferred) or HTTP `Date` headers on 401 auth errors
     /// to learn clock skew on drifted dual-boot / RTC-desynced PCs (SRV-M6).
-    /// Returns `true` when the learned offset changed so the caller can immediately retry once.
-    fn maybe_learn_clock_offset(&self, headers: &reqwest::header::HeaderMap) -> bool {
+    /// Returns `true` when the learned offset differs from `request_offset_secs` (the offset
+    /// used to sign the failing request) so concurrent 401 requests all retry once instead of
+    /// racing on the shared atomic.
+    fn maybe_learn_clock_offset(
+        &self,
+        headers: &reqwest::header::HeaderMap,
+        request_offset_secs: i64,
+    ) -> bool {
         let server_ts = headers
             .get("x-glamour-server-time")
             .and_then(|v| v.to_str().ok())
@@ -956,13 +985,12 @@ impl SyncClient {
             return false;
         }
         let prev = self.clock_offset_secs.swap(offset, Ordering::AcqRel);
-        let changed = (offset - prev).abs() >= 2;
-        if changed {
+        if (offset - prev).abs() >= 2 {
             eprintln!(
                 "[glamour-sync] learned server clock skew offset={offset}s (prev={prev}s)"
             );
         }
-        changed
+        (offset - request_offset_secs).abs() >= 2
     }
 
     /// Constructs a `SyncClient` allowing additional strictly loopback (`127.0.0.1`/`localhost`/`[::1]`)
@@ -1088,6 +1116,7 @@ impl SyncClient {
     fn register_hero_upload(
         &self,
         hero_slug: &str,
+        base_url: &str,
         slice_key: &str,
     ) -> Option<(HeroUploadGuard, watch::Receiver<bool>)> {
         let mut g = self
@@ -1095,7 +1124,7 @@ impl SyncClient {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = g.get(hero_slug) {
-            if existing.slice_key == slice_key {
+            if existing.slice_key == slice_key && existing.base_url == base_url {
                 return None;
             }
             let _ = existing.cancel_tx.send(true);
@@ -1106,6 +1135,7 @@ impl SyncClient {
             hero_slug.to_string(),
             InFlightHeroUpload {
                 token,
+                base_url: base_url.to_string(),
                 slice_key: slice_key.to_string(),
                 cancel_tx,
             },
@@ -1132,6 +1162,7 @@ impl SyncClient {
 
     fn cancel_stale_hero_uploads(
         &self,
+        base_url: &str,
         active_loadouts: &BTreeMap<String, crate::engine::ActiveLocalHeroLoadout>,
     ) {
         let mut g = self
@@ -1141,11 +1172,12 @@ impl SyncClient {
         let stale: Vec<String> = g
             .iter()
             .filter(|(slug, entry)| {
-                active_loadouts
-                    .get(*slug)
-                    .and_then(|l| l.slice_key())
-                    .as_deref()
-                    != Some(entry.slice_key.as_str())
+                entry.base_url != base_url
+                    || active_loadouts
+                        .get(*slug)
+                        .and_then(|l| l.slice_key())
+                        .as_deref()
+                        != Some(entry.slice_key.as_str())
             })
             .map(|(slug, _)| slug.clone())
             .collect();
@@ -1180,14 +1212,14 @@ impl SyncClient {
 
         let settings = self.engine.settings();
         if !settings.enabled {
-            self.cancel_stale_hero_uploads(&BTreeMap::new());
+            self.cancel_stale_hero_uploads("", &BTreeMap::new());
             self.engine.set_sync_progress(None);
             return;
         }
         let base_url = settings.server_url.trim_end_matches('/').to_string();
         let lib = self.engine.local_library_snapshot();
         let active_loadouts = self.engine.active_shareable_loadouts();
-        self.cancel_stale_hero_uploads(&active_loadouts);
+        self.cancel_stale_hero_uploads(&base_url, &active_loadouts);
         if active_loadouts.is_empty() {
             self.engine.set_sync_progress(None);
             return;
@@ -1420,7 +1452,8 @@ impl SyncClient {
         // Deduplicate identical in-flight uploads AND immediately cancel any superseded upload
         // for the same hero (e.g. skin-only superseded by skin+audio) so it never competes with
         // the new upload for bandwidth or heavy-upload permits.
-        let Some((_upload_guard, mut cancel_rx)) = self.register_hero_upload(slug, &slice_key)
+        let Some((_upload_guard, mut cancel_rx)) =
+            self.register_hero_upload(slug, base_url, &slice_key)
         else {
             return HeroSyncOutcome::AlreadyInFlight;
         };
@@ -2282,7 +2315,7 @@ impl SyncClient {
             if is_cancelled_opt(cancel_rx.as_deref()) {
                 return UploadAttemptOutcome::Cancelled;
             }
-            let (ts, sig) = self.sign_request("put_slice", sha256);
+            let (ts, sig, req_offset) = self.sign_request_with_offset("put_slice", sha256);
             let req_fut = self
                 .upload_http
                 .put(format!("{base_url}/v1/slices/{sha256}"))
@@ -2310,7 +2343,7 @@ impl SyncClient {
                 }
                 Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED
                     && !clock_retried
-                    && self.maybe_learn_clock_offset(r.headers()) =>
+                    && self.maybe_learn_clock_offset(r.headers(), req_offset) =>
                 {
                     clock_retried = true;
                     continue;
@@ -2437,7 +2470,8 @@ impl SyncClient {
             if is_cancelled_opt(cancel_rx.as_deref()) {
                 return UploadAttemptOutcome::Cancelled;
             }
-            let (init_ts, init_sig) = self.sign_request("multipart_init", &init_auth_payload);
+            let (init_ts, init_sig, init_req_offset) =
+                self.sign_request_with_offset("multipart_init", &init_auth_payload);
             let req_fut = self
                 .http
                 .post(format!("{base_clean}/v1/slices/{sha256}/multipart/init"))
@@ -2465,7 +2499,7 @@ impl SyncClient {
                 }
                 Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED
                     && !clock_retried
-                    && self.maybe_learn_clock_offset(r.headers()) =>
+                    && self.maybe_learn_clock_offset(r.headers(), init_req_offset) =>
                 {
                     clock_retried = true;
                     continue;
@@ -2580,7 +2614,8 @@ impl SyncClient {
                     );
                     return UploadAttemptOutcome::Cancelled;
                 }
-                let (ts, sig) = self.sign_request("multipart_part", &auth_payload);
+                let (ts, sig, part_req_offset) =
+                    self.sign_request_with_offset("multipart_part", &auth_payload);
                 let req_fut = self
                     .upload_http
                     .put(&part_url)
@@ -2610,7 +2645,7 @@ impl SyncClient {
                     }
                     Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED
                         && !part_clock_retried
-                        && self.maybe_learn_clock_offset(r.headers()) =>
+                        && self.maybe_learn_clock_offset(r.headers(), part_req_offset) =>
                     {
                         part_clock_retried = true;
                         continue;
@@ -2729,8 +2764,8 @@ impl SyncClient {
                 self.spawn_abort_multipart_upload(base_clean, sha256, &upload_id, &encoded_upload_id);
                 return UploadAttemptOutcome::Cancelled;
             }
-            let (comp_ts, comp_sig) =
-                self.sign_request("multipart_complete", &complete_auth_payload);
+            let (comp_ts, comp_sig, comp_req_offset) =
+                self.sign_request_with_offset("multipart_complete", &complete_auth_payload);
             let req_fut = self
                 .upload_http
                 .post(&complete_url)
@@ -2765,7 +2800,7 @@ impl SyncClient {
                 }
                 Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED
                     && !comp_clock_retried
-                    && self.maybe_learn_clock_offset(r.headers()) =>
+                    && self.maybe_learn_clock_offset(r.headers(), comp_req_offset) =>
                 {
                     comp_clock_retried = true;
                     continue;
@@ -2905,7 +2940,7 @@ impl SyncClient {
         let mut clock_retried = false;
         let mut attempt = 0usize;
         while attempt < UPLOAD_MAX_ATTEMPTS {
-            let (ts, sig) = self.sign_request("flag", &payload_sha);
+            let (ts, sig, flag_req_offset) = self.sign_request_with_offset("flag", &payload_sha);
             match self
                 .http
                 .post(format!("{base_url}/v1/flag"))
@@ -2920,7 +2955,7 @@ impl SyncClient {
                 Ok(r) if r.status().is_success() => return true,
                 Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED
                     && !clock_retried
-                    && self.maybe_learn_clock_offset(r.headers()) =>
+                    && self.maybe_learn_clock_offset(r.headers(), flag_req_offset) =>
                 {
                     clock_retried = true;
                     continue;
@@ -2958,8 +2993,9 @@ impl SyncClient {
     }
 
     async fn sync_clock_from_server_health(&self, base_url: &str) {
+        let cur_offset = self.clock_offset_secs.load(Ordering::Acquire);
         if let Ok(resp) = self.http.get(format!("{base_url}/health")).send().await {
-            let _ = self.maybe_learn_clock_offset(resp.headers());
+            let _ = self.maybe_learn_clock_offset(resp.headers(), cur_offset);
         }
     }
 
@@ -2982,7 +3018,11 @@ impl SyncClient {
                 .unwrap_or_else(|e| e.into_inner());
             *g = Some((match_epoch, dl_cancel_rx.clone()));
         }
-        let _dl_cancel_guard = MatchCancelOnDrop(dl_cancel_tx);
+        let _dl_cancel_guard = MatchCancelOnDrop {
+            tx: dl_cancel_tx,
+            active_match_cancel: Arc::clone(&self.active_match_cancel),
+            match_epoch,
+        };
 
         let base_url = self
             .engine
@@ -3844,7 +3884,7 @@ impl SyncClient {
             if from_gb.is_some() {
                 from_gb
             } else if primary_url != r2_url
-                && self.engine.is_r2_allowed_for_descriptor(
+                && self.engine.is_r2_fully_allowed_for_descriptor(
                     Some(peer_id),
                     desc.has_visuals,
                     primary_has_audio,
@@ -4269,6 +4309,12 @@ impl SyncClient {
                 .await
             {
                 Ok((r2_bytes, r2_sha)) => {
+                    self.engine.downgrade_peer_descriptor_to_r2(
+                        req_epoch,
+                        peer_id,
+                        &expected_sha,
+                        hero_slug,
+                    );
                     return self
                         .verify_decode_and_apply_r2_slice(
                             req_epoch,
@@ -4891,18 +4937,66 @@ impl SyncClient {
                 .engine
                 .is_r2_allowed_for_descriptor(peer_id, false, true)
         {
-            return self
-                .fetch_direct_r2_audio_layer(
-                    &r2_url,
-                    base_clean,
-                    req_epoch,
-                    peer_id,
-                    hero_slug,
-                    descriptor_sha,
-                    &expected_audio_sha,
-                    PeerFetchSource::R2FallbackAfterGameBanana,
-                )
-                .await;
+            match self
+                .download_bounded(&r2_url, base_clean, MAX_DIRECT_SLICE_BYTES)
+                .await
+            {
+                Ok((r2_bytes, r2_sha)) => {
+                    self.engine.downgrade_peer_audio_layer_to_r2(
+                        req_epoch,
+                        peer_id,
+                        descriptor_sha,
+                        hero_slug,
+                        &expected_audio_sha,
+                    );
+                    return self
+                        .verify_decode_and_apply_r2_audio_layer(
+                            req_epoch,
+                            peer_id,
+                            hero_slug,
+                            descriptor_sha,
+                            &expected_audio_sha,
+                            r2_bytes,
+                            &r2_sha,
+                            PeerFetchSource::R2FallbackAfterGameBanana,
+                        )
+                        .await;
+                }
+                Err(DownloadFailure::Oversized) => {
+                    self.engine.mark_peer_audio_download_failed_for_epoch(
+                        req_epoch,
+                        peer_id,
+                        Some(descriptor_sha),
+                        hero_slug,
+                        "Blocked: Oversized",
+                    );
+                    return Err(PeerDownloadError::Oversized);
+                }
+                Err(DownloadFailure::UnsafeUrl(reason)) => {
+                    self.engine.mark_peer_audio_download_failed_for_epoch(
+                        req_epoch,
+                        peer_id,
+                        Some(descriptor_sha),
+                        hero_slug,
+                        "Blocked: Unsafe URL",
+                    );
+                    return Err(PeerDownloadError::UnsafeUrl(reason));
+                }
+                Err(DownloadFailure::BlockedRedirect(reason)) => {
+                    self.engine.mark_peer_audio_download_failed_for_epoch(
+                        req_epoch,
+                        peer_id,
+                        Some(descriptor_sha),
+                        hero_slug,
+                        "Blocked: Unsafe URL",
+                    );
+                    return Err(PeerDownloadError::BlockedRedirect(reason));
+                }
+                Err(_) => {
+                    // Fall through to preserve the primary GameBanana failure reason
+                    // (e.g. HashMismatch / Oversized) instead of masking it as Vanilla fallback.
+                }
+            }
         }
 
         match primary_failure {
@@ -5008,6 +5102,31 @@ impl SyncClient {
             }
         };
 
+        self.verify_decode_and_apply_r2_audio_layer(
+            req_epoch,
+            peer_id,
+            hero_slug,
+            descriptor_sha,
+            expected_audio_sha,
+            wire_bytes,
+            &wire_sha_actual,
+            source,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_decode_and_apply_r2_audio_layer(
+        &self,
+        req_epoch: u64,
+        peer_id: Option<&str>,
+        hero_slug: &str,
+        descriptor_sha: &str,
+        expected_audio_sha: &str,
+        wire_bytes: Vec<u8>,
+        wire_sha_actual: &str,
+        source: PeerFetchSource,
+    ) -> Result<PeerFetchOutcome, PeerDownloadError> {
         let format = detect_payload_format(&wire_bytes);
         if !matches!(format, PayloadFormat::Vpk | PayloadFormat::SyncBundle) {
             self.engine.mark_peer_audio_download_failed_for_epoch(

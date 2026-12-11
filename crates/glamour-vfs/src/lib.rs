@@ -1411,6 +1411,41 @@ mod tests {
         assert_eq!(st_nano.sfx_gen, 2);
         assert_eq!(st_nano.vo_gen, 0);
 
+        // Full audio-layer swap via replace_hero_audio_layer (SFX-only replacing VO+SFX):
+        // - Must clear stale VO (r0/vo_sm_000.vsnd_c) so VO does not bleed into SFX-only mod
+        // - Must still preserve visuals (mesh_00, mat_00) and model_gen=0!
+        let mut nano_sfx_r3 = BTreeMap::new();
+        nano_sfx_r3.insert(
+            "sounds/glamour/nano/r3/sfx_sm_000.vsnd_c".into(),
+            b"SFX_R3".to_vec(),
+        );
+        bank.replace_hero_audio_layer("Nano", "nano-sfx@r3", 3, nano_sfx_r3)
+            .unwrap();
+        assert!(
+            !bank.has_active_file("nano", "sounds/glamour/nano/r0/vo_sm_000.vsnd_c"),
+            "replace_hero_audio_layer must clear stale VO when swapping to an SFX-only audio mod"
+        );
+        assert!(bank.has_active_file("nano", "sounds/glamour/nano/r3/sfx_sm_000.vsnd_c"));
+        assert!(bank.has_active_file("nano", "models/glamour/nano/r0/mesh_00.vmesh_c"));
+        assert!(bank.has_active_file("nano", "models/glamour/nano/r0/mat_00.vmat_c"));
+
+        // Restore Nano VO + SFX@r2 for the subsequent merge/compact assertions below.
+        let mut nano_restore = BTreeMap::new();
+        nano_restore.insert("models/glamour/nano/r0/mesh_00.vmesh_c".into(), b"MESH_R0".to_vec());
+        nano_restore.insert("models/glamour/nano/r0/mat_00.vmat_c".into(), b"MAT_R0".to_vec());
+        nano_restore.insert("sounds/glamour/nano/r2/sfx_sm_000.vsnd_c".into(), b"SFX_R2".to_vec());
+        nano_restore.insert("sounds/glamour/nano/r0/vo_sm_000.vsnd_c".into(), b"VO_R0".to_vec());
+        bank.set_hero_state("nano", HeroActiveState::from_files("nano-restored", 2, nano_restore))
+            .unwrap();
+
+        // Startup probe read-state clearing must remove probe-induced visual/audio read flags & logs.
+        let _ = bank.read_chunk(0, 0, 64);
+        assert!(!bank.recent_reads(16).is_empty());
+        bank.clear_probe_read_state();
+        assert!(!bank.was_hero_visual_read("nano"));
+        assert!(!bank.was_hero_audio_read("nano"));
+        assert!(bank.recent_reads(16).is_empty());
+
         // Update Nano visuals to r1 via merge_hero_files: MUST NOT clobber sfx_gen=2!
         let mut nano_vis_r1 = BTreeMap::new();
         nano_vis_r1.insert("models/glamour/nano/r1/mat_00.vmat_c".into(), b"MAT_R1".to_vec());
@@ -2672,5 +2707,124 @@ mod tests {
             drop(held);
         }
         let _ = std::fs::remove_dir_all(&citadel_dir);
+    }
+
+    #[test]
+    fn round2_vfs_non_ascii_winfsp_webdav_range_sync_etag_and_gameinfo_comments() {
+        use std::io::Write;
+        use std::net::TcpStream;
+        use std::time::{Duration, Instant};
+
+        // 1. normalize_winfsp_mountpoint must never panic on non-ASCII Windows paths or UNC paths.
+        assert_eq!(
+            crate::winfsp_fs::normalize_winfsp_mountpoint(Path::new(
+                r"D:\Игры\Deadlock\game\citadel\glamour\"
+            )),
+            r"D:\Игры\Deadlock\game\citadel\glamour"
+        );
+        assert_eq!(
+            crate::winfsp_fs::normalize_winfsp_mountpoint(Path::new(
+                "D:/游戏/Deadlock/glamour/"
+            )),
+            r"D:\游戏\Deadlock\glamour"
+        );
+        assert_eq!(
+            crate::winfsp_fs::normalize_winfsp_mountpoint(Path::new(
+                r"\\?\unc\filesrv\share\glamour\"
+            )),
+            r"\\filesrv\share\glamour"
+        );
+
+        // 2. WebDAV: non-ASCII Range header must not panic, and GET waits on HeroSyncGate BEFORE ETag.
+        let stock = build_synthetic_in_memory_vpk(&[]);
+        let hero = HeroRootPaths {
+            slug: "nano".into(),
+            model_vmdl_c: None,
+            hero_soundevents_c: None,
+            vo_soundevents_c: None,
+        };
+        let bank = Arc::new(VirtualVpkBank::build(&stock, &[hero], 2, false).unwrap());
+        let dav = crate::webdav::spawn_loopback_webdav(Arc::clone(&bank), 0).unwrap();
+
+        // 2a. Non-ASCII Range header ("a€€" has multi-byte UTF-8 across byte index 6) does not panic!
+        {
+            let mut s = TcpStream::connect(dav.addr).unwrap();
+            s.write_all(
+                "GET /glamour/pak01_dir.vpk HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: a€€\r\nConnection: close\r\n\r\n"
+                    .as_bytes(),
+            )
+            .unwrap();
+            let mut raw = Vec::new();
+            s.read_to_end(&mut raw).unwrap();
+            let head = String::from_utf8_lossy(&raw[..raw.len().min(64)]);
+            assert!(
+                head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.1 416"),
+                "malformed non-ASCII Range header must respond cleanly without panicking: {head:?}"
+            );
+        }
+
+        // 2b. Arm HeroSyncGate, start GET /glamour/pak01_001.vpk, mutate state + complete sync -> ETag reflects new state!
+        let v_before = bank.state_version();
+        bank.begin_hero_sync("nano", Instant::now() + Duration::from_secs(2));
+        let addr = dav.addr;
+        let reader = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(
+                b"GET /glamour/pak01_001.vpk HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-15\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        let mut files = std::collections::BTreeMap::new();
+        files.insert("models/glamour/nano/r0/mat_00.vmat_c".into(), b"SYNCED".to_vec());
+        bank.set_hero_state("nano", HeroActiveState::from_files("synced@r0", 0, files))
+            .unwrap();
+        let v_after = bank.state_version();
+        assert!(v_after > v_before);
+        let _ = bank.complete_hero_sync("nano");
+        let resp = reader.join().unwrap();
+        assert!(resp.starts_with("HTTP/1.1 206"), "unexpected response: {resp}");
+        assert!(
+            resp.contains(&format!("-v{v_after}\"")),
+            "WebDAV ETag must reflect post-sync state_version v{v_after}, got headers: {resp}"
+        );
+        dav.stop();
+
+        // 3. gameinfo.gi block-comment & brace-sharing lines must not corrupt syntax on install or remove.
+        let gi_dir = unique_test_dir("round2_gi_comments");
+        let sample = "\"GameInfo\"\n{\n\tSearchPaths { /* comment\n\t\tGame citadel/addons\n\t\t*/ Game citadel/addons\n\t\tGame citadel\n\t}\n}\n";
+        std::fs::write(gi_dir.join("gameinfo.gi"), sample).unwrap();
+        let out = install_glamour_search_path(&gi_dir, "2026-12-10").unwrap();
+        assert!(matches!(out, PatchOutcome::Installed { .. }));
+        let patched = std::fs::read_to_string(gi_dir.join("gameinfo.gi")).unwrap();
+        let end_comment = patched.find("*/").unwrap();
+        let glamour_pos = patched.find("citadel/glamour").unwrap();
+        let addons_pos = patched[end_comment..].find("citadel/addons").unwrap() + end_comment;
+        assert!(
+            glamour_pos > end_comment && glamour_pos < addons_pos,
+            "Game citadel/glamour must land AFTER closing `*/` and BEFORE active Game citadel/addons:\n{patched}"
+        );
+        assert!(remove_glamour_search_path(&gi_dir).unwrap());
+        let restored = std::fs::read_to_string(gi_dir.join("gameinfo.gi")).unwrap();
+        assert!(!restored.contains("citadel/glamour"));
+        assert!(restored.contains("*/"));
+        assert!(restored.contains("SearchPaths {"));
+
+        // 3b. Brace-sharing removal: `Game citadel/glamour }` must preserve closing `}`!
+        let brace_sample = "\"GameInfo\"\n{\n\tSearchPaths\n\t{\n\t\tGame citadel/addons\n\t\tGame citadel/glamour }\n}\n";
+        std::fs::write(gi_dir.join("gameinfo.gi"), brace_sample).unwrap();
+        assert!(remove_glamour_search_path(&gi_dir).unwrap());
+        let after_brace = std::fs::read_to_string(gi_dir.join("gameinfo.gi")).unwrap();
+        assert!(!after_brace.contains("citadel/glamour"));
+        assert_eq!(
+            after_brace.matches('{').count(),
+            after_brace.matches('}').count(),
+            "removing brace-sharing Game citadel/glamour must keep braces balanced:\n{after_brace}"
+        );
+
+        let _ = std::fs::remove_dir_all(&gi_dir);
     }
 }

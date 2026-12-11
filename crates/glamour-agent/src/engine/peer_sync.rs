@@ -87,16 +87,48 @@ pub(super) fn is_peer_trusted(settings: &GlamourSettings, peer_id: &str) -> bool
     if settings.trusted_peers.contains(peer_id) {
         return true;
     }
-    let lowered = peer_id.trim().to_ascii_lowercase();
-    !lowered.is_empty() && settings.trusted_peers.contains(&lowered)
+    let trimmed = peer_id.trim();
+    !trimmed.is_empty()
+        && settings
+            .trusted_peers
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(trimmed))
+}
+
+pub(super) fn is_peer_hidden(settings: &GlamourSettings, peer_id: &str) -> bool {
+    if settings.hidden_peers.contains(peer_id) {
+        return true;
+    }
+    let trimmed = peer_id.trim();
+    !trimmed.is_empty()
+        && settings
+            .hidden_peers
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(trimmed))
+}
+
+pub(super) fn is_peer_muted(settings: &GlamourSettings, peer_id: &str) -> bool {
+    if settings.muted_peers.contains(peer_id) {
+        return true;
+    }
+    let trimmed = peer_id.trim();
+    !trimmed.is_empty()
+        && settings
+            .muted_peers
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(trimmed))
 }
 
 pub(super) fn is_hash_quarantined(settings: &GlamourSettings, sha256: &str) -> bool {
     if settings.quarantined_hashes.contains(sha256) {
         return true;
     }
-    let lowered = sha256.trim().to_ascii_lowercase();
-    !lowered.is_empty() && settings.quarantined_hashes.contains(&lowered)
+    let trimmed = sha256.trim();
+    !trimmed.is_empty()
+        && settings
+            .quarantined_hashes
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(trimmed))
 }
 
 fn is_trusted_gamebanana_source(
@@ -146,8 +178,8 @@ pub(super) fn peer_layer_trust_policy(
     peer_id: &str,
     desc: &HeroModDescriptor,
 ) -> PeerLayerTrustPolicy {
-    let is_hidden = settings.hidden_peers.contains(peer_id);
-    let is_muted = settings.muted_peers.contains(peer_id);
+    let is_hidden = is_peer_hidden(settings, peer_id);
+    let is_muted = is_peer_muted(settings, peer_id);
     let trusted_peer = is_peer_trusted(settings, peer_id);
     let prefer_local = settings.prefers_local_for(hero_slug);
 
@@ -178,7 +210,7 @@ pub(super) fn peer_layer_trust_policy(
         let al_trusted = al_gb || trusted_peer || settings.allow_stranger_custom_audio;
         let non_trust_non_mute_ok =
             !al_quarantined && !prefer_local && !al_streamer_blocked && !al_nsfw_blocked;
-        let allowed_if_unmuted = non_trust_non_mute_ok && al_trusted;
+        let allowed_if_unmuted = !is_hidden && non_trust_non_mute_ok && al_trusted;
         let allowed = allowed_if_unmuted && !is_muted;
         let blocked_only_untrusted =
             !is_hidden && !is_muted && non_trust_non_mute_ok && !al_trusted;
@@ -203,7 +235,7 @@ pub(super) fn peer_layer_trust_policy(
             && !prefer_local
             && !primary_streamer_blocked
             && !primary_nsfw_blocked;
-        let allowed_if_unmuted = non_trust_non_mute_ok && primary_aud_trusted;
+        let allowed_if_unmuted = !is_hidden && non_trust_non_mute_ok && primary_aud_trusted;
         let allowed = allowed_if_unmuted && !is_muted;
         let blocked_only_untrusted =
             !is_hidden && !is_muted && non_trust_non_mute_ok && !primary_aud_trusted;
@@ -227,7 +259,10 @@ pub(super) fn peer_layer_trust_policy(
 
     let overall_blocked_reason = if is_hidden {
         Some("Hidden")
-    } else if visuals_allowed || audio_allowed || audio_allowed_if_unmuted {
+    } else if visuals_allowed
+        || audio_allowed
+        || (desc.audio_layer.is_none() && audio_allowed_if_unmuted)
+    {
         None
     } else if prefer_local {
         Some("Prefer Local")
@@ -243,6 +278,8 @@ pub(super) fn peer_layer_trust_policy(
         } else {
             audio_block_reason
         }
+    } else if is_muted && audio_allowed_if_unmuted {
+        Some("Vanilla fallback")
     } else {
         audio_block_reason
     };
@@ -290,39 +327,40 @@ impl GlamourEngine {
         muted: Option<bool>,
         trusted: Option<bool>,
     ) -> Result<Vec<(String, HeroModDescriptor)>> {
+        let norm_peer_id = peer_id.trim().to_ascii_lowercase();
         let mut affected_heroes = Vec::new();
         let mut to_fetch = Vec::new();
         let audio_only_change = hidden.is_none() && trusted.is_none() && muted.is_some();
         let (bumped_sound, new_sound_gen) = {
             let mut st = self.state.write().unwrap();
             if let Some(h) = hidden {
-                if h {
-                    st.settings.hidden_peers.insert(peer_id.to_string());
-                } else {
-                    st.settings.hidden_peers.remove(peer_id);
+                st.settings
+                    .hidden_peers
+                    .retain(|p| !p.eq_ignore_ascii_case(&norm_peer_id));
+                if h && !norm_peer_id.is_empty() {
+                    st.settings.hidden_peers.insert(norm_peer_id.clone());
                 }
             }
             if let Some(m) = muted {
-                if m {
-                    st.settings.muted_peers.insert(peer_id.to_string());
-                } else {
-                    st.settings.muted_peers.remove(peer_id);
+                st.settings
+                    .muted_peers
+                    .retain(|p| !p.eq_ignore_ascii_case(&norm_peer_id));
+                if m && !norm_peer_id.is_empty() {
+                    st.settings.muted_peers.insert(norm_peer_id.clone());
                 }
             }
             if let Some(t) = trusted {
-                if t {
-                    st.settings.trusted_peers.insert(peer_id.to_string());
+                st.settings
+                    .trusted_peers
+                    .retain(|p| !p.eq_ignore_ascii_case(&norm_peer_id));
+                if t && !norm_peer_id.is_empty() {
+                    st.settings.trusted_peers.insert(norm_peer_id.clone());
                 } else {
-                    st.settings
-                        .trusted_peers
-                        .retain(|p| !p.eq_ignore_ascii_case(peer_id));
-                    st.settings
-                        .trusted_peer_names
-                        .remove(&peer_id.to_ascii_lowercase());
+                    st.settings.trusted_peer_names.remove(&norm_peer_id);
                     st.settings.trusted_peer_names.remove(peer_id);
                 }
             }
-            let _ = st.settings.save(&self.config_path);
+            let _ = self.save_settings_preserving_disk_names(&mut st);
 
             let mut bumped = if muted.is_some() {
                 advance_sound_gen(&mut st);
@@ -337,11 +375,11 @@ impl GlamourEngine {
             let mut need_cached_audio_rotation = false;
 
             for (slug, peer) in &mut st.peers_by_hero {
-                if peer.peer_id != peer_id {
+                if !peer.peer_id.eq_ignore_ascii_case(&norm_peer_id) {
                     continue;
                 }
                 let policy =
-                    peer_layer_trust_policy(&settings_snap, slug, peer_id, &peer.descriptor);
+                    peer_layer_trust_policy(&settings_snap, slug, &peer.peer_id, &peer.descriptor);
                 peer.audio_pending_approval = policy.audio_pending_approval;
 
                 if let Some(reason) = policy.overall_blocked_reason {
@@ -492,20 +530,35 @@ impl GlamourEngine {
         let mut confirmed_to_broadcast: Option<String> = None;
         let mut reapply_stale: Vec<String> = Vec::new();
         let mut to_fetch: Vec<(String, HeroModDescriptor)> = Vec::new();
-        let sound_gen;
-        {
+        let (sound_gen, rotated_audio) = {
             let mut st = self.state.write().unwrap();
-            sound_gen = st.sound_gen;
             let mut roster_changed = false;
+            let mut local_hero_needs_audio_rotation = false;
 
             if let Some(lh) = local_hero_slug {
                 let normalized = normalize_hero_slug(&lh);
                 if !normalized.is_empty()
                     && st.local_hero_slug.as_deref() != Some(normalized.as_str())
                 {
-                    st.local_hero_slug = Some(normalized.clone());
-                    confirmed_to_broadcast = Some(normalized);
+                    let prev_local = st.local_hero_slug.replace(normalized.clone());
+                    confirmed_to_broadcast = Some(normalized.clone());
                     roster_changed = true;
+                    // Re-apply our newly confirmed local hero (and any previous local hero) so
+                    // `vanilla_when_peer_unmodded = true` immediately restores the local player's
+                    // own skin and audio instead of leaving them vanilla for the entire match.
+                    if st.in_match {
+                        if let Some(prev) = prev_local {
+                            reapply_stale.push(prev);
+                        }
+                        reapply_stale.push(normalized.clone());
+                        if st.settings.enabled
+                            && st.settings.vanilla_when_peer_unmodded
+                            && st.mount_mode.as_deref() != Some("direct")
+                            && super::loadout::resolve_selected_audio_id(&st, &normalized).is_some()
+                        {
+                            local_hero_needs_audio_rotation = true;
+                        }
+                    }
                 }
             }
             if !players.is_empty() {
@@ -516,9 +569,16 @@ impl GlamourEngine {
                         continue;
                     }
                     let safe_name = sanitize_display_text(&p.player_name, 48);
-                    // Preserve `"Player <id>"` fallback instead of replacing with empty/"Unnamed".
+                    // Preserve any previously known non-empty player name rather than clobbering
+                    // it with an empty/"Unnamed" transient roster report.
                     if safe_name.trim().is_empty() || safe_name.eq_ignore_ascii_case("unnamed") {
-                        next_roster.insert(slug, String::new());
+                        let preserved = st
+                            .roster_names_by_hero
+                            .get(&slug)
+                            .filter(|existing| !existing.trim().is_empty())
+                            .cloned()
+                            .unwrap_or_default();
+                        next_roster.insert(slug, preserved);
                     } else {
                         next_roster.insert(slug, safe_name);
                     }
@@ -586,11 +646,32 @@ impl GlamourEngine {
                     }
                 }
             }
-        }
+            let stale_had_mounted_audio = st.mount_mode.as_deref() != Some("direct")
+                && reapply_stale.iter().any(|slug| {
+                    self.bank
+                        .active_hero_files(slug)
+                        .is_some_and(|(_, files)| files.keys().any(|k| k.starts_with("sounds/")))
+                });
+            let rotated = if local_hero_needs_audio_rotation || stale_had_mounted_audio {
+                advance_sound_gen(&mut st);
+                true
+            } else {
+                false
+            };
+            (st.sound_gen, rotated)
+        };
         if !reapply_stale.is_empty() {
             let unique_stale: HashSet<String> = reapply_stale.into_iter().collect();
-            for stale in unique_stale {
-                let _ = self.reapply_hero_effective_state(&stale, sound_gen);
+            for stale in &unique_stale {
+                let _ = self.reapply_hero_effective_state(stale, sound_gen);
+            }
+            if rotated_audio {
+                self.bank.reset_audio_read_tracker();
+                for other_slug in self.catalog.heroes.keys() {
+                    if !unique_stale.contains(other_slug) {
+                        let _ = self.reapply_hero_audio_only(other_slug, sound_gen);
+                    }
+                }
             }
             self.update_crash_sentinel();
         }
@@ -895,7 +976,7 @@ impl GlamourEngine {
         deadline: Instant,
     ) -> Vec<(String, String, HeroModDescriptor)> {
         let mut reapply_stale = Vec::new();
-        let (to_fetch, sound_gen) = {
+        let (to_fetch, sound_gen, rotated_audio) = {
             let mut st = self.state.write().unwrap();
             if let Some(ep) = req_epoch
                 && (!st.in_match || st.match_epoch != ep)
@@ -903,7 +984,6 @@ impl GlamourEngine {
                 return Vec::new();
             }
             st.last_room_peers = peers.to_vec();
-            let sg = st.sound_gen;
             if !st.settings.enabled {
                 self.bank.release_match_handshake();
                 return Vec::new();
@@ -945,12 +1025,32 @@ impl GlamourEngine {
                     any_waiting_unconfirmed_remote
                 );
             }
-            (fetched, sg)
+            let stale_had_mounted_audio = st.mount_mode.as_deref() != Some("direct")
+                && reapply_stale.iter().any(|slug| {
+                    self.bank
+                        .active_hero_files(slug)
+                        .is_some_and(|(_, files)| files.keys().any(|k| k.starts_with("sounds/")))
+                });
+            let rotated = if stale_had_mounted_audio {
+                advance_sound_gen(&mut st);
+                true
+            } else {
+                false
+            };
+            (fetched, st.sound_gen, rotated)
         };
         if !reapply_stale.is_empty() {
             let unique: HashSet<String> = reapply_stale.into_iter().collect();
-            for stale in unique {
-                let _ = self.reapply_hero_effective_state(&stale, sound_gen);
+            for stale in &unique {
+                let _ = self.reapply_hero_effective_state(stale, sound_gen);
+            }
+            if rotated_audio {
+                self.bank.reset_audio_read_tracker();
+                for other_slug in self.catalog.heroes.keys() {
+                    if !unique.contains(other_slug) {
+                        let _ = self.reapply_hero_audio_only(other_slug, sound_gen);
+                    }
+                }
             }
             self.update_crash_sentinel();
         }
@@ -1065,15 +1165,27 @@ impl GlamourEngine {
                 {
                     continue;
                 }
+                if is_confirmed {
+                    claimed_confirmed.insert(slug.clone());
+                    // Evict any earlier speculative record from another peer on this confirmed
+                    // hero slot, even when the confirmed peer is playing vanilla (no mod on `slug`).
+                    if st
+                        .peers_by_hero
+                        .get(slug)
+                        .is_some_and(|rec| rec.peer_id != peer.device_id)
+                    {
+                        st.peers_by_hero.remove(slug);
+                        self.bank.complete_hero_sync(slug);
+                        reapply_stale.push(slug.clone());
+                    }
+                }
                 let Some(desc) = peer.mods.get(slug) else {
                     continue;
                 };
                 if st.local_hero_slug.as_deref() == Some(slug.as_str()) {
                     continue;
                 }
-                if is_confirmed {
-                    claimed_confirmed.insert(slug.clone());
-                } else {
+                if !is_confirmed {
                     claimed_speculative.insert(slug.clone());
                 }
 
@@ -1138,7 +1250,17 @@ impl GlamourEngine {
                     } else {
                         None
                     };
-                    st.peers_by_hero.insert(
+                    // If replacing an already-mounted peer/mod on this hero slot, revert the old
+                // bank assets cleanly before fetching the replacement so a failed replacement
+                // can never leak the previous peer's mounted assets or break crash-sentinel tracking.
+                if st
+                    .peers_by_hero
+                    .get(slug)
+                    .is_some_and(|e| e.mounted_in_bank || e.status == "Loaded")
+                {
+                    reapply_stale.push(slug.clone());
+                }
+                st.peers_by_hero.insert(
                         slug.clone(),
                         ActivePeerRecord {
                             peer_id: peer.device_id.clone(),
@@ -1298,6 +1420,16 @@ impl GlamourEngine {
                 } else {
                     None
                 };
+                // If replacing an already-mounted peer/mod on this hero slot, revert the old
+                // bank assets cleanly before fetching the replacement so a failed replacement
+                // can never leak the previous peer's mounted assets or break crash-sentinel tracking.
+                if st
+                    .peers_by_hero
+                    .get(slug)
+                    .is_some_and(|e| e.mounted_in_bank || e.status == "Loaded")
+                {
+                    reapply_stale.push(slug.clone());
+                }
                 st.peers_by_hero.insert(
                     slug.clone(),
                     ActivePeerRecord {
@@ -1741,13 +1873,19 @@ impl GlamourEngine {
                         .overall_blocked_reason
                         .filter(|&reason| reason != "Hidden")
                 };
+                let peer_audio_layer_mounted = |p: &ActivePeerRecord| {
+                    policy.audio_allowed
+                        && p.descriptor.audio_layer.is_some()
+                        && p.audio_verified
+                        && p.audio_status.as_deref() == Some("Loaded")
+                };
                 if let Some(reason) = blocked_reason {
                     if let Some(p) = st.peers_by_hero.get_mut(hero_slug) {
                         if !is_quarantined {
                             p.verified = true;
                             p.cached_vpk_path = Some(blob_path);
                         }
-                        p.mounted_in_bank = false;
+                        p.mounted_in_bank = peer_audio_layer_mounted(p);
                         p.missed_window = false;
                         p.status = reason.into();
                         p.audio_pending_approval = policy.audio_pending_approval;
@@ -1758,7 +1896,7 @@ impl GlamourEngine {
                     return Ok(false);
                 }
 
-                let is_hidden = st.settings.hidden_peers.contains(&peer_rec.peer_id);
+                let is_hidden = is_peer_hidden(&st.settings, &peer_rec.peer_id);
                 let is_direct = st.mount_mode.as_deref() == Some("direct");
                 let use_decoupled_audio = peer_rec.descriptor.audio_layer.is_some();
                 let allow_vis = policy.visuals_allowed && !visual_files.is_empty();
@@ -1787,7 +1925,7 @@ impl GlamourEngine {
                         if let Some(p) = st.peers_by_hero.get_mut(hero_slug) {
                             p.verified = true;
                             p.cached_vpk_path = Some(blob_path);
-                            p.mounted_in_bank = false;
+                            p.mounted_in_bank = peer_audio_layer_mounted(p);
                             p.status = "Vanilla fallback".into();
                             p.audio_pending_approval = policy.audio_pending_approval;
                         }
@@ -1800,7 +1938,7 @@ impl GlamourEngine {
                     if let Some(p) = st.peers_by_hero.get_mut(hero_slug) {
                         p.verified = true;
                         p.cached_vpk_path = Some(blob_path);
-                        p.mounted_in_bank = false;
+                        p.mounted_in_bank = peer_audio_layer_mounted(p);
                         p.missed_window = false;
                         p.audio_pending_approval = policy.audio_pending_approval;
                         p.status = if is_hidden {
@@ -1834,6 +1972,25 @@ impl GlamourEngine {
                     if allow_aud {
                         final_files.extend(prepared_audio);
                     }
+                    let wants_decoupled_audio =
+                        use_decoupled_audio && peer_rec.audio_verified && policy.audio_allowed;
+                    let mut preserved_decoupled_audio = false;
+                    // Preserve any already-mounted decoupled audio layer atomically BEFORE
+                    // `set_hero_state` and `gate_guard.complete()` so Deadlock never observes a
+                    // transient vanilla-audio gap when the primary skin finishes second.
+                    if wants_decoupled_audio
+                        && rotated_to_sg.is_none()
+                        && let Some((active_gen, active_files)) =
+                            self.bank.active_hero_files(hero_slug)
+                        && active_gen == mount_sound_gen
+                    {
+                        for (k, v) in active_files {
+                            if k.starts_with("sounds/") || k.ends_with(".vsndevts_c") {
+                                final_files.insert(k, v);
+                                preserved_decoupled_audio = true;
+                            }
+                        }
+                    }
                     let label =
                         format!("peer:{}@r{mount_sound_gen}", short_prefix(expected_sha256, 8));
                     if let Err(e) = self.bank.set_hero_state(
@@ -1841,7 +1998,7 @@ impl GlamourEngine {
                         HeroActiveState::from_files(label, mount_sound_gen, final_files),
                     ) {
                         if let Some(p) = st.peers_by_hero.get_mut(hero_slug) {
-                            p.mounted_in_bank = false;
+                            p.mounted_in_bank = peer_audio_layer_mounted(p);
                             p.status = "Blocked: Corrupt VPK".into();
                         }
                         let _ = gate_guard.complete();
@@ -1862,9 +2019,8 @@ impl GlamourEngine {
                     } else {
                         "Loaded"
                     };
-                    let reapply_decoupled_audio = use_decoupled_audio
-                        && peer_rec.audio_verified
-                        && policy.audio_allowed;
+                    let reapply_decoupled_audio =
+                        wants_decoupled_audio && !preserved_decoupled_audio;
                     if let Some(peer) = st.peers_by_hero.get_mut(hero_slug) {
                         peer.cached_vpk_path = Some(blob_path);
                         peer.verified = true;
@@ -2280,7 +2436,7 @@ impl GlamourEngine {
                         short_prefix(expected_audio_sha256, 8)
                     );
                     let mount_res = if peer_rec.mounted_in_bank || policy.visuals_allowed {
-                        self.bank.replace_hero_audio_gen(
+                        self.bank.replace_hero_audio_layer(
                             hero_slug,
                             label,
                             mount_sound_gen,
@@ -2301,7 +2457,7 @@ impl GlamourEngine {
                         return Err(e.into());
                     }
 
-                    let is_hidden = st.settings.hidden_peers.contains(&peer_rec.peer_id);
+                    let is_hidden = is_peer_hidden(&st.settings, &peer_rec.peer_id);
                     if let Some(peer) = st.peers_by_hero.get_mut(hero_slug) {
                         peer.cached_audio_vpk_path = Some(blob_path);
                         peer.audio_verified = true;
@@ -2488,7 +2644,10 @@ impl GlamourEngine {
         if let Some(peer) = st.peers_by_hero.get_mut(hero_slug) {
             peer.status = status.to_string();
             peer.missed_window = missed;
-            peer.mounted_in_bank = false;
+            // Preserve `mounted_in_bank` when an independent decoupled audio_layer is mounted.
+            peer.mounted_in_bank = peer.descriptor.audio_layer.is_some()
+                && peer.audio_verified
+                && peer.audio_status.as_deref() == Some("Loaded");
             return true;
         }
         false

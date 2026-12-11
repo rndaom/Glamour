@@ -25,6 +25,11 @@ import {
 import { formatBytes, formatMegabytes } from './copy';
 import { Checkbox, Disclosure, Segmented, SwitchRow, useNotice } from './ui';
 
+type WardrobeUpdater =
+  | WardrobeOverview
+  | null
+  | ((prev: WardrobeOverview | null) => WardrobeOverview | null);
+
 interface SettingsViewProps {
   appInfo: AppInfo | null;
   wardrobe: WardrobeOverview | null;
@@ -32,7 +37,7 @@ interface SettingsViewProps {
   anchor: string | null;
   onUpdate: (update: UpdateCheckResult) => void;
   onSettingsChange: (settings: GlamourSettings) => void;
-  onWardrobe: (overview: WardrobeOverview) => void;
+  onWardrobe: (updater: WardrobeUpdater) => void;
   onWardrobeRefresh: () => void;
   onStatusRefresh: () => Promise<LiveRuntimeStatus | null>;
 }
@@ -322,7 +327,7 @@ function MatchSection({
   settings: GlamourSettings;
   wardrobe: WardrobeOverview | null;
   onPatch: (p: GlamourSettingsPatch) => Promise<boolean>;
-  onWardrobe: (overview: WardrobeOverview) => void;
+  onWardrobe: (updater: WardrobeUpdater) => void;
   onNotice: (text: string) => void;
 }) {
   const [wait, setWait] = useState(settings.maxDownloadWaitMs);
@@ -364,7 +369,7 @@ function MatchSection({
     setClearing(true);
     try {
       const res = await clearPeerCache();
-      if (wardrobe) onWardrobe({ ...wardrobe, stats: res.stats });
+      onWardrobe((prev) => (prev ? { ...prev, stats: res.stats } : prev));
       onNotice(res.freedBytes > 0 ? `Cleared ${formatBytes(res.freedBytes)}.` : 'The cache was already empty.');
     } catch {
       onNotice('The cache could not be cleared. Close Deadlock and try again.');
@@ -636,7 +641,7 @@ function PeopleSection({
                 value={friendName}
                 placeholder="Name (optional)"
                 aria-label="Friend name"
-                maxLength={40}
+                maxLength={32}
                 onChange={(e) => setFriendName(e.target.value)}
               />
             </label>

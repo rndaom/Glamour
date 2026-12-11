@@ -146,18 +146,33 @@
     pushTitle("GLAMOUR_STATUS:" + seq + ":" + JSON.stringify(payload), "status");
   }
 
+  function encodeTitleSafeJson(rawText) {
+    try {
+      var compact = JSON.stringify(JSON.parse(rawText));
+      if (typeof compact !== "string") return rawText;
+      return compact.replace(/[ \u007f-\uffff]/g, function (ch) {
+        var hex = ch.charCodeAt(0).toString(16);
+        while (hex.length < 4) hex = "0" + hex;
+        return "\\u" + hex;
+      });
+    } catch (e) {
+      return rawText;
+    }
+  }
+
   function relayAgentPayload(rawText) {
     if (typeof rawText !== "string" || !rawText) return;
     var kind = classifyPayloadKind(rawText);
     var seq = outSeq++;
-    if (rawText.length <= CHUNK_LIMIT) {
-      enqueueMessage(kind, ["GLAMOUR:1:" + seq + ":" + rawText]);
+    var safeText = encodeTitleSafeJson(rawText);
+    if (safeText.length <= CHUNK_LIMIT) {
+      enqueueMessage(kind, ["GLAMOUR:1:" + seq + ":" + safeText]);
       return;
     }
-    var total = Math.ceil(rawText.length / CHUNK_LIMIT);
+    var total = Math.ceil(safeText.length / CHUNK_LIMIT);
     var frames = [];
     for (var i = 0; i < total; i++) {
-      var slice = rawText.slice(i * CHUNK_LIMIT, (i + 1) * CHUNK_LIMIT);
+      var slice = safeText.slice(i * CHUNK_LIMIT, (i + 1) * CHUNK_LIMIT);
       frames.push("GLAMOUR:C:" + seq + ":" + i + "/" + total + ":" + slice);
     }
     enqueueMessage(kind, frames);
@@ -189,6 +204,20 @@
     return fetch(url, opts).finally(function () {
       if (timer) clearTimeout(timer);
     });
+  }
+
+  function attachCmdSeq(cmdJson, cmdSeq) {
+    if (typeof cmdSeq !== "number" || !isFinite(cmdSeq) || cmdSeq <= 0) {
+      return cmdJson;
+    }
+    try {
+      var parsed = JSON.parse(cmdJson);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.seq === undefined) {
+        parsed.seq = cmdSeq;
+        return JSON.stringify(parsed);
+      }
+    } catch (e) {}
+    return cmdJson;
   }
 
   function isIdempotentCommand(cmdJson) {
@@ -342,7 +371,7 @@
         var queuedForReplay = false;
         if (queueOnTransportError && !wsConnected && isIdempotentCommand(cmdJson)) {
           if (pendingCommands.length < 16) {
-            pendingCommands.push(cmdJson);
+            pendingCommands.push(attachCmdSeq(cmdJson, cmdSeq));
             queuedForReplay = true;
           }
         }
@@ -444,7 +473,7 @@
     if (!cmdJson) return;
     if (ws && ws.readyState === 1) {
       try {
-        ws.send(cmdJson);
+        ws.send(attachCmdSeq(cmdJson, cmdSeq));
         return;
       } catch (e) {}
     }

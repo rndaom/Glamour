@@ -1836,4 +1836,166 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn live_settings_sync_preserves_friend_nicknames_server_url_unquarantine_and_roster_names() {
+        let Some(stock_path) = discover_stock_vpk_path() else {
+            return;
+        };
+        let base = std::env::temp_dir().join(format!(
+            "glamour-settings-sync-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let addons = base.join("addons");
+        let library = base.join("library");
+        let cache_dir = base.join("cache");
+        std::fs::create_dir_all(&addons).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let settings_path = base.join("settings.json");
+        let q1 = "a".repeat(64);
+        let q2 = "b".repeat(64);
+        let mut init_settings = crate::config::GlamourSettings::default();
+        init_settings.quarantined_hashes.insert(q1.clone());
+        init_settings.quarantined_hashes.insert(q2.clone());
+        init_settings.save(&settings_path).unwrap();
+
+        let stock = Arc::new(VpkArchive::open(&stock_path).unwrap());
+        let engine = GlamourEngine::initialize(
+            DeviceIdentity::generate(),
+            stock,
+            &addons,
+            &library,
+            settings_path.clone(),
+            cache_dir,
+            BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+
+        // 1. Desktop writes a friend nickname to settings.json then forwards SetPeerOverride
+        //    (uppercase peer_id) to live agent: nickname MUST survive and peer_id normalizes!
+        let friend_upper = "C".repeat(64);
+        let friend_lower = friend_upper.to_ascii_lowercase();
+        let mut disk = crate::config::GlamourSettings::load_or_default(&settings_path);
+        disk.trusted_peers.insert(friend_lower.clone());
+        disk.trusted_peer_names
+            .insert(friend_lower.clone(), "BestFriend".into());
+        disk.save(&settings_path).unwrap();
+
+        engine
+            .handle_ui_command(UiCommand::SetPeerOverride {
+                peer_id: friend_upper.clone(),
+                hidden: Some(true),
+                muted: Some(true),
+                trusted: Some(true),
+            })
+            .unwrap();
+        let saved_after_override = crate::config::GlamourSettings::load_or_default(&settings_path);
+        assert!(saved_after_override.trusted_peers.contains(&friend_lower));
+        assert!(saved_after_override.hidden_peers.contains(&friend_lower));
+        assert!(saved_after_override.muted_peers.contains(&friend_lower));
+        assert_eq!(
+            saved_after_override
+                .trusted_peer_names
+                .get(&friend_lower)
+                .map(String::as_str),
+            Some("BestFriend"),
+            "live SetPeerOverride must preserve Desktop-written friend nickname"
+        );
+
+        // 2. UpdateSettings with server_url persists cleanly without being clobbered.
+        engine
+            .handle_ui_command(UiCommand::UpdateSettings {
+                patch: crate::config::SettingsPatch {
+                    server_url: Some("http://127.0.0.1:8787/".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let saved_after_url = crate::config::GlamourSettings::load_or_default(&settings_path);
+        assert_eq!(saved_after_url.server_url, "http://127.0.0.1:8787");
+        assert_eq!(engine.effective_server_url(), "http://127.0.0.1:8787");
+
+        // 3. UnquarantineHash removes one hash, then clears all, and persists to disk.
+        engine
+            .handle_ui_command(UiCommand::UnquarantineHash {
+                hash: Some(q1.to_ascii_uppercase()),
+            })
+            .unwrap();
+        let saved_after_unq1 = crate::config::GlamourSettings::load_or_default(&settings_path);
+        assert!(!saved_after_unq1.quarantined_hashes.contains(&q1));
+        assert!(saved_after_unq1.quarantined_hashes.contains(&q2));
+
+        engine
+            .handle_ui_command(UiCommand::UnquarantineHash { hash: None })
+            .unwrap();
+        let saved_after_unq_all = crate::config::GlamourSettings::load_or_default(&settings_path);
+        assert!(saved_after_unq_all.quarantined_hashes.is_empty());
+
+        // 4. Transient empty/Unnamed roster report must preserve a previously known player name.
+        let _ = engine.on_match_found("910001".into());
+        let peer_desc = HeroModDescriptor {
+            hero_slug: "atlas".into(),
+            slice_sha256: "d".repeat(64),
+            source: "r2".into(),
+            gb_mod_id: None,
+            gb_file_id: None,
+            download_url: Some(format!("/v1/slices/{}", "d".repeat(64))),
+            display_name: "Abrams Mod".into(),
+            byte_size: 2048,
+            has_visuals: true,
+            has_audio: false,
+            nsfw: false,
+            verified_sfw: false,
+            audio_layer: None,
+            report_count: None,
+        };
+        let mut pmods = BTreeMap::new();
+        pmods.insert("atlas".into(), peer_desc);
+        let _ = engine.process_room_state(
+            &[PeerStateWire {
+                device_id: friend_lower.clone(),
+                roster_heroes: vec!["atlas".into()],
+                confirmed_hero: Some("atlas".into()),
+                mods: pmods,
+            }],
+            Instant::now() + Duration::from_secs(2),
+        );
+        engine
+            .handle_ui_command(UiCommand::ReportRoster {
+                local_hero_slug: Some("nano".into()),
+                players: vec![crate::config::RosterPlayerReport {
+                    hero_slug: "atlas".into(),
+                    player_name: "RealPlayerName".into(),
+                    is_local: false,
+                    team: "friendly".into(),
+                }],
+            })
+            .unwrap();
+        assert_eq!(
+            engine.snapshot().match_state.peers[0].player_name,
+            "RealPlayerName"
+        );
+        engine
+            .handle_ui_command(UiCommand::ReportRoster {
+                local_hero_slug: Some("nano".into()),
+                players: vec![crate::config::RosterPlayerReport {
+                    hero_slug: "atlas".into(),
+                    player_name: "".into(),
+                    is_local: false,
+                    team: "friendly".into(),
+                }],
+            })
+            .unwrap();
+        assert_eq!(
+            engine.snapshot().match_state.peers[0].player_name,
+            "RealPlayerName",
+            "transient empty roster report must not wipe previously known real player name"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

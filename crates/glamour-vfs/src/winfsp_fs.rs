@@ -721,7 +721,7 @@ pub fn validate_open_options(
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn normalize_winfsp_mountpoint(path: &Path) -> String {
     let mut normalized = path.to_string_lossy().replace('/', "\\");
-    if normalized.len() >= 8 && normalized[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    if normalized.len() >= 8 && normalized.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
         normalized = format!(r"\\{}", &normalized[8..]);
     } else if let Some(rest) = normalized
         .strip_prefix(r"\\?\")
@@ -1483,6 +1483,8 @@ mod win32 {
         bank: Arc<VirtualVpkBank>,
         mountpoint: &Path,
     ) -> std::result::Result<WinFspMountHandle, String> {
+        let normalized_mp = normalize_winfsp_mountpoint(mountpoint);
+        let mp_w = to_wide_null(&normalized_mp);
         let (module, api) = load_winfsp_library()?;
         let security_descriptor = match build_readonly_security_descriptor() {
             Ok(sd) => sd,
@@ -1522,8 +1524,6 @@ mod win32 {
             (*fs).user_context = ctx_ptr as *mut c_void;
         }
 
-        let normalized_mp = normalize_winfsp_mountpoint(mountpoint);
-        let mp_w = to_wide_null(&normalized_mp);
         let status = unsafe { (api.set_mount_point)(fs, mp_w.as_ptr()) };
         if status < 0 {
             unsafe {
@@ -1573,6 +1573,9 @@ mod win32 {
             handle.stop();
             return Err(format!("WinFsp live mount probe failed: {e}"));
         }
+        // Clear read tracker and log entries caused by the startup probe so the first hero
+        // chunk does not look already-read before Deadlock opens it.
+        handle.bank.clear_probe_read_state();
 
         Ok(handle)
     }

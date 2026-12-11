@@ -6,7 +6,7 @@
 //! `Game citadel` if `addons` is absent) while preserving Valve's `PGIVersion` token and all
 //! unrelated lines/comments verbatim.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -34,20 +34,22 @@ pub fn install_glamour_search_path(
     let raw = std::fs::read_to_string(&gi_path)?;
 
     let parsed = parse_search_paths(&raw);
-    let legacy_to_remove = parsed.removable_legacy_synclock_lines();
+    let legacy_entries: Vec<&SearchPathEntry> = parsed.legacy_synclock_entries();
 
     // Verify anchor exists BEFORE creating any backup file.
-    let anchor_line_idx = parsed.first_anchor_line().ok_or_else(|| {
+    let anchor = parsed.first_anchor_entry().ok_or_else(|| {
         Error::GameInfo(
             "could not find 'Game citadel/addons' or 'Game citadel' inside SearchPaths in gameinfo.gi"
                 .into(),
         )
     })?;
 
-    let glamour_lines = parsed.glamour_entry_lines();
-    let already_properly_placed = glamour_lines.len() == 1
-        && glamour_lines[0] < anchor_line_idx
-        && legacy_to_remove.is_empty();
+    let glamour_entries = parsed.glamour_entries();
+    let already_properly_placed = glamour_entries.len() == 1
+        && (glamour_entries[0].line_idx < anchor.line_idx
+            || (glamour_entries[0].line_idx == anchor.line_idx
+                && glamour_entries[0].key_start < anchor.key_start))
+        && legacy_entries.is_empty();
     if already_properly_placed {
         return Ok(PatchOutcome::AlreadyInstalled);
     }
@@ -71,7 +73,7 @@ pub fn install_glamour_search_path(
 
     // Preserve each original line's exact ending (CRLF or LF); use anchor line's ending for insertion.
     let raw_lines: Vec<&str> = split_lines_preserving_endings(&raw);
-    let anchor_raw = raw_lines[anchor_line_idx];
+    let anchor_raw = raw_lines[anchor.line_idx];
     let anchor_ending = if anchor_raw.ends_with("\r\n") {
         "\r\n"
     } else if anchor_raw.ends_with('\n') {
@@ -82,31 +84,67 @@ pub fn install_glamour_search_path(
         "\n"
     };
     let indent = leading_whitespace(anchor_raw);
-    let inserted_line = if indent.is_empty() {
-        format!("\t\t\tGame\t\t\t\tcitadel/glamour{anchor_ending}")
-    } else {
-        format!("{indent}Game\t\t\t\tcitadel/glamour{anchor_ending}")
-    };
+    let inserted_indent = if indent.is_empty() { "\t\t\t" } else { indent };
+    let inserted_line = format!("{inserted_indent}Game\t\t\t\tcitadel/glamour{anchor_ending}");
 
-    // If `citadel/glamour` was misplaced below `addons` or duplicated, remove the misplaced/duplicate
-    // removable lines and re-insert strictly above `anchor_line_idx`.
-    let mut to_skip = legacy_to_remove;
-    let mut need_insert = !parsed.has_glamour_line();
-    if !already_properly_placed && parsed.has_glamour_line() {
-        let removable = parsed.removable_only_glamour_lines();
-        if !removable.is_empty() {
-            to_skip.extend(removable);
-            need_insert = true;
+    // Collect every entry to remove (all legacy `citadel/synclock` entries plus misplaced/duplicate
+    // `citadel/glamour` entries). Standalone lines are deleted whole; entries sharing a line with
+    // `{`, `}`, `/*`, `*/`, or sibling entries have only their key/value token span excised.
+    let mut remove_by_line: HashMap<usize, Vec<(usize, usize, bool)>> = HashMap::new();
+    for e in &legacy_entries {
+        remove_by_line
+            .entry(e.line_idx)
+            .or_default()
+            .push((e.key_start, e.val_end, e.can_delete_whole_line()));
+    }
+    let need_insert = !already_properly_placed;
+    if !already_properly_placed {
+        for e in &glamour_entries {
+            remove_by_line
+                .entry(e.line_idx)
+                .or_default()
+                .push((e.key_start, e.val_end, e.can_delete_whole_line()));
         }
     }
 
     let mut updated = String::with_capacity(raw.len() + inserted_line.len());
     for (idx, line) in raw_lines.iter().enumerate() {
-        if to_skip.contains(&idx) {
+        let is_anchor = need_insert && idx == anchor.line_idx;
+        if let Some(spans) = remove_by_line.get(&idx) {
+            if !is_anchor && spans.len() == 1 && spans[0].2 {
+                continue;
+            }
+            let (cleaned, anchor_key_offset) = excise_line_spans(
+                line,
+                spans,
+                if is_anchor { Some(anchor.key_start) } else { None },
+            );
+            if is_anchor {
+                emit_line_with_anchor_insert(
+                    &mut updated,
+                    &cleaned,
+                    anchor,
+                    anchor_key_offset.unwrap_or(anchor.key_start),
+                    &inserted_line,
+                    inserted_indent,
+                    anchor_ending,
+                );
+            } else {
+                updated.push_str(&cleaned);
+            }
             continue;
         }
-        if need_insert && idx == anchor_line_idx {
-            updated.push_str(&inserted_line);
+        if is_anchor {
+            emit_line_with_anchor_insert(
+                &mut updated,
+                line,
+                anchor,
+                anchor.key_start,
+                &inserted_line,
+                inserted_indent,
+                anchor_ending,
+            );
+            continue;
         }
         updated.push_str(line);
     }
@@ -124,15 +162,29 @@ pub fn remove_glamour_search_path(citadel_dir: impl AsRef<Path>) -> Result<bool>
     let raw = std::fs::read_to_string(&gi_path)?;
 
     let parsed = parse_search_paths(&raw);
-    let to_remove: HashSet<usize> = parsed.removable_glamour_lines();
+    let to_remove = parsed.all_glamour_and_legacy_entries();
     if to_remove.is_empty() {
         return Ok(false);
+    }
+
+    let mut remove_by_line: HashMap<usize, Vec<(usize, usize, bool)>> = HashMap::new();
+    for e in to_remove {
+        remove_by_line
+            .entry(e.line_idx)
+            .or_default()
+            .push((e.key_start, e.val_end, e.can_delete_whole_line()));
     }
 
     let raw_lines = split_lines_preserving_endings(&raw);
     let mut updated = String::with_capacity(raw.len());
     for (idx, line) in raw_lines.iter().enumerate() {
-        if !to_remove.contains(&idx) {
+        if let Some(spans) = remove_by_line.get(&idx) {
+            if spans.len() == 1 && spans[0].2 {
+                continue;
+            }
+            let (cleaned, _) = excise_line_spans(line, spans, None);
+            updated.push_str(&cleaned);
+        } else {
             updated.push_str(line);
         }
     }
@@ -298,7 +350,7 @@ fn extract_pgi_version(raw: &str) -> Option<String> {
     for line in raw.lines() {
         let tokens = lex_kv_line(line, &mut in_block_comment);
         if tokens.len() >= 2
-            && let (KvToken::Word(k), KvToken::Word(v)) = (&tokens[0], &tokens[1])
+            && let (KvToken::Word(k), KvToken::Word(v)) = (&tokens[0].token, &tokens[1].token)
             && k.eq_ignore_ascii_case("PGIVersion")
         {
             return Some(v.clone());
@@ -331,12 +383,33 @@ enum KvToken {
 }
 
 #[derive(Debug, Clone)]
+struct SpannedKvToken {
+    token: KvToken,
+    start: usize,
+    end: usize,
+}
+
+#[derive(Debug, Clone)]
 struct SearchPathEntry {
     line_idx: usize,
     in_filesystem: bool,
     has_braces_on_line: bool,
+    starts_in_block_comment: bool,
+    ends_in_block_comment: bool,
+    only_entry_on_line: bool,
+    key_start: usize,
+    val_end: usize,
     key: String,
     value: String,
+}
+
+impl SearchPathEntry {
+    fn can_delete_whole_line(&self) -> bool {
+        !self.has_braces_on_line
+            && !self.starts_in_block_comment
+            && !self.ends_in_block_comment
+            && self.only_entry_on_line
+    }
 }
 
 struct ParsedGameInfo {
@@ -362,42 +435,91 @@ impl ParsedGameInfo {
             .any(|e| is_glamour_kv(&e.key, &e.value))
     }
 
-    fn glamour_entry_lines(&self) -> Vec<usize> {
+    fn glamour_entries(&self) -> Vec<&SearchPathEntry> {
         self.scoped_entries()
             .filter(|e| is_glamour_kv(&e.key, &e.value))
-            .map(|e| e.line_idx)
             .collect()
     }
 
-    fn first_anchor_line(&self) -> Option<usize> {
+    fn first_anchor_entry(&self) -> Option<&SearchPathEntry> {
         self.scoped_entries()
-            .find(|e| !e.has_braces_on_line && is_anchor_kv(&e.key, &e.value))
-            .map(|e| e.line_idx)
+            .find(|e| is_anchor_kv(&e.key, &e.value))
     }
 
-    fn removable_only_glamour_lines(&self) -> HashSet<usize> {
+    fn legacy_synclock_entries(&self) -> Vec<&SearchPathEntry> {
         self.scoped_entries()
-            .filter(|e| !e.has_braces_on_line && is_glamour_kv(&e.key, &e.value))
-            .map(|e| e.line_idx)
+            .filter(|e| is_legacy_synclock_kv(&e.key, &e.value))
             .collect()
     }
 
-    fn removable_legacy_synclock_lines(&self) -> HashSet<usize> {
+    fn all_glamour_and_legacy_entries(&self) -> Vec<&SearchPathEntry> {
         self.scoped_entries()
-            .filter(|e| !e.has_braces_on_line && is_legacy_synclock_kv(&e.key, &e.value))
-            .map(|e| e.line_idx)
+            .filter(|e| is_glamour_kv(&e.key, &e.value) || is_legacy_synclock_kv(&e.key, &e.value))
             .collect()
     }
+}
 
-    fn removable_glamour_lines(&self) -> HashSet<usize> {
-        self.scoped_entries()
-            .filter(|e| {
-                !e.has_braces_on_line
-                    && (is_glamour_kv(&e.key, &e.value) || is_legacy_synclock_kv(&e.key, &e.value))
-            })
-            .map(|e| e.line_idx)
-            .collect()
+fn emit_line_with_anchor_insert(
+    updated: &mut String,
+    line: &str,
+    anchor: &SearchPathEntry,
+    anchor_key_offset: usize,
+    inserted_line: &str,
+    inserted_indent: &str,
+    anchor_ending: &str,
+) {
+    if !anchor.has_braces_on_line
+        && !anchor.starts_in_block_comment
+        && anchor.only_entry_on_line
+    {
+        updated.push_str(inserted_line);
+        updated.push_str(line);
+        return;
     }
+    let split_at = anchor_key_offset.min(line.len());
+    let prefix = line[..split_at].trim_end_matches([' ', '\t']);
+    let suffix = &line[split_at..];
+    if !prefix.is_empty() {
+        updated.push_str(prefix);
+        updated.push_str(anchor_ending);
+    }
+    updated.push_str(inserted_line);
+    updated.push_str(inserted_indent);
+    updated.push_str(suffix);
+}
+
+fn excise_line_spans(
+    line: &str,
+    spans: &[(usize, usize, bool)],
+    tracked_offset: Option<usize>,
+) -> (String, Option<usize>) {
+    let mut sorted: Vec<(usize, usize)> = spans.iter().map(|&(s, e, _)| (s, e)).collect();
+    sorted.sort_unstable_by_key(|&(s, _)| s);
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0usize;
+    let mut tracked_shift = 0usize;
+    let bytes = line.as_bytes();
+    for (s, e) in sorted {
+        let start = s.min(line.len());
+        let mut end = e.min(line.len());
+        if start < cursor || start >= end {
+            continue;
+        }
+        // Absorb trailing horizontal whitespace after the excised key/value pair so we don't leave
+        // awkward doubled spaces before `}` or `/*`.
+        while end < bytes.len() && (bytes[end] == b' ' || bytes[end] == b'\t') {
+            end += 1;
+        }
+        out.push_str(&line[cursor..start]);
+        if let Some(orig) = tracked_offset
+            && end <= orig
+        {
+            tracked_shift += end - start;
+        }
+        cursor = end;
+    }
+    out.push_str(&line[cursor..]);
+    (out, tracked_offset.map(|o| o.saturating_sub(tracked_shift)))
 }
 
 fn parse_search_paths(raw: &str) -> ParsedGameInfo {
@@ -409,31 +531,40 @@ fn parse_search_paths(raw: &str) -> ParsedGameInfo {
     let mut entries: Vec<SearchPathEntry> = Vec::new();
 
     for (line_idx, raw_line) in raw.lines().enumerate() {
-        let line = if line_idx == 0 {
-            raw_line.strip_prefix('\u{FEFF}').unwrap_or(raw_line)
+        let (line, bom_offset) = if line_idx == 0 {
+            if let Some(stripped) = raw_line.strip_prefix('\u{FEFF}') {
+                (stripped, '\u{FEFF}'.len_utf8())
+            } else {
+                (raw_line, 0)
+            }
         } else {
-            raw_line
+            (raw_line, 0)
         };
+        let starts_in_block_comment = in_block_comment;
         let tokens = lex_kv_line(line, &mut in_block_comment);
+        let ends_in_block_comment = in_block_comment;
         if tokens.is_empty() {
             continue;
         }
         let has_braces_on_line = tokens
             .iter()
-            .any(|t| matches!(t, KvToken::OpenBrace | KvToken::CloseBrace));
+            .any(|t| matches!(t.token, KvToken::OpenBrace | KvToken::CloseBrace));
+        let token_count = tokens.len();
 
-        let mut line_words: Vec<String> = Vec::new();
+        let mut line_words: Vec<(String, usize, usize)> = Vec::new();
         for tok in tokens {
-            match tok {
+            let start = tok.start + bom_offset;
+            let end = tok.end + bom_offset;
+            match tok.token {
                 KvToken::Word(w) => {
-                    line_words.push(w);
+                    line_words.push((w, start, end));
                 }
                 KvToken::OpenBrace => {
-                    let sec_name = if line_words.len() == 2 && is_kv_conditional(&line_words[1]) {
-                        let w = line_words.remove(0);
+                    let sec_name = if line_words.len() == 2 && is_kv_conditional(&line_words[1].0) {
+                        let (w, _, _) = line_words.remove(0);
                         line_words.clear();
                         w.to_ascii_lowercase()
-                    } else if let Some(w) = line_words.pop() {
+                    } else if let Some((w, _, _)) = line_words.pop() {
                         line_words.clear();
                         w.to_ascii_lowercase()
                     } else {
@@ -450,8 +581,13 @@ fn parse_search_paths(raw: &str) -> ParsedGameInfo {
                             &section_stack,
                             line_idx,
                             has_braces_on_line,
-                            &line_words[0],
-                            &line_words[1],
+                            starts_in_block_comment,
+                            ends_in_block_comment,
+                            false,
+                            line_words[0].1,
+                            line_words[1].2,
+                            &line_words[0].0,
+                            &line_words[1].0,
                             &mut entries,
                         );
                     }
@@ -465,17 +601,23 @@ fn parse_search_paths(raw: &str) -> ParsedGameInfo {
         }
 
         if line_words.len() == 1
-            || (line_words.len() == 2 && is_kv_conditional(&line_words[1]))
+            || (line_words.len() == 2 && is_kv_conditional(&line_words[1].0))
         {
-            pending_section = Some(line_words[0].to_ascii_lowercase());
+            pending_section = Some(line_words[0].0.to_ascii_lowercase());
         } else if line_words.len() >= 2 {
             pending_section = None;
+            let only_entry_on_line = !has_braces_on_line && token_count == 2;
             maybe_record_search_entry(
                 &section_stack,
                 line_idx,
                 has_braces_on_line,
-                &line_words[0],
-                &line_words[1],
+                starts_in_block_comment,
+                ends_in_block_comment,
+                only_entry_on_line,
+                line_words[0].1,
+                line_words[1].2,
+                &line_words[0].0,
+                &line_words[1].0,
                 &mut entries,
             );
         }
@@ -489,10 +631,16 @@ fn parse_search_paths(raw: &str) -> ParsedGameInfo {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn maybe_record_search_entry(
     section_stack: &[String],
     line_idx: usize,
     has_braces_on_line: bool,
+    starts_in_block_comment: bool,
+    ends_in_block_comment: bool,
+    only_entry_on_line: bool,
+    key_start: usize,
+    val_end: usize,
     key: &str,
     val: &str,
     entries: &mut Vec<SearchPathEntry>,
@@ -508,13 +656,18 @@ fn maybe_record_search_entry(
             line_idx,
             in_filesystem,
             has_braces_on_line,
+            starts_in_block_comment,
+            ends_in_block_comment,
+            only_entry_on_line,
+            key_start,
+            val_end,
             key: key.to_string(),
             value: val.to_string(),
         });
     }
 }
 
-fn lex_kv_line(line: &str, in_block_comment: &mut bool) -> Vec<KvToken> {
+fn lex_kv_line(line: &str, in_block_comment: &mut bool) -> Vec<SpannedKvToken> {
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -545,16 +698,25 @@ fn lex_kv_line(line: &str, in_block_comment: &mut bool) -> Vec<KvToken> {
             continue;
         }
         if b == b'{' {
-            tokens.push(KvToken::OpenBrace);
+            tokens.push(SpannedKvToken {
+                token: KvToken::OpenBrace,
+                start: i,
+                end: i + 1,
+            });
             i += 1;
             continue;
         }
         if b == b'}' {
-            tokens.push(KvToken::CloseBrace);
+            tokens.push(SpannedKvToken {
+                token: KvToken::CloseBrace,
+                start: i,
+                end: i + 1,
+            });
             i += 1;
             continue;
         }
         if b == b'"' {
+            let tok_start = i;
             i += 1;
             let mut s = String::new();
             while i < len {
@@ -578,7 +740,11 @@ fn lex_kv_line(line: &str, in_block_comment: &mut bool) -> Vec<KvToken> {
                 s.push(ch);
                 i += ch.len_utf8();
             }
-            tokens.push(KvToken::Word(s));
+            tokens.push(SpannedKvToken {
+                token: KvToken::Word(s),
+                start: tok_start,
+                end: i,
+            });
             continue;
         }
 
@@ -593,7 +759,11 @@ fn lex_kv_line(line: &str, in_block_comment: &mut bool) -> Vec<KvToken> {
             }
             i += 1;
         }
-        tokens.push(KvToken::Word(line[start..i].to_string()));
+        tokens.push(SpannedKvToken {
+            token: KvToken::Word(line[start..i].to_string()),
+            start,
+            end: i,
+        });
     }
 
     tokens

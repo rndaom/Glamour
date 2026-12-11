@@ -1596,4 +1596,212 @@ mod tests {
         assert_eq!(reconstructed, aligned);
         assert_eq!(VrfResource::parse(&reconstructed).unwrap().trailing_data, trailing);
     }
+
+    #[test]
+    fn round2_vrf_kv3_v4_shorts_and_vo_and_xl_texture_priorities() {
+        use std::collections::BTreeMap;
+
+        use crate::kv3_ast::{Kv3Document, Kv3Node, Kv3Value};
+        use crate::remap::{HeroRootPaths, remap_hero_mod};
+        use crate::vpk::{VPK_INLINE_ARCHIVE, VpkDirSpec, build_vpk_v2_dir, crc32};
+        use crate::vrf::{RESOURCE_HEADER_VERSION, RerEntry, VrfBlock, VrfResource, serialize_rerl};
+
+        // 1. KV3 v4 with count_shorts > 0 (type 17 = Int16, type 18 = UInt16) parses cleanly without shifting ints/types!
+        let mut v4 = Vec::new();
+        v4.extend_from_slice(&[0x04, b'3', b'V', b'K']); // KV3_V4_MAGIC
+        v4.extend_from_slice(&[0u8; 16]); // format_guid
+        let mut payload = Vec::new();
+        // bytes2 (2-byte aligned, count_shorts = 2): -123i16, 4567u16
+        payload.extend_from_slice(&(-123i16).to_le_bytes());
+        payload.extend_from_slice(&4567u16.to_le_bytes());
+        // bytes4 (4-byte aligned, count_ints = 4): [num_strings=2, obj_len=2, key0=0, key1=1]
+        for w in [2i32, 2, 0, 1] {
+            payload.extend_from_slice(&w.to_le_bytes());
+        }
+        // strings_and_types: "a\0b\0" + types [Object(0x09), Int16(0x14), UInt16(0x15)]
+        let s_blob = b"a\0b\0";
+        let ty_blob = &[0x09u8, 0x14, 0x15];
+        payload.extend_from_slice(s_blob);
+        payload.extend_from_slice(ty_blob);
+        payload.extend_from_slice(&0xffeedd00u32.to_le_bytes());
+
+        // 72-byte v4 header starts at offset 0 (4 magic + 16 guid + 52 fields)
+        let mut hdr = [0u8; 52];
+        let mut put_u32 = |off_from_0: usize, v: u32| {
+            let rel = off_from_0 - 20;
+            hdr[rel..rel + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put_u32(20, 0); // comp_method = uncompressed
+        put_u32(28, 0); // count_bytes
+        put_u32(32, 4); // count_ints
+        put_u32(36, 0); // count_longs
+        put_u32(40, (s_blob.len() + ty_blob.len()) as u32); // strings_and_types length
+        put_u32(48, payload.len() as u32); // uncomp_len
+        put_u32(52, payload.len() as u32); // comp_len
+        put_u32(56, 0); // count_blobs
+        put_u32(60, 0); // total_blob_bytes
+        put_u32(64, 2); // count_shorts
+        put_u32(68, 0); // sz_blob_blocks
+        v4.extend_from_slice(&hdr);
+        v4.extend_from_slice(&payload);
+
+        let parsed_v4 = Kv3Document::parse(&v4).expect("KV3 v4 with count_shorts must parse");
+        assert_eq!(parsed_v4.root.get("a").and_then(|n| match n.value { Kv3Value::Int16(v) => Some(v), _ => None }), Some(-123));
+        assert_eq!(parsed_v4.root.get("b").and_then(|n| match n.value { Kv3Value::UInt16(v) => Some(v), _ => None }), Some(4567));
+
+        // 2. VO 3-tier priority: a mandatory-large modded VO (>96 KiB) MUST get vo_lg_00 even when
+        //    32 earlier cues (filling SLOT_VO_LG_COUNT) have >96 KiB stock sizes and small modded overrides.
+        let mk_vpk = |files: BTreeMap<String, Vec<u8>>| -> VpkArchive {
+            let mut inline = Vec::new();
+            let mut specs = Vec::new();
+            for (path, bytes) in files {
+                let off = inline.len() as u32;
+                inline.extend_from_slice(&bytes);
+                specs.push(VpkDirSpec {
+                    path,
+                    crc32: crc32(&bytes),
+                    archive_index: VPK_INLINE_ARCHIVE,
+                    entry_offset: off,
+                    entry_length: bytes.len() as u32,
+                });
+            }
+            VpkArchive::from_bytes(build_vpk_v2_dir(&specs, &inline).unwrap()).unwrap()
+        };
+        let mk_vrf = |blocks: Vec<VrfBlock>| -> Vec<u8> {
+            VrfResource {
+                header_version: RESOURCE_HEADER_VERSION,
+                resource_version: 1,
+                blocks,
+                trailing_data: Vec::new(),
+            }
+            .serialize()
+            .unwrap()
+        };
+        let mut stock_files = BTreeMap::new();
+        let mut mod_files = BTreeMap::new();
+        let mut se_entries = Vec::new();
+        let large_bytes = vec![0x11u8; 150_000]; // > 96 KiB SLOT_VO_SM_SIZE, <= 512 KiB SLOT_VO_LG_SIZE
+        let small_bytes = vec![0x22u8; 16_384];
+        for i in 0..33 {
+            let p = format!("sounds/vo/nano/line_{i:02}.vsnd");
+            se_entries.push((format!("vo_{i:02}"), Kv3Node::string(&p)));
+            if i < 32 {
+                stock_files.insert(format!("{p}_c"), large_bytes.clone());
+                mod_files.insert(format!("{p}_c"), small_bytes.clone());
+            } else {
+                stock_files.insert(format!("{p}_c"), small_bytes.clone());
+                mod_files.insert(format!("{p}_c"), large_bytes.clone());
+            }
+        }
+        let vo_se_kv3 = Kv3Document {
+            format_guid: [0u8; 16],
+            comp_method: 0,
+            root: Kv3Node::object(se_entries),
+        }
+        .serialize(false)
+        .unwrap();
+        let vo_se = mk_vrf(vec![VrfBlock {
+            tag: *b"DATA",
+            data: vo_se_kv3,
+        }]);
+        stock_files.insert("soundevents/vo/generated_vo_hero_nano.vsndevts_c".into(), vo_se);
+
+        let stock_vpk = mk_vpk(stock_files);
+        let mod_vpk = mk_vpk(mod_files);
+        let vo_root = HeroRootPaths {
+            slug: "nano".into(),
+            model_vmdl_c: None,
+            hero_soundevents_c: None,
+            vo_soundevents_c: Some("soundevents/vo/generated_vo_hero_nano.vsndevts_c".into()),
+        };
+        let vo_remapped = remap_hero_mod(&stock_vpk, &mod_vpk, &vo_root, 0).unwrap();
+        assert_eq!(
+            vo_remapped
+                .files
+                .get("sounds/glamour/nano/r0/vo_lg_00.vsnd_c")
+                .map(Vec::len),
+            Some(large_bytes.len()),
+            "mandatory-large modded VO line_32 (>96 KiB) must receive vo_lg_00 before 32 stock-only-large cues"
+        );
+
+        // 3. Deferred XL-first texture allocation: 37 small textures on mat_00 must NOT starve a 10 MiB
+        //    texture on mat_01 out of tex_xl_00 (all 38 slots fit when largest textures allocate first).
+        let mut tex_stock_files = BTreeMap::new();
+        let mut tex_mod_files = BTreeMap::new();
+        let mk_mat = |tex_paths: &[String]| -> Vec<u8> {
+            let rerl = serialize_rerl(
+                &tex_paths
+                    .iter()
+                    .map(|p| RerEntry {
+                        resource_id: crate::hash::resource_id_hash(p),
+                        path: p.clone(),
+                        flags: 0,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let data = Kv3Document {
+                format_guid: [0u8; 16],
+                comp_method: 0,
+                root: Kv3Node::object(vec![(
+                    "m_textureParams".into(),
+                    Kv3Node::array(
+                        tex_paths
+                            .iter()
+                            .map(|p| Kv3Node::object(vec![("m_pValue".into(), Kv3Node::string(p))]))
+                            .collect(),
+                    ),
+                )]),
+            }
+            .serialize(false)
+            .unwrap();
+            mk_vrf(vec![
+                VrfBlock { tag: *b"RERL", data: rerl },
+                VrfBlock { tag: *b"DATA", data },
+            ])
+        };
+        let vmdl_rerl = serialize_rerl(&[
+            RerEntry {
+                resource_id: crate::hash::resource_id_hash("materials/heroes/nano/m0.vmat"),
+                path: "materials/heroes/nano/m0.vmat".into(),
+                flags: 0,
+            },
+            RerEntry {
+                resource_id: crate::hash::resource_id_hash("materials/heroes/nano/m1.vmat"),
+                path: "materials/heroes/nano/m1.vmat".into(),
+                flags: 0,
+            },
+        ])
+        .unwrap();
+        let vmdl_bytes = mk_vrf(vec![VrfBlock { tag: *b"RERL", data: vmdl_rerl }]);
+        tex_stock_files.insert("models/heroes/nano/nano.vmdl_c".into(), vmdl_bytes.clone());
+        tex_mod_files.insert("models/heroes/nano/nano.vmdl_c".into(), vmdl_bytes);
+        let small_tex_paths: Vec<String> = (0..37)
+            .map(|i| format!("materials/heroes/nano/small_{i:02}.vtex"))
+            .collect();
+        let m0 = mk_mat(&small_tex_paths);
+        let m1 = mk_mat(&["materials/heroes/nano/huge4k.vtex".to_string()]);
+        tex_stock_files.insert("materials/heroes/nano/m0.vmat_c".into(), m0.clone());
+        tex_stock_files.insert("materials/heroes/nano/m1.vmat_c".into(), m1.clone());
+        tex_mod_files.insert("materials/heroes/nano/m0.vmat_c".into(), m0);
+        tex_mod_files.insert("materials/heroes/nano/m1.vmat_c".into(), m1);
+        for p in &small_tex_paths {
+            tex_mod_files.insert(format!("{p}_c"), vec![0x33u8; 8_000]);
+        }
+        tex_mod_files.insert("materials/heroes/nano/huge4k.vtex_c".into(), vec![0x55u8; 10 * 1024 * 1024]);
+        let tex_stock_vpk = mk_vpk(tex_stock_files);
+        let tex_mod_vpk = mk_vpk(tex_mod_files);
+        let hero_root = HeroRootPaths {
+            slug: "nano".into(),
+            model_vmdl_c: Some("models/heroes/nano/nano.vmdl_c".into()),
+            hero_soundevents_c: None,
+            vo_soundevents_c: None,
+        };
+        let remapped = remap_hero_mod(&tex_stock_vpk, &tex_mod_vpk, &hero_root, 0).unwrap();
+        assert_eq!(
+            remapped.files.get("models/glamour/nano/r0/tex_xl_00.vtex_c").map(Vec::len),
+            Some(10 * 1024 * 1024),
+            "10 MiB texture on second material must be assigned tex_xl_00 ahead of 37 small textures"
+        );
+    }
 }

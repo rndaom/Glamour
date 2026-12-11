@@ -652,20 +652,56 @@ fn validate_soundevents(
         return;
     };
 
+    let inferred_se_hero = infer_hero_slug_from_soundevent_path(path);
+    let effective_hero_slug = target_hero_slug.or(inferred_se_hero.as_deref());
+
     for (ev_name, ev_node) in events {
         let Some(fields) = ev_node.as_object() else {
             continue;
         };
+        let mut extra_vsnd_fields: HashSet<String> = HashSet::new();
         for (field_name, field_val) in fields {
             let fl = field_name.to_ascii_lowercase();
-            // Exclude soundstack track field-name selectors like `vsnd_files_field_name_track_1`.
-            if fl.contains("vsnd_files") && !fl.contains("field_name") {
+            if fl.contains("field_name")
+                && let Some(target_field) = field_val.as_str()
+            {
+                let trimmed = target_field.trim();
+                if !trimmed.is_empty() {
+                    extra_vsnd_fields.insert(trimmed.to_ascii_lowercase());
+                }
+            }
+        }
+        for (field_name, field_val) in fields {
+            let fl = field_name.to_ascii_lowercase();
+            let is_vsnd_field = (!fl.contains("field_name")
+                && (fl.contains("vsnd_files")
+                    || fl == "vsnd_file"
+                    || fl.ends_with("_vsnd_file")
+                    || fl.starts_with("vsnd_file_")))
+                || extra_vsnd_fields.contains(&fl);
+            if is_vsnd_field {
                 validate_soundevent_vsnd_field(
                     path,
                     ev_name,
                     field_name,
                     field_val,
-                    target_hero_slug,
+                    effective_hero_slug,
+                    stock_vpk,
+                    bundle_keys,
+                    report,
+                );
+            } else {
+                // Belt-and-suspenders: also validate any string referencing `.vsnd` or
+                // `sounds/glamour/` in custom soundstack fields.
+                validate_soundevent_any_vsnd_strings(
+                    path,
+                    ev_name,
+                    field_name,
+                    field_val,
+                    effective_hero_slug,
+                    stock_vpk,
+                    bundle_keys,
+                    0,
                     report,
                 );
             }
@@ -675,12 +711,100 @@ fn validate_soundevents(
     }
 }
 
+fn infer_hero_slug_from_soundevent_path(path: &str) -> Option<String> {
+    let norm = normalize_path(path);
+    if let Some(rest) = norm.strip_prefix("soundevents/hero/")
+        && let Some(stem) = rest.strip_suffix(".vsndevts_c")
+        && !stem.is_empty()
+        && !stem.contains('/')
+    {
+        return Some(stem.to_string());
+    }
+    if let Some(rest) = norm.strip_prefix("soundevents/vo/generated_vo_hero_")
+        && let Some(stem) = rest.strip_suffix(".vsndevts_c")
+        && !stem.is_empty()
+        && !stem.contains('/')
+    {
+        return Some(stem.to_string());
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_soundevent_any_vsnd_strings(
+    path: &str,
+    ev_name: &str,
+    field_name: &str,
+    node: &Kv3Node,
+    target_hero_slug: Option<&str>,
+    stock_vpk: Option<&VpkArchive>,
+    bundle_keys: &HashSet<String>,
+    depth: usize,
+    report: &mut SafetyReport,
+) {
+    if depth > 8 {
+        return;
+    }
+    match &node.value {
+        Kv3Value::String(s) => {
+            let norm = normalize_path(s);
+            let stem = norm.strip_suffix("_c").unwrap_or(&norm);
+            if stem.ends_with(".vsnd") || norm.starts_with("sounds/glamour/") {
+                validate_soundevent_vsnd_field(
+                    path,
+                    ev_name,
+                    field_name,
+                    node,
+                    target_hero_slug,
+                    stock_vpk,
+                    bundle_keys,
+                    report,
+                );
+            }
+        }
+        Kv3Value::Array(items) => {
+            for item in items {
+                validate_soundevent_any_vsnd_strings(
+                    path,
+                    ev_name,
+                    field_name,
+                    item,
+                    target_hero_slug,
+                    stock_vpk,
+                    bundle_keys,
+                    depth + 1,
+                    report,
+                );
+            }
+        }
+        Kv3Value::Object(entries) => {
+            for (k, v) in entries {
+                validate_soundevent_any_vsnd_strings(
+                    path,
+                    ev_name,
+                    k,
+                    v,
+                    target_hero_slug,
+                    stock_vpk,
+                    bundle_keys,
+                    depth + 1,
+                    report,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_soundevent_vsnd_field(
     path: &str,
     ev_name: &str,
     field_name: &str,
     node: &Kv3Node,
     target_hero_slug: Option<&str>,
+    stock_vpk: Option<&VpkArchive>,
+    bundle_keys: &HashSet<String>,
     report: &mut SafetyReport,
 ) {
     let check_str = |raw: &str, report: &mut SafetyReport| {
@@ -708,17 +832,42 @@ fn validate_soundevent_vsnd_field(
             );
             return;
         }
-        if norm.starts_with("sounds/glamour/")
-            && let Some(expected_slug) = target_hero_slug
-            && glamour_slot_hero_slug(&norm) != Some(expected_slug)
-        {
-            report.push(
-                ViolationKind::UnsafeRerlReference,
-                path,
-                format!(
-                    "soundevent '{ev_name}.{field_name}' references cross-hero slot '{raw}'"
-                ),
-            );
+        let compiled = format!("{stem}_c");
+        if norm.starts_with("sounds/glamour/") {
+            match target_hero_slug {
+                Some(expected_slug) if glamour_slot_hero_slug(&norm) != Some(expected_slug) => {
+                    report.push(
+                        ViolationKind::UnsafeRerlReference,
+                        path,
+                        format!(
+                            "soundevent '{ev_name}.{field_name}' references cross-hero slot '{raw}'"
+                        ),
+                    );
+                    return;
+                }
+                None => {
+                    report.push(
+                        ViolationKind::UnsafeRerlReference,
+                        path,
+                        format!(
+                            "soundevent '{ev_name}.{field_name}' references Glamour slot '{raw}' without owning hero context"
+                        ),
+                    );
+                    return;
+                }
+                _ => {}
+            }
+            if (stock_vpk.is_some() || bundle_keys.iter().any(|k| k.ends_with(".vsnd_c")))
+                && !bundle_keys.contains(&compiled)
+            {
+                report.push(
+                    ViolationKind::UnsafeRerlReference,
+                    path,
+                    format!(
+                        "soundevent '{ev_name}.{field_name}' references Glamour slot '{raw}' missing from hero bundle"
+                    ),
+                );
+            }
         }
     };
     match &node.value {
@@ -756,6 +905,11 @@ fn validate_soundevent_numeric_param(
     report: &mut SafetyReport,
 ) {
     if depth > 8 {
+        report.push(
+            ViolationKind::CorruptResource,
+            path,
+            format!("soundevent '{ev_name}.{field_lower}' exceeds maximum KV3 nesting depth"),
+        );
         return;
     }
     if let Some(fv) = kv3_as_f64(node) {
@@ -764,40 +918,39 @@ fn validate_soundevent_numeric_param(
     }
     match &node.value {
         Kv3Value::Array(items) => {
-            // 2D curve arrays (e.g. `volume_falloff_curve_db: [[dist, dB], ...]`) store pairs
-            // `[x, y]` where `x` is distance/input and `y` is the output gain/dB.
+            // 2D/4D spline curve arrays (e.g. `volume_falloff_curve_db: [[dist, dB], ...]` or
+            // `[[dist, dB, in_tan, out_tan], ...]`) store `[x, y, ...]` where index 1 is output gain/dB.
             for item in items {
-                if let Kv3Value::Array(pair) = &item.value
-                    && pair.len() == 2
+                if let Kv3Value::Array(tuple) = &item.value
+                    && tuple.len() >= 2
                     && field_lower.contains("curve")
+                    && tuple.iter().all(|el| kv3_as_f64(el).is_some())
                 {
-                    if let Some(x) = kv3_as_f64(&pair[0])
-                        && !x.is_finite()
-                    {
-                        report.push(
-                            ViolationKind::CorruptResource,
-                            path,
-                            format!("soundevent '{ev_name}.{field_lower}' contains non-finite curve x"),
-                        );
-                    }
-                    if let Some(y) = kv3_as_f64(&pair[1]) {
-                        if !y.is_finite() {
+                    for (idx, el) in tuple.iter().enumerate() {
+                        if let Some(val) = kv3_as_f64(el)
+                            && !val.is_finite()
+                        {
                             report.push(
                                 ViolationKind::CorruptResource,
                                 path,
-                                format!("soundevent '{ev_name}.{field_lower}' contains non-finite curve y"),
-                            );
-                        } else if (field_lower.contains("volume") || field_lower.contains("gain"))
-                            && (y > 12.0 || y < -120.0)
-                        {
-                            report.push(
-                                ViolationKind::AudioTooLoud,
-                                path,
                                 format!(
-                                    "soundevent '{ev_name}.{field_lower}' curve value {y:.2} dB outside safe [-120.0, 12.0] range"
+                                    "soundevent '{ev_name}.{field_lower}' contains non-finite curve element[{idx}]"
                                 ),
                             );
                         }
+                    }
+                    if let Some(y) = kv3_as_f64(&tuple[1])
+                        && y.is_finite()
+                        && (field_lower.contains("volume") || field_lower.contains("gain"))
+                        && (y > 12.0 || y < -120.0)
+                    {
+                        report.push(
+                            ViolationKind::AudioTooLoud,
+                            path,
+                            format!(
+                                "soundevent '{ev_name}.{field_lower}' curve value {y:.2} dB outside safe [-120.0, 12.0] range"
+                            ),
+                        );
                     }
                 } else {
                     validate_soundevent_numeric_param(
@@ -841,10 +994,13 @@ fn check_soundevent_scalar(
         );
         return;
     }
+    let is_db_falloff = field_lower.contains("volume_falloff")
+        && (field_lower.ends_with("_db") || field_lower.contains("_db_"));
     if (field_lower.contains("volume") || field_lower.contains("gain"))
-        && !field_lower.contains("falloff")
-        && !field_lower.contains("fade")
-        && !field_lower.contains("curve")
+        && (is_db_falloff
+            || (!field_lower.contains("falloff")
+                && !field_lower.contains("fade")
+                && !field_lower.contains("curve")))
     {
         if val > 12.0 || val < -120.0 {
             report.push(
@@ -852,6 +1008,18 @@ fn check_soundevent_scalar(
                 path,
                 format!(
                     "soundevent '{ev_name}.{field_lower}'={val:.2} dB outside safe [-120.0, 12.0] range"
+                ),
+            );
+        }
+    } else if (field_lower.contains("volume") || field_lower.contains("gain"))
+        && field_lower.contains("curve")
+    {
+        if val > 12.0 || val < -120.0 {
+            report.push(
+                ViolationKind::AudioTooLoud,
+                path,
+                format!(
+                    "soundevent '{ev_name}.{field_lower}' scalar curve value {val:.2} dB outside safe [-120.0, 12.0] range"
                 ),
             );
         }
@@ -929,6 +1097,12 @@ fn extract_model_metrics_inner(
                     return Err("mesh scene block contains non-finite NaN/Inf bounds".into());
                 }
                 for i in 0..3 {
+                    if lo[i] > hi[i] || !(hi[i] - lo[i]).is_finite() {
+                        return Err(format!(
+                            "mesh scene block contains inverted or overflowing bounds on axis {i} ({}..{})",
+                            lo[i], hi[i]
+                        ));
+                    }
                     min[i] = min[i].min(lo[i]);
                     max[i] = max[i].max(hi[i]);
                 }
@@ -950,6 +1124,14 @@ fn extract_model_metrics_inner(
 
     if !found_bounds {
         return Err("no m_sceneObjects bounds found".into());
+    }
+    for i in 0..3 {
+        if min[i] > max[i] || !(max[i] - min[i]).is_finite() {
+            return Err(format!(
+                "combined mesh bounds are inverted or overflow f32 on axis {i} ({}..{})",
+                min[i], max[i]
+            ));
+        }
     }
     Ok(ExtractedModelMetrics {
         bounds: ModelBounds {
@@ -1212,6 +1394,21 @@ fn validate_model(
                 ),
             );
         }
+    } else {
+        let max_extent = bounds.height().max(bounds.horiz_span());
+        if !max_extent.is_finite() || max_extent > 1000.0 {
+            report.push(
+                ViolationKind::ModelTooLarge,
+                path,
+                format!("model max spatial extent {max_extent:.1} exceeds 1000.0 unit ceiling"),
+            );
+        } else if max_extent < 0.5 {
+            report.push(
+                ViolationKind::ModelTooSmall,
+                path,
+                format!("model max spatial extent {max_extent:.3} is below 0.5 unit floor"),
+            );
+        }
     }
 }
 
@@ -1221,11 +1418,6 @@ fn validate_model_data_block(path: &str, vrf: &VrfResource, report: &mut SafetyR
     let Some(data_blk) = vrf.blocks.iter().find(|b| &b.tag == b"DATA") else {
         return;
     };
-    if !glamour_vrf::kv3::Kv3V5Block::is_kv3_v5(&data_blk.data)
-        && !(data_blk.data.len() >= 4 && data_blk.data[0..4] == [0x04, b'3', b'V', b'K'])
-    {
-        return;
-    }
     let doc = match Kv3Document::parse(&data_blk.data) {
         Ok(d) => d,
         Err(e) => {
@@ -1406,9 +1598,11 @@ fn validate_model_buffers_inner(
     let max_indices = policy.max_model_vertices.saturating_mul(12);
     let mut vb_elem_caps: Vec<u64> = Vec::new();
     let mut vb_byte_caps: Vec<u64> = Vec::new();
-    let mut vb_pos_bounds: Vec<Option<([f32; 3], [f32; 3])>> = Vec::new();
+    let mut vb_elem_strides: Vec<u64> = Vec::new();
+    let mut vb_pos_slices: Vec<Option<(&[u8], usize, usize)>> = Vec::new();
     let mut ib_elem_caps: Vec<u64> = Vec::new();
     let mut ib_byte_caps: Vec<u64> = Vec::new();
+    let mut ib_elem_strides: Vec<u64> = Vec::new();
 
     let mut mvtx_count = 0usize;
     let mut midx_count = 0usize;
@@ -1529,17 +1723,18 @@ fn validate_model_buffers_inner(
                         continue;
                     }
 
-                    // If uncompressed float3 POSITION buffer, spot-check vertex coordinates for NaN/Inf & real bounds.
-                    let mut computed_pos_bounds: Option<([f32; 3], [f32; 3])> = None;
+                    // If uncompressed float3 POSITION buffer (including any trailing alignment padding),
+                    // spot-check vertex coordinates for NaN/Inf and retain slice for per-drawcall bounds checks.
+                    let mut pos_slice: Option<(&[u8], usize, usize)> = None;
+                    let uncomp_bytes = (elem_cnt as usize).saturating_mul(elem_sz as usize);
                     if let Some(p_off) = pos_attr_offset
                         && elem_cnt > 0
-                        && (elem_cnt as usize).saturating_mul(elem_sz as usize) == data_sz
+                        && uncomp_bytes > 0
+                        && data_sz >= uncomp_bytes
                     {
                         let vdata = &b[data_start.unwrap()..data_end.unwrap()];
                         let stride = elem_sz as usize;
                         let count = elem_cnt as usize;
-                        let mut vmin = [f32::INFINITY; 3];
-                        let mut vmax = [f32::NEG_INFINITY; 3];
                         let mut bad_coord = false;
                         for idx in 0..count {
                             let off = idx * stride + p_off;
@@ -1550,11 +1745,6 @@ fn validate_model_buffers_inner(
                                 bad_coord = true;
                                 break;
                             }
-                            let p = [x, y, z];
-                            for k in 0..3 {
-                                vmin[k] = vmin[k].min(p[k]);
-                                vmax[k] = vmax[k].max(p[k]);
-                            }
                         }
                         if bad_coord {
                             report.push(
@@ -1562,14 +1752,15 @@ fn validate_model_buffers_inner(
                                 path,
                                 format!("{tag_str} VB[{i}] contains non-finite vertex POSITION"),
                             );
-                        } else if vmin[0].is_finite() {
-                            computed_pos_bounds = Some((vmin, vmax));
+                        } else {
+                            pos_slice = Some((vdata, stride, p_off));
                         }
                     }
 
                     vb_elem_caps.push(elem_cnt);
                     vb_byte_caps.push(elem_cnt.saturating_mul(elem_sz as u64));
-                    vb_pos_bounds.push(computed_pos_bounds);
+                    vb_elem_strides.push(elem_sz as u64);
+                    vb_pos_slices.push(pos_slice);
                 }
 
                 // Index buffer descriptors start at `8 + ib_off`.
@@ -1625,6 +1816,7 @@ fn validate_model_buffers_inner(
                     }
                     ib_elem_caps.push(elem_cnt);
                     ib_byte_caps.push(elem_cnt.saturating_mul(elem_sz as u64));
+                    ib_elem_strides.push(elem_sz as u64);
                 }
             }
             b"MVTX" => {
@@ -1648,6 +1840,9 @@ fn validate_model_buffers_inner(
                 }
             }
             b"MDAT" => {
+                mdat_count += 1;
+            }
+            b"DATA" if include_data_block => {
                 mdat_count += 1;
             }
             _ => {}
@@ -1703,6 +1898,9 @@ fn validate_model_buffers_inner(
             let Some(Kv3Value::Array(dcs)) = scene.get("m_drawCalls").map(|n| &n.value) else {
                 continue;
             };
+            let mut scene_drawn_min = [f32::INFINITY; 3];
+            let mut scene_drawn_max = [f32::NEG_INFINITY; 3];
+            let mut saw_drawn_pos = false;
             for dc in dcs {
                 let v_cnt = dc.get("m_nVertexCount").and_then(kv3_as_u64).unwrap_or(0);
                 let i_cnt = dc.get("m_nIndexCount").and_then(kv3_as_u64).unwrap_or(0);
@@ -1814,18 +2012,24 @@ fn validate_model_buffers_inner(
                                 );
                                 continue;
                             };
-                            if let (Some(bind_off), Some(&byte_cap)) =
-                                (bind_off_opt, vb_byte_caps.get(vb_idx))
-                                && bind_off > 0
-                                && (bind_off as u64) >= byte_cap
+                            let bind_off_u64 = bind_off_opt.unwrap_or(0).max(0) as u64;
+                            if let (Some(&byte_cap), Some(&elem_stride)) =
+                                (vb_byte_caps.get(vb_idx), vb_elem_strides.get(vb_idx))
                             {
-                                report.push(
-                                    ViolationKind::ModelInvalidBuffer,
-                                    path,
-                                    format!(
-                                        "MDAT drawcall VB[{vb_idx}] bind offset {bind_off} exceeds buffer byte length {byte_cap}"
-                                    ),
-                                );
+                                let span_end = v_end
+                                    .checked_mul(elem_stride)
+                                    .and_then(|bytes| bind_off_u64.checked_add(bytes));
+                                if (bind_off_u64 > 0 && bind_off_u64 >= byte_cap)
+                                    || span_end.is_none_or(|end| end > byte_cap)
+                                {
+                                    report.push(
+                                        ViolationKind::ModelInvalidBuffer,
+                                        path,
+                                        format!(
+                                            "MDAT drawcall VB[{vb_idx}] bind offset {bind_off_u64} + range {base_v_u64}..{v_end} (stride {elem_stride}) exceeds buffer byte length {byte_cap}"
+                                        ),
+                                    );
+                                }
                             }
                             if v_end > cap {
                                 report.push(
@@ -1836,32 +2040,67 @@ fn validate_model_buffers_inner(
                                     ),
                                 );
                             }
-                            // Check uncompressed VB POSITION bounds against declared MDAT scene bounds.
-                            if let (Some((lo, hi)), Some(Some((vlo, vhi)))) =
-                                (scene_bounds, vb_pos_bounds.get(vb_idx))
+                            // Check drawn uncompressed VB POSITION slice against declared MDAT scene bounds.
+                            if let (Some((lo, hi)), Some(Some((vdata, stride, p_off)))) =
+                                (scene_bounds, vb_pos_slices.get(vb_idx))
+                                && v_cnt > 0
+                                && *stride > 0
                             {
-                                let declared_h = (hi[2] - lo[2]).max(0.0);
-                                let actual_h = (vhi[2] - vlo[2]).max(0.0);
-                                let declared_horiz = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(0.0);
-                                let actual_horiz = (vhi[0] - vlo[0]).max(vhi[1] - vlo[1]).max(0.0);
-                                let declared_span = declared_horiz.max(declared_h).max(1.0);
-                                let tol = declared_span * 0.5 + 16.0;
-                                let outside = vlo[0] < lo[0] - tol
-                                    || vhi[0] > hi[0] + tol
-                                    || vlo[1] < lo[1] - tol
-                                    || vhi[1] > hi[1] + tol
-                                    || vlo[2] < lo[2] - tol
-                                    || vhi[2] > hi[2] + tol;
-                                let spoofed_tiny = (declared_h > 4.0 && actual_h < declared_h * 0.25)
-                                    || (declared_horiz > 4.0 && actual_horiz < declared_horiz * 0.15);
-                                if outside || spoofed_tiny {
-                                    report.push(
-                                        ViolationKind::ModelInvalidBuffer,
-                                        path,
-                                        format!(
-                                            "VB[{vb_idx}] actual vertex bounds ({vlo:?}..{vhi:?}) contradict declared MDAT bounds ({lo:?}..{hi:?})"
-                                        ),
-                                    );
+                                let mut dc_min = [f32::INFINITY; 3];
+                                let mut dc_max = [f32::NEG_INFINITY; 3];
+                                let mut dc_has_pos = false;
+                                let mut dc_oob = false;
+                                for idx in base_v_u64..v_end {
+                                    let Some(v_byte_off) = (idx as usize)
+                                        .checked_mul(*stride)
+                                        .and_then(|o| o.checked_add(bind_off_u64 as usize))
+                                        .and_then(|o| o.checked_add(*p_off))
+                                    else {
+                                        dc_oob = true;
+                                        break;
+                                    };
+                                    if v_byte_off.saturating_add(12) > vdata.len() {
+                                        dc_oob = true;
+                                        break;
+                                    }
+                                    let x = f32::from_le_bytes(vdata[v_byte_off..v_byte_off + 4].try_into().unwrap());
+                                    let y = f32::from_le_bytes(vdata[v_byte_off + 4..v_byte_off + 8].try_into().unwrap());
+                                    let z = f32::from_le_bytes(vdata[v_byte_off + 8..v_byte_off + 12].try_into().unwrap());
+                                    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                                        continue;
+                                    }
+                                    let p = [x, y, z];
+                                    for k in 0..3 {
+                                        dc_min[k] = dc_min[k].min(p[k]);
+                                        dc_max[k] = dc_max[k].max(p[k]);
+                                    }
+                                    dc_has_pos = true;
+                                }
+                                if !dc_oob && dc_has_pos {
+                                    for k in 0..3 {
+                                        scene_drawn_min[k] = scene_drawn_min[k].min(dc_min[k]);
+                                        scene_drawn_max[k] = scene_drawn_max[k].max(dc_max[k]);
+                                    }
+                                    saw_drawn_pos = true;
+                                    let declared_h = (hi[2] - lo[2]).max(0.0);
+                                    let declared_horiz = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(0.0);
+                                    let declared_span = declared_horiz.max(declared_h).max(1.0);
+                                    let tol = declared_span * 0.5 + 16.0;
+                                    let outside = dc_min[0] < lo[0] - tol
+                                        || dc_max[0] > hi[0] + tol
+                                        || dc_min[1] < lo[1] - tol
+                                        || dc_max[1] > hi[1] + tol
+                                        || dc_min[2] < lo[2] - tol
+                                        || dc_max[2] > hi[2] + tol;
+                                    if outside {
+                                        report.push(
+                                            ViolationKind::ModelInvalidBuffer,
+                                            path,
+                                            format!(
+                                                "VB[{vb_idx}] drawn vertex bounds ({dc_min:?}..{dc_max:?}) fall outside declared MDAT bounds ({lo:?}..{hi:?})"
+                                            ),
+                                        );
+                                    }
                                 }
                             }
                         } else if mvtx_count > 0 && vb_idx >= mvtx_count {
@@ -1924,18 +2163,24 @@ fn validate_model_buffers_inner(
                                 );
                                 continue;
                             };
-                            if let (Some(bind_off), Some(&byte_cap)) =
-                                (ib_bind_off_opt, ib_byte_caps.get(ib_idx))
-                                && bind_off > 0
-                                && (bind_off as u64) >= byte_cap
+                            let ib_bind_off_u64 = ib_bind_off_opt.unwrap_or(0).max(0) as u64;
+                            if let (Some(&byte_cap), Some(&ib_stride)) =
+                                (ib_byte_caps.get(ib_idx), ib_elem_strides.get(ib_idx))
                             {
-                                report.push(
-                                    ViolationKind::ModelInvalidBuffer,
-                                    path,
-                                    format!(
-                                        "MDAT drawcall IB[{ib_idx}] bind offset {bind_off} exceeds buffer byte length {byte_cap}"
-                                    ),
-                                );
+                                let span_end = i_end
+                                    .checked_mul(ib_stride)
+                                    .and_then(|bytes| ib_bind_off_u64.checked_add(bytes));
+                                if (ib_bind_off_u64 > 0 && ib_bind_off_u64 >= byte_cap)
+                                    || span_end.is_none_or(|end| end > byte_cap)
+                                {
+                                    report.push(
+                                        ViolationKind::ModelInvalidBuffer,
+                                        path,
+                                        format!(
+                                            "MDAT drawcall IB[{ib_idx}] bind offset {ib_bind_off_u64} + range {start_i}..{i_end} (stride {ib_stride}) exceeds buffer byte length {byte_cap}"
+                                        ),
+                                    );
+                                }
                             }
                             if i_end > cap {
                                 report.push(
@@ -1966,6 +2211,27 @@ fn validate_model_buffers_inner(
                         path,
                         format!(
                             "MDAT drawcall index range {start_i}..{i_end} exceeds IB capacity {cap}"
+                        ),
+                    );
+                }
+            }
+            if saw_drawn_pos
+                && let Some((lo, hi)) = scene_bounds
+            {
+                let declared_h = (hi[2] - lo[2]).max(0.0);
+                let actual_h = (scene_drawn_max[2] - scene_drawn_min[2]).max(0.0);
+                let declared_horiz = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(0.0);
+                let actual_horiz = (scene_drawn_max[0] - scene_drawn_min[0])
+                    .max(scene_drawn_max[1] - scene_drawn_min[1])
+                    .max(0.0);
+                let spoofed_tiny = (declared_h > 4.0 && actual_h < declared_h * 0.25)
+                    || (declared_horiz > 4.0 && actual_horiz < declared_horiz * 0.15);
+                if spoofed_tiny {
+                    report.push(
+                        ViolationKind::ModelInvalidBuffer,
+                        path,
+                        format!(
+                            "drawn scene vertex bounds ({scene_drawn_min:?}..{scene_drawn_max:?}) contradict declared MDAT bounds ({lo:?}..{hi:?})"
                         ),
                     );
                 }
@@ -2402,7 +2668,12 @@ fn validate_texture(
         return 0;
     }
 
-    let max_dim = width.max(height).max(depth).max(1);
+    let is_texture_array = (flags & 0x40) != 0;
+    let max_dim = if is_texture_array {
+        width.max(height).max(1)
+    } else {
+        width.max(height).max(depth).max(1)
+    };
     let max_possible_mips = (16 - max_dim.leading_zeros()) as u8;
     if mip_count == 0 || mip_count > max_possible_mips.saturating_add(1) || mip_count > 16 {
         report.push(
@@ -2472,27 +2743,50 @@ fn validate_texture(
                         continue;
                     }
                     let compressed_flag = u32::from_le_bytes(slice[0..4].try_into().unwrap());
+                    let mip_sizes_offset =
+                        u32::from_le_bytes(slice[4..8].try_into().unwrap()) as usize;
                     let num_mips = u32::from_le_bytes(slice[8..12].try_into().unwrap()) as usize;
+                    let array_start = 4usize.checked_add(mip_sizes_offset);
+                    let array_end = array_start.and_then(|s| {
+                        num_mips.checked_mul(4).and_then(|len| s.checked_add(len))
+                    });
                     if num_mips > 16
-                        || 12 + num_mips * 4 > slice.len()
                         || (compressed_flag != 0 && num_mips != mip_count as usize)
+                        || ((compressed_flag != 0 || num_mips > 0)
+                            && (array_start.is_none_or(|s| s < 12)
+                                || array_end.is_none_or(|e| e > slice.len())))
                     {
                         report.push(
                             ViolationKind::TextureCorruptPayload,
                             path,
                             format!(
-                                "vtex_c COMPRESSED_MIP_SIZE invalid num_mips={num_mips} (expected {mip_count})"
+                                "vtex_c COMPRESSED_MIP_SIZE invalid offset={mip_sizes_offset} num_mips={num_mips} (expected {mip_count})"
                             ),
                         );
                         continue;
                     }
                     if compressed_flag != 0 {
+                        let start = array_start.unwrap();
                         let mut sum = 0u64;
+                        let mut has_zero_mip = false;
                         for m in 0..num_mips {
                             let sz = u32::from_le_bytes(
-                                slice[12 + m * 4..16 + m * 4].try_into().unwrap(),
+                                slice[start + m * 4..start + (m + 1) * 4]
+                                    .try_into()
+                                    .unwrap(),
                             ) as u64;
+                            if sz == 0 {
+                                has_zero_mip = true;
+                            }
                             sum = sum.saturating_add(sz);
+                        }
+                        if has_zero_mip {
+                            report.push(
+                                ViolationKind::TextureCorruptPayload,
+                                path,
+                                "vtex_c COMPRESSED_MIP_SIZE contains zero-byte mip entry",
+                            );
+                            continue;
                         }
                         compressed_mips_total = Some(sum);
                     }
@@ -2504,6 +2798,15 @@ fn validate_texture(
     // Validate image format enum and trailing mip payload bounds against actual bytes.
     let actual_tail = vrf.trailing_data.len() as u64;
     if fmt == 16 || fmt == 18 {
+        if mip_count != 1 || depth != 1 || (flags & 0x10) != 0 {
+            report.push(
+                ViolationKind::TextureCorruptPayload,
+                path,
+                format!(
+                    "vtex_c PNG format {fmt} requires mip_count=1, depth=1, non-cubemap (got mips={mip_count}, depth={depth}, flags=0x{flags:x})"
+                ),
+            );
+        }
         // PNG-encoded VTEX payload: verify PNG signature, IHDR dimensions/CRC, and chunk structure.
         validate_vtex_png_payload(path, &vrf.trailing_data, width, height, fmt, report);
     } else if let Some(expected_uncomp) =
@@ -2582,11 +2885,16 @@ fn expected_vtex_payload_bytes(
         return None;
     }
     let faces = if (flags & 0x10) != 0 { 6u64 } else { 1u64 };
+    let is_texture_array = (flags & 0x40) != 0;
     let mut total = 0u64;
     for m in 0..mips {
         let mw = (width as u64).checked_shr(m as u32)?.max(1);
         let mh = (height as u64).checked_shr(m as u32)?.max(1);
-        let md = (depth as u64).checked_shr(m as u32)?.max(1);
+        let md = if is_texture_array {
+            depth as u64
+        } else {
+            (depth as u64).checked_shr(m as u32)?.max(1)
+        };
         let slice_bytes = match layout {
             Layout::Block4x4(bpb) => mw.div_ceil(4).checked_mul(mh.div_ceil(4))?.checked_mul(bpb)?,
             Layout::Pixel(bpp) => mw.checked_mul(mh)?.checked_mul(bpp)?,
@@ -2706,6 +3014,14 @@ fn validate_vtex_png_payload(
                     "vtex_c PNG chunk '{}' CRC32 mismatch",
                     String::from_utf8_lossy(ctype)
                 ),
+            );
+            return;
+        }
+        if ctype == b"IHDR" && chunks_seen > 1 {
+            report.push(
+                ViolationKind::TextureCorruptPayload,
+                path,
+                "vtex_c PNG contains duplicate IHDR chunk",
             );
             return;
         }
@@ -3114,6 +3430,16 @@ fn validate_sound(
                         ),
                     );
                 }
+                if meta.loop_start >= 0 && (meta.loop_start as u64) >= actual_frames {
+                    report.push(
+                        ViolationKind::AudioCorruptStream,
+                        path,
+                        format!(
+                            "PCM16 m_nLoopStart ({}) exceeds actual payload frames ({actual_frames})",
+                            meta.loop_start
+                        ),
+                    );
+                }
                 if meta.rate > 0 && meta.channels > 0 {
                     let bytes_per_sec = 2.0 * (meta.rate as f64) * (meta.channels as f64);
                     let real_pcm_dur = (payload.len() as f64) / bytes_per_sec;
@@ -3185,6 +3511,16 @@ fn validate_sound(
                         format!(
                             "MP3 m_nSampleCount ({}) exceeds decoded frames ({decoded_frames})",
                             meta.sample_count
+                        ),
+                    );
+                }
+                if meta.loop_start >= 0 && (meta.loop_start as u64) >= decoded_frames {
+                    report.push(
+                        ViolationKind::AudioCorruptStream,
+                        path,
+                        format!(
+                            "MP3 m_nLoopStart ({}) exceeds decoded frames ({decoded_frames})",
+                            meta.loop_start
                         ),
                     );
                 }

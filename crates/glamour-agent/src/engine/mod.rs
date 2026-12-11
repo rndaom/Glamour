@@ -158,6 +158,9 @@ struct MutableState {
     sync_progress: Option<UiSyncProgress>,
     /// Current global sound generation index (`0..3`), sent to Panorama for `citadel_fake_number_of_games_played`.
     sound_gen: u8,
+    /// Monotonic counter incremented on every `advance_sound_gen` so concurrent audio refresh
+    /// loops never overwrite a newer generation's audio slots in `VirtualVpkBank`.
+    sound_gen_epoch: u64,
     /// Per-hero model rotating generation counter (`0..3`) so consecutive swaps never hit stale refs.
     model_gen: HashMap<String, u8>,
     /// Monotonic match lifecycle epoch incremented on every match start and match end.
@@ -350,6 +353,7 @@ impl GlamourEngine {
                 mount_mode: None,
                 sync_progress: None,
                 sound_gen: 0,
+                sound_gen_epoch: 0,
                 model_gen: HashMap::new(),
                 match_epoch: 0,
                 in_match: false,
@@ -439,13 +443,34 @@ impl GlamourEngine {
             .unwrap_or_else(|| st.settings.server_url.clone())
     }
 
+    /// Persists `st.settings` to `self.config_path` while preserving any friend nicknames written
+    /// concurrently to disk by the Desktop app for currently-trusted peers.
+    fn save_settings_preserving_disk_names(&self, st: &mut MutableState) -> Result<()> {
+        if self.config_path.exists() {
+            let disk = GlamourSettings::load_or_default(&self.config_path);
+            for (k, v) in disk.trusted_peer_names {
+                let norm_k = k.trim().to_ascii_lowercase();
+                if st
+                    .settings
+                    .trusted_peers
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&norm_k))
+                {
+                    st.settings.trusted_peer_names.insert(norm_k, v);
+                }
+            }
+        }
+        st.settings.sanitize_in_place();
+        st.settings.save(&self.config_path)
+    }
+
     /// Clears all auto-quarantined crash-sentinel hashes and persists `settings.json`.
     pub fn clear_quarantined_hashes(&self) -> Result<usize> {
         let mut st = self.state.write().unwrap();
         let count = st.settings.quarantined_hashes.len();
         if count > 0 {
             st.settings.quarantined_hashes.clear();
-            st.settings.save(&self.config_path)?;
+            self.save_settings_preserving_disk_names(&mut st)?;
         }
         Ok(count)
     }
@@ -489,6 +514,80 @@ impl GlamourEngine {
         }
         (has_visuals && st.settings.allow_stranger_custom_skins)
             || (has_audio && st.settings.allow_stranger_custom_audio)
+    }
+
+    /// Strict granular trust check for caching an R2 fallback blob during background prefetch:
+    /// every asset layer present in the descriptor must be permitted from untrusted R2 so
+    /// prefetch never caches an unapproved layer under a GameBanana descriptor hash.
+    pub fn is_r2_fully_allowed_for_descriptor(
+        &self,
+        peer_id: Option<&str>,
+        has_visuals: bool,
+        has_audio: bool,
+    ) -> bool {
+        let st = self.state.read().unwrap();
+        if st.settings.streamer_sfw_only {
+            return false;
+        }
+        if peer_id.is_some_and(|pid| peer_sync::is_peer_trusted(&st.settings, pid)) {
+            return true;
+        }
+        (!has_visuals || st.settings.allow_stranger_custom_skins)
+            && (!has_audio || st.settings.allow_stranger_custom_audio)
+    }
+
+    /// Downgrades an active peer's primary descriptor from `"gamebanana"` to `"r2"` when the
+    /// GameBanana download failed and we fell back to an R2 slice, so `peer_layer_trust_policy`
+    /// enforces granular stranger skin vs. audio rules on the actual R2 bytes.
+    pub fn downgrade_peer_descriptor_to_r2(
+        &self,
+        req_epoch: u64,
+        peer_id: Option<&str>,
+        descriptor_sha256: &str,
+        hero_slug: &str,
+    ) {
+        let mut st = self.state.write().unwrap();
+        if !st.in_match || st.match_epoch != req_epoch {
+            return;
+        }
+        if let Some(rec) = st.peers_by_hero.get_mut(hero_slug)
+            && peer_id.is_none_or(|pid| rec.peer_id == pid)
+            && rec.descriptor.slice_sha256 == descriptor_sha256
+            && rec.descriptor.source == "gamebanana"
+        {
+            rec.descriptor.source = "r2".into();
+            rec.descriptor.download_url = None;
+            rec.descriptor.gb_file_id = None;
+            rec.descriptor.verified_sfw = false;
+        }
+    }
+
+    /// Downgrades an active peer's decoupled `audio_layer` from `"gamebanana"` to `"r2"` after
+    /// falling back from GameBanana to R2 so audio trust policy evaluates against actual origin.
+    pub fn downgrade_peer_audio_layer_to_r2(
+        &self,
+        req_epoch: u64,
+        peer_id: Option<&str>,
+        descriptor_sha256: &str,
+        hero_slug: &str,
+        audio_sha256: &str,
+    ) {
+        let mut st = self.state.write().unwrap();
+        if !st.in_match || st.match_epoch != req_epoch {
+            return;
+        }
+        if let Some(rec) = st.peers_by_hero.get_mut(hero_slug)
+            && peer_id.is_none_or(|pid| rec.peer_id == pid)
+            && rec.descriptor.slice_sha256 == descriptor_sha256
+            && let Some(ref mut al) = rec.descriptor.audio_layer
+            && al.slice_sha256 == audio_sha256
+            && al.source == "gamebanana"
+        {
+            al.source = "r2".into();
+            al.download_url = None;
+            al.gb_file_id = None;
+            al.verified_sfw = false;
+        }
     }
 
     /// Determines which layers (primary slice and/or decoupled `audio_layer`) currently need
@@ -601,6 +700,7 @@ fn advance_sound_gen(st: &mut MutableState) -> u8 {
         st.sound_gen = 0;
     } else {
         st.sound_gen = (st.sound_gen + 1) % NUM_ROTATING_GENS;
+        st.sound_gen_epoch = st.sound_gen_epoch.wrapping_add(1);
     }
     st.sound_gen
 }

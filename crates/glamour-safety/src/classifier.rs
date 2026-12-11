@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use glamour_vrf::hero_catalog::{HeroCatalog, is_shared_global_asset};
+use glamour_vrf::kv3_ast::Kv3Document;
 use glamour_vrf::vpk::{VPK_INLINE_ARCHIVE, VpkArchive, normalize_path};
 use glamour_vrf::vrf::VrfResource;
 
@@ -84,7 +85,9 @@ pub fn classify_vpk(catalog: &HeroCatalog, vpk: &VpkArchive) -> Result<VpkClassi
     }
 
     // Pass 2: Follow `RERL` inside any classified `.vmdl_c` / `.vmesh_c` / `.vmat_c` to attribute
-    // custom-named meshes, materials, and textures inside the mod VPK to the owning hero(es).
+    // custom-named meshes, materials, and textures inside the mod VPK to the owning hero(es),
+    // and follow `.vsnd` references inside classified `.vsndevts_c` `DATA` blocks to attribute
+    // custom-path hero audio clips to their owning hero(es).
     let initial_models_and_mats: Vec<(String, BTreeSet<String>)> = per_file_heroes
         .iter()
         .filter(|(p, _)| p.ends_with(".vmdl_c") || p.ends_with(".vmesh_c") || p.ends_with(".vmat_c"))
@@ -93,6 +96,16 @@ pub fn classify_vpk(catalog: &HeroCatalog, vpk: &VpkArchive) -> Result<VpkClassi
 
     for (asset_path, owners) in initial_models_and_mats {
         propagate_rerl_owners(vpk, &asset_path, &owners, &mut per_file_heroes, 0);
+    }
+
+    let initial_soundevents: Vec<(String, BTreeSet<String>)> = per_file_heroes
+        .iter()
+        .filter(|(p, _)| p.ends_with(".vsndevts_c"))
+        .map(|(p, h)| (p.clone(), h.clone()))
+        .collect();
+
+    for (se_path, owners) in initial_soundevents {
+        propagate_soundevent_owners(vpk, &se_path, &owners, &mut per_file_heroes);
     }
 
     let mut heroes: BTreeMap<String, HeroSliceSummary> = BTreeMap::new();
@@ -260,6 +273,66 @@ fn propagate_rerl_owners(
         {
             propagate_rerl_owners(vpk, &child_c, owners, per_file_heroes, depth + 1);
         }
+    }
+}
+
+fn propagate_soundevent_owners(
+    vpk: &VpkArchive,
+    se_path: &str,
+    owners: &BTreeSet<String>,
+    per_file_heroes: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    let Ok(bytes) = vpk.read_entry(se_path) else {
+        return;
+    };
+    let Ok(vrf) = VrfResource::parse(&bytes) else {
+        return;
+    };
+    let strings: Vec<String> = if let Ok(v5_strings) = vrf.kv3_strings_in(b"DATA") {
+        v5_strings
+    } else if let Some(data_blk) = vrf.blocks.iter().find(|b| &b.tag == b"DATA")
+        && let Ok(doc) = Kv3Document::parse(&data_blk.data)
+    {
+        let mut out = Vec::new();
+        collect_kv3_strings(&doc.root, &mut out);
+        out
+    } else {
+        Vec::new()
+    };
+    for raw in strings {
+        let norm = normalize_path(&raw);
+        let dep_c = if norm.ends_with(".vsnd_c") {
+            norm
+        } else if norm.ends_with(".vsnd") {
+            format!("{norm}_c")
+        } else {
+            continue;
+        };
+        if !vpk.contains(&dep_c) || is_shared_global_asset(&dep_c) {
+            continue;
+        }
+        per_file_heroes
+            .entry(dep_c)
+            .or_default()
+            .extend(owners.iter().cloned());
+    }
+}
+
+fn collect_kv3_strings(node: &glamour_vrf::kv3_ast::Kv3Node, out: &mut Vec<String>) {
+    use glamour_vrf::kv3_ast::Kv3Value;
+    match &node.value {
+        Kv3Value::String(s) => out.push(s.clone()),
+        Kv3Value::Array(items) => {
+            for item in items {
+                collect_kv3_strings(item, out);
+            }
+        }
+        Kv3Value::Object(entries) => {
+            for (_, v) in entries {
+                collect_kv3_strings(v, out);
+            }
+        }
+        _ => {}
     }
 }
 

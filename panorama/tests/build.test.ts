@@ -188,4 +188,94 @@ describe('Source 2 KV3 resource and VPK v2 compiler', () => {
     truncatedVpk.fill(0x61, 28, 32); // no NUL terminator
     expect(() => parseVpkBuffer(truncatedVpk, 'truncated.vpk')).toThrow(/unterminated/);
   });
+
+  it('round-trips extensionless, dotfile, and trailing-dot VPK paths and decodes KV3 type-25 aux BOOLEAN/STRING arrays', () => {
+    const vpkBuf = vpkWrite({
+      'docs/README': Buffer.from('extless'),
+      'dir/.keep': Buffer.from('dotfile'),
+      'dir/trailing.': Buffer.from('trailingdot'),
+      'normal/file.txt': Buffer.from('normal'),
+    });
+    const parsed = parseVpkBuffer(vpkBuf, 'edge_paths_dir.vpk');
+    expect(readVpkFile(parsed, 'docs/README')?.toString('utf8')).toBe('extless');
+    expect(readVpkFile(parsed, 'dir/.keep')?.toString('utf8')).toBe('dotfile');
+    expect(readVpkFile(parsed, 'dir/trailing.')?.toString('utf8')).toBe('trailingdot');
+    expect(readVpkFile(parsed, 'normal/file.txt')?.toString('utf8')).toBe('normal');
+
+    // Construct a minimal KV3 v5 blob with two ARRAY_TYPED_BYTE_LENGTH_AUX (25) fields:
+    // flags: [true, false] (subtype BOOLEAN=2 stored in buf1 A1)
+    // names: ["alpha", "beta"] (subtype STRING=6 stored in buf1 A4)
+    const strings = ['flags', 'names', 'alpha', 'beta'];
+    const strBlob = Buffer.concat(strings.map((s) => Buffer.from(`${s}\0`, 'utf8')));
+    const auxBools = Buffer.from([1, 0]);
+    const nb1 = strBlob.length + auxBools.length;
+    const padTo4 = (4 - (nb1 % 4)) % 4;
+    const a4 = Buffer.alloc(12); // [nstr=4, strIdx("alpha")=2, strIdx("beta")=3]
+    a4.writeInt32LE(strings.length, 0);
+    a4.writeInt32LE(2, 4);
+    a4.writeInt32LE(3, 8);
+    const buf1 = Buffer.concat([strBlob, auxBools, Buffer.alloc(padTo4), a4]);
+
+    const objLens = Buffer.alloc(4);
+    objLens.writeInt32LE(2, 0); // root object has 2 keys
+    const l1 = Buffer.from([2, 2]); // array lengths for flags (2) and names (2)
+    const l4Pad = Buffer.alloc(2); // align 4 + 2 = 6 -> 8
+    const l4 = Buffer.alloc(8);
+    l4.writeInt32LE(0, 0); // key "flags"
+    l4.writeInt32LE(1, 4); // key "names"
+    const types = Buffer.from([9, 25, 2, 25, 6]); // OBJECT, AUX_ARR(BOOLEAN), AUX_ARR(STRING)
+    const trailer = Buffer.alloc(4);
+    trailer.writeUInt32LE(0xffeedd00, 0);
+    const buf2 = Buffer.concat([objLens, l1, l4Pad, l4, types, trailer]);
+
+    const header = Buffer.alloc(4 + 16 + 4 + 4 + 2 + 2 + 23 * 4);
+    let o = 0;
+    header.writeUInt32LE(0x4b563305, o);
+    o += 4; // KV3_MAGIC_V5
+    o += 16; // format guid
+    header.writeUInt32LE(0, o);
+    o += 4; // comp = 0
+    header.writeUInt16LE(0, o);
+    o += 2; // compDict
+    header.writeUInt16LE(0, o);
+    o += 2; // compFrame
+    const wI32 = (v: number) => {
+      header.writeInt32LE(v, o);
+      o += 4;
+    };
+    const wU16 = (v: number) => {
+      header.writeUInt16LE(v, o);
+      o += 2;
+    };
+    wI32(nb1); // nb1
+    wI32(3); // nb4 (nstr + 2 aux string indices)
+    wI32(0); // nb8
+    wI32(types.length); // ntypes
+    wU16(0); // nobj16
+    wU16(0); // narr16
+    wI32(0); // usize
+    wI32(0); // csize
+    wI32(0); // nblobs
+    wI32(0); // blobbytes
+    wI32(0); // nb2
+    wI32(0); // szblk
+    wI32(buf1.length); // u1
+    wI32(buf1.length); // c1
+    wI32(buf2.length); // u2
+    wI32(buf2.length); // c2
+    wI32(l1.length); // b1
+    wI32(0); // b2
+    wI32(2); // b4
+    wI32(0); // b8
+    wI32(0); // nnodes
+    wI32(1); // nobj
+    wI32(0); // narr
+    wI32(0); // nelem
+
+    const decoded = decodeKv3(Buffer.concat([header.subarray(0, o), buf1, buf2]));
+    expect(decoded).toEqual({
+      flags: [true, false],
+      names: ['alpha', 'beta'],
+    });
+  });
 });

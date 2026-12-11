@@ -2107,4 +2107,101 @@ describe('GlamourEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     expect(env.escapeMenu.FindChildTraverse('GlamourSet_allowStrangerCustomAudio')).toBe(audioBtn);
     expect(audioBtn.BHasClass('GlamourOn')).toBe(true);
   });
+
+  it('does not cache pre-#EscapeMenu ancestor in findHud and marks hybrid SKIN+SFX packs PARTIAL when only one slot is active', () => {
+    // 1. Early start before #EscapeMenu exists must attach once #EscapeMenu mounts later.
+    const env = createMockPanoramaEnv();
+    env.hudRoot.children = env.hudRoot.children.filter((c) => c !== env.escapeMenu);
+    const convar = new SoundGenDispatcher(env.api.DispatchEvent);
+    const bridge = new GlamourBridge({
+      api: env.api,
+      config: { bridgeUrl: 'https://glamour.example/bridge.html', port: 47821, token: 't' },
+    });
+    bridge.start(env.contextPanel);
+    const ui = new GlamourEscapeUi({
+      api: env.api,
+      rootPanel: env.contextPanel,
+      bridge,
+      convar,
+    });
+    ui.start();
+    expect(env.escapeMenu.FindChildTraverse('GlamourDrawer')).toBeNull();
+
+    // Now mount #EscapeMenu under #Hud and let the poll tick run.
+    env.hudRoot.children.push(env.escapeMenu);
+    env.flushScheduled();
+    expect(env.subOptions.FindChildTraverse('GlamourMenuRow')).not.toBeNull();
+
+    // 2. Hybrid SKIN + SFX global pack with only audio active across all heroes must show PARTIAL (not ACTIVE)
+    //    and keep the All On button visible so the user can finish enabling skins too.
+    const htmlPanel = env.contextPanel.FindChildTraverse('GlamourBridgeHtml') as MockPanel;
+    const hybridSnap = {
+      type: 'state_snapshot',
+      connected: true,
+      soundGen: 0,
+      settings: {
+        enabled: true,
+        hideNsfw: true,
+        streamerSfwOnly: false,
+        allowStrangerUploads: false,
+        allowStrangerCustomSkins: false,
+        allowStrangerCustomAudio: false,
+        vanillaWhenPeerUnmodded: false,
+        maxDownloadWaitMs: 3500,
+        cacheCapMb: 2048,
+        perHeroShare: {},
+        perHeroPreferLocal: {},
+      },
+      localHeroes: [
+        {
+          slug: 'atlas',
+          heroId: 6,
+          displayName: 'Abrams',
+          installedMods: [],
+          activeModId: null,
+          activeSkinModId: null,
+          activeAudioModId: null,
+          shareEnabled: true,
+          preferLocal: false,
+        },
+      ],
+      globalPacks: [
+        {
+          packId: 'pack:hybrid',
+          name: 'Hybrid Mega Pack',
+          heroCount: 10,
+          activeHeroCount: 10,
+          visualHeroCount: 10,
+          audioHeroCount: 10,
+          activeSkinCount: 0,
+          activeAudioCount: 10,
+          hasVisuals: true,
+          hasAudio: true,
+          safetyOk: true,
+          unsafeHeroCount: 0,
+          nsfw: false,
+          sourceKind: 'library',
+        },
+      ],
+      matchState: {
+        inMatch: false,
+        matchId: null,
+        localHeroSlug: null,
+        currentMap: 'dl_hideout',
+        canQuickReloadSkin: false,
+        pendingSkinReload: false,
+        peers: [],
+      },
+    };
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_READY:1');
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_STATUS:2:{"wsConnected":true,"transport":"ws","error":""}');
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:3:${JSON.stringify(hybridSnap)}`);
+    ui.open();
+    ui.setHeroFilter('global');
+
+    const status = env.escapeMenu.FindChildTraverse('GlamourGlobalStatus_pack:hybrid') as MockPanel;
+    const onBtn = env.escapeMenu.FindChildTraverse('GlamourGlobalOn_pack:hybrid') as MockPanel;
+    expect(status.text).toBe('PARTIAL');
+    expect(onBtn.style.visibility).toBe('visible');
+  });
 });

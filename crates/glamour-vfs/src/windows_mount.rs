@@ -93,19 +93,25 @@ impl WindowsMountSession {
             let mountpoint = citadel_dir.as_ref().join("glamour");
             let prep = prepare_mountpoint_for_mount(&mountpoint)?;
             match prep {
-                PrepareOutcome::ExistingUserFiles => {
-                    let report = materialize_compact_fallback(&bank, &mountpoint)?;
+                PrepareOutcome::ExistingUserFiles { locked_glamour_file } => {
+                    let (dir_vpk_path, reason) = if let Some(detail) = locked_glamour_file {
+                        materialize_or_reuse_locked(&bank, &mountpoint, &detail)?
+                    } else {
+                        let report = materialize_compact_fallback(&bank, &mountpoint)?;
+                        (
+                            report.dir_vpk_path,
+                            "mountpoint contains existing non-glamour files; using direct-file fallback"
+                                .into(),
+                        )
+                    };
                     return Ok(Self {
                         mountpoint,
                         mode: WindowsMountMode::DirectMaterialized,
                         bank,
                         winfsp: None,
                         dav: None,
-                        fallback_reason: Some(
-                            "mountpoint contains existing non-glamour files; using direct-file fallback"
-                                .into(),
-                        ),
-                        materialized_files: vec![report.dir_vpk_path],
+                        fallback_reason: Some(reason),
+                        materialized_files: vec![dir_vpk_path],
                         torn_down: false,
                     });
                 }
@@ -157,13 +163,17 @@ impl WindowsMountSession {
             let mountpoint = citadel_dir.as_ref().join("glamour");
             let prep = prepare_mountpoint_for_mount(&mountpoint)?;
             let (dir_vpk_path, fallback_reason) = match prep {
-                PrepareOutcome::ExistingUserFiles => {
-                    let report = materialize_compact_fallback(&bank, &mountpoint)?;
-                    (
-                        report.dir_vpk_path,
-                        "mountpoint contains existing non-glamour files; using direct-file fallback"
-                            .to_string(),
-                    )
+                PrepareOutcome::ExistingUserFiles { locked_glamour_file } => {
+                    if let Some(detail) = locked_glamour_file {
+                        materialize_or_reuse_locked(&bank, &mountpoint, &detail)?
+                    } else {
+                        let report = materialize_compact_fallback(&bank, &mountpoint)?;
+                        (
+                            report.dir_vpk_path,
+                            "mountpoint contains existing non-glamour files; using direct-file fallback"
+                                .to_string(),
+                        )
+                    }
                 }
                 PrepareOutcome::LockedGlamourFiles(detail) => {
                     materialize_or_reuse_locked(&bank, &mountpoint, &detail)?
@@ -195,16 +205,31 @@ impl WindowsMountSession {
         citadel_dir: impl AsRef<Path>,
     ) -> Result<Self> {
         let mountpoint = citadel_dir.as_ref().join("glamour");
-        let _ = prepare_mountpoint_for_mount(&mountpoint)?;
-        let report = materialize_compact_fallback(&bank, &mountpoint)?;
+        let prep = prepare_mountpoint_for_mount(&mountpoint)?;
+        let (dir_vpk_path, fallback_reason) = match prep {
+            PrepareOutcome::LockedGlamourFiles(detail)
+            | PrepareOutcome::ExistingUserFiles {
+                locked_glamour_file: Some(detail),
+            } => materialize_or_reuse_locked(&bank, &mountpoint, &detail)?,
+            PrepareOutcome::Clean
+            | PrepareOutcome::ExistingUserFiles {
+                locked_glamour_file: None,
+            } => {
+                let report = materialize_compact_fallback(&bank, &mountpoint)?;
+                (
+                    report.dir_vpk_path,
+                    "direct-file fallback requested".to_string(),
+                )
+            }
+        };
         Ok(Self {
             mountpoint,
             mode: WindowsMountMode::DirectMaterialized,
             bank,
             winfsp: None,
             dav: None,
-            fallback_reason: Some("direct-file fallback requested".into()),
-            materialized_files: vec![report.dir_vpk_path],
+            fallback_reason: Some(fallback_reason),
+            materialized_files: vec![dir_vpk_path],
             torn_down: false,
         })
     }
@@ -238,19 +263,25 @@ impl WindowsMountSession {
         let prep = prepare_mountpoint_for_mount(&mountpoint)?;
 
         match prep {
-            PrepareOutcome::ExistingUserFiles => {
-                let report = materialize_compact_fallback(&bank, &mountpoint)?;
+            PrepareOutcome::ExistingUserFiles { locked_glamour_file } => {
+                let (dir_vpk_path, reason) = if let Some(detail) = locked_glamour_file {
+                    materialize_or_reuse_locked(&bank, &mountpoint, &detail)?
+                } else {
+                    let report = materialize_compact_fallback(&bank, &mountpoint)?;
+                    (
+                        report.dir_vpk_path,
+                        "mountpoint contains existing non-glamour files; using direct-file fallback"
+                            .into(),
+                    )
+                };
                 return Ok(Self {
                     mountpoint,
                     mode: WindowsMountMode::DirectMaterialized,
                     bank,
                     winfsp: None,
                     dav: None,
-                    fallback_reason: Some(
-                        "mountpoint contains existing non-glamour files; using direct-file fallback"
-                            .into(),
-                    ),
-                    materialized_files: vec![report.dir_vpk_path],
+                    fallback_reason: Some(reason),
+                    materialized_files: vec![dir_vpk_path],
                     torn_down: false,
                 });
             }
@@ -282,18 +313,23 @@ impl WindowsMountSession {
             .map(|c| (c.file_name.as_str(), c.total_size));
 
         match connector(&mountpoint, &unc_target, expected_dir_len, first_chunk) {
-            Ok(()) => Ok(Self {
-                mountpoint,
-                mode: WindowsMountMode::LoopbackWebDav { port, unc_target },
-                bank,
-                winfsp: None,
-                dav: Some(dav),
-                fallback_reason: None,
-                materialized_files: Vec::new(),
-                torn_down: false,
-            }),
+            Ok(()) => {
+                // Clear read tracker and log entries caused by the startup probe.
+                bank.clear_probe_read_state();
+                Ok(Self {
+                    mountpoint,
+                    mode: WindowsMountMode::LoopbackWebDav { port, unc_target },
+                    bank,
+                    winfsp: None,
+                    dav: Some(dav),
+                    fallback_reason: None,
+                    materialized_files: Vec::new(),
+                    torn_down: false,
+                })
+            }
             Err(reason) => {
                 dav.stop();
+                bank.clear_probe_read_state();
                 let report = materialize_compact_fallback(&bank, &mountpoint)?;
                 Ok(Self {
                     mountpoint,
@@ -594,24 +630,56 @@ fn unique_vpk_temp_path(target_dir: &Path) -> PathBuf {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PrepareOutcome {
     Clean,
-    ExistingUserFiles,
+    ExistingUserFiles { locked_glamour_file: Option<String> },
     LockedGlamourFiles(String),
+}
+
+#[cfg(target_os = "linux")]
+fn try_unmount_stale_linux_fuse(mountpoint: &Path) {
+    for bin in ["fusermount3", "fusermount"] {
+        if std::process::Command::new(bin)
+            .args(["-uz"])
+            .arg(mountpoint)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return;
+        }
+    }
 }
 
 pub(crate) fn prepare_mountpoint_for_mount(mountpoint: &Path) -> Result<PrepareOutcome> {
     let meta = match std::fs::symlink_metadata(mountpoint) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PrepareOutcome::Clean),
+        #[cfg(target_os = "linux")]
+        Err(e) if e.raw_os_error() == Some(107) => {
+            // ENOTCONN: stale FUSE mount left behind by a crashed glamour-agent.
+            try_unmount_stale_linux_fuse(mountpoint);
+            match std::fs::symlink_metadata(mountpoint) {
+                Ok(m) => m,
+                Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(PrepareOutcome::Clean);
+                }
+                Err(e2) => return Err(e2.into()),
+            }
+        }
         Err(e) => return Err(e.into()),
     };
 
     if is_symlink_or_reparse_point(&meta) {
         #[cfg(windows)]
         {
-            if let Ok(target) = std::fs::read_link(mountpoint)
-                && !is_glamour_reparse_target(&target)
-            {
-                return Ok(PrepareOutcome::ExistingUserFiles);
+            // Fail closed on non-symlink or unreadable Windows reparse points (e.g. OneDrive
+            // cloud folders, WOF, dedup): only remove reparse points whose target is positively
+            // identified as a Glamour virtual mount.
+            match std::fs::read_link(mountpoint) {
+                Ok(target) if is_glamour_reparse_target(&target) => {}
+                _ => {
+                    return Ok(PrepareOutcome::ExistingUserFiles {
+                        locked_glamour_file: None,
+                    });
+                }
             }
             if mountpoint.join("pak01_dir.vpk").is_file() {
                 return Err(Error::Layout(format!(
@@ -655,7 +723,9 @@ pub(crate) fn prepare_mountpoint_for_mount(mountpoint: &Path) -> Result<PrepareO
     }
 
     if has_user_files {
-        return Ok(PrepareOutcome::ExistingUserFiles);
+        return Ok(PrepareOutcome::ExistingUserFiles {
+            locked_glamour_file,
+        });
     }
     if let Some(locked_msg) = locked_glamour_file {
         return Ok(PrepareOutcome::LockedGlamourFiles(locked_msg));
@@ -676,8 +746,11 @@ pub fn cleanup_glamour_mountpoint(citadel_dir: &Path) -> Result<()> {
     let mountpoint = citadel_dir.join("glamour");
     let _ = prepare_mountpoint_for_mount(&mountpoint)?;
     let legacy_mountpoint = citadel_dir.join("synclock");
-    if legacy_mountpoint.exists() || std::fs::symlink_metadata(&legacy_mountpoint).is_ok() {
-        let _ = prepare_mountpoint_for_mount(&legacy_mountpoint)?;
+    match std::fs::symlink_metadata(&legacy_mountpoint) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => {
+            let _ = prepare_mountpoint_for_mount(&legacy_mountpoint)?;
+        }
     }
     Ok(())
 }

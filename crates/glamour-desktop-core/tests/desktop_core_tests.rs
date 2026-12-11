@@ -1590,5 +1590,142 @@ async fn add_and_remove_trusted_peer_validates_friend_code_and_persists_names() 
     assert!(patch_skins.allow_stranger_custom_audio);
     assert!(patch_skins.allow_stranger_uploads);
 
+    // 5. server_url patch persists cleanly through apply_settings_patch_offline.
+    let patch_url = apply_settings_patch_offline(
+        &config_dir,
+        &SettingsPatch {
+            server_url: Some("http://127.0.0.1:9999/".into()),
+            ..SettingsPatch::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(patch_url.server_url, "http://127.0.0.1:9999");
+
+    // 6. clear_peer_cache removes both blobs/ and derived/ pointers while preserving portraits/.
+    let cache_dir = dir.join("cache");
+    std::fs::create_dir_all(cache_dir.join("blobs")).unwrap();
+    std::fs::create_dir_all(cache_dir.join("derived")).unwrap();
+    std::fs::create_dir_all(cache_dir.join("portraits")).unwrap();
+    std::fs::write(cache_dir.join("blobs").join("peer.vpk"), b"vpkdata").unwrap();
+    std::fs::write(
+        cache_dir.join("derived").join("abc_atlas.sha256"),
+        b"0123456789abcdef",
+    )
+    .unwrap();
+    std::fs::write(cache_dir.join("portraits").join("atlas.png"), b"png").unwrap();
+
+    let cleared = clear_peer_cache(Some(&cache_dir)).unwrap();
+    assert_eq!(cleared.removed_files, 2);
+    assert!(!cache_dir.join("blobs").join("peer.vpk").exists());
+    assert!(!cache_dir.join("derived").join("abc_atlas.sha256").exists());
+    assert!(cache_dir.join("portraits").join("atlas.png").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn round2_desktop_core_sync_no_server_stamp_multichunk_vpk_import_and_quote_unescape() {
+    let dir = make_temp_dir("round2_desktop_core");
+
+    // 1. sync_installed_runtime_if_needed must NOT stamp settings.json's server_url into launcher scripts!
+    let res_dir = dir.join("resources");
+    let prefix = dir.join("prefix");
+    let config_dir = dir.join("config");
+    std::fs::create_dir_all(res_dir.join("panorama/dist/files/panorama/styles")).unwrap();
+    std::fs::create_dir_all(res_dir.join("launcher")).unwrap();
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(res_dir.join(branding::agent_binary_filename()), b"agent-v1").unwrap();
+    std::fs::write(
+        res_dir.join("panorama/dist/files/panorama/styles/glamour_drawer.vcss_c"),
+        b"css-v1",
+    )
+    .unwrap();
+    std::fs::write(res_dir.join("panorama/dist/manifest.json"), b"{\"rev\":1}").unwrap();
+    std::fs::write(
+        res_dir.join("launcher/glamour-launch.sh"),
+        "#!/usr/bin/env bash\nINSTALLED_AGENT_BIN=\"\"\nINSTALLED_SERVER_URL=\"\"\n",
+    )
+    .unwrap();
+    std::fs::write(res_dir.join("launcher/glamour-launch.cmd"), "@echo off\r\n").unwrap();
+    std::fs::write(
+        res_dir.join("launcher/glamour-launch.ps1"),
+        "$InstalledAgentBin = \"\"\r\n$InstalledServerUrl = \"\"\r\n",
+    )
+    .unwrap();
+    let custom_settings = GlamourSettings {
+        server_url: "https://custom.relay.example".into(),
+        ..Default::default()
+    };
+    custom_settings.save(&config_dir.join("settings.json")).unwrap();
+
+    let bundle = discover_bundled_resources(Some(&res_dir)).unwrap();
+    sync_runtime_prefix(&bundle, &prefix, None, &config_dir, None, None).unwrap();
+    std::fs::write(
+        res_dir.join("panorama/dist/files/panorama/styles/glamour_drawer.vcss_c"),
+        b"css-v2",
+    )
+    .unwrap();
+    let synced = sync_installed_runtime_if_needed(Some(&res_dir), Some(&prefix), Some(&config_dir))
+        .unwrap()
+        .expect("must auto-sync on drift");
+    assert!(synced.files_copied >= 1);
+    let sh_after = std::fs::read_to_string(prefix.join("glamour-launch.sh")).unwrap();
+    assert!(
+        !sh_after.contains("custom.relay.example"),
+        "auto-sync must not stamp settings.json server_url into launcher script: {sh_after}"
+    );
+
+    // 2. Multi-chunk *_dir.vpk import: rejects missing sibling chunk, copies chunks atomically,
+    //    and preserves `_dir.vpk` suffix (`pack_2_dir.vpk` + `pack_2_000.vpk`) on collision!
+    let src_dir = dir.join("src_vpks");
+    let lib_dir = dir.join("library");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    let ext_payload = b"CHUNK_ZERO_PAYLOAD";
+    let dir_bytes = build_vpk_v2_dir(
+        &[VpkDirSpec {
+            path: "models/heroes/nano/test.vmdl_c".into(),
+            crc32: crc32(ext_payload),
+            archive_index: 0,
+            entry_offset: 0,
+            entry_length: ext_payload.len() as u32,
+        }],
+        &[],
+    )
+    .unwrap();
+    let src_dir_vpk = src_dir.join("skinpack_dir.vpk");
+    let src_chunk0 = src_dir.join("skinpack_000.vpk");
+    std::fs::write(&src_dir_vpk, &dir_bytes).unwrap();
+
+    // Missing sibling chunk 000 must be rejected instead of importing a broken dir VPK.
+    assert!(
+        import_vpk_to_library(&lib_dir, &src_dir_vpk).is_err(),
+        "importing multi-chunk *_dir.vpk without sibling *_000.vpk must fail"
+    );
+    assert!(!lib_dir.join("library/skinpack_dir.vpk").exists());
+
+    // Add sibling chunk 000 -> first import copies both skinpack_dir.vpk + skinpack_000.vpk.
+    std::fs::write(&src_chunk0, ext_payload).unwrap();
+    let first = import_vpk_to_library(&lib_dir, &src_dir_vpk).unwrap();
+    assert_eq!(first.file_name, "skinpack_dir.vpk");
+    assert_eq!(
+        std::fs::read(lib_dir.join("library/skinpack_000.vpk")).unwrap(),
+        ext_payload
+    );
+
+    // Second import collides -> preserves `_dir.vpk` suffix (`skinpack_2_dir.vpk` + `skinpack_2_000.vpk`)!
+    let second = import_vpk_to_library(&lib_dir, &src_dir_vpk).unwrap();
+    assert_eq!(second.file_name, "skinpack_2_dir.vpk");
+    assert_eq!(
+        std::fs::read(lib_dir.join("library/skinpack_2_000.vpk")).unwrap(),
+        ext_payload
+    );
+
+    // 3. Windows path tokens with `\$` inside double quotes must not be corrupted by compose/strip!
+    let win_launcher = Path::new(r"C:\Users\$user\Glamour\glamour-launch.cmd");
+    let composed = compose_launch_options("-novid", win_launcher, true);
+    assert!(composed.contains(r"C:\Users\$user\Glamour\glamour-launch.cmd"));
+    assert_eq!(strip_launch_options(&composed), "-novid");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

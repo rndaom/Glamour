@@ -780,7 +780,8 @@ export class GlamourEscapeUi {
         break;
       }
     }
-    this.hudRoot = last;
+    // Do not permanently cache `last` when `#EscapeMenu` was not found yet, so retries
+    // after HUD mount continue walking ancestors until `#EscapeMenu` exists.
     return last;
   }
 

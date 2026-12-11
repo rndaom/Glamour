@@ -50,6 +50,7 @@ import {
   SLICE_HEADER_NSFW,
   type UploadSliceResponse,
   getHeaderWithLegacy,
+  isAllowedGameBananaUrl,
   isValidFlagReason,
   isValidHeroSlug,
   isValidMatchId,
@@ -566,13 +567,16 @@ async function handleResolveHash(request: Request, env: Env): Promise<Response> 
     return jsonResponse<ResolveHashResponse>({ found: false }, 200);
   }
 
-  // Always verify the R2 object actually exists for R2-sourced records (even when KV says
-  // r2Stored=true, e.g. orphaned pre-rename records) and for avPending GameBanana records so
-  // clients immediately self-heal by uploading missing slices instead of skipping upload.
+  // Always verify the R2 object actually exists unless the record is blocked or has a clean,
+  // verified direct GameBanana download URL (so unbacked flag-only stubs, avPending GB files,
+  // and orphaned R2 records self-heal via upload instead of blackholing peers).
   // Blocked records still return found:true with blocked:true so clients never waste upload bandwidth.
-  const requiresR2Verification =
-    !record.blocked &&
-    (record.source === "r2" || (record.source === "gamebanana" && record.avPending === true));
+  const hasDirectCleanGbUrl =
+    record.source === "gamebanana" &&
+    record.avPending !== true &&
+    record.downloadUrl !== undefined &&
+    isAllowedGameBananaUrl(record.downloadUrl);
+  const requiresR2Verification = !record.blocked && !hasDirectCleanGbUrl;
   if (requiresR2Verification) {
     const head = await env.MOD_SLICES.head(r2SliceKey(normalizedSha256));
     if (!head) {
@@ -581,7 +585,7 @@ async function handleResolveHash(request: Request, env: Env): Promise<Response> 
   }
 
   const publicEntry: ModIndexEntry =
-    !record.blocked && record.source === "gamebanana" && record.avPending === true
+    !record.blocked && record.source === "gamebanana" && !hasDirectCleanGbUrl
       ? {
           ...toPublicModIndexEntry(record),
           source: "r2",

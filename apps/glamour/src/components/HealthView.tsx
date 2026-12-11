@@ -47,6 +47,7 @@ export function HealthView({
       const next = await runHealthCheck(includeServer);
       if (reqId === reqIdRef.current) {
         onReport(next);
+        setSteamPrompt(null);
         setRowNote(null);
       }
     } catch {
@@ -86,10 +87,12 @@ export function HealthView({
         setSteamPrompt(check.id);
       } else {
         setSteamPrompt(null);
+        const updatedCheck = res.report.checks.find((item) => item.id === check.id);
+        const stillNeedsAttention = Boolean(updatedCheck && updatedCheck.status !== 'pass');
         setRowNote({
           id: check.id,
           text: res.ok
-            ? 'Fixed.'
+            ? (stillNeedsAttention && res.message ? res.message : 'Fixed.')
             : (res.message || 'That did not work. Technical details below say why.'),
         });
         if (check.fixAction === 'clear_quarantine') {
@@ -211,7 +214,7 @@ export function HealthView({
                   <div className="check-name">{checkName(c)}</div>
                   <div className="check-summary">{checkSentence(c)}</div>
                 </div>
-                {c.fixAction && c.status !== 'pass' ? (
+                {c.fixAction && (c.status !== 'pass' || c.fixAction === 'clear_quarantine') ? (
                   <button
                     type="button"
                     className="btn btn-secondary btn-sm"
@@ -223,7 +226,7 @@ export function HealthView({
                 ) : (
                   <span />
                 )}
-                {steamPrompt === c.id ? (
+                {steamPrompt === c.id && c.status !== 'pass' ? (
                   <div className="check-fix-prompt">
                     Steam is open. Close it briefly so Glamour can finish?
                     <button

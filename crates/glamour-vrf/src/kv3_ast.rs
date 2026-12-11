@@ -466,6 +466,8 @@ impl Kv3Document {
         let size_comp = h(52);
         let count_blobs = h(56);
         let blobs_total_bytes = h(60);
+        let count_shorts = h(64);
+        let sz_blob_blocks = h(68);
 
         if size_uncomp > MAX_KV3_UNCOMP_BYTES {
             return Err(Error::InvalidKv3(format!(
@@ -493,6 +495,15 @@ impl Kv3Document {
         let mut p = 0usize;
         let bytes1 = slice(&buf, p, count_bytes)?;
         p += count_bytes;
+
+        if count_shorts > 0 {
+            p = align_up(p, 2);
+        }
+        let shorts_bytes_len = count_shorts
+            .checked_mul(2)
+            .ok_or_else(|| Error::InvalidKv3("KV3 v4 count_shorts overflow".into()))?;
+        let bytes2 = slice(&buf, p, shorts_bytes_len)?;
+        p += shorts_bytes_len;
 
         if count_ints > 0 {
             p = align_up(p, 4);
@@ -564,7 +575,11 @@ impl Kv3Document {
         }
         p += 4;
 
-        let lz4_blob_block_lens = &buf[p..];
+        let lz4_blob_block_lens = if sz_blob_blocks > 0 {
+            slice(&buf, p, sz_blob_blocks)?
+        } else {
+            &buf[p..]
+        };
         let tail_raw = &raw[payload_end..];
         let blobs = decode_kv3_blobs(
             comp_method,
@@ -583,7 +598,7 @@ impl Kv3Document {
             obj_lens_inline_in_b4: true,
             b1: bytes1,
             b1_pos: 0,
-            b2: &[],
+            b2: bytes2,
             b2_pos: 0,
             b4: bytes4,
             b4_pos: 0,

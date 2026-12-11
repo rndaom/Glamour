@@ -11,7 +11,7 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use serde::{Deserialize, Serialize};
 use glamour_agent::config::{
-    SettingsPatch, GlamourSettings, UiCommand, default_cache_dir,
+    GlamourSettings, SettingsPatch, UiCommand, default_cache_dir, is_valid_server_url,
 };
 use glamour_agent::engine::NUM_ROTATING_GENS;
 use glamour_agent::library::{LocalHeroMod, LocalModLibrary};
@@ -512,10 +512,43 @@ pub fn import_vpk_to_library(config_dir: &Path, source_path: &Path) -> Result<Im
             )));
         }
     }
-    // Verify directory tree parses cleanly before copying.
-    let _ = VpkArchive::open(source_path).map_err(|e| {
+    // Verify directory tree parses cleanly before copying, and detect any external VPK chunks.
+    let archive = VpkArchive::open(source_path).map_err(|e| {
         Error::InvalidInput(format!("VPK archive failed validation: {e}"))
     })?;
+
+    let mut ext_chunks: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
+    for entry in archive.entries.values() {
+        if entry.archive_index != glamour_vrf::vpk::VPK_INLINE_ARCHIVE {
+            ext_chunks.insert(entry.archive_index);
+        }
+    }
+
+    let mut chunk_sources: Vec<(u16, PathBuf, u64)> = Vec::with_capacity(ext_chunks.len());
+    let mut total_import_bytes: u64 = meta.len();
+    for chunk_idx in &ext_chunks {
+        let chunk_src = glamour_vrf::vpk::resolve_chunk_file_path(source_path, *chunk_idx)
+            .map_err(|e| {
+                Error::InvalidInput(format!(
+                    "Multi-chunk VPK cannot be imported: {e}"
+                ))
+            })?;
+        if !chunk_src.is_file() {
+            return Err(Error::InvalidInput(format!(
+                "Multi-chunk VPK is missing sibling chunk file '{}'. Place all *_NNN.vpk files next to the *_dir.vpk before importing.",
+                chunk_src.file_name().and_then(|n| n.to_str()).unwrap_or("chunk.vpk")
+            )));
+        }
+        let chunk_len = std::fs::metadata(&chunk_src)?.len();
+        total_import_bytes = total_import_bytes.saturating_add(chunk_len);
+        if total_import_bytes > MAX_IMPORT_VPK_BYTES {
+            return Err(Error::InvalidInput(format!(
+                "Multi-chunk VPK total size exceeds maximum import size of {} MiB.",
+                MAX_IMPORT_VPK_BYTES / (1024 * 1024)
+            )));
+        }
+        chunk_sources.push((*chunk_idx, chunk_src, chunk_len));
+    }
 
     let raw_stem = source_path
         .file_stem()
@@ -526,35 +559,105 @@ pub fn import_vpk_to_library(config_dir: &Path, source_path: &Path) -> Result<Im
     let library_dir = config_dir.join("library");
     std::fs::create_dir_all(&library_dir)?;
 
-    let mut dest_name = format!("{clean_stem}.vpk");
-    let mut dest_path = library_dir.join(&dest_name);
+    let is_split_dir_vpk = !chunk_sources.is_empty();
+    let split_base = if is_split_dir_vpk {
+        let lower = clean_stem.to_ascii_lowercase();
+        if lower.ends_with("_dir") && clean_stem.len() > 4 {
+            clean_stem[..clean_stem.len() - 4].to_string()
+        } else {
+            clean_stem.clone()
+        }
+    } else {
+        clean_stem.clone()
+    };
+
+    let make_candidate_names = |counter: Option<u32>| -> (String, Vec<(u16, String)>) {
+        if is_split_dir_vpk {
+            let prefix = match counter {
+                Some(n) => format!("{split_base}_{n}"),
+                None => split_base.clone(),
+            };
+            let dir_name = format!("{prefix}_dir.vpk");
+            let chunks = chunk_sources
+                .iter()
+                .map(|(idx, _, _)| (*idx, format!("{prefix}_{idx:03}.vpk")))
+                .collect();
+            (dir_name, chunks)
+        } else {
+            let name = match counter {
+                Some(n) => format!("{clean_stem}_{n}.vpk"),
+                None => format!("{clean_stem}.vpk"),
+            };
+            (name, Vec::new())
+        }
+    };
+
+    let (mut dest_name, mut dest_chunk_names) = make_candidate_names(None);
     let mut renamed = false;
     let mut counter = 2u32;
-    while dest_path.exists() {
+    while library_dir.join(&dest_name).exists()
+        || dest_chunk_names
+            .iter()
+            .any(|(_, cname)| library_dir.join(cname).exists())
+    {
         renamed = true;
-        dest_name = format!("{clean_stem}_{counter}.vpk");
-        dest_path = library_dir.join(&dest_name);
+        let next = make_candidate_names(Some(counter));
+        dest_name = next.0;
+        dest_chunk_names = next.1;
         counter += 1;
     }
+    let dest_path = library_dir.join(&dest_name);
 
-    let seq = PORTRAIT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = library_dir.join(format!(".{dest_name}.glamour-tmp.{}.{seq}", std::process::id()));
-    let copy_res = std::fs::copy(source_path, &tmp_path).and_then(|bytes| {
-        if let Ok(f) = File::open(&tmp_path) {
-            let _ = f.sync_all();
+    // Copy sibling chunks first (atomically via temp files), then the directory VPK last,
+    // rolling back every created file if any copy/rename fails.
+    let mut committed_files: Vec<PathBuf> = Vec::with_capacity(dest_chunk_names.len() + 1);
+    let mut total_copied: u64 = 0;
+
+    let copy_atomic = |src: &Path, dst: &Path, name: &str| -> std::io::Result<u64> {
+        let seq = PORTRAIT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = library_dir.join(format!(".{name}.glamour-tmp.{}.{seq}", std::process::id()));
+        let res = std::fs::copy(src, &tmp_path).and_then(|bytes| {
+            if let Ok(f) = File::open(&tmp_path) {
+                let _ = f.sync_all();
+            }
+            std::fs::rename(&tmp_path, dst)?;
+            Ok(bytes)
+        });
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
         }
-        std::fs::rename(&tmp_path, &dest_path)?;
-        Ok(bytes)
-    });
-    match copy_res {
-        Ok(byte_size) => Ok(ImportVpkResult {
+        res
+    };
+
+    for ((_, chunk_src, _), (_, chunk_dest_name)) in
+        chunk_sources.iter().zip(dest_chunk_names.iter())
+    {
+        let chunk_dst = library_dir.join(chunk_dest_name);
+        match copy_atomic(chunk_src, &chunk_dst, chunk_dest_name) {
+            Ok(bytes) => {
+                total_copied = total_copied.saturating_add(bytes);
+                committed_files.push(chunk_dst);
+            }
+            Err(e) => {
+                for created in &committed_files {
+                    let _ = std::fs::remove_file(created);
+                }
+                return Err(e.into());
+            }
+        }
+    }
+
+    match copy_atomic(source_path, &dest_path, &dest_name) {
+        Ok(bytes) => Ok(ImportVpkResult {
             destination_path: dest_path,
             file_name: dest_name,
-            byte_size,
+            byte_size: total_copied.saturating_add(bytes),
             renamed,
         }),
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
+            for created in &committed_files {
+                let _ = std::fs::remove_file(created);
+            }
             Err(e.into())
         }
     }
@@ -667,6 +770,12 @@ pub fn apply_settings_patch_offline(
                 .insert(k.to_ascii_lowercase(), v);
         }
     }
+    if let Some(ref raw_url) = patch.server_url {
+        let trimmed = raw_url.trim().trim_end_matches('/').to_string();
+        if is_valid_server_url(&trimmed) {
+            settings.server_url = trimmed;
+        }
+    }
     settings.sanitize_in_place();
     settings.save(&settings_path)?;
     Ok(settings)
@@ -714,6 +823,9 @@ pub async fn select_hero_slot(
                 .insert(slug.clone(), mod_id.clone());
             settings
                 .local_selected_audio
+                .insert(slug.clone(), mod_id.clone());
+            settings
+                .local_selected_mod
                 .insert(slug.clone(), mod_id.clone());
         }
     }
@@ -886,32 +998,33 @@ pub async fn set_peer_override(
     if trimmed.is_empty() || trimmed.len() > 128 {
         return Err(Error::InvalidInput("peer_id must be 1..=128 characters".into()));
     }
+    let normalized = trimmed.to_ascii_lowercase();
     let settings_path = config_dir.join("settings.json");
     let mut settings = GlamourSettings::load_or_default(&settings_path);
     if let Some(h) = hidden {
+        settings
+            .hidden_peers
+            .retain(|p| !p.eq_ignore_ascii_case(&normalized));
         if h {
-            settings.hidden_peers.insert(trimmed.to_string());
-        } else {
-            settings.hidden_peers.remove(trimmed);
+            settings.hidden_peers.insert(normalized.clone());
         }
     }
     if let Some(m) = muted {
+        settings
+            .muted_peers
+            .retain(|p| !p.eq_ignore_ascii_case(&normalized));
         if m {
-            settings.muted_peers.insert(trimmed.to_string());
-        } else {
-            settings.muted_peers.remove(trimmed);
+            settings.muted_peers.insert(normalized.clone());
         }
     }
     if let Some(t) = trusted {
+        settings
+            .trusted_peers
+            .retain(|p| !p.eq_ignore_ascii_case(&normalized));
         if t {
-            settings.trusted_peers.insert(trimmed.to_string());
+            settings.trusted_peers.insert(normalized.clone());
         } else {
-            settings
-                .trusted_peers
-                .retain(|p| !p.eq_ignore_ascii_case(trimmed));
-            settings
-                .trusted_peer_names
-                .remove(&trimmed.to_ascii_lowercase());
+            settings.trusted_peer_names.remove(&normalized);
             settings.trusted_peer_names.remove(trimmed);
         }
     }
@@ -919,7 +1032,7 @@ pub async fn set_peer_override(
     settings.save(&settings_path)?;
 
     let cmd = serde_json::to_value(UiCommand::SetPeerOverride {
-        peer_id: trimmed.to_string(),
+        peer_id: normalized,
         hidden,
         muted,
         trusted,
@@ -931,29 +1044,39 @@ pub async fn set_peer_override(
     })
 }
 
-/// Clears downloaded peer `.vpk` blobs in `<cache_dir>/blobs/` while preserving hero portraits
-/// and local scan cache.
+/// Clears downloaded peer `.vpk` blobs in `<cache_dir>/blobs/` and orphaned derived slice
+/// pointers in `<cache_dir>/derived/` while preserving hero portraits and local scan cache.
 pub fn clear_peer_cache(cache_dir_override: Option<&Path>) -> Result<ClearCacheResult> {
     let cache_dir = cache_dir_override
         .map(Path::to_path_buf)
         .unwrap_or_else(default_cache_dir);
     let blobs_dir = cache_dir.join("blobs");
-    if !blobs_dir.is_dir() {
-        return Ok(ClearCacheResult {
-            removed_files: 0,
-            freed_bytes: 0,
-        });
-    }
+    let derived_dir = cache_dir.join("derived");
     let mut removed_files = 0usize;
     let mut freed_bytes = 0u64;
-    for entry in std::fs::read_dir(&blobs_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if entry.file_type().is_ok_and(|ft| ft.is_file()) {
-            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            if std::fs::remove_file(&path).is_ok() {
-                removed_files += 1;
-                freed_bytes = freed_bytes.saturating_add(len);
+    if blobs_dir.is_dir() {
+        for entry in std::fs::read_dir(&blobs_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if std::fs::remove_file(&path).is_ok() {
+                    removed_files += 1;
+                    freed_bytes = freed_bytes.saturating_add(len);
+                }
+            }
+        }
+    }
+    if derived_dir.is_dir() {
+        for entry in std::fs::read_dir(&derived_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if std::fs::remove_file(&path).is_ok() {
+                    removed_files += 1;
+                    freed_bytes = freed_bytes.saturating_add(len);
+                }
             }
         }
     }

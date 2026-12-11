@@ -352,7 +352,10 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     let (deadlock_check, stock_and_catalog) =
         check_deadlock_install(&citadel_dir, discovered_panorama.manifest_path.as_deref());
     let mount_check = check_mount_backend(&citadel_dir, live_beacon.as_ref());
-    let gameinfo_check = check_gameinfo_gi(&citadel_dir);
+    let gameinfo_check = check_gameinfo_gi_with_agent_running(
+        &citadel_dir,
+        live_beacon.is_some() || is_glamour_agent_running_for(&citadel_dir),
+    );
     let panorama_check = check_panorama_ui(&discovered_panorama, stock_and_catalog.as_ref());
 
     // Pre-read settings read-only and inspect `cache_storage` BEFORE scanning local mods so
@@ -364,6 +367,7 @@ pub async fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
         opts,
         stock_and_catalog.as_ref(),
         &loaded_settings,
+        live_beacon.is_some(),
     );
     let settings = loaded_settings.settings;
 
@@ -908,7 +912,7 @@ fn check_mount_backend(citadel_dir: &Path, live_beacon: Option<&LiveBeaconInfo>)
             == Some(107)
     }); // ENOTCONN
 
-    let agent_running = is_glamour_agent_running_for(citadel_dir);
+    let agent_running = live_beacon.is_some() || is_glamour_agent_running_for(citadel_dir);
 
     let mut detail_parts = Vec::new();
     detail_parts.push(match &fuse_open {
@@ -1065,7 +1069,7 @@ fn check_mount_backend(citadel_dir: &Path, live_beacon: Option<&LiveBeaconInfo>)
     let winfsp_dll = glamour_vfs::winfsp_fs::find_winfsp_dll_path();
     let winfsp_driver = winfsp_dll.as_ref().map(|_| query_winfsp_driver_state());
     let mountpoint = citadel_dir.join("glamour");
-    let agent_running = is_glamour_agent_running_for(citadel_dir);
+    let agent_running = live_beacon.is_some() || is_glamour_agent_running_for(citadel_dir);
     let mp_meta = std::fs::symlink_metadata(&mountpoint).ok();
     let is_reparse = mp_meta.as_ref().is_some_and(|m| {
         m.file_type().is_symlink() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
@@ -1314,10 +1318,6 @@ fn inspect_gameinfo_text(raw: &str) -> GameInfoInspection {
         }
     }
     info
-}
-
-fn check_gameinfo_gi(citadel_dir: &Path) -> DoctorCheck {
-    check_gameinfo_gi_with_agent_running(citadel_dir, is_glamour_agent_running_for(citadel_dir))
 }
 
 fn check_gameinfo_gi_with_agent_running(citadel_dir: &Path, agent_running: bool) -> DoctorCheck {
@@ -1816,6 +1816,7 @@ fn check_local_mods(
     opts: &DoctorOptions,
     stock_and_catalog: Option<&(Arc<VpkArchive>, Arc<HeroCatalog>)>,
     loaded: &LoadedSettingsReadonly,
+    live_beacon_active: bool,
 ) -> (DoctorCheck, Vec<String>) {
     let settings_path = opts.config_dir.join("settings.json");
     let mut warnings = loaded.warnings.clone();
@@ -1849,7 +1850,7 @@ fn check_local_mods(
             .ok()
             .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
             .map(|v| v.len());
-        if !is_glamour_agent_running_for(citadel_dir) {
+        if !live_beacon_active && !is_glamour_agent_running_for(citadel_dir) {
             match count {
                 Some(n) if n > 0 => {
                     warnings.push(format!(
@@ -2237,6 +2238,46 @@ async fn probe_network_server(server_url: &str) -> DoctorCheck {
     probe_network_server_with_slices(server_url, None, &[]).await
 }
 
+fn extract_r2_slice_hashes_from_published(val: &serde_json::Value) -> Vec<String> {
+    let mut hashes: Vec<String> = Vec::new();
+    let Some(arr) = val.get("slices").and_then(|v| v.as_array()) else {
+        return hashes;
+    };
+    let push_if_r2 = |hashes: &mut Vec<String>, obj: &serde_json::Value| {
+        if hashes.len() >= 16 {
+            return;
+        }
+        let source = obj.get("source").and_then(|s| s.as_str()).unwrap_or("");
+        let sha = obj
+            .get("sliceSha256")
+            .and_then(|s| s.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_r2 = source == "r2"
+            || obj
+                .get("downloadUrl")
+                .and_then(|u| u.as_str())
+                .is_some_and(|u| u.contains("/v1/slices/"));
+        if is_r2
+            && sha.len() == 64
+            && sha.bytes().all(|b| b.is_ascii_hexdigit())
+            && !hashes.contains(&sha)
+        {
+            hashes.push(sha);
+        }
+    };
+    for item in arr {
+        push_if_r2(&mut hashes, item);
+        if let Some(audio_layer) = item.get("audioLayer") {
+            push_if_r2(&mut hashes, audio_layer);
+        }
+        if hashes.len() >= 16 {
+            break;
+        }
+    }
+    hashes
+}
+
 async fn collect_published_r2_slice_hashes(
     client: &reqwest::Client,
     base_url: &str,
@@ -2255,32 +2296,8 @@ async fn collect_published_r2_slice_hashes(
         if let Ok(resp) = client.get(&published_url).send().await
             && resp.status().is_success()
             && let Ok(val) = resp.json::<serde_json::Value>().await
-            && let Some(arr) = val.get("slices").and_then(|v| v.as_array())
         {
-            for item in arr {
-                let source = item.get("source").and_then(|s| s.as_str()).unwrap_or("");
-                let sha = item
-                    .get("sliceSha256")
-                    .and_then(|s| s.as_str())
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .unwrap_or_default();
-                let is_r2 = source == "r2"
-                    || item
-                        .get("downloadUrl")
-                        .and_then(|u| u.as_str())
-                        .is_some_and(|u| u.contains("/v1/slices/"));
-                if is_r2
-                    && sha.len() == 64
-                    && sha.bytes().all(|b| b.is_ascii_hexdigit())
-                    && !hashes.contains(&sha)
-                {
-                    hashes.push(sha);
-                    if hashes.len() >= 16 {
-                        break;
-                    }
-                }
-            }
-            return hashes;
+            return extract_r2_slice_hashes_from_published(&val);
         }
     }
 
@@ -2765,7 +2782,7 @@ fn find_glamour_mounts(proc_mounts: &str, expected_mountpoint: &Path) -> Vec<(St
 }
 
 #[cfg(target_os = "linux")]
-fn parse_agent_cmdline_citadel(args: &[String]) -> PathBuf {
+fn parse_agent_cmdline_citadel(args: &[String], proc_dir: Option<&Path>) -> PathBuf {
     let mut i = 1usize;
     while i < args.len() {
         let arg = &args[i];
@@ -2776,6 +2793,18 @@ fn parse_agent_cmdline_citadel(args: &[String]) -> PathBuf {
             return normalize_citadel_dir(PathBuf::from(&args[i + 1]));
         }
         i += 1;
+    }
+    if let Some(dir) = proc_dir
+        && let Ok(env_raw) = std::fs::read(dir.join("environ"))
+    {
+        for entry in env_raw.split(|&b| b == 0) {
+            if let Ok(s) = std::str::from_utf8(entry)
+                && let Some(val) = s.strip_prefix("DEADLOCK_CITADEL_DIR=")
+                && !val.trim().is_empty()
+            {
+                return normalize_citadel_dir(PathBuf::from(val.trim()));
+            }
+        }
     }
     default_citadel_dir()
 }
@@ -2832,7 +2861,7 @@ fn is_glamour_agent_running_for(citadel_dir: &Path) -> bool {
         if is_oneshot {
             continue;
         }
-        let proc_citadel = parse_agent_cmdline_citadel(&args);
+        let proc_citadel = parse_agent_cmdline_citadel(&args, Some(&entry.path()));
         let proc_canon = std::fs::canonicalize(&proc_citadel).unwrap_or(proc_citadel);
         if proc_canon == target_canon {
             return true;
@@ -3545,5 +3574,33 @@ glamour /mnt/games/Steam\\040Library/Deadlock/game/citadel/glamour fuse.glamour 
         let c_ok = check_live_runtime_beacon(Some(&ok), "0.2.8").unwrap();
         assert_eq!(c_ok.status, DoctorStatus::Pass);
         assert!(check_live_runtime_beacon(None, "0.2.8").is_none());
+    }
+
+    #[test]
+    fn extract_r2_slice_hashes_includes_decoupled_audio_layer_slices() {
+        let skin_sha = "1".repeat(64);
+        let audio_sha = "2".repeat(64);
+        let primary_r2 = "3".repeat(64);
+        let payload = serde_json::json!({
+            "slices": [
+                {
+                    "source": "gamebanana",
+                    "sliceSha256": skin_sha,
+                    "downloadUrl": "https://files.gamebanana.com/mods/skin.vpk",
+                    "audioLayer": {
+                        "source": "r2",
+                        "sliceSha256": audio_sha.to_ascii_uppercase(),
+                        "downloadUrl": format!("/v1/slices/{audio_sha}")
+                    }
+                },
+                {
+                    "source": "r2",
+                    "sliceSha256": primary_r2,
+                    "downloadUrl": format!("/v1/slices/{primary_r2}")
+                }
+            ]
+        });
+        let hashes = extract_r2_slice_hashes_from_published(&payload);
+        assert_eq!(hashes, vec![audio_sha, primary_r2]);
     }
 }

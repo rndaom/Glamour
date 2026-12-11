@@ -119,6 +119,8 @@ export default function App() {
   const [launchError, setLaunchError] = useState<string | null>(null);
   const launchedByAppRef = useRef(false);
   const statusSeqRef = useRef(0);
+  const wardrobeSeqRef = useRef(0);
+  const prevNativeVisibleRef = useRef(true);
   const stepAsideTimerRef = useRef<number | undefined>(undefined);
   const prevLiveRef = useRef(false);
   const prevLocalHeroRef = useRef<string | null>(null);
@@ -150,15 +152,33 @@ export default function App() {
     return next;
   }, [refreshStatus]);
 
+  const updateWardrobe = useCallback(
+    (
+      updater:
+        | WardrobeOverview
+        | null
+        | ((prev: WardrobeOverview | null) => WardrobeOverview | null),
+    ) => {
+      wardrobeSeqRef.current += 1;
+      setWardrobe(updater);
+    },
+    [],
+  );
+
   const refreshWardrobe = useCallback(async (forceRescan = false) => {
+    const seq = ++wardrobeSeqRef.current;
     const next = await getWardrobeOverview(forceRescan);
-    setWardrobe(next);
+    if (seq === wardrobeSeqRef.current) {
+      setWardrobe(next);
+    }
     return next;
   }, []);
 
   // Boot: the shell waits for the runtime state so `live` can render directly, without beats.
   useEffect(() => {
     let alive = true;
+    const bootStatusSeq = ++statusSeqRef.current;
+    const bootWardrobeSeq = ++wardrobeSeqRef.current;
     void Promise.allSettled([getAppInfo(), getLiveStatus()])
       .then(([infoRes, liveRes]) => {
         if (!alive) return;
@@ -169,18 +189,19 @@ export default function App() {
             setSoftwareRenderer(info.softwareRenderer);
           }
         }
-        if (liveRes.status === 'fulfilled') {
-          const seq = ++statusSeqRef.current;
-          if (seq === statusSeqRef.current) {
-            setStatus(liveRes.value);
-          }
+        if (liveRes.status === 'fulfilled' && bootStatusSeq === statusSeqRef.current) {
+          setStatus(liveRes.value);
         }
       })
       .finally(() => {
         if (alive) setBooted(true);
       });
     void getWardrobeOverview(false)
-      .then((w) => alive && setWardrobe(w))
+      .then((w) => {
+        if (alive && bootWardrobeSeq === wardrobeSeqRef.current) {
+          setWardrobe(w);
+        }
+      })
       .catch(() => undefined);
     void runHealthCheck(false)
       .then((r) => alive && setHealth(r))
@@ -218,14 +239,19 @@ export default function App() {
     let unlisten: (() => void) | null = null;
     void invoke<boolean>('is_window_visible')
       .then((visible) => {
-        if (alive) setNativeVisible(visible);
+        if (alive) {
+          prevNativeVisibleRef.current = visible;
+          setNativeVisible(visible);
+        }
       })
       .catch(() => undefined);
     void listen<boolean>('glamour://window-visible', (event) => {
       if (!alive) return;
       const visible = Boolean(event.payload);
+      const becameVisible = visible && !prevNativeVisibleRef.current;
+      prevNativeVisibleRef.current = visible;
       setNativeVisible(visible);
-      if (visible) {
+      if (becameVisible) {
         void refreshStatus();
         void refreshWardrobe(false).catch(() => undefined);
       }
@@ -364,9 +390,12 @@ export default function App() {
     setScreen('settings');
   }, []);
 
-  const applySettings = useCallback((next: GlamourSettings) => {
-    setWardrobe((w) => (w ? { ...w, settings: next } : w));
-  }, []);
+  const applySettings = useCallback(
+    (next: GlamourSettings) => {
+      updateWardrobe((w) => (w ? { ...w, settings: next } : w));
+    },
+    [updateWardrobe],
+  );
 
   const heroNames = useMemo(() => {
     const map = new Map<string, string>();
@@ -449,7 +478,7 @@ export default function App() {
               <WardrobeView
                 key="mods"
                 wardrobe={wardrobe}
-                onWardrobe={setWardrobe}
+                onWardrobe={updateWardrobe}
                 onRescan={() => refreshWardrobe(true)}
                 active={screen === 'mods'}
               />
@@ -474,7 +503,7 @@ export default function App() {
                 anchor={settingsAnchor}
                 onUpdate={setUpdate}
                 onSettingsChange={applySettings}
-                onWardrobe={setWardrobe}
+                onWardrobe={updateWardrobe}
                 onWardrobeRefresh={() => void refreshWardrobe(false).catch(() => undefined)}
                 onStatusRefresh={refreshAfterSetup}
               />

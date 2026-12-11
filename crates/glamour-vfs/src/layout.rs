@@ -718,6 +718,14 @@ impl VirtualVpkBank {
         reads.clear();
     }
 
+    /// Clears visual/audio read trackers and read log entries produced by startup mount probes
+    /// (WinFsp / LoopbackWebDav `probe_dir_and_chunk_read`) before Deadlock begins reading.
+    pub fn clear_probe_read_state(&self) {
+        self.reset_visual_read_tracker();
+        self.reset_audio_read_tracker();
+        write_or_recover(&self.read_log).clear();
+    }
+
     /// Returns `true` if Deadlock has already read any audio slot (`sounds/...`) for `slug`
     /// since the last `reset_audio_read_tracker()` call.
     pub fn was_hero_audio_read(&self, slug: &str) -> bool {
@@ -963,8 +971,8 @@ impl VirtualVpkBank {
         {
             let mut guard = write_or_recover(&self.active);
             guard.insert(norm_slug, Arc::new(state));
+            self.bump_state_version();
         }
-        self.bump_state_version();
         Ok(())
     }
 
@@ -1030,8 +1038,8 @@ impl VirtualVpkBank {
             for (k, v) in norm_extra {
                 entry.files.insert(k, Arc::new(v));
             }
+            self.bump_state_version();
         }
-        self.bump_state_version();
         Ok(())
     }
 
@@ -1046,6 +1054,31 @@ impl VirtualVpkBank {
         label: impl Into<String>,
         sound_gen: u8,
         audio_files: BTreeMap<String, Vec<u8>>,
+    ) -> Result<()> {
+        self.replace_hero_audio_inner(slug, label, sound_gen, audio_files, false)
+    }
+
+    /// Atomically replaces a hero's entire audio layer (both SFX and VO) for `sound_gen` while
+    /// preserving all currently mounted visual files (`.vmdl_c`, `.vmesh_c`, `.vmat_c`, `.vtex_c`).
+    /// Used when swapping a hero's Audio slot or mounting a peer audio layer so stale VO overrides
+    /// from a previous mod never bleed into an SFX-only replacement.
+    pub fn replace_hero_audio_layer(
+        &self,
+        slug: &str,
+        label: impl Into<String>,
+        sound_gen: u8,
+        audio_files: BTreeMap<String, Vec<u8>>,
+    ) -> Result<()> {
+        self.replace_hero_audio_inner(slug, label, sound_gen, audio_files, true)
+    }
+
+    fn replace_hero_audio_inner(
+        &self,
+        slug: &str,
+        label: impl Into<String>,
+        sound_gen: u8,
+        audio_files: BTreeMap<String, Vec<u8>>,
+        clear_unreplaced_vo: bool,
     ) -> Result<()> {
         let norm_slug = normalize_slug(slug);
         let chunk = self
@@ -1085,9 +1118,10 @@ impl VirtualVpkBank {
                 supplies_sfx = true;
             }
         }
-        // When `audio_files` is empty (explicit vanilla audio revert / failed audio CDR),
-        // clear both SFX and VO overrides so stale VO slots never remain mounted.
-        let clear_vo = supplies_vo || norm_audio.is_empty();
+        // When `clear_unreplaced_vo` is true (full audio-slot replacement) or `audio_files` is
+        // empty (explicit vanilla audio revert / failed audio CDR), clear both SFX and VO
+        // overrides so stale VO slots never bleed across swaps.
+        let clear_vo = clear_unreplaced_vo || supplies_vo || norm_audio.is_empty();
 
         {
             let mut guard = write_or_recover(&self.active);
@@ -1125,8 +1159,8 @@ impl VirtualVpkBank {
             } else {
                 label.into()
             };
+            self.bump_state_version();
         }
-        self.bump_state_version();
         Ok(())
     }
 
@@ -1410,8 +1444,54 @@ impl VirtualVpkBank {
         Some(out)
     }
 
+    /// Waits on `HeroSyncGate` / match handshake for `[offset..offset+size)` on `chunk_idx`,
+    /// then returns a consistent `(HeroActiveState, state_version, last_modified_unix_secs)` tuple
+    /// so HTTP/WebDAV callers emit post-swap `ETag`/`Last-Modified` headers and serve multi-slice
+    /// responses from a single non-torn hero state snapshot.
+    pub(crate) fn begin_chunk_stream_read(
+        &self,
+        chunk_idx: usize,
+        offset: u64,
+        size: u64,
+    ) -> Option<(Arc<HeroActiveState>, u64, u64)> {
+        let chunk = self.chunks.get(chunk_idx)?;
+        if offset < chunk.total_size && size > 0 {
+            let clamped = (chunk.total_size - offset)
+                .min(size)
+                .min(usize::MAX as u64) as usize;
+            self.wait_if_syncing(chunk, offset, clamped);
+        }
+        let guard = read_or_recover(&self.active);
+        let state = guard
+            .get(&chunk.slug)
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::new(HeroActiveState::vanilla()));
+        Some((state, self.state_version(), self.last_modified_unix_secs()))
+    }
+
+    /// Reads exact bytes from `chunk_idx` using a previously captured `HeroActiveState` snapshot.
+    pub(crate) fn read_chunk_from_snapshot(
+        &self,
+        chunk_idx: usize,
+        state: &HeroActiveState,
+        offset: u64,
+        size: usize,
+    ) -> Vec<u8> {
+        let Some(chunk) = self.chunks.get(chunk_idx) else {
+            return Vec::new();
+        };
+        if offset >= chunk.total_size || size == 0 {
+            return Vec::new();
+        }
+        let to_read = (chunk.total_size - offset)
+            .min(size as u64)
+            .min(MAX_SINGLE_READ_BYTES as u64) as usize;
+        let mut out = vec![0u8; to_read];
+        self.fill_chunk_slice_with_state(chunk, state, offset, &mut out);
+        out
+    }
+
     fn fill_chunk_slice(&self, chunk: &HeroChunkLayout, offset: u64, out: &mut [u8]) {
-        let to_read = out.len();
         let state: Arc<HeroActiveState> = {
             let guard = read_or_recover(&self.active);
             guard
@@ -1419,6 +1499,17 @@ impl VirtualVpkBank {
                 .map(Arc::clone)
                 .unwrap_or_else(|| Arc::new(HeroActiveState::vanilla()))
         };
+        self.fill_chunk_slice_with_state(chunk, &state, offset, out);
+    }
+
+    fn fill_chunk_slice_with_state(
+        &self,
+        chunk: &HeroChunkLayout,
+        state: &HeroActiveState,
+        offset: u64,
+        out: &mut [u8],
+    ) {
+        let to_read = out.len();
 
         let mut cur_off = offset;
         let end_off = offset.saturating_add(to_read as u64);

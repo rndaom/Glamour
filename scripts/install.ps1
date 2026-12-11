@@ -206,16 +206,43 @@ if ($Uninstall) {
     $PrefixRemoved = $false
     if (Test-Path $Prefix) {
         Assert-SafeRemoveDir -TargetPath $Prefix
-        Remove-Item -Path $Prefix -Recurse -Force
-        $PrefixRemoved = $true
-        Write-Host "Removed $Prefix"
+        $HasDesktopApp = (Test-Path (Join-Path $Prefix "Glamour.exe")) -or (Test-Path (Join-Path $Prefix "glamour.exe")) -or (Test-Path (Join-Path $Prefix "uninstall.exe"))
+        $HasCacheSubdir = (Test-Path (Join-Path $Prefix "Cache")) -or (Test-Path (Join-Path $Prefix "cache"))
+        if ($HasDesktopApp -or ($HasCacheSubdir -and -not $Purge)) {
+            # Shared %LOCALAPPDATA%\Glamour holds the desktop app and/or Cache: remove ONLY
+            # runtime-owned artifacts so -Uninstall without -Purge never wipes Cache or Glamour.exe.
+            foreach ($art in @(
+                "glamour-agent.exe",
+                "glamour-launch.cmd",
+                "glamour-launch.ps1",
+                "panorama",
+                "glamour-bundle.json",
+                "desktop-app-path.txt",
+                "glamour-agent.log",
+                "glamour-agent-out.log",
+                "glamour-launcher.log"
+            )) {
+                $artPath = Join-Path $Prefix $art
+                if (Test-Path -LiteralPath $artPath) {
+                    Remove-Item -LiteralPath $artPath -Recurse -Force
+                    $PrefixRemoved = $true
+                }
+            }
+            if ($PrefixRemoved) {
+                Write-Host "Removed Glamour runtime files from $Prefix"
+            }
+        } else {
+            Remove-Item -Path $Prefix -Recurse -Force
+            $PrefixRemoved = $true
+            Write-Host "Removed $Prefix"
+        }
     } else {
         Write-Host "Install directory already absent: $Prefix"
     }
 
     if ($Purge) {
         $removedPaths = @{}
-        if ($PrefixRemoved) {
+        if ($PrefixRemoved -and -not (Test-Path $Prefix)) {
             $removedPaths[[System.IO.Path]::GetFullPath($Prefix).TrimEnd('\')] = $true
         }
 
@@ -357,7 +384,9 @@ if (-not [string]::IsNullOrWhiteSpace($BridgeUrl)) {
 }
 
 $installedPs1 = Join-Path $Prefix "glamour-launch.ps1"
-Set-Content -Path $installedPs1 -Value $ps1Content -Encoding UTF8
+# Always emit UTF-8 with BOM so Windows PowerShell 5.1 parses non-ASCII usernames/paths cleanly
+# even when install.ps1 is executed under PowerShell 7 (pwsh), whose Set-Content defaults to BOM-less UTF-8.
+[System.IO.File]::WriteAllText($installedPs1, $ps1Content, [System.Text.UTF8Encoding]::new($true))
 
 $parseErrors = $null
 $tokens = $null

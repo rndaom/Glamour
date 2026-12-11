@@ -22,6 +22,7 @@ import {
   GB_SYNC_STATE_KEY,
   type StoredModIndexRecord,
   emptyFlagReporters,
+  enrichAudioLayerDescriptor,
   enrichHeroModDescriptor,
   getGbModRecord,
   getModIndexRecord,
@@ -4533,5 +4534,488 @@ describe("Decoupled AudioLayer & Community reportCount", () => {
     expect(state3.peers[0]?.mods.atlas?.reportCount).toBe(2);
     expect(state3.peers[0]?.mods.atlas?.hasAudio).toBe(false);
     expect(state3.peers[0]?.mods.atlas?.audioLayer).toBeUndefined();
+  });
+
+  it("blocks verifiedSfw forgery via /v1/flag gbModId fallback before R2 upload and accepts null optional descriptor fields", async () => {
+    const { env, ctx } = createTestEnv();
+    const attacker = await generateDeviceKeypair();
+    const now = Math.floor(Date.now() / 1000);
+
+    // Seed a legitimate clean SFW GameBanana mod.
+    await putGbModRecord(env.MOD_INDEX, {
+      gbModId: 650001,
+      displayName: "Legit Clean GB Skin",
+      nsfw: false,
+      hasContentRatings: false,
+      blocked: false,
+      files: [
+        {
+          gbFileId: 2500001,
+          fileName: "legit.zip",
+          downloadUrl: "https://gamebanana.com/dl/2500001",
+          byteSize: 4096,
+          avPending: false,
+          unsafe: false,
+        },
+      ],
+      updatedAt: new Date(now * 1000).toISOString(),
+    });
+
+    // Attacker pre-flags their own unuploaded custom slice hash with the clean gbModId.
+    const customBytes = makeVpkBytes("attacker-unverified-r2-slice");
+    const customSha = await sha256Hex(customBytes);
+    const flagBody = JSON.stringify({ sha256: customSha, reason: "broken", gbModId: 650001 });
+    const flagHeaders = await buildSignedAuthHeaders(
+      attacker.privateKey,
+      attacker.pubKeyHex,
+      now,
+      AUTH_ACTIONS.FLAG,
+      await sha256Hex(flagBody),
+    );
+    const flagRes = await callWorker(
+      new Request("https://glamour.test/v1/flag", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "198.51.100.77",
+          ...flagHeaders,
+        },
+        body: flagBody,
+      }),
+      env,
+      ctx,
+    );
+    expect(flagRes.status).toBe(200);
+    const flagJson = (await flagRes.json()) as { accepted: boolean; verifiedSfw: boolean };
+    expect(flagJson.accepted).toBe(true);
+    expect(flagJson.verifiedSfw).toBe(false);
+
+    // Now attacker uploads customBytes to R2: must NOT inherit source="gamebanana" or verifiedSfw=true!
+    const putHeaders = await buildSignedAuthHeaders(
+      attacker.privateKey,
+      attacker.pubKeyHex,
+      now,
+      AUTH_ACTIONS.PUT_SLICE,
+      customSha,
+    );
+    const putRes = await callWorker(
+      new Request(`https://glamour.test/v1/slices/${customSha}`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Glamour-Hero": "atlas",
+          "X-Glamour-Name": "Custom R2 Slice",
+          ...putHeaders,
+        },
+        body: customBytes,
+      }),
+      env,
+      ctx,
+    );
+    expect(putRes.status).toBe(201);
+    const putJson = (await putRes.json()) as {
+      entry: { source: string; verifiedSfw: boolean; flagCounts: { broken: number } };
+      descriptor: { source: string; verifiedSfw: boolean; downloadUrl?: string };
+    };
+    expect(putJson.entry.source).toBe("r2");
+    expect(putJson.entry.verifiedSfw).toBe(false);
+    expect(putJson.entry.flagCounts.broken).toBe(1);
+    expect(putJson.descriptor.source).toBe("r2");
+    expect(putJson.descriptor.verifiedSfw).toBe(false);
+    expect(putJson.descriptor.downloadUrl).toBe(`/v1/slices/${customSha}`);
+
+    // Joining MatchRoom with the uploaded hash must still produce source="r2" and verifiedSfw=false.
+    const ws = await connectToMatchRoom(env, ctx, "match-no-flag-forgery");
+    await joinPeer(ws, "match-no-flag-forgery", ["atlas"], {
+      atlas: {
+        heroSlug: "atlas",
+        sliceSha256: customSha,
+        source: "gamebanana",
+        gbModId: 650001,
+        downloadUrl: "https://gamebanana.com/dl/2500001",
+        displayName: "Spoofed",
+        byteSize: customBytes.byteLength,
+        hasVisuals: true,
+        hasAudio: false,
+        nsfw: false,
+        verifiedSfw: true,
+      },
+    });
+    const roomState = ws.lastMessage() as RoomStateMessage;
+    expect(roomState.peers[0]?.mods.atlas?.source).toBe("r2");
+    expect(roomState.peers[0]?.mods.atlas?.verifiedSfw).toBe(false);
+    expect(roomState.peers[0]?.mods.atlas?.reportCount).toBe(1);
+
+    // parseHeroModDescriptor must accept explicit null for optional fields consistently.
+    const parsedNulls = parseHeroModDescriptor({
+      heroSlug: "atlas",
+      sliceSha256: customSha,
+      source: "r2",
+      gbModId: null,
+      gbFileId: null,
+      downloadUrl: null,
+      displayName: "Nullable Fields",
+      byteSize: 1024,
+      hasVisuals: true,
+      hasAudio: false,
+      nsfw: false,
+      verifiedSfw: false,
+      reportCount: null,
+      audioLayer: null,
+    });
+    expect(parsedNulls).not.toBeNull();
+    expect(parsedNulls?.gbModId).toBeUndefined();
+    expect(parsedNulls?.gbFileId).toBeUndefined();
+    expect(parsedNulls?.downloadUrl).toBeUndefined();
+  });
+
+  it("Round 2 regressions: authoritative gbModId, flag-stub resolve/upload, audio verifiedSfw, gb_sync revocations, and MatchRoom close/cleanup", async () => {
+    const { env, r2, rooms, ctx } = createTestEnv();
+    const user = await generateDeviceKeypair();
+    const now = Math.floor(Date.now() / 1000);
+
+    // 1. Authoritative hashRecord.gbModId must NOT be shadowed by a clean decoy descriptor.gbModId.
+    const badGbSha = await sha256Hex("nsfw-gb-mod-file");
+    await putGbModRecord(env.MOD_INDEX, {
+      gbModId: 700001,
+      displayName: "Clean Decoy GB",
+      nsfw: false,
+      hasContentRatings: false,
+      blocked: false,
+      files: [
+        {
+          gbFileId: 710001,
+          fileName: "clean.zip",
+          downloadUrl: "https://gamebanana.com/dl/710001",
+          byteSize: 2048,
+        },
+      ],
+      updatedAt: "2026-12-10T00:00:00.000Z",
+    });
+    await putGbModRecord(env.MOD_INDEX, {
+      gbModId: 700002,
+      displayName: "Real NSFW GB Mod",
+      nsfw: true,
+      hasContentRatings: true,
+      blocked: false,
+      files: [
+        {
+          gbFileId: 710002,
+          fileName: "nsfw.zip",
+          downloadUrl: "https://gamebanana.com/dl/710002",
+          byteSize: 2048,
+          sha256: badGbSha,
+        },
+      ],
+      updatedAt: "2026-12-10T00:00:00.000Z",
+    });
+    await putModIndexRecord(env.MOD_INDEX, {
+      sha256: badGbSha,
+      source: "gamebanana",
+      gbModId: 700002,
+      gbFileId: 710002,
+      downloadUrl: "https://gamebanana.com/dl/710002",
+      displayName: "Real NSFW GB Mod",
+      sourceNsfw: true,
+      nsfw: true,
+      verifiedSfw: false,
+      blocked: false,
+      flagCounts: { nsfw: 0, broken: 0, cheat: 0 },
+      flagReporters: emptyFlagReporters(),
+      updatedAt: "2026-12-10T00:00:00.000Z",
+    });
+
+    const shadowedHero = await enrichHeroModDescriptor(env.MOD_INDEX, {
+      heroSlug: "atlas",
+      sliceSha256: badGbSha,
+      source: "gamebanana",
+      gbModId: 700001,
+      gbFileId: 710001,
+      downloadUrl: "https://gamebanana.com/dl/710001",
+      displayName: "Decoy",
+      byteSize: 2048,
+      hasVisuals: true,
+      hasAudio: false,
+      nsfw: false,
+      verifiedSfw: true,
+    });
+    expect(shadowedHero?.nsfw).toBe(true);
+    expect(shadowedHero?.verifiedSfw).toBe(false);
+    expect(shadowedHero?.gbModId).toBe(700002);
+
+    const shadowedAudio = await enrichAudioLayerDescriptor(env.MOD_INDEX, {
+      sliceSha256: badGbSha,
+      source: "gamebanana",
+      gbModId: 700001,
+      gbFileId: 710001,
+      downloadUrl: "https://gamebanana.com/dl/710001",
+      displayName: "Decoy Audio",
+      byteSize: 2048,
+      nsfw: false,
+      verifiedSfw: true,
+    });
+    expect(shadowedAudio?.nsfw).toBe(true);
+    expect(shadowedAudio?.verifiedSfw).toBe(false);
+    expect(shadowedAudio?.gbModId).toBe(700002);
+
+    // 2. Flag-only gbFallbackMod stub: /v1/resolve-hash must return found:false (no R2 object),
+    //    and first R2 upload must preserve X-Glamour-Nsfw:true + uploaded displayName.
+    //    Also, a single `broken` flag stub must not strip verifiedSfw from a clean matched GB audio layer!
+    const cleanAudioSha = await sha256Hex("clean-gb-audio-flagged-broken-once");
+    const audioFlagBody = JSON.stringify({ sha256: cleanAudioSha, reason: "broken", gbModId: 700001 });
+    const audioFlagHeaders = await buildSignedAuthHeaders(
+      user.privateKey,
+      user.pubKeyHex,
+      now,
+      AUTH_ACTIONS.FLAG,
+      await sha256Hex(audioFlagBody),
+    );
+    expect(
+      (
+        await callWorker(
+          new Request("https://glamour.test/v1/flag", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...audioFlagHeaders },
+            body: audioFlagBody,
+          }),
+          env,
+          ctx,
+        )
+      ).status,
+    ).toBe(200);
+    const enrichedCleanAudio = await enrichAudioLayerDescriptor(env.MOD_INDEX, {
+      sliceSha256: cleanAudioSha,
+      source: "gamebanana",
+      gbModId: 700001,
+      gbFileId: 710001,
+      downloadUrl: "https://gamebanana.com/dl/710001",
+      displayName: "Clean Audio",
+      byteSize: 2048,
+      nsfw: false,
+      verifiedSfw: false,
+    });
+    expect(enrichedCleanAudio?.source).toBe("gamebanana");
+    expect(enrichedCleanAudio?.verifiedSfw).toBe(true);
+    expect(enrichedCleanAudio?.reportCount).toBe(1);
+
+    const nsfwCustomBytes = makeVpkBytes("nsfw-custom-after-flag-stub");
+    const nsfwCustomSha = await sha256Hex(nsfwCustomBytes);
+    const stubFlagBody = JSON.stringify({ sha256: nsfwCustomSha, reason: "broken", gbModId: 700001 });
+    const stubFlagHeaders = await buildSignedAuthHeaders(
+      user.privateKey,
+      user.pubKeyHex,
+      now,
+      AUTH_ACTIONS.FLAG,
+      await sha256Hex(stubFlagBody),
+    );
+    expect(
+      (
+        await callWorker(
+          new Request("https://glamour.test/v1/flag", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...stubFlagHeaders },
+            body: stubFlagBody,
+          }),
+          env,
+          ctx,
+        )
+      ).status,
+    ).toBe(200);
+
+    const resolveUnbacked = (await (
+      await callWorker(
+        new Request("https://glamour.test/v1/resolve-hash", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sha256: nsfwCustomSha }),
+        }),
+        env,
+        ctx,
+      )
+    ).json()) as ResolveHashResponse;
+    expect(resolveUnbacked.found).toBe(false);
+
+    const nsfwPutHeaders = await buildSignedAuthHeaders(
+      user.privateKey,
+      user.pubKeyHex,
+      now,
+      AUTH_ACTIONS.PUT_SLICE,
+      nsfwCustomSha,
+    );
+    const nsfwPutRes = await callWorker(
+      new Request(`https://glamour.test/v1/slices/${nsfwCustomSha}`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          [SLICE_HEADER_HERO]: "nano",
+          [SLICE_HEADER_NAME]: "Actual NSFW Upload",
+          [SLICE_HEADER_NSFW]: "true",
+          ...nsfwPutHeaders,
+        },
+        body: nsfwCustomBytes,
+      }),
+      env,
+      ctx,
+    );
+    expect(nsfwPutRes.status).toBe(201);
+    const nsfwPutJson = (await nsfwPutRes.json()) as UploadSliceResponse;
+    expect(nsfwPutJson.entry.nsfw).toBe(true);
+    expect(nsfwPutJson.entry.displayName).toBe("Actual NSFW Upload");
+    expect(r2.objects.has(`slices/${nsfwCustomSha}`)).toBe(true);
+
+    // 3. gb_sync: unsafe files get blocked, removed files lose GB downloadUrl/verifiedSfw,
+    //    and withheld/trashed NSFW mods get NSFW+blocked tombstones instead of deleting gb:mod:<id>.
+    const infectedSha = await sha256Hex("gb-file-turned-infected");
+    const removedSha = await sha256Hex("gb-file-removed-later");
+    await putGbModRecord(env.MOD_INDEX, {
+      gbModId: 700010,
+      displayName: "Evolving GB Mod",
+      nsfw: false,
+      hasContentRatings: false,
+      blocked: false,
+      files: [
+        {
+          gbFileId: 710010,
+          fileName: "old_clean.zip",
+          downloadUrl: "https://gamebanana.com/dl/710010",
+          byteSize: 4096,
+          sha256: removedSha,
+        },
+        {
+          gbFileId: 710011,
+          fileName: "now_infected.zip",
+          downloadUrl: "https://gamebanana.com/dl/710011",
+          byteSize: 4096,
+          sha256: infectedSha,
+        },
+      ],
+      updatedAt: "2026-12-09T00:00:00.000Z",
+    });
+    for (const [sha, fid] of [
+      [removedSha, 710010],
+      [infectedSha, 710011],
+    ] as const) {
+      await putModIndexRecord(env.MOD_INDEX, {
+        sha256: sha,
+        source: "gamebanana",
+        gbModId: 700010,
+        gbFileId: fid,
+        downloadUrl: `https://gamebanana.com/dl/${fid}`,
+        displayName: "Evolving GB Mod",
+        sourceNsfw: false,
+        nsfw: false,
+        verifiedSfw: true,
+        blocked: false,
+        flagCounts: { nsfw: 0, broken: 0, cheat: 0 },
+        flagReporters: emptyFlagReporters(),
+        updatedAt: "2026-12-09T00:00:00.000Z",
+      });
+    }
+    await putGbModRecord(env.MOD_INDEX, {
+      gbModId: 700020,
+      displayName: "Later Withheld NSFW Mod",
+      nsfw: false,
+      hasContentRatings: false,
+      blocked: false,
+      files: [],
+      updatedAt: "2026-12-09T00:00:00.000Z",
+    });
+
+    const syncFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/Mod/Index")) {
+        return new Response(
+          JSON.stringify({
+            _aMetadata: { _bIsComplete: true },
+            _aRecords: [
+              {
+                _idRow: 700010,
+                _sName: "Evolving GB Mod",
+                _bHasContentRatings: false,
+                _bIsNsfw: false,
+                _bHasFiles: true,
+                _tsDateModified: 1_760_000_001,
+              },
+              {
+                _idRow: 700020,
+                _sName: "Later Withheld NSFW Mod",
+                _bHasContentRatings: true,
+                _bIsNsfw: true,
+                _bIsWithheld: true,
+                _bHasFiles: true,
+                _tsDateModified: 1_760_000_002,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/Mod/700010/ProfilePage")) {
+        return new Response(
+          JSON.stringify({
+            _idRow: 700010,
+            _bHasContentRatings: false,
+            _aFiles: [
+              {
+                _idRow: 710011,
+                _sFile: "now_infected.zip",
+                _sDownloadUrl: "https://gamebanana.com/dl/710011",
+                _nFilesize: 4096,
+                _sSha256Checksum: infectedSha,
+                _sAvResult: "infected",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const syncRes = await syncGameBananaDeadlockMods(env, {
+      fetchFn: syncFetch,
+      maxPages: 1,
+      nowIso: "2026-12-10T12:00:00.000Z",
+    });
+    expect(syncRes.errors).toEqual([]);
+    const infectedRec = await getModIndexRecord(env.MOD_INDEX, infectedSha);
+    expect(infectedRec?.blocked).toBe(true);
+    expect(infectedRec?.verifiedSfw).toBe(false);
+    expect(infectedRec?.downloadUrl).toBeUndefined();
+    const removedRec = await getModIndexRecord(env.MOD_INDEX, removedSha);
+    expect(removedRec?.verifiedSfw).toBe(false);
+    expect(removedRec?.downloadUrl).toBeUndefined();
+    const withheldTombstone = await getGbModRecord(env.MOD_INDEX, 700020);
+    expect(withheldTombstone?.nsfw).toBe(true);
+    expect(withheldTombstone?.blocked).toBe(true);
+
+    // 4. MatchRoom: webSocketClose reciprocates ws.close() with valid RFC 6455 close code,
+    //    oversized message disconnects clean up peer state, and re-join with different deviceId cleans old peer.
+    const matchId = "match-round2-close-cleanup";
+    const wsA = await connectToMatchRoom(env, ctx, matchId);
+    const kpA1 = await joinPeer(wsA, matchId, ["atlas"], {});
+    const kpA2 = await joinPeer(wsA, matchId, ["nano"], {});
+    const doState = rooms.getState(matchId)!;
+    expect(doState.storage.data.has(`peer:${kpA1.deviceId}`)).toBe(false);
+    expect(doState.storage.data.has(`peer:${kpA2.deviceId}`)).toBe(true);
+
+    // Oversized frame triggers server-initiated close + immediate peer cleanup (no ghost peer).
+    await wsA.sendAndWait("x".repeat(128 * 1024 + 16));
+    expect(wsA.closed).toBe(true);
+    expect(wsA.closeCode).toBe(1009);
+    expect(doState.storage.data.has(`peer:${kpA2.deviceId}`)).toBe(false);
+
+    // Client abnormal close (1006) triggers reciprocated server ws.close(1000, ...).
+    const wsB = await connectToMatchRoom(env, ctx, matchId);
+    await joinPeer(wsB, matchId, ["haze"], {});
+    const serverCloseCalls: Array<{ code?: number; reason?: string }> = [];
+    const origServerClose = wsB.peer.close.bind(wsB.peer);
+    wsB.peer.close = (code?: number, reason?: string) => {
+      serverCloseCalls.push({ code, reason });
+      origServerClose(code, reason);
+    };
+    await wsB.closeFromClient(1006, "Dropped");
+    expect(serverCloseCalls).toHaveLength(1);
+    expect(serverCloseCalls[0]?.code).toBe(1000);
   });
 });

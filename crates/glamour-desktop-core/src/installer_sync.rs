@@ -224,6 +224,12 @@ pub fn discover_bundled_resources(resource_dir: Option<&Path>) -> Result<Runtime
         push_root(exe_dir.join("runtime"));
         push_root(exe_dir.join("resources"));
         push_root(exe_dir.join("resources").join("runtime"));
+        // Portable Linux tarballs place the binary in `<pkg>/bin/glamour` and bundled runtime
+        // assets in `<pkg>/resources/runtime/`.
+        if let Some(parent_dir) = exe_dir.parent() {
+            push_root(parent_dir.join("resources"));
+            push_root(parent_dir.join("resources").join("runtime"));
+        }
         #[cfg(debug_assertions)]
         for anc in exe_dir.ancestors().skip(1).take(6) {
             push_root(anc.to_path_buf());
@@ -690,26 +696,16 @@ pub fn sync_installed_runtime_if_needed(
         .map(Path::to_path_buf)
         .unwrap_or_else(default_config_dir);
     let citadel_dir = resolve_existing_citadel_dir(None, steam_root.as_deref());
-    let custom_server_url = {
-        let settings = glamour_agent::config::GlamourSettings::load_or_default(
-            &config_dir.join("settings.json"),
-        );
-        let trimmed = settings.server_url.trim().trim_end_matches('/');
-        if !trimmed.is_empty()
-            && !trimmed.eq_ignore_ascii_case(glamour_agent::config::DEFAULT_SERVER_URL)
-        {
-            Some(settings.server_url)
-        } else {
-            None
-        }
-    };
 
+    // Never stamp settings.json's `server_url` into INSTALLED_SERVER_URL / $InstalledServerUrl:
+    // glamour-agent reads `settings.json` dynamically from `--config-dir`, whereas stamping it
+    // turns a user setting into a permanent CLI `--server-url` override that blocks future edits.
     let synced = sync_runtime_prefix(
         &bundle,
         &prefix,
         citadel_dir.as_deref(),
         &config_dir,
-        custom_server_url.as_deref(),
+        None,
         None,
     )?;
     Ok(Some(synced))
@@ -1134,31 +1130,8 @@ pub fn uninstall_one_click(req: UninstallRequest) -> Result<UninstallResult> {
 
     let patched_accounts = patch_res?;
 
-    let mut gameinfo_cleaned = false;
-    if let Some(citadel) = citadel_dir.as_deref() {
-        if citadel.join("gameinfo.gi").is_file()
-            && let Ok(removed) = glamour_vfs::gameinfo::remove_glamour_search_path(citadel)
-        {
-            gameinfo_cleaned = removed;
-        }
-        cleanup_virtual_mountpoint(citadel);
-    }
-
-    let mut removed_paths: Vec<PathBuf> = Vec::new();
-    let mut prefix_removed = false;
-    if req.remove_runtime_prefix && prefix.is_dir() && is_safe_removable_dir(&prefix) {
-        if dir_contains_desktop_app_files(&prefix) {
-            // Shared Windows NSIS `$INSTDIR` (`%LOCALAPPDATA%\Glamour`) holds Glamour.exe and
-            // uninstall.exe: remove ONLY runtime-owned artifacts without destroying the app itself.
-            if remove_runtime_owned_artifacts(&prefix, &mut removed_paths)? {
-                prefix_removed = true;
-            }
-        } else {
-            std::fs::remove_dir_all(&prefix)?;
-            removed_paths.push(prefix.clone());
-            prefix_removed = true;
-        }
-    }
+    let (gameinfo_cleaned, prefix_removed, mut removed_paths) =
+        cleanup_non_steam_uninstall_artifacts(&prefix, citadel_dir.as_deref(), req.remove_runtime_prefix)?;
 
     let mut user_data_purged = false;
     if req.purge_user_data {
@@ -1257,6 +1230,49 @@ fn cleanup_virtual_mountpoint(citadel_dir: &Path) {
     {
         let _ = glamour_vfs::windows_mount::cleanup_glamour_mountpoint(citadel_dir);
     }
+}
+
+/// Cleans non-Steam-dependent uninstall artifacts (`gameinfo.gi`, virtual mountpoint, and
+/// runtime-owned files under `prefix`) even when Steam is currently running (e.g. during a
+/// headless Windows NSIS `PREUNINSTALL` hook).
+pub fn cleanup_non_steam_uninstall_artifacts(
+    prefix: &Path,
+    citadel_dir: Option<&Path>,
+    remove_runtime_prefix: bool,
+) -> Result<(bool, bool, Vec<PathBuf>)> {
+    let resolved_citadel = match citadel_dir {
+        Some(c) => Some(c.to_path_buf()),
+        None => {
+            let steam_root = discover_steam_root();
+            resolve_existing_citadel_dir(None, steam_root.as_deref())
+        }
+    };
+    let mut gameinfo_cleaned = false;
+    if let Some(citadel) = resolved_citadel.as_deref() {
+        if citadel.join("gameinfo.gi").is_file()
+            && let Ok(removed) = glamour_vfs::gameinfo::remove_glamour_search_path(citadel)
+        {
+            gameinfo_cleaned = removed;
+        }
+        cleanup_virtual_mountpoint(citadel);
+    }
+
+    let mut removed_paths: Vec<PathBuf> = Vec::new();
+    let mut prefix_removed = false;
+    if remove_runtime_prefix && prefix.is_dir() && is_safe_removable_dir(prefix) {
+        if dir_contains_desktop_app_files(prefix) {
+            // Shared Windows NSIS `$INSTDIR` (`%LOCALAPPDATA%\Glamour`) holds Glamour.exe and
+            // uninstall.exe: remove ONLY runtime-owned artifacts without destroying the app itself.
+            if remove_runtime_owned_artifacts(prefix, &mut removed_paths)? {
+                prefix_removed = true;
+            }
+        } else {
+            std::fs::remove_dir_all(prefix)?;
+            removed_paths.push(prefix.to_path_buf());
+            prefix_removed = true;
+        }
+    }
+    Ok((gameinfo_cleaned, prefix_removed, removed_paths))
 }
 
 fn dir_contains_desktop_app_files(dir: &Path) -> bool {

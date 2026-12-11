@@ -203,10 +203,14 @@ find_launcher_src() {
 is_mounted() {
   local target="$1"
   if command -v mountpoint >/dev/null 2>&1; then
-    mountpoint -q "$target" 2>/dev/null
-    return $?
+    if mountpoint -q "$target" 2>/dev/null; then
+      return 0
+    fi
   fi
-  [[ -r /proc/mounts ]] && grep -Fq " $target " /proc/mounts
+  # Fall back to /proc/mounts (with octal space escaping) because `mountpoint -q` returns false
+  # on stale ENOTCONN FUSE mounts whose entry still remains in /proc/mounts.
+  local escaped_target="${target// /\\040}"
+  [[ -r /proc/mounts ]] && grep -Fq " $escaped_target " /proc/mounts
 }
 
 guard_safe_rm_dir() {
@@ -245,7 +249,7 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
 
   if [[ -n "$DETECTED_CITADEL" ]]; then
     for mp_sub in glamour synclock; do
-      if [[ -d "$DETECTED_CITADEL/$mp_sub" ]] && is_mounted "$DETECTED_CITADEL/$mp_sub"; then
+      if is_mounted "$DETECTED_CITADEL/$mp_sub"; then
         if command -v fusermount3 >/dev/null 2>&1; then
           fusermount3 -uz "$DETECTED_CITADEL/$mp_sub" 2>/dev/null || true
         elif command -v fusermount >/dev/null 2>&1; then

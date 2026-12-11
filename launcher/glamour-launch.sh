@@ -188,17 +188,17 @@ cleanup() {
       kill -KILL "$AGENT_PID" 2>/dev/null || true
     fi
   fi
-  if [[ "${AGENT_OWNED_MOUNT:-0}" -eq 1 && -n "$CITADEL_DIR" ]]; then
+  if [[ ("${AGENT_OWNED_MOUNT:-0}" -eq 1 || -s "$READY_FILE") && -n "$CITADEL_DIR" ]]; then
     if [[ -x "$AGENT_BIN" ]]; then
       LD_PRELOAD= env -u LD_LIBRARY_PATH -u LD_PRELOAD "$AGENT_BIN" --citadel-dir "$CITADEL_DIR" --cleanup-gameinfo >/dev/null 2>&1 || true
     fi
     for mp_sub in glamour synclock; do
-      if [[ -d "$CITADEL_DIR/$mp_sub" ]]; then
-        if command -v fusermount3 >/dev/null 2>&1; then
-          LD_PRELOAD= env -u LD_LIBRARY_PATH -u LD_PRELOAD fusermount3 -uz "$CITADEL_DIR/$mp_sub" 2>/dev/null || true
-        elif command -v fusermount >/dev/null 2>&1; then
-          LD_PRELOAD= env -u LD_LIBRARY_PATH -u LD_PRELOAD fusermount -uz "$CITADEL_DIR/$mp_sub" 2>/dev/null || true
-        fi
+      # Invoke fusermount unconditionally on the mountpoint path because `[[ -d ]]` returns
+      # false on stale ENOTCONN FUSE mounts; fusermount -uz is a silent no-op if not mounted.
+      if command -v fusermount3 >/dev/null 2>&1; then
+        LD_PRELOAD= env -u LD_LIBRARY_PATH -u LD_PRELOAD fusermount3 -uz "$CITADEL_DIR/$mp_sub" 2>/dev/null || true
+      elif command -v fusermount >/dev/null 2>&1; then
+        LD_PRELOAD= env -u LD_LIBRARY_PATH -u LD_PRELOAD fusermount -uz "$CITADEL_DIR/$mp_sub" 2>/dev/null || true
       fi
     done
   fi

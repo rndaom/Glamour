@@ -381,7 +381,6 @@ fn handle_connection(mut stream: TcpStream, bank: &VirtualVpkBank) -> std::io::R
                     },
                 ..
             }) => {
-                let etag = resource_etag(res, state_ver);
                 let (status, start, len): (&str, u64, u64) =
                     if let Some(r_hdr) = range_header.as_deref() {
                         match parse_range(r_hdr, total_size) {
@@ -403,13 +402,32 @@ fn handle_connection(mut stream: TcpStream, bank: &VirtualVpkBank) -> std::io::R
                         ("200 OK", 0, total_size)
                     };
 
+                // For chunk GETs, wait on HeroSyncGate and capture a single consistent hero state
+                // snapshot BEFORE emitting ETag/Last-Modified so responses never stamp pre-swap
+                // validators on post-swap bytes or tear across >256 KiB slices.
+                let (chunk_snapshot, resp_ver, resp_lm_secs) = match (method, kind) {
+                    ("GET", VirtualFileKind::Chunk(idx)) if len > 0 => {
+                        if let Some((snap, ver, lm)) =
+                            bank.begin_chunk_stream_read(idx, start, len)
+                        {
+                            (Some(snap), ver, lm)
+                        } else {
+                            (None, state_ver, lm_secs)
+                        }
+                    }
+                    _ => (None, state_ver, lm_secs),
+                };
+                let resp_date_hdr = format_http_date(unix_now_secs().max(resp_lm_secs));
+                let resp_lm_hdr = format_http_date(resp_lm_secs);
+                let etag = resource_etag(res, resp_ver);
+
                 if status.starts_with("206") {
                     let end_inc = start.saturating_add(len).saturating_sub(1);
                     write!(
                         stream,
                         "HTTP/1.1 {status}\r\n\
-                         Date: {date_hdr}\r\n\
-                         Last-Modified: {lm_hdr}\r\n\
+                         Date: {resp_date_hdr}\r\n\
+                         Last-Modified: {resp_lm_hdr}\r\n\
                          ETag: {etag}\r\n\
                          Accept-Ranges: bytes\r\n\
                          Cache-Control: no-store, no-cache, must-revalidate\r\n\
@@ -423,8 +441,8 @@ fn handle_connection(mut stream: TcpStream, bank: &VirtualVpkBank) -> std::io::R
                     write!(
                         stream,
                         "HTTP/1.1 {status}\r\n\
-                         Date: {date_hdr}\r\n\
-                         Last-Modified: {lm_hdr}\r\n\
+                         Date: {resp_date_hdr}\r\n\
+                         Last-Modified: {resp_lm_hdr}\r\n\
                          ETag: {etag}\r\n\
                          Accept-Ranges: bytes\r\n\
                          Cache-Control: no-store, no-cache, must-revalidate\r\n\
@@ -451,7 +469,11 @@ fn handle_connection(mut stream: TcpStream, bank: &VirtualVpkBank) -> std::io::R
                             let mut remaining = len;
                             while remaining > 0 {
                                 let step = remaining.min(STREAM_SLICE_BYTES as u64) as usize;
-                                let data = bank.read_chunk(idx, pos, step);
+                                let data = if let Some(ref snap) = chunk_snapshot {
+                                    bank.read_chunk_from_snapshot(idx, snap, pos, step)
+                                } else {
+                                    bank.read_chunk(idx, pos, step)
+                                };
                                 if data.is_empty() {
                                     break;
                                 }
@@ -689,7 +711,7 @@ enum RangeDecision {
 
 fn parse_range(header: &str, total: u64) -> RangeDecision {
     let trimmed = header.trim();
-    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+    if trimmed.len() < 6 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"bytes=") {
         // Unknown range unit: ignore Range header and return 200 OK per RFC 9110 §14.2.
         return RangeDecision::FullBody;
     }

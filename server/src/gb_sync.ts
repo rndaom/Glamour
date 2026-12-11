@@ -18,6 +18,7 @@ import {
   isAllowedGameBananaUrl,
   isHexOfLength,
   isValidSha256,
+  sliceDownloadRoute,
 } from "./protocol";
 import type { Env } from "./index";
 
@@ -55,6 +56,11 @@ export interface GbIndexModSummary {
   dateUpdated?: number;
 }
 
+export interface GbUnavailableMod {
+  gbModId: number;
+  nsfw: boolean;
+}
+
 export interface GbIndexPage {
   records: GbIndexModSummary[];
   isComplete: boolean;
@@ -63,6 +69,7 @@ export interface GbIndexPage {
   perPage?: number;
   hasExplicitCompleteFlag?: boolean;
   unavailableModIds?: number[];
+  unavailableMods?: GbUnavailableMod[];
 }
 
 export interface GbProfileParseResult {
@@ -70,6 +77,7 @@ export interface GbProfileParseResult {
   hasContentRatings: boolean;
   contentRatings: string[];
   files: GbIndexedFile[];
+  unsafeSha256s?: string[];
   hasPendingAvFiles: boolean;
   isObsolete: boolean;
   isWithheld: boolean;
@@ -385,6 +393,7 @@ export function parseGbIndexResponse(json: unknown): GbIndexPage {
   const rawRecordCount = root._aRecords.length;
   const records: GbIndexModSummary[] = [];
   const unavailableModIds: number[] = [];
+  const unavailableMods: GbUnavailableMod[] = [];
 
   for (const item of root._aRecords) {
     const obj = asObject(item);
@@ -405,6 +414,7 @@ export function parseGbIndexResponse(json: unknown): GbIndexPage {
 
     if (isGbRecordUnavailable(obj)) {
       unavailableModIds.push(id);
+      unavailableMods.push({ gbModId: id, nsfw: isGbRecordNsfw(obj) });
       continue;
     }
 
@@ -463,7 +473,7 @@ export function parseGbIndexResponse(json: unknown): GbIndexPage {
     ...(recordCount !== undefined ? { recordCount } : {}),
     ...(perPage !== undefined ? { perPage } : {}),
     hasExplicitCompleteFlag,
-    ...(unavailableModIds.length > 0 ? { unavailableModIds } : {}),
+    ...(unavailableModIds.length > 0 ? { unavailableModIds, unavailableMods } : {}),
   };
 }
 
@@ -506,6 +516,7 @@ export function parseGbProfileFiles(json: unknown): GbProfileParseResult {
     (superCategoryObj ? asNonEmptyString(categoryObj?._sName) : undefined);
 
   const files: GbIndexedFile[] = [];
+  const unsafeSha256s: string[] = [];
 
   if (!isWithheld && !isTrashed && !isPrivate && Array.isArray(root._aFiles)) {
     const seenFileIds = new Set<number>();
@@ -520,6 +531,9 @@ export function parseGbProfileFiles(json: unknown): GbProfileParseResult {
       const fileName = asNonEmptyString(fileObj._sFile);
       const downloadUrl = normalizeGameBananaDownloadUrl(fileObj._sDownloadUrl);
       const byteSize = fileObj._nFilesize;
+      const sha256 = isValidSha256(fileObj._sSha256Checksum)
+        ? fileObj._sSha256Checksum.toLowerCase()
+        : undefined;
 
       if (gbFileId === undefined || seenFileIds.has(gbFileId)) {
         continue;
@@ -528,6 +542,9 @@ export function parseGbProfileFiles(json: unknown): GbProfileParseResult {
         continue;
       }
       if (isUnsafeGbFile(fileObj, fileName)) {
+        if (sha256 && !unsafeSha256s.includes(sha256)) {
+          unsafeSha256s.push(sha256);
+        }
         continue;
       }
       if (!downloadUrl) {
@@ -539,9 +556,6 @@ export function parseGbProfileFiles(json: unknown): GbProfileParseResult {
 
       const md5Checksum = isHexOfLength(fileObj._sMd5Checksum, 32)
         ? fileObj._sMd5Checksum.toLowerCase()
-        : undefined;
-      const sha256 = isValidSha256(fileObj._sSha256Checksum)
-        ? fileObj._sSha256Checksum.toLowerCase()
         : undefined;
       const avPending = isGbFileAvPending(fileObj);
 
@@ -563,6 +577,7 @@ export function parseGbProfileFiles(json: unknown): GbProfileParseResult {
     hasContentRatings,
     contentRatings,
     files,
+    ...(unsafeSha256s.length > 0 ? { unsafeSha256s } : {}),
     hasPendingAvFiles: files.some((f) => f.avPending === true),
     isObsolete,
     isWithheld,
@@ -895,15 +910,18 @@ export async function syncGameBananaDeadlockMods(
       break;
     }
 
-    if (parsedPage.unavailableModIds) {
-      for (const unavailableId of parsedPage.unavailableModIds) {
+    const unavailableEntries =
+      parsedPage.unavailableMods ??
+      parsedPage.unavailableModIds?.map((gbModId) => ({ gbModId, nsfw: false }));
+    if (unavailableEntries) {
+      for (const unavail of unavailableEntries) {
         skippedCount++;
-        const cachedUnavailable = await getGbModRecord(env.MOD_INDEX, unavailableId);
+        const cachedUnavailable = await getGbModRecord(env.MOD_INDEX, unavail.gbModId);
         const unavailRes = await handleUnavailableCachedMod(
           env.MOD_INDEX,
-          unavailableId,
+          unavail.gbModId,
           cachedUnavailable,
-          false,
+          unavail.nsfw,
           thresholds,
           nowIso,
           Math.max(0, maxKvWrites - kvWrites),
@@ -938,6 +956,7 @@ export async function syncGameBananaDeadlockMods(
       let categoryName = summary.categoryName;
       let subCategoryName = summary.subCategoryName;
       let profileFetchedThisRun = false;
+      let profileUnsafeSha256s: string[] = [];
       let skipRecord = false;
 
       const wantsProfile =
@@ -988,6 +1007,7 @@ export async function syncGameBananaDeadlockMods(
             nsfw = nsfw || profile.nsfw;
             hasContentRatings = hasContentRatings || profile.hasContentRatings;
             files = profile.files;
+            profileUnsafeSha256s = profile.unsafeSha256s ?? [];
             categoryName = categoryName ?? profile.categoryName;
             subCategoryName = subCategoryName ?? profile.subCategoryName;
           }
@@ -1034,6 +1054,83 @@ export async function syncGameBananaDeadlockMods(
         files,
         updatedAt: nowIso,
       };
+
+      // Revoke/block any sha256 records for files newly flagged unsafe (AV infected / contains_exe)
+      // or removed from this mod's profile BEFORE overwriting gb:mod:<id>, so hitting maxKvWrites
+      // leaves cached.files intact for retry on the next sync run.
+      if (profileFetchedThisRun) {
+        const activeCleanShas = new Set<string>();
+        for (const f of files) {
+          if (f.sha256) {
+            activeCleanShas.add(f.sha256);
+          }
+        }
+        const unsafeShas = new Set<string>(profileUnsafeSha256s);
+        for (const unsafeSha of unsafeShas) {
+          const existingHash = await getModIndexRecord(env.MOD_INDEX, unsafeSha);
+          if (!existingHash) {
+            continue;
+          }
+          const revoked = recomputeModSafety(
+            {
+              ...existingHash,
+              downloadUrl: undefined,
+              avPending: undefined,
+              verifiedSfw: false,
+              blocked: true,
+              updatedAt: nowIso,
+            },
+            thresholds,
+          );
+          if (!isModIndexRecordSemanticallyEqual(existingHash, revoked)) {
+            if (kvWrites >= maxKvWrites) {
+              hitWriteBudget = true;
+              break;
+            }
+            await putModIndexRecord(env.MOD_INDEX, revoked);
+            kvWrites++;
+          }
+        }
+        if (hitWriteBudget) {
+          break;
+        }
+        if (cached) {
+          for (const prevFile of cached.files) {
+            if (!prevFile.sha256 || activeCleanShas.has(prevFile.sha256) || unsafeShas.has(prevFile.sha256)) {
+              continue;
+            }
+            const existingHash = await getModIndexRecord(env.MOD_INDEX, prevFile.sha256);
+            if (!existingHash || existingHash.gbModId !== summary.gbModId) {
+              continue;
+            }
+            const nextSource = existingHash.r2Stored ? "r2" : existingHash.source;
+            const revoked = recomputeModSafety(
+              {
+                ...existingHash,
+                source: nextSource,
+                downloadUrl: existingHash.r2Stored
+                  ? sliceDownloadRoute(prevFile.sha256)
+                  : undefined,
+                avPending: undefined,
+                verifiedSfw: false,
+                updatedAt: nowIso,
+              },
+              thresholds,
+            );
+            if (!isModIndexRecordSemanticallyEqual(existingHash, revoked)) {
+              if (kvWrites >= maxKvWrites) {
+                hitWriteBudget = true;
+                break;
+              }
+              await putModIndexRecord(env.MOD_INDEX, revoked);
+              kvWrites++;
+            }
+          }
+          if (hitWriteBudget) {
+            break;
+          }
+        }
+      }
 
       // Skip redundant KV writes when the stored record is semantically unchanged.
       if (!cached || !isGbModRecordSemanticallyEqual(cached, metaRecord)) {

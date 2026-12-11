@@ -522,9 +522,23 @@ export class SoloTabView {
     }
   }
 
+  private isGlobalPackAllOn(pack: GlobalPackState): boolean {
+    if (pack.heroCount <= 0) return false;
+    if (pack.hasVisuals && pack.hasAudio) {
+      const visualTotal = pack.visualHeroCount ?? pack.heroCount;
+      const audioTotal = pack.audioHeroCount ?? pack.heroCount;
+      return pack.activeSkinCount >= visualTotal && pack.activeAudioCount >= audioTotal;
+    }
+    return pack.activeHeroCount >= pack.heroCount;
+  }
+
+  private isGlobalPackPartial(pack: GlobalPackState): boolean {
+    return pack.activeHeroCount > 0 && !this.isGlobalPackAllOn(pack);
+  }
+
   private buildGlobalPackCard(parent: PanoramaPanel, pack: GlobalPackState): void {
-    const isAllOn = pack.activeHeroCount >= pack.heroCount && pack.heroCount > 0;
-    const isPartial = pack.activeHeroCount > 0 && pack.activeHeroCount < pack.heroCount;
+    const isAllOn = this.isGlobalPackAllOn(pack);
+    const isPartial = this.isGlobalPackPartial(pack);
     const cardCls = [
       'GlamourGlobalCard',
       isAllOn ? 'GlamourGlobalAllOn' : isPartial ? 'GlamourGlobalPartial' : '',
@@ -589,7 +603,7 @@ export class SoloTabView {
       const latestState = this.ctx.bridge.getState();
       const cur = latestState.globalPacks.find((p) => p.packId === pack.packId) ?? pack;
       const directMode = latestState.mountMode === 'direct';
-      const overrideCustom = cur.activeHeroCount > 0 && cur.activeHeroCount < cur.heroCount;
+      const overrideCustom = this.isGlobalPackPartial(cur);
       const cmd = overrideCustom
         ? ({
             cmd: 'select_global_pack',
@@ -691,13 +705,16 @@ export class SoloTabView {
 
   private globalPackStatusText(pack: GlobalPackState): string {
     if (pack.activeHeroCount <= 0) return 'OFF';
-    if (pack.activeHeroCount >= pack.heroCount) return 'ALL ON';
+    if (this.isGlobalPackAllOn(pack)) return 'ALL ON';
+    if (pack.hasVisuals && pack.hasAudio && pack.activeHeroCount >= pack.heroCount) {
+      return 'PARTIAL';
+    }
     return `${pack.activeHeroCount}/${pack.heroCount} ON`;
   }
 
   private globalPackStatusClass(pack: GlobalPackState): string {
     if (pack.activeHeroCount <= 0) return 'GlamourTag';
-    if (pack.activeHeroCount >= pack.heroCount) return 'GlamourTag GlamourTagGood';
+    if (this.isGlobalPackAllOn(pack)) return 'GlamourTag GlamourTagGood';
     return 'GlamourTag GlamourTagWarn';
   }
 
@@ -721,8 +738,8 @@ export class SoloTabView {
     this.patchSkinReloadBanner(body, state);
 
     for (const pack of packs) {
-      const isAllOn = pack.activeHeroCount >= pack.heroCount && pack.heroCount > 0;
-      const isPartial = pack.activeHeroCount > 0 && pack.activeHeroCount < pack.heroCount;
+      const isAllOn = this.isGlobalPackAllOn(pack);
+      const isPartial = this.isGlobalPackPartial(pack);
       const card = body.FindChildTraverse(`GlamourGlobalCard_${pack.packId}`);
       setFlag(card, 'GlamourGlobalAllOn', isAllOn);
       setFlag(card, 'GlamourGlobalPartial', isPartial);

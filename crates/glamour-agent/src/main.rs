@@ -15,7 +15,7 @@ use serde::Serialize;
 use glamour_agent::bridge_http::start_bridge_server_on_listener;
 use glamour_agent::config::{
     GlamourSettings, default_cache_dir, default_config_dir, env_var_with_legacy,
-    migrate_legacy_synclock_config_if_needed, room_key_for_match,
+    is_valid_server_url, migrate_legacy_synclock_config_if_needed, room_key_for_match,
 };
 use glamour_agent::doctor::{
     DoctorOptions, default_citadel_dir, normalize_citadel_dir, resolve_panorama_files_dir,
@@ -781,9 +781,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let settings_path = cfg_dir.join("settings.json");
     let preloaded_settings = GlamourSettings::load_or_default(&settings_path);
-    let effective_server_url = cli
+    let validated_cli_server_url = cli
         .server_url
         .as_deref()
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| is_valid_server_url(s));
+    let effective_server_url = validated_cli_server_url
         .unwrap_or(&preloaded_settings.server_url);
     let beacon_server_url = effective_server_url.to_string();
     let effective_bridge_url =

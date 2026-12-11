@@ -45,7 +45,8 @@ export function parseVpkBuffer(buf, dirPath = '<memory>') {
         o += 18;
         const preload = buf.subarray(o, o + preloadBytes);
         o += preloadBytes;
-        const fullPath = dir === ' ' ? `${name}.${ext}` : `${dir}/${name}.${ext}`;
+        const fileName = ext === ' ' ? name : `${name}.${ext}`;
+        const fullPath = dir === ' ' ? fileName : `${dir}/${fileName}`;
         entries.set(fullPath, { crc, archiveIndex, entryOffset, entryLength, preload, base });
       }
     }
@@ -114,8 +115,9 @@ export function vpkWrite(files) {
     const dir = slash >= 0 ? full.slice(0, slash) : ' ';
     const file = slash >= 0 ? full.slice(slash + 1) : full;
     const dot = file.lastIndexOf('.');
-    const name = dot >= 0 ? file.slice(0, dot) : file;
-    const ext = dot >= 0 ? file.slice(dot + 1) : ' ';
+    const hasExt = dot > 0 && dot < file.length - 1;
+    const name = hasExt ? file.slice(0, dot) : file;
+    const ext = hasExt ? file.slice(dot + 1) : ' ';
     if (!tree.has(ext)) tree.set(ext, new Map());
     const byDir = tree.get(ext);
     if (!byDir.has(dir)) byDir.set(dir, []);

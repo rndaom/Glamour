@@ -214,7 +214,11 @@ export function recomputeModSafety(
   const flagCounts = computeFlagCounts(record.flagReporters);
   const blocked = record.blocked || flagCounts.cheat >= thresholds.cheat;
   const nsfw = record.sourceNsfw || record.nsfw || flagCounts.nsfw >= thresholds.nsfw;
-  const verifiedSfw = record.source === "gamebanana" && !nsfw && !blocked && !record.avPending;
+  const hasVerifiedGbUrl =
+    record.source === "gamebanana" &&
+    record.downloadUrl !== undefined &&
+    isAllowedGameBananaUrl(record.downloadUrl);
+  const verifiedSfw = hasVerifiedGbUrl && !nsfw && !blocked && !record.avPending;
 
   return {
     ...record,
@@ -231,6 +235,10 @@ export function toPublicModIndexEntry(record: StoredModIndexRecord): ModIndexEnt
     record.source === "gamebanana" &&
     record.avPending === true &&
     record.r2Stored === true;
+  const hasVerifiedGbUrl =
+    record.source === "gamebanana" &&
+    record.downloadUrl !== undefined &&
+    isAllowedGameBananaUrl(record.downloadUrl);
   return {
     sha256: record.sha256,
     source: serveAvPendingFromR2 ? "r2" : record.source,
@@ -247,7 +255,7 @@ export function toPublicModIndexEntry(record: StoredModIndexRecord): ModIndexEnt
     ...(record.hasVisuals !== undefined ? { hasVisuals: record.hasVisuals } : {}),
     ...(record.hasAudio !== undefined ? { hasAudio: record.hasAudio } : {}),
     nsfw: record.nsfw,
-    verifiedSfw: serveAvPendingFromR2 ? false : record.verifiedSfw,
+    verifiedSfw: serveAvPendingFromR2 || !hasVerifiedGbUrl ? false : record.verifiedSfw,
     blocked: record.blocked,
     flagCounts: {
       nsfw: record.flagCounts.nsfw,
@@ -407,18 +415,37 @@ export async function upsertUploadedSliceIndex(
 
   const initialSourceNsfw = meta.allowNsfwMutation === false ? false : meta.uploaderNsfw;
 
-  // Never allow duplicate/re-uploaders to mutate sourceNsfw on an existing index record.
+  // Never allow duplicate/re-uploaders to mutate sourceNsfw on an existing index record,
+  // and never let an R2 slice upload inherit source="gamebanana"/verifiedSfw from an unbacked
+  // flag-only stub created via /v1/flag gbModId fallback.
+  const existingHasVerifiedGbUrl =
+    existing !== null &&
+    existing.source === "gamebanana" &&
+    existing.downloadUrl !== undefined &&
+    isAllowedGameBananaUrl(existing.downloadUrl);
+  const existingIsUnbackedStub =
+    existing !== null && !existingHasVerifiedGbUrl && existing.r2Stored !== true;
   const base: StoredModIndexRecord = existing
     ? {
         ...existing,
+        source: existingHasVerifiedGbUrl ? "gamebanana" : "r2",
+        ...(existingHasVerifiedGbUrl
+          ? {}
+          : { gbModId: undefined, gbFileId: undefined, verifiedSfw: false }),
         r2Stored: true,
-        downloadUrl: existing.downloadUrl ?? sliceDownloadRoute(normalizedHash),
+        downloadUrl: existingHasVerifiedGbUrl
+          ? existing.downloadUrl
+          : sliceDownloadRoute(normalizedHash),
         heroSlug: existing.heroSlug && existing.heroSlug !== "unknown" ? existing.heroSlug : heroSlug,
-        displayName: existing.displayName ?? displayName,
+        displayName: existingIsUnbackedStub
+          ? sanitizedMetaName || existing.displayName || `slice-${normalizedHash.slice(0, 12)}`
+          : existing.displayName ?? displayName,
         byteSize: existing.byteSize ?? meta.byteSize,
         hasVisuals: existing.hasVisuals ?? meta.hasVisuals,
         hasAudio: existing.hasAudio ?? meta.hasAudio,
-        sourceNsfw: existing.sourceNsfw,
+        sourceNsfw: existingIsUnbackedStub
+          ? existing.sourceNsfw || initialSourceNsfw
+          : existing.sourceNsfw,
         updatedAt: nowIso,
       }
     : {
@@ -446,6 +473,7 @@ export async function upsertUploadedSliceIndex(
   // avoids Cloudflare KV's 1 write/sec/key limit when multiple players share a popular mod).
   if (
     existing !== null &&
+    existing.source === finalized.source &&
     existing.r2Stored === finalized.r2Stored &&
     existing.downloadUrl === finalized.downloadUrl &&
     existing.heroSlug === finalized.heroSlug &&
@@ -616,11 +644,14 @@ export async function enrichAudioLayerDescriptor(
       ? getGbModRecord(kv, audioLayer.gbModId)
       : Promise.resolve(null),
   ]);
+  const authoritativeGbRecord =
+    hashRecord?.gbModId !== undefined
+      ? hashRecord.gbModId === audioLayer.gbModId
+        ? initialGbRecord
+        : await getGbModRecord(kv, hashRecord.gbModId)
+      : null;
   const gbRecord =
-    initialGbRecord ??
-    (hashRecord?.gbModId !== undefined && hashRecord.gbModId !== audioLayer.gbModId
-      ? await getGbModRecord(kv, hashRecord.gbModId)
-      : null);
+    hashRecord?.gbModId !== undefined ? authoritativeGbRecord : initialGbRecord;
 
   if (hashRecord?.blocked || gbRecord?.blocked) {
     return null;
@@ -664,7 +695,11 @@ export async function enrichAudioLayerDescriptor(
         gbModId = hashRecord.gbModId ?? gbRecord?.gbModId;
         gbFileId = matchedCleanGbFile.gbFileId;
         downloadUrl = matchedCleanGbFile.downloadUrl;
-        verifiedSfw = !nsfw && !hashRecord.nsfw && !hashRecord.blocked && hashRecord.verifiedSfw;
+        verifiedSfw =
+          !nsfw &&
+          !hashRecord.nsfw &&
+          !hashRecord.blocked &&
+          !(gbRecord?.nsfw ?? false);
       } else {
         const head = r2 ? await r2.head(r2SliceKey(sha256)) : null;
         const hasVerifiedR2 = r2 ? head !== null : Boolean(hashRecord.r2Stored);
@@ -772,11 +807,14 @@ export async function enrichHeroModDescriptor(
     getModIndexRecord(kv, sha256),
     descriptor.gbModId !== undefined ? getGbModRecord(kv, descriptor.gbModId) : Promise.resolve(null),
   ]);
+  const authoritativeGbRecord =
+    hashRecord?.gbModId !== undefined
+      ? hashRecord.gbModId === descriptor.gbModId
+        ? initialGbRecord
+        : await getGbModRecord(kv, hashRecord.gbModId)
+      : null;
   const gbRecord =
-    initialGbRecord ??
-    (hashRecord?.gbModId !== undefined && hashRecord.gbModId !== descriptor.gbModId
-      ? await getGbModRecord(kv, hashRecord.gbModId)
-      : null);
+    hashRecord?.gbModId !== undefined ? authoritativeGbRecord : initialGbRecord;
 
   if (hashRecord?.blocked || gbRecord?.blocked) {
     return null;
@@ -808,16 +846,32 @@ export async function enrichHeroModDescriptor(
 
   if (hashRecord) {
     if (hashRecord.source === "gamebanana" && !hashRecord.avPending) {
-      source = "gamebanana";
-      gbModId = hashRecord.gbModId ?? descriptor.gbModId;
-      gbFileId = hashRecord.gbFileId ?? descriptor.gbFileId;
       if (hashRecord.downloadUrl && isAllowedGameBananaUrl(hashRecord.downloadUrl)) {
+        source = "gamebanana";
+        gbModId = hashRecord.gbModId ?? descriptor.gbModId;
+        gbFileId = hashRecord.gbFileId ?? descriptor.gbFileId;
         downloadUrl = hashRecord.downloadUrl;
+        verifiedSfw =
+          !nsfw && !hashRecord.nsfw && !hashRecord.blocked && hashRecord.verifiedSfw;
       } else if (matchedCleanGbFile) {
+        source = "gamebanana";
+        gbModId = hashRecord.gbModId ?? gbRecord?.gbModId;
+        gbFileId = matchedCleanGbFile.gbFileId;
         downloadUrl = matchedCleanGbFile.downloadUrl;
+        verifiedSfw =
+          !nsfw &&
+          !hashRecord.nsfw &&
+          !hashRecord.blocked &&
+          !(gbRecord?.nsfw ?? false);
+      } else {
+        // Flag-only stub or unverified GB file claim: downgrade to R2 and never grant verifiedSfw.
+        const hasVerifiedR2 =
+          Boolean(hashRecord.r2Stored) &&
+          (r2 ? (await r2.head(r2SliceKey(sha256))) !== null : true);
+        source = "r2";
+        downloadUrl = hasVerifiedR2 ? sliceDownloadRoute(sha256) : undefined;
+        verifiedSfw = false;
       }
-      verifiedSfw =
-        !nsfw && !hashRecord.nsfw && !hashRecord.blocked && hashRecord.verifiedSfw;
     } else if (hashRecord.source === "gamebanana") {
       // Pending AV scan on hash-indexed GameBanana file: never grant verifiedSfw.
       // Only serve from R2 when an R2 copy is recorded AND verified present in R2 (when R2 is

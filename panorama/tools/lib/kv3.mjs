@@ -368,7 +368,7 @@ export function decodeKv3(buf) {
       case 23:
         return aux ? nextA1() : L1[i1Pos++];
       case 6: {
-        const v = strAt(nextI4());
+        const v = strAt(aux ? nextA4() : nextI4());
         return f ? new Kv3String(v, f) : v;
       }
       case 11:
@@ -386,7 +386,7 @@ export function decodeKv3(buf) {
       case 5:
         return ['f64', aux ? nextAF8() : nextF8()];
       case 2:
-        return Boolean(L1[i1Pos++]);
+        return Boolean(aux ? nextA1() : L1[i1Pos++]);
       case 8: {
         const len = nextI4();
         const arr = new Array(len);

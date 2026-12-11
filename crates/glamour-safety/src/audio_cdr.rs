@@ -329,7 +329,7 @@ pub fn decode_and_verify_mp3(
     let mut reader = MpaReader::try_new(
         mss,
         &FormatOptions {
-            enable_gapless: true,
+            enable_gapless: false,
             ..Default::default()
         },
     )
@@ -439,6 +439,41 @@ pub fn decode_and_verify_mp3(
         rms_dbfs,
         pcm16_le,
     })
+}
+
+fn clamp_loop_start(vs: &mut Kv3Node, sample_count: u32) -> Result<(), String> {
+    let Some(loop_node) = vs.get("m_nLoopStart") else {
+        return Ok(());
+    };
+    let loop_start = match loop_node.value {
+        Kv3Value::Int8(v) => Some(i64::from(v)),
+        Kv3Value::UInt8(v) => Some(i64::from(v)),
+        Kv3Value::Int16(v) => Some(i64::from(v)),
+        Kv3Value::UInt16(v) => Some(i64::from(v)),
+        Kv3Value::Int32(v) => Some(i64::from(v)),
+        Kv3Value::UInt32(v) => Some(i64::from(v)),
+        Kv3Value::Int64(v) => Some(v),
+        Kv3Value::UInt64(v) => i64::try_from(v).ok(),
+        _ => None,
+    };
+    let clamped = match loop_start {
+        Some(v) if v < -1 => Some(-1i32),
+        Some(v) if v >= 0 && sample_count == 0 => Some(-1i32),
+        Some(v) if v >= 0 && (v as u64) >= u64::from(sample_count) => Some(0i32),
+        None => Some(-1i32),
+        _ => None,
+    };
+    if let Some(next_val) = clamped {
+        vs.set_field(
+            "m_nLoopStart",
+            Kv3Node {
+                flag: 0,
+                value: Kv3Value::Int32(next_val),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Content Disarm & Reconstruction (CDR) for untrusted peer `.vsnd_c` audio:
@@ -556,6 +591,12 @@ pub fn disarm_vsnd_bytes(
             ));
         }
         let actual_frames = declared_streaming_size / frame_align;
+        let real_dur = (actual_frames as f64) / (sample_rate as f64);
+        if !real_dur.is_finite() || real_dur <= 0.0 || real_dur > max_duration_secs {
+            return Err(format!(
+                "PCM16 duration {real_dur:.2}s exceeds {max_duration_secs:.2}s ceiling"
+            ));
+        }
         if let Some(sc_node) = doc.root.get("m_vSound").and_then(|vs| vs.get("m_nSampleCount")) {
             let Some(sc) = kv3_usize(sc_node) else {
                 return Err("PCM16 m_nSampleCount has invalid type".into());
@@ -566,6 +607,41 @@ pub fn disarm_vsnd_bytes(
                 ));
             }
         }
+        let sample_count_u32 = u32::try_from(actual_frames)
+            .map_err(|_| "PCM16 sample_count exceeds u32".to_string())?;
+        let streaming_u32 = u32::try_from(declared_streaming_size)
+            .map_err(|_| "PCM16 payload exceeds u32".to_string())?;
+        if let Some(vs) = doc.root.get_mut("m_vSound") {
+            vs.set_field(
+                "m_nSampleCount",
+                Kv3Node {
+                    flag: 0,
+                    value: Kv3Value::UInt32(sample_count_u32),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            vs.set_field(
+                "m_nStreamingSize",
+                Kv3Node {
+                    flag: 0,
+                    value: Kv3Value::UInt32(streaming_u32),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            vs.set_field(
+                "m_flDuration",
+                Kv3Node {
+                    flag: 0,
+                    value: Kv3Value::Float(real_dur as f32),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            clamp_loop_start(vs, sample_count_u32)?;
+        }
+        let rebuilt_ctrl = doc
+            .serialize(true)
+            .map_err(|e| format!("failed to serialize disarmed PCM16 CTRL KV3: {e}"))?;
+        vrf.blocks[ctrl_idx].data = rebuilt_ctrl;
         vrf.trailing_data.truncate(declared_streaming_size);
         normalize_and_limit_pcm16(
             &mut vrf.trailing_data[..declared_streaming_size],
@@ -650,6 +726,7 @@ pub fn disarm_vsnd_bytes(
                     },
                 )
                 .map_err(|e| e.to_string())?;
+                clamp_loop_start(vs, sample_count)?;
             }
             let rebuilt_ctrl = candidate_doc
                 .serialize(true)
@@ -741,6 +818,7 @@ pub fn disarm_vsnd_bytes(
                 },
             )
             .map_err(|e| e.to_string())?;
+            clamp_loop_start(vs, clean_sample_count)?;
         }
         let rebuilt_ctrl = doc
             .serialize(true)
@@ -1242,6 +1320,68 @@ mod tests {
         assert!(
             mono_peak <= 27600,
             "mono downmix MP3 CDR output peak {mono_peak} exceeded 27600"
+        );
+    }
+
+    #[test]
+    fn disarm_clamps_oob_loop_start_on_both_pcm16_and_sanitized_mp3_paths() {
+        let mp3_bytes = decode_hex(QUIET_STEREO_MP3_HEX);
+        let decoded = decode_and_verify_mp3(&mp3_bytes, 15.0).unwrap();
+        let actual_frames = (decoded.pcm16_le.len() / (2 * decoded.channels as usize)) as u32;
+        let oob_loop_start = (actual_frames + 500) as i32;
+
+        // Build an MP3 vsnd_c whose m_nLoopStart exceeds the decoded gapless sample count.
+        let mut vsnd_bytes = build_vsnd_c(
+            "MP3",
+            decoded.sample_rate,
+            decoded.channels,
+            actual_frames + 1000,
+            decoded.duration_secs as f32,
+            mp3_bytes.len() as u32,
+            mp3_bytes,
+        );
+        let mut vrf = VrfResource::parse(&vsnd_bytes).unwrap();
+        let ctrl_idx = vrf.blocks.iter().position(|b| &b.tag == b"CTRL").unwrap();
+        let mut doc = Kv3Document::parse(&vrf.blocks[ctrl_idx].data).unwrap();
+        doc.root
+            .get_mut("m_vSound")
+            .unwrap()
+            .set_field(
+                "m_nLoopStart",
+                Kv3Node {
+                    flag: 0,
+                    value: Kv3Value::Int32(oob_loop_start),
+                },
+            )
+            .unwrap();
+        vrf.blocks[ctrl_idx].data = doc.serialize(true).unwrap();
+        vsnd_bytes = vrf.serialize().unwrap();
+
+        // 1. PCM16 reconstruction path must clamp m_nLoopStart < m_nSampleCount.
+        let disarmed_pcm = disarm_vsnd_bytes(&vsnd_bytes, 64 * 1024, 15.0).unwrap();
+        let vrf_pcm = VrfResource::parse(&disarmed_pcm).unwrap();
+        let doc_pcm = Kv3Document::parse(
+            &vrf_pcm.blocks.iter().find(|b| &b.tag == b"CTRL").unwrap().data,
+        )
+        .unwrap();
+        let vs_pcm = doc_pcm.root.get("m_vSound").unwrap();
+        assert_eq!(
+            vs_pcm.get("m_nLoopStart").map(|n| &n.value),
+            Some(&Kv3Value::Int32(0))
+        );
+
+        // 2. Sanitized MP3 fallback path (tight slot cap) must also clamp m_nLoopStart < m_nSampleCount.
+        let tight_cap = vsnd_bytes.len() + 256;
+        let disarmed_mp3 = disarm_vsnd_bytes(&vsnd_bytes, tight_cap, 15.0).unwrap();
+        let vrf_mp3 = VrfResource::parse(&disarmed_mp3).unwrap();
+        let doc_mp3 = Kv3Document::parse(
+            &vrf_mp3.blocks.iter().find(|b| &b.tag == b"CTRL").unwrap().data,
+        )
+        .unwrap();
+        let vs_mp3 = doc_mp3.root.get("m_vSound").unwrap();
+        assert_eq!(
+            vs_mp3.get("m_nLoopStart").map(|n| &n.value),
+            Some(&Kv3Value::Int32(0))
         );
     }
 }

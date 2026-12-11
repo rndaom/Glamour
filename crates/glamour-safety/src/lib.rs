@@ -1578,4 +1578,338 @@ mod tests {
             hero_mats.len()
         );
     }
+
+    #[test]
+    fn round2_safety_validator_audio_cdr_and_classifier_regressions() {
+        use std::collections::{BTreeSet, HashMap};
+
+        use crate::audio_cdr::disarm_vsnd_bytes;
+        use glamour_vrf::hero_catalog::{HeroCatalog, HeroInfo};
+        use glamour_vrf::remap::HeroRootPaths;
+        use glamour_vrf::vpk::{VPK_INLINE_ARCHIVE, VpkDirSpec, build_vpk_v2_dir, crc32};
+        use glamour_vrf::vrf::VrfBlock;
+
+        let policy = SafetyPolicy::default();
+
+        // 1. Standalone .vmesh_c with DATA + MVTX + MIDX must pass (no bogus mdat_count == 0 rejection).
+        let mut vb = Vec::new();
+        for i in 0..60u32 {
+            let (x, y, z) = match i % 3 {
+                0 => (0.0f32, 0.0f32, 0.0f32),
+                1 => (10.0f32, 0.0f32, 0.0f32),
+                _ => (0.0f32, 10.0f32, 10.0f32),
+            };
+            vb.extend_from_slice(&x.to_le_bytes());
+            vb.extend_from_slice(&y.to_le_bytes());
+            vb.extend_from_slice(&z.to_le_bytes());
+        }
+        let mut ib = Vec::new();
+        for idx in 0..60u16 {
+            ib.extend_from_slice(&idx.to_le_bytes());
+        }
+        let vmesh_data = synth_kv3(Kv3Node::object(vec![
+            (
+                "m_sceneObjects".into(),
+                Kv3Node::array(vec![Kv3Node::object(vec![
+                    (
+                        "m_vMinBounds".into(),
+                        Kv3Node::array(vec![
+                            Kv3Node::double(0.0),
+                            Kv3Node::double(0.0),
+                            Kv3Node::double(0.0),
+                        ]),
+                    ),
+                    (
+                        "m_vMaxBounds".into(),
+                        Kv3Node::array(vec![
+                            Kv3Node::double(10.0),
+                            Kv3Node::double(10.0),
+                            Kv3Node::double(10.0),
+                        ]),
+                    ),
+                    (
+                        "m_drawCalls".into(),
+                        Kv3Node::array(vec![Kv3Node::object(vec![
+                            ("m_nVertexCount".into(), Kv3Node { flag: 0, value: Kv3Value::Int32(60) }),
+                            ("m_nIndexCount".into(), Kv3Node { flag: 0, value: Kv3Value::Int32(60) }),
+                            ("m_nStartIndex".into(), Kv3Node { flag: 0, value: Kv3Value::Int32(0) }),
+                            ("m_nBaseVertex".into(), Kv3Node { flag: 0, value: Kv3Value::Int32(0) }),
+                            (
+                                "m_vertexBuffers".into(),
+                                Kv3Node::array(vec![Kv3Node::object(vec![
+                                    ("m_hBuffer".into(), Kv3Node { flag: 0, value: Kv3Value::Int32(0) }),
+                                    ("m_nBindOffsetBytes".into(), Kv3Node { flag: 0, value: Kv3Value::Int32(0) }),
+                                ])]),
+                            ),
+                            (
+                                "m_indexBuffer".into(),
+                                Kv3Node::object(vec![
+                                    ("m_hBuffer".into(), Kv3Node { flag: 0, value: Kv3Value::Int32(0) }),
+                                    ("m_nBindOffsetBytes".into(), Kv3Node { flag: 0, value: Kv3Value::Int32(0) }),
+                                ]),
+                            ),
+                        ])]),
+                    ),
+                ])]),
+            ),
+            (
+                "m_vertexBuffers".into(),
+                Kv3Node::array(vec![Kv3Node::object(vec![
+                    ("m_nElementCount".into(), Kv3Node { flag: 0, value: Kv3Value::Int32(60) }),
+                    ("m_nElementSizeInBytes".into(), Kv3Node { flag: 0, value: Kv3Value::Int32(12) }),
+                    (
+                        "m_inputLayoutFields".into(),
+                        Kv3Node::array(vec![Kv3Node::object(vec![
+                            ("m_pSemanticName".into(), Kv3Node::string("POSITION")),
+                            ("m_nOffset".into(), Kv3Node { flag: 0, value: Kv3Value::Int32(0) }),
+                            ("m_Format".into(), Kv3Node { flag: 0, value: Kv3Value::Int32(6) }),
+                        ])]),
+                    ),
+                ])]),
+            ),
+            (
+                "m_indexBuffers".into(),
+                Kv3Node::array(vec![Kv3Node::object(vec![
+                    ("m_nElementCount".into(), Kv3Node { flag: 0, value: Kv3Value::Int32(60) }),
+                    ("m_nElementSizeInBytes".into(), Kv3Node { flag: 0, value: Kv3Value::Int32(2) }),
+                ])]),
+            ),
+        ]));
+        let vmesh_ok = synth_vrf(
+            vec![
+                VrfBlock { tag: *b"DATA", data: vmesh_data },
+                VrfBlock { tag: *b"MVTX", data: vb },
+                VrfBlock { tag: *b"MIDX", data: ib },
+            ],
+            Vec::new(),
+        );
+        let mut f_vmesh = BTreeMap::new();
+        f_vmesh.insert("models/glamour/nano/r0/mesh_00.vmesh_c".into(), vmesh_ok);
+        let rep_vmesh = validate_hero_files(&policy, &f_vmesh, None, None, None);
+        assert!(
+            rep_vmesh.passed,
+            "valid standalone .vmesh_c (DATA+MVTX+MIDX) must pass: {:?}",
+            rep_vmesh.violations
+        );
+
+        // 2. Non-v4/v5 KV3 DATA block in .vmdl_c must fail closed (never silently pass).
+        let bad_vmdl = synth_vrf(
+            vec![VrfBlock {
+                tag: *b"DATA",
+                data: b"VKV\x03not_a_v4_or_v5_kv3_payload_data".to_vec(),
+            }],
+            Vec::new(),
+        );
+        let mut f_bad_vmdl = BTreeMap::new();
+        f_bad_vmdl.insert("models/heroes/nano/nano.vmdl_c".into(), bad_vmdl);
+        let rep_bad_vmdl = validate_hero_files(&policy, &f_bad_vmdl, None, None, None);
+        assert!(
+            !rep_bad_vmdl.passed,
+            "non-v4/v5 KV3 DATA in .vmdl_c must fail closed"
+        );
+
+        // 3. .vsndevts_c: 4-element spline curve loudness, volume_falloff_floor_db > 12,
+        //    vsnd_file & *field_name* foreign path rejections.
+        let se_bad = synth_vrf(
+            vec![VrfBlock {
+                tag: *b"DATA",
+                data: synth_kv3(Kv3Node::object(vec![(
+                    "Hero.Loud".into(),
+                    Kv3Node::object(vec![
+                        (
+                            "volume_curve".into(),
+                            Kv3Node::array(vec![Kv3Node::array(vec![
+                                Kv3Node::double(0.0),
+                                Kv3Node::double(99.0),
+                                Kv3Node::double(0.0),
+                                Kv3Node::double(0.0),
+                            ])]),
+                        ),
+                        ("volume_falloff_floor_db".into(), Kv3Node::double(40.0)),
+                        ("vsnd_file".into(), Kv3Node::string("sounds/glamour/haze/r0/sfx_sm_000.vsnd")),
+                        ("vsnd_files_field_name".into(), Kv3Node::string("custom_snds")),
+                        (
+                            "custom_snds".into(),
+                            Kv3Node::array(vec![Kv3Node::string("sounds/glamour/atlas/r0/sfx_sm_000.vsnd")]),
+                        ),
+                    ]),
+                )])),
+            }],
+            Vec::new(),
+        );
+        let mut f_se = BTreeMap::new();
+        f_se.insert("soundevents/hero/nano.vsndevts_c".into(), se_bad);
+        let rep_se = validate_hero_files(&policy, &f_se, None, None, None);
+        assert!(!rep_se.passed);
+        assert!(
+            rep_se.violations.iter().any(|v| v.kind == ViolationKind::AudioTooLoud),
+            "expected AudioTooLoud from 4-element curve / falloff_floor_db: {:?}",
+            rep_se.violations
+        );
+        assert!(
+            rep_se
+                .violations
+                .iter()
+                .filter(|v| v.kind == ViolationKind::UnsafeRerlReference)
+                .count()
+                >= 2,
+            "expected UnsafeRerlReference for both vsnd_file and *field_name*-indirected custom_snds: {:?}",
+            rep_se.violations
+        );
+
+        // 4. validate_sound catches OOB m_nLoopStart when m_nSampleCount == 0,
+        //    and PCM16 CDR enforces max_duration_secs & clamps m_nLoopStart!
+        let pcm_1s = vec![0u8; 44_100 * 2]; // 1.0s mono PCM16 @ 44.1kHz (44100 frames)
+        let oob_loop_vsnd = synth_pcm_vsnd_custom(
+            pcm_1s.clone(),
+            44_100,
+            1,
+            50_000, // OOB (> 44_100 actual frames!)
+            1.0,
+            0, // m_nSampleCount == 0 previously bypassed loop_start check!
+            pcm_1s.len() as u32,
+            Vec::new(),
+            None,
+        );
+        let mut f_snd = BTreeMap::new();
+        f_snd.insert("sounds/glamour/nano/r0/sfx_sm_000.vsnd_c".into(), oob_loop_vsnd);
+        let rep_snd = validate_hero_files(&policy, &f_snd, None, None, None);
+        assert!(
+            rep_snd.violations.iter().any(|v| v.kind == ViolationKind::AudioCorruptStream),
+            "OOB m_nLoopStart with m_nSampleCount == 0 must be rejected: {:?}",
+            rep_snd.violations
+        );
+
+        let long_pcm = vec![0u8; 44_100 * 2 * 5]; // 5.0s mono PCM16
+        let long_pcm_vsnd = synth_pcm_vsnd_custom(
+            long_pcm.clone(),
+            44_100,
+            1,
+            999_999,
+            1.0, // spoofed short duration
+            44_100,
+            long_pcm.len() as u32,
+            Vec::new(),
+            None,
+        );
+        assert!(
+            disarm_vsnd_bytes(&long_pcm_vsnd, 8 * 1024 * 1024, 3.0).is_err(),
+            "PCM16 CDR must reject PCM payload exceeding max_duration_secs"
+        );
+        let disarmed_pcm = disarm_vsnd_bytes(&long_pcm_vsnd, 8 * 1024 * 1024, 10.0).unwrap();
+        let dvrf = VrfResource::parse(&disarmed_pcm).unwrap();
+        let dctrl = Kv3Document::parse(&dvrf.blocks.iter().find(|b| &b.tag == b"CTRL").unwrap().data).unwrap();
+        let mvs = dctrl.root.get("m_vSound").unwrap();
+        let as_int = |node: &Kv3Node| match node.value {
+            Kv3Value::Int32(v) => Some(v as i64),
+            Kv3Value::UInt32(v) => Some(v as i64),
+            Kv3Value::Int64(v) => Some(v),
+            Kv3Value::UInt64(v) => Some(v as i64),
+            _ => None,
+        };
+        assert_eq!(mvs.get("m_nLoopStart").and_then(as_int), Some(0));
+        assert_eq!(mvs.get("m_nSampleCount").and_then(as_int), Some(44_100 * 5));
+
+        // 5. VTEX PNG duplicate IHDR rejection.
+        let mut dup_ihdr_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        for _ in 0..2 {
+            dup_ihdr_png.extend_from_slice(&13u32.to_be_bytes());
+            dup_ihdr_png.extend_from_slice(b"IHDR");
+            dup_ihdr_png.extend_from_slice(&4u32.to_be_bytes()); // w
+            dup_ihdr_png.extend_from_slice(&4u32.to_be_bytes()); // h
+            dup_ihdr_png.extend_from_slice(&[8, 6, 0, 0, 0]);
+            dup_ihdr_png.extend_from_slice(&0u32.to_be_bytes()); // crc
+        }
+        let mut png_vtex_hdr = vec![0u8; 40];
+        png_vtex_hdr[0..2].copy_from_slice(&1u16.to_le_bytes()); // version
+        png_vtex_hdr[20..22].copy_from_slice(&4u16.to_le_bytes()); // w
+        png_vtex_hdr[22..24].copy_from_slice(&4u16.to_le_bytes()); // h
+        png_vtex_hdr[24..26].copy_from_slice(&1u16.to_le_bytes()); // depth
+        png_vtex_hdr[26] = 16; // PNG_RGBA8888
+        png_vtex_hdr[27] = 1; // num_mips
+        let dup_png_vtex = synth_vrf(
+            vec![VrfBlock { tag: *b"DATA", data: png_vtex_hdr }],
+            dup_ihdr_png,
+        );
+        let mut f_png = BTreeMap::new();
+        f_png.insert("materials/glamour/nano/r0/tex_sm_00.vtex_c".into(), dup_png_vtex);
+        let rep_png = validate_hero_files(&policy, &f_png, None, None, None);
+        assert!(
+            rep_png.violations.iter().any(|v| v.kind == ViolationKind::TextureCorruptPayload),
+            "PNG VTEX with duplicate IHDR chunks must be rejected: {:?}",
+            rep_png.violations
+        );
+
+        // 6. Classifier Pass 2 propagates ownership from classified .vsndevts_c to custom .vsnd_c files.
+        let mut cat_heroes = BTreeMap::new();
+        cat_heroes.insert(
+            "nano".to_string(),
+            HeroInfo {
+                hero_id: 16,
+                key: "hero_nano".into(),
+                slug: "nano".into(),
+                display_name: "Calico".into(),
+                portrait_image: None,
+                dev_state: "live".into(),
+                roots: HeroRootPaths {
+                    slug: "nano".into(),
+                    model_vmdl_c: Some("models/heroes/nano/nano.vmdl_c".into()),
+                    hero_soundevents_c: Some("soundevents/hero/nano.vsndevts_c".into()),
+                    vo_soundevents_c: None,
+                },
+                dir_prefixes: vec!["models/heroes/nano/".into(), "sounds/abilities/nano/".into()],
+            },
+        );
+        let mut by_id = HashMap::new();
+        by_id.insert(16, "nano".to_string());
+        let mut asset_owners: HashMap<String, BTreeSet<String>> = HashMap::new();
+        asset_owners
+            .entry("soundevents/hero/nano.vsndevts_c".into())
+            .or_default()
+            .insert("nano".into());
+        let catalog = HeroCatalog {
+            heroes: cat_heroes,
+            by_id,
+            asset_owners,
+        };
+        let se_with_custom_snd = synth_vrf(
+            vec![VrfBlock {
+                tag: *b"DATA",
+                data: synth_kv3(Kv3Node::object(vec![(
+                    "Hero.Nano.Cast".into(),
+                    Kv3Node::object(vec![(
+                        "vsnd_files_track_01".into(),
+                        Kv3Node::string("sounds/custom_pack/totally_unlabeled_meow.vsnd"),
+                    )]),
+                )])),
+            }],
+            Vec::new(),
+        );
+        let mut inline = Vec::new();
+        let mut specs = Vec::new();
+        for (p, b) in [
+            ("soundevents/hero/nano.vsndevts_c", se_with_custom_snd),
+            ("sounds/custom_pack/totally_unlabeled_meow.vsnd_c", vec![0xAA; 64]),
+        ] {
+            let off = inline.len() as u32;
+            inline.extend_from_slice(&b);
+            specs.push(VpkDirSpec {
+                path: p.into(),
+                crc32: crc32(&b),
+                archive_index: VPK_INLINE_ARCHIVE,
+                entry_offset: off,
+                entry_length: b.len() as u32,
+            });
+        }
+        let custom_vpk = VpkArchive::from_bytes(build_vpk_v2_dir(&specs, &inline).unwrap()).unwrap();
+        let cls = classify_vpk(&catalog, &custom_vpk).unwrap();
+        let nano_slice = cls.heroes.get("nano").expect("nano must own soundevent");
+        assert!(
+            nano_slice
+                .sound_files
+                .iter()
+                .any(|p| p == "sounds/custom_pack/totally_unlabeled_meow.vsnd_c"),
+            "Pass 2 must propagate ownership from soundevents/hero/nano.vsndevts_c to referenced custom .vsnd_c"
+        );
+    }
 }

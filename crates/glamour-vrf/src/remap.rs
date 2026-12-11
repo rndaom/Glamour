@@ -288,10 +288,19 @@ fn allocate_sfx_slot(
     None
 }
 
+struct PendingMaterial {
+    mat_c: String,
+    mat_slot_logical: String,
+    mat_vrf: VrfResource,
+    mod_tex_logicals: Vec<String>,
+}
+
 struct VisualSlotAlloc<'a> {
     slug: &'a str,
     eff_gen: u8,
     tex_slots: HashMap<String, String>,
+    pending_texs: BTreeMap<String, Vec<u8>>,
+    pending_mats: Vec<PendingMaterial>,
     mat_slots: HashMap<String, String>,
     mesh_slots: HashMap<String, String>,
     visited_meshes: HashSet<String>,
@@ -308,7 +317,7 @@ impl<'a> VisualSlotAlloc<'a> {
         stock: &VpkArchive,
         mod_vpk: &VpkArchive,
         mat_logical: &str,
-        bundle: &mut RemappedHeroBundle,
+        _bundle: &mut RemappedHeroBundle,
     ) -> Result<Option<String>> {
         if let Some(existing) = self.mat_slots.get(mat_logical) {
             return Ok(Some(existing.clone()));
@@ -323,10 +332,10 @@ impl<'a> VisualSlotAlloc<'a> {
             return Ok(None);
         };
 
-        let mut mat_vrf = VrfResource::parse(&mat_raw)?;
+        let mat_vrf = VrfResource::parse(&mat_raw)?;
         let mat_refs = mat_vrf.rerl_entries()?;
 
-        let mut this_mat_tex_map: HashMap<String, String> = HashMap::new();
+        let mut mod_tex_logicals: Vec<String> = Vec::new();
         for tr in &mat_refs {
             let raw_norm = normalize_path(&tr.path);
             let tex_logical = raw_norm.strip_suffix("_c").unwrap_or(&raw_norm).to_string();
@@ -337,55 +346,86 @@ impl<'a> VisualSlotAlloc<'a> {
             if !mod_vpk.contains(&tex_c) {
                 continue;
             }
-            let slot_logical = if let Some(existing) = self.tex_slots.get(&tex_logical) {
-                existing.clone()
-            } else {
+            if !self.pending_texs.contains_key(&tex_logical) {
                 let tex_bytes = mod_vpk.read_entry(&tex_c)?;
-                let s = allocate_tex_slot(
-                    self.slug,
-                    self.eff_gen,
-                    tex_bytes.len(),
-                    &mut self.next_tex_sm,
-                    &mut self.next_tex_lg,
-                    &mut self.next_tex_xl,
-                )?;
-                bundle.files.insert(format!("{s}_c"), tex_bytes);
-                self.tex_slots.insert(tex_logical.clone(), s.clone());
-                s
-            };
-            this_mat_tex_map.insert(tex_logical, slot_logical);
+                self.pending_texs.insert(tex_logical.clone(), tex_bytes);
+            }
+            if !mod_tex_logicals.contains(&tex_logical) {
+                mod_tex_logicals.push(tex_logical);
+            }
         }
 
-        if mod_has_mat || !this_mat_tex_map.is_empty() {
+        if mod_has_mat || !mod_tex_logicals.is_empty() {
             if self.next_mat >= SLOT_MAT_COUNT {
                 return Err(Error::InvalidVpk(format!(
                     "material count exceeds {SLOT_MAT_COUNT} virtual slots for hero '{}'",
                     self.slug
                 )));
             }
-            if !this_mat_tex_map.is_empty() {
-                mat_vrf.rewrite_resource_paths(&this_mat_tex_map)?;
-            }
             let mat_slot_logical = format!(
                 "models/glamour/{}/r{}/mat_{:02}.vmat",
                 self.slug, self.eff_gen, self.next_mat
             );
             self.next_mat += 1;
-            let mat_bytes = mat_vrf.serialize()?;
-            let max_mat_bytes = (SLOT_MAT_SIZE as usize).saturating_sub(VRF_ALIGN_HEADROOM);
-            if mat_bytes.len() > max_mat_bytes {
-                return Err(Error::InvalidVpk(format!(
-                    "material {mat_c} ({} bytes) exceeds {max_mat_bytes}-byte aligned slot cap ({SLOT_MAT_SIZE}-byte slot)",
-                    mat_bytes.len()
-                )));
-            }
-            bundle.files.insert(format!("{mat_slot_logical}_c"), mat_bytes);
             self.mat_slots
                 .insert(mat_logical.to_string(), mat_slot_logical.clone());
+            self.pending_mats.push(PendingMaterial {
+                mat_c,
+                mat_slot_logical: mat_slot_logical.clone(),
+                mat_vrf,
+                mod_tex_logicals,
+            });
             return Ok(Some(mat_slot_logical));
         }
 
         Ok(None)
+    }
+
+    /// Allocates virtual texture slots largest-first (XL -> LG -> SM) across all materials so
+    /// small textures never spill into XL/LG slots before larger textures are placed, then
+    /// finalizes and serializes every pending material.
+    fn finalize_materials_and_textures(&mut self, bundle: &mut RemappedHeroBundle) -> Result<()> {
+        let mut tex_entries: Vec<(String, Vec<u8>)> =
+            std::mem::take(&mut self.pending_texs).into_iter().collect();
+        tex_entries.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+
+        for (tex_logical, tex_bytes) in tex_entries {
+            let s = allocate_tex_slot(
+                self.slug,
+                self.eff_gen,
+                tex_bytes.len(),
+                &mut self.next_tex_sm,
+                &mut self.next_tex_lg,
+                &mut self.next_tex_xl,
+            )?;
+            bundle.files.insert(format!("{s}_c"), tex_bytes);
+            self.tex_slots.insert(tex_logical, s);
+        }
+
+        let max_mat_bytes = (SLOT_MAT_SIZE as usize).saturating_sub(VRF_ALIGN_HEADROOM);
+        for mut pm in std::mem::take(&mut self.pending_mats) {
+            let mut this_mat_tex_map: HashMap<String, String> = HashMap::new();
+            for tex_logical in pm.mod_tex_logicals {
+                if let Some(slot_logical) = self.tex_slots.get(&tex_logical) {
+                    this_mat_tex_map.insert(tex_logical, slot_logical.clone());
+                }
+            }
+            if !this_mat_tex_map.is_empty() {
+                pm.mat_vrf.rewrite_resource_paths(&this_mat_tex_map)?;
+            }
+            let mat_bytes = pm.mat_vrf.serialize()?;
+            if mat_bytes.len() > max_mat_bytes {
+                return Err(Error::InvalidVpk(format!(
+                    "material {} ({} bytes) exceeds {max_mat_bytes}-byte aligned slot cap ({SLOT_MAT_SIZE}-byte slot)",
+                    pm.mat_c,
+                    mat_bytes.len()
+                )));
+            }
+            bundle
+                .files
+                .insert(format!("{}_c", pm.mat_slot_logical), mat_bytes);
+        }
+        Ok(())
     }
 
     fn remap_external_mesh(
@@ -495,6 +535,8 @@ fn remap_hero_model_tree(
         slug,
         eff_gen,
         tex_slots: HashMap::new(),
+        pending_texs: BTreeMap::new(),
+        pending_mats: Vec::new(),
         mat_slots: HashMap::new(),
         mesh_slots: HashMap::new(),
         visited_meshes: HashSet::new(),
@@ -519,6 +561,7 @@ fn remap_hero_model_tree(
             model_rewrite_map.insert(ref_logical, slot);
         }
     }
+    alloc.finalize_materials_and_textures(bundle)?;
 
     if mod_has_model || !model_rewrite_map.is_empty() {
         if !model_rewrite_map.is_empty() {
@@ -599,25 +642,97 @@ fn remap_hero_soundevents(
         SLOT_SFX_SM_SIZE as usize
     })
     .saturating_sub(VRF_ALIGN_HEADROOM);
-    let (mut must_large, small_cues): (Vec<_>, Vec<_>) = candidate_cues
+    let vo_lg_cap = (SLOT_VO_LG_SIZE as usize).saturating_sub(VRF_ALIGN_HEADROOM);
+    struct SizedCue {
+        norm: String,
+        vsnd_c: String,
+        vsnd_bytes: Vec<u8>,
+        stock_len: Option<usize>,
+        alloc_len: usize,
+    }
+    let sized_cues: Vec<SizedCue> = candidate_cues
         .into_iter()
-        .partition(|(_, _, bytes)| bytes.len() > sm_cap);
-    must_large.sort_by(|a, b| b.2.len().cmp(&a.2.len()).then_with(|| a.0.cmp(&b.0)));
+        .map(|(norm, vsnd_c, vsnd_bytes)| {
+            let stock_len = if is_vo {
+                stock
+                    .get(&vsnd_c)
+                    .map(|e| e.preload.len().saturating_add(e.entry_length as usize))
+            } else {
+                None
+            };
+            // Size VO slots to accommodate the larger of modded bytes and stock vanilla fallback
+            // so unloading mid-match never truncates a >96 KiB stock VO clip in a vo_sm slot.
+            let alloc_len = match stock_len {
+                Some(slen) if slen <= vo_lg_cap => vsnd_bytes.len().max(slen),
+                _ => vsnd_bytes.len(),
+            };
+            SizedCue {
+                norm,
+                vsnd_c,
+                vsnd_bytes,
+                stock_len,
+                alloc_len,
+            }
+        })
+        .collect();
+    // Allocate mandatory-large modded cues (`vsnd_bytes.len() > sm_cap`) FIRST so small modded
+    // cues that merely prefer `vo_lg` for an untruncated stock fallback can never starve genuinely
+    // large modded clips out of `vo_lg` slots.
+    let (mut mandatory_large, rest): (Vec<_>, Vec<_>) = sized_cues
+        .into_iter()
+        .partition(|c| c.vsnd_bytes.len() > sm_cap);
+    let (mut stock_prefers_large, small_cues): (Vec<_>, Vec<_>) =
+        rest.into_iter().partition(|c| c.alloc_len > sm_cap);
+    mandatory_large
+        .sort_by(|a, b| b.alloc_len.cmp(&a.alloc_len).then_with(|| a.norm.cmp(&b.norm)));
+    stock_prefers_large
+        .sort_by(|a, b| b.alloc_len.cmp(&a.alloc_len).then_with(|| a.norm.cmp(&b.norm)));
 
-    for (norm, vsnd_c, vsnd_bytes) in must_large.into_iter().chain(small_cues) {
-        let Some(slot_logical) = allocate_sfx_slot(
+    for cue in mandatory_large
+        .into_iter()
+        .chain(stock_prefers_large)
+        .chain(small_cues)
+    {
+        let SizedCue {
+            norm,
+            vsnd_c,
+            vsnd_bytes,
+            stock_len,
+            alloc_len,
+        } = cue;
+        let slot_logical = allocate_sfx_slot(
             slug,
             gen_idx,
-            vsnd_bytes.len(),
+            alloc_len,
             is_vo,
             &mut next_sm,
             &mut next_lg,
-        ) else {
+        )
+        .or_else(|| {
+            if alloc_len != vsnd_bytes.len() {
+                allocate_sfx_slot(
+                    slug,
+                    gen_idx,
+                    vsnd_bytes.len(),
+                    is_vo,
+                    &mut next_sm,
+                    &mut next_lg,
+                )
+            } else {
+                None
+            }
+        });
+        let Some(slot_logical) = slot_logical else {
             bundle.dropped_sounds.push(vsnd_c);
             continue;
         };
         let slot_c = format!("{slot_logical}_c");
-        if is_vo && stock.contains(&vsnd_c) {
+        let slot_cap = if slot_logical.contains("vo_lg_") {
+            vo_lg_cap
+        } else {
+            sm_cap
+        };
+        if is_vo && stock_len.is_some_and(|slen| slen <= slot_cap) {
             bundle.slot_stock_fallbacks.insert(slot_c.clone(), vsnd_c);
         }
         bundle.files.insert(slot_c, vsnd_bytes);
@@ -881,5 +996,39 @@ mod tests {
             .expect("slotted mat");
         let aligned = align_vrf_file_size_256(mat_slot).unwrap();
         assert!(aligned.len() <= SLOT_MAT_SIZE as usize);
+    }
+
+    #[test]
+    fn vo_small_mod_overriding_large_stock_allocates_vo_lg_for_untruncated_fallback() {
+        let se_vrf = mk_se_vrf(&[("atlas.vo.big", "sounds/vo/atlas/atlas_big_line.vsnd")]);
+
+        let large_stock_vo = vec![0x11u8; (SLOT_VO_SM_SIZE as usize) + 32 * 1024];
+        let small_mod_vo = vec![0x22u8; 16 * 1024];
+        let stock = mk_vpk(&[
+            ("soundevents/vo/atlas.vsndevts_c", &se_vrf),
+            ("sounds/vo/atlas/atlas_big_line.vsnd_c", &large_stock_vo),
+        ]);
+        let mod_vpk = mk_vpk(&[("sounds/vo/atlas/atlas_big_line.vsnd_c", &small_mod_vo)]);
+        let roots = HeroRootPaths {
+            slug: "atlas".into(),
+            model_vmdl_c: None,
+            hero_soundevents_c: None,
+            vo_soundevents_c: Some("soundevents/vo/atlas.vsndevts_c".into()),
+        };
+
+        let bundle = remap_hero_mod(&stock, &mod_vpk, &roots, 0).unwrap();
+        assert!(
+            bundle
+                .files
+                .contains_key("sounds/glamour/atlas/r0/vo_lg_00.vsnd_c"),
+            "small VO mod overriding >96 KiB stock clip must use vo_lg slot so vanilla fallback fits"
+        );
+        assert_eq!(
+            bundle
+                .slot_stock_fallbacks
+                .get("sounds/glamour/atlas/r0/vo_lg_00.vsnd_c")
+                .map(String::as_str),
+            Some("sounds/vo/atlas/atlas_big_line.vsnd_c")
+        );
     }
 }
