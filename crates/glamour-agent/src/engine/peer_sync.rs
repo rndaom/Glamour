@@ -1993,6 +1993,11 @@ impl GlamourEngine {
                     }
                     let label =
                         format!("peer:{}@r{mount_sound_gen}", short_prefix(expected_sha256, 8));
+                    // Sample `already_read` BEFORE publishing `set_hero_state` and waking parked
+                    // VFS readers via `gate_guard.complete()`, so a reader unblocked by `complete()`
+                    // that immediately serves the newly mounted modded bytes cannot set
+                    // `was_hero_visual_read(hero_slug) = true` and falsely mark the peer missed.
+                    let already_read = allow_vis && self.bank.was_hero_visual_read(hero_slug);
                     if let Err(e) = self.bank.set_hero_state(
                         hero_slug,
                         HeroActiveState::from_files(label, mount_sound_gen, final_files),
@@ -2008,7 +2013,6 @@ impl GlamourEngine {
                     }
 
                     let gate_missed = gate_guard.complete();
-                    let already_read = allow_vis && self.bank.was_hero_visual_read(hero_slug);
                     let missed = !is_direct && allow_vis && (gate_missed || already_read);
                     let final_status = if is_hidden {
                         "Hidden"
