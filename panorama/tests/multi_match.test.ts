@@ -310,6 +310,35 @@ afterEach(() => {
 });
 
 describe('Panorama multi-match roster resync and rapid 60 KiB+ Settings resilience', () => {
+  it('does not confirm the hideout hero while a new lobby is waiting for its map', () => {
+    const env = createMockPanoramaEnv();
+    const team = env.topBar.appendChild(new MockPanel('CitadelHudTopBarTeam'));
+    addTopBarPlayer(team, { heroId: 6, playerName: 'Local', isLocal: true });
+    const { htmlPanel } = bootTestRuntime(env);
+    connectInHideout(env, htmlPanel);
+    const reports = () => extractCommandsOfType(htmlPanel, 'report_roster');
+    const before = reports().length;
+    const snapshot = makeMatchSnapshot({ inMatch: true, matchId: 'new-lobby' });
+    snapshot.matchState.currentMap = 'dl_hideout';
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:4:${JSON.stringify(snapshot)}`);
+    runScheduledByDelay(env, 0.3);
+    drainBridgePacing(env);
+    expect(reports()).toHaveLength(before);
+
+    team.children.length = 0;
+    addTopBarPlayer(team, { heroId: 16, playerName: 'Local', isLocal: true });
+    env.emitGlobalClass('GameStateWaitingForPlayersToJoin');
+    drainBridgePacing(env);
+    expect(reports()).toHaveLength(before);
+
+    snapshot.matchState.currentMap = 'start';
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:5:${JSON.stringify(snapshot)}`);
+    drainBridgePacing(env);
+    expect(reports()).toHaveLength(before + 1);
+    expect(reports()[before].localHeroSlug).toBe('nano');
+    expect(activeTimerCountForDelay(env, 0.3)).toBe(1);
+  });
+
   it('forces report_roster on Hideout -> Match 1 -> Hideout -> Match 2 even when roster is identical, plus 2s/5s follow-up scans', () => {
     const env = createMockPanoramaEnv();
     const teamA = env.topBar.appendChild(new MockPanel('CitadelHudTopBarTeam'));

@@ -148,11 +148,16 @@ impl GlamourEngine {
 
     /// Returns true iff `slice_key` already has a published/resolved descriptor in memory.
     pub fn is_slice_key_published(&self, slice_key: &str) -> bool {
+        self.published_descriptor(slice_key).is_some()
+    }
+
+    pub(crate) fn published_descriptor(&self, slice_key: &str) -> Option<HeroModDescriptor> {
         self.state
             .read()
             .unwrap()
             .published_local_descriptors
-            .contains_key(slice_key)
+            .get(slice_key)
+            .cloned()
     }
 
     /// Returns local shareable mods that have already been resolved/uploaded to the registry
@@ -164,7 +169,7 @@ impl GlamourEngine {
         let mut roster = Vec::new();
         let mut out = BTreeMap::new();
         if !st.settings.enabled {
-            return (roster, out);
+            return (Vec::new(), out);
         }
         for slug in st.library.by_hero.keys() {
             if !st.settings.is_hero_shared(slug) {
@@ -185,11 +190,19 @@ impl GlamourEngine {
             if let Some(pub_desc) = st.published_local_descriptors.get(&key)
                 && pub_desc.byte_size <= MAX_UNTRUSTED_VPK_BYTES as u64
             {
-                roster.push(slug.clone());
+                // The relay preserves roster order even before TopBar confirms a pick.
+                // Put dedicated skins ahead of universal packs and audio-only entries.
+                let priority = match &loadout.skin {
+                    Some(skin) if skin.pack_hero_count <= 1 => 0,
+                    Some(_) => 1,
+                    None => 2,
+                };
+                roster.push((priority, slug.clone()));
                 out.insert(slug.clone(), pub_desc.clone());
             }
         }
-        (roster, out)
+        roster.sort_unstable();
+        (roster.into_iter().map(|(_, slug)| slug).collect(), out)
     }
 
     /// Solo Live No-Restart Switcher: immediately flips `hero_slug` to `mod_id` (`None` = vanilla)

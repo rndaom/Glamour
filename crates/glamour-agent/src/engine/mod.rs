@@ -108,10 +108,11 @@ impl ActiveLocalHeroLoadout {
         }
     }
 
+    /// Largest individual transfer. Independently equipped slots have separate size limits.
     pub fn estimated_byte_size(&self) -> u64 {
         match (&self.skin, &self.audio) {
             (Some(s), Some(a)) if s.id != a.id => {
-                s.slice_byte_size.saturating_add(a.slice_byte_size)
+                s.slice_byte_size.max(a.slice_byte_size)
             }
             (Some(m), _) | (_, Some(m)) => m.slice_byte_size,
             (None, None) => 0,
@@ -134,6 +135,7 @@ struct ActivePeerRecord {
     status: String,
     /// When false, status may describe only the independent audio layer.
     primary_requested: bool,
+    visuals_allowed: bool,
     missed_window: bool,
     cached_vpk_path: Option<PathBuf>,
     /// True ONLY after the primary cached peer VPK passed `validate_hero_files` and Audio CDR.
@@ -290,14 +292,13 @@ impl GlamourEngine {
             hero_roots.push(info.roots.clone());
         }
 
-        let bank = Arc::new(VirtualVpkBank::build_with_options_and_mmap_guard(
+        let bank = Arc::new(VirtualVpkBank::build_with_options(
             Arc::clone(&stock),
             &hero_roots,
             &static_inline_files,
             &extra_vanilla_fallbacks,
             NUM_ROTATING_GENS,
             verbose_reads,
-            true,
         )?);
 
         std::fs::create_dir_all(&cache_dir)?;

@@ -167,6 +167,8 @@ pub struct ReadLogEntry {
 #[derive(Debug, Clone)]
 struct HeroSyncGate {
     token: u64,
+    completion_token: u64,
+    visual_waiting: bool,
     deadline: Instant,
     missed_window: bool,
 }
@@ -670,6 +672,14 @@ impl VirtualVpkBank {
             .is_some_and(|g| !g.missed_window && Instant::now() < g.deadline)
     }
 
+    /// A model read is parked behind this download, before the first byte is served.
+    pub fn has_waiting_visual_read(&self, slug: &str) -> bool {
+        let gates = lock_or_recover(&self.sync_gates);
+        gates.heroes.get(slug).is_some_and(|g| {
+            g.visual_waiting && !g.missed_window && Instant::now() < g.deadline
+        })
+    }
+
     /// Arms a short bounded match-room handshake barrier on visual hero model reads until
     /// `deadline` or `release_match_handshake()`. Audio slots and `pak01_dir.vpk` are never
     /// blocked by this barrier.
@@ -771,6 +781,8 @@ impl VirtualVpkBank {
                 norm,
                 HeroSyncGate {
                     token,
+                    completion_token: token,
+                    visual_waiting: false,
                     deadline,
                     missed_window: false,
                 },
@@ -781,14 +793,23 @@ impl VirtualVpkBank {
         self.sync_cv.notify_all();
     }
 
-    /// Returns the active sync gate token for `slug`, if a gate is currently registered.
+    /// Transfer an in-progress download to a different publisher without releasing
+    /// parked game reads, losing their priority, or extending their deadline.
+    pub fn retarget_hero_sync(&self, slug: &str) {
+        let mut gates = lock_or_recover(&self.sync_gates);
+        if let Some(gate) = gates.heroes.get_mut(&normalize_slug(slug)) {
+            gate.completion_token = self.next_sync_token.fetch_add(1, Ordering::AcqRel) + 1;
+        }
+    }
+
+    /// Returns the active download's completion token, if a gate is registered.
     pub fn current_sync_token(&self, slug: &str) -> Option<u64> {
         if self.active_sync_count.load(Ordering::Acquire) == 0 {
             return None;
         }
         let norm = normalize_slug(slug);
         let gates = lock_or_recover(&self.sync_gates);
-        gates.heroes.get(&norm).map(|g| g.token)
+        gates.heroes.get(&norm).map(|g| g.completion_token)
     }
 
     /// Releases the wait gate on `slug` ONLY if its active token still matches `expected_token`,
@@ -800,7 +821,7 @@ impl VirtualVpkBank {
             let matches = gates
                 .heroes
                 .get(&norm)
-                .is_some_and(|g| g.token == expected_token);
+                .is_some_and(|g| g.completion_token == expected_token);
             if !matches {
                 return None;
             }
@@ -888,6 +909,7 @@ impl VirtualVpkBank {
                     gate.missed_window = true;
                     return;
                 }
+                gate.visual_waiting |= touches_visual;
                 gate.token
             }
             None => return,
@@ -1445,6 +1467,7 @@ impl VirtualVpkBank {
             }
             if let Some(gate) = gates.heroes.get_mut(&chunk.slug) {
                 if !gate.missed_window && now < gate.deadline {
+                    gate.visual_waiting |= touches_visual;
                     return None;
                 }
                 gate.missed_window = true;

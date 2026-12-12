@@ -685,14 +685,10 @@ fn spawn_ui_command_effect(effect: UiCommandEffect, sync_client: &SyncClient) {
                 });
             }
             UiCommandEffect::FetchTrustedPeers(peers) => {
-                for (hero_slug, desc) in peers {
-                    let client = sync_client.clone();
-                    tokio::spawn(async move {
-                        client
-                            .fetch_and_apply_peer_mod_default(&hero_slug, &desc)
-                            .await;
-                    });
-                }
+                let client = sync_client.clone();
+                tokio::spawn(async move {
+                    client.fetch_peer_updates(peers).await;
+                });
             }
             UiCommandEffect::SyncHeroLoadout(hero_slug) => {
                 let client = sync_client.clone();

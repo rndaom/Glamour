@@ -79,10 +79,11 @@ export function bootstrapGlamour(): {
   const generation = (prev?.generation ?? 0) + 1;
   const convar = new SoundGenDispatcher();
   const bridge = new GlamourBridge();
+  let waitingForMap = false;
   const roster = new GlamourRosterWatcher({
     rootPanel,
     onReport: (cmd) => {
-      bridge.sendCommand(cmd);
+      if (!waitingForMap) bridge.sendCommand(cmd);
     },
   });
   const ui = new GlamourEscapeUi({
@@ -134,7 +135,11 @@ export function bootstrapGlamour(): {
     if (snap.heroIdMap) {
       resolvedFallback = roster.setHeroIdMap(snap.heroIdMap);
     }
-    const inMatch = snap.matchState.inMatch;
+    // The lobby opens before the hideout TopBar is replaced. Start forced
+    // scans on the match map, including when its roster matches the last one.
+    const map = snap.matchState.currentMap;
+    waitingForMap = snap.matchState.inMatch && (map === 'dl_hideout' || map === '<empty>');
+    const inMatch = snap.matchState.inMatch && !waitingForMap;
     const matchId = snap.matchState.matchId;
     const enteredMatch = inMatch && (!lastInMatch || (matchId !== null && matchId !== lastMatchId));
     lastInMatch = inMatch;

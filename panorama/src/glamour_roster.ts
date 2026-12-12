@@ -297,7 +297,7 @@ export class GlamourRosterWatcher {
     if (inMatch && !prev) {
       const hudRoot = findHudRootWithTopBar(this.rootPanel);
       const snap = readTopBarRoster(hudRoot, this.dynamicHeroIdMap);
-      if (snap.players.length === 0) {
+      if (snap.localHeroSlug === null) {
         this.lastRoster = snap;
         this.cancelPollTimer();
         this.scheduleNextPoll();
@@ -382,7 +382,7 @@ export class GlamourRosterWatcher {
   private scheduleNextPoll(): void {
     if (!this.running) return;
     const interval =
-      this.inMatch && this.lastRoster.players.length === 0
+      this.inMatch && this.lastRoster.localHeroSlug === null
         ? this.fastPollIntervalSeconds
         : this.pollIntervalSeconds;
     this.pollTimer = this.api.Schedule(interval, () => {

@@ -2517,6 +2517,8 @@ mod tests {
         bank.begin_hero_sync("nano", Instant::now() + Duration::from_secs(2));
         bank.release_match_handshake();
         std::thread::sleep(Duration::from_millis(40));
+        assert!(bank.has_waiting_visual_read("nano"));
+        assert!(!bank.was_hero_visual_read("nano"));
         // Now mount Mod A and complete per-hero gate; reader must see Mod A without timing out!
         let mut mod_a_files = BTreeMap::new();
         mod_a_files.insert("models/heroes/nano/nano.vmdl_c".into(), mod_a_mdl);
@@ -2525,6 +2527,7 @@ mod tests {
         assert!(!bank.complete_hero_sync("nano"));
 
         let read_a = reader.join().unwrap();
+        assert!(!bank.has_waiting_visual_read("nano"));
         assert_eq!(
             VrfResource::parse(&read_a).unwrap().rerl_entries().unwrap()[0].path,
             "models/glamour/nano/r0/mat_00.vmat"

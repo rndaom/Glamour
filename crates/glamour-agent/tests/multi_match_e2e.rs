@@ -552,13 +552,11 @@ fn multi_match_audio_gen_rotation_state_isolation_and_windows_direct_pin() {
     let library = base.join("library");
     std::fs::create_dir_all(&library).unwrap();
 
-    let (atlas_audio_vpk, raw_expected_mod_snd) = build_hero_audio_vpk_bytes("atlas", 2400);
-    let expected_mod_snd =
-        glamour_vrf::vrf::align_vrf_file_size_256(&raw_expected_mod_snd).unwrap();
+    let (atlas_audio_vpk, expected_mod_snd) = build_hero_audio_vpk_bytes("atlas", 2400);
     std::fs::write(library.join("atlas_custom_sfx.vpk"), &atlas_audio_vpk).unwrap();
 
     let stock_snd = stock.read_entry("sounds/abilities/atlas/cast.vsnd_c").unwrap();
-    assert_ne!(raw_expected_mod_snd, stock_snd);
+    assert_ne!(expected_mod_snd, stock_snd);
 
     let engine = init_engine(&base, Arc::clone(&stock), None);
     let plan = engine.sound_plans.get("atlas").expect("atlas sound plan");
@@ -704,6 +702,10 @@ fn asymmetric_unmodded_peer_visibility_trust_promotion_and_departure_pruning() {
     assert_eq!(peers_wait[0].hero_slug, "");
     assert_eq!(peers_wait[0].status, "Waiting");
     assert!(!peers_wait[0].trusted);
+    let idx = engine.bank.chunks.iter().position(|c| c.slug == "nano").unwrap();
+    let slot = engine.bank.chunks[idx].slots.iter().find(|s| s.path.ends_with(".vmdl_c")).unwrap();
+    let first_read = || engine.bank.try_read_chunk_nonblocking(idx, slot.offset, 16);
+    assert!(first_read().is_none(), "an empty join must not expose vanilla during startup sync");
 
     // 2. Peer B confirms hero ("nano") still with empty mods -> visible as "No mod".
     let needed_nomod = engine.process_room_state(
@@ -773,11 +775,14 @@ fn asymmetric_unmodded_peer_visibility_trust_promotion_and_departure_pruning() {
     );
     assert_eq!(needed_after_mod[0].0, "nano");
     assert_eq!(needed_after_mod[0].1, "peer_b_unmodded");
+    assert!(first_read().is_none(), "the model must stay gated until its download completes");
 
     let applied = engine
         .apply_downloaded_peer_mod("nano", &peer_b_sha, &peer_b_vpk)
         .unwrap();
     assert!(applied);
+    let mounted = engine.bank.active_hero_state("nano").unwrap();
+    assert_eq!(first_read().unwrap(), mounted.files[&slot.path][..16]);
     let peers_loaded = engine.snapshot().match_state.peers;
     assert_eq!(peers_loaded.len(), 1);
     assert_eq!(peers_loaded[0].peer_id, "peer_b_unmodded");
@@ -1614,6 +1619,110 @@ fn missing_pack_ids_recover_without_enabling_default_slots_or_disabled_sharing()
 }
 
 #[test]
+fn confirmed_publisher_takes_over_a_waiting_model_read_without_exposing_vanilla() {
+    use glamour_vfs::winfsp_fs::{WinFspFsState, WinFspNode};
+
+    let base = unique_temp_dir("model_handoff");
+    let engine = init_engine(&base, build_synthetic_stock_vpk(&base), Some(GlamourSettings {
+        allow_stranger_custom_skins: true,
+        ..Default::default()
+    }));
+    engine.on_match_found("model_handoff".into());
+    let publisher = |id: &str, confirmed: bool, skin: &[u8]| PeerStateWire {
+        device_id: id.into(),
+        roster_heroes: vec!["forge".into()],
+        confirmed_hero: confirmed.then(|| "forge".into()),
+        mods: BTreeMap::from([("forge".into(), make_descriptor(
+            "forge", sha256_hex(skin), "r2", id, skin.len() as u64, false, false,
+        ))]),
+    };
+    let background = publisher("a", false, &build_hero_skin_vpk_bytes("forge", "pack"));
+    let skin = build_hero_skin_vpk_bytes("forge", "engineer");
+    let owner = publisher("b", true, &skin);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    engine.process_room_state(std::slice::from_ref(&background), deadline);
+    let old = engine.bank.current_sync_token("forge").unwrap();
+    let idx = engine.bank.chunks.iter().position(|c| c.slug == "forge").unwrap();
+    let root = "models/heroes_staging/forge/forge.vmdl_c";
+    let offset = engine.bank.chunks[idx].slots.iter().find(|s| s.path == root).unwrap().offset;
+    let bank = Arc::clone(&engine.bank);
+    let read = std::thread::spawn(move || {
+        let fs = WinFspFsState::new(bank);
+        let mut bytes = vec![0; 4096];
+        fs.read_node(WinFspNode::Chunk(idx), offset, &mut bytes).unwrap();
+        bytes
+    });
+    while !engine.bank.has_waiting_visual_read("forge") {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let next = engine.process_room_state(&[background, owner], deadline);
+    assert_eq!(next[0].1, "b");
+    assert_eq!(engine.bank.complete_hero_sync_if_token("forge", old), None);
+    assert!(engine.bank.has_waiting_visual_read("forge"));
+    assert!(engine.apply_downloaded_peer_mod("forge", &sha256_hex(&skin), &skin).unwrap());
+    let bytes = read.join().unwrap();
+    let state = engine.bank.active_hero_state("forge").unwrap();
+    let model = &state.files[root];
+    assert_eq!(&bytes[..model.len()], model.as_slice());
+    assert!(!engine.snapshot().match_state.peers[0].missed_window);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn late_topbar_preserves_local_model_on_first_read_then_releases_other_heroes() {
+    use glamour_vfs::winfsp_fs::{WinFspFsState, WinFspNode};
+
+    let base = unique_temp_dir("late_topbar");
+    let stock = build_synthetic_stock_vpk(&base);
+    std::fs::create_dir_all(base.join("library")).unwrap();
+    std::fs::write(base.join("library/forge.vpk"), build_hero_skin_vpk_bytes("forge", "engineer")).unwrap();
+    let engine = init_engine(&base, stock, Some(GlamourSettings {
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
+        ..Default::default()
+    }));
+    let root = "models/heroes_staging/forge/forge.vmdl_c";
+    let local = engine.bank.active_hero_state("forge").unwrap().files[root].clone();
+    let idx = engine.bank.chunks.iter().position(|c| c.slug == "forge").unwrap();
+    let slot = engine.bank.chunks[idx].slots.iter().find(|s| s.path == root).unwrap();
+    let fs = WinFspFsState::new(Arc::clone(&engine.bank));
+    let remote = build_hero_combined_vpk_bytes("forge", "other", 3400);
+    let sha = sha256_hex(&remote);
+    let mut desc = make_descriptor("forge", sha.clone(), "r2", "Other", remote.len() as u64, false, false);
+    desc.has_audio = true;
+    let mut publisher = PeerStateWire {
+        device_id: "publisher".into(),
+        roster_heroes: vec!["forge".into()],
+        confirmed_hero: Some("atlas".into()),
+        mods: BTreeMap::from([("forge".into(), desc)]),
+    };
+    for pick in ["forge", "nano"] {
+        engine.on_match_found(pick.into());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        assert_eq!(engine.process_room_state(std::slice::from_ref(&publisher), deadline).len(), 1);
+        assert!(engine.apply_downloaded_peer_mod("forge", &sha, &remote).unwrap());
+        let mut bytes = vec![0; local.len()];
+        let payload = &mut bytes[slot.preload_len as usize..];
+        assert_eq!(fs.read_node(WinFspNode::Chunk(idx), slot.offset, payload).unwrap(), payload.len());
+        assert_eq!(bytes.as_slice(), local.as_slice());
+        assert_eq!(read_bank_slot_bytes(&engine, "forge", root, local.len()), bytes);
+        engine.handle_ui_command(UiCommand::ReportRoster {
+            local_hero_slug: Some(format!("hero_{}", engine.catalog.heroes[pick].hero_id)),
+            players: vec![],
+        }).unwrap();
+        assert_eq!(engine.local_hero_slug().as_deref(), Some(pick));
+        let state = engine.bank.active_hero_state("forge").unwrap();
+        assert_eq!(state.files[root] == local, pick == "forge");
+        assert!(state.files.keys().any(|p| p.ends_with(".vsnd_c")));
+        assert_eq!(engine.snapshot().match_state.peers[0].missed_window, pick != "forge");
+        engine.on_match_ended();
+        publisher.confirmed_hero = None;
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn off_pick_audio_survives_confirmation_and_preserves_local_skin() {
     let base = unique_temp_dir("off_pick_audio");
     let stock = build_synthetic_stock_vpk(&base);
@@ -1645,7 +1754,10 @@ fn off_pick_audio_survives_confirmation_and_preserves_local_skin() {
         mods,
     };
     let deadline = Instant::now() + Duration::from_secs(3);
-    assert_eq!(engine.process_room_state(std::slice::from_ref(&publisher), deadline).len(), 10);
+    publisher.roster_heroes = vec!["forge".into(), "atlas".into()];
+    let queue = engine.process_room_state(std::slice::from_ref(&publisher), deadline);
+    assert_eq!(queue.len(), 10);
+    assert_eq!(queue[0].0, "forge");
     assert!(engine.apply_downloaded_peer_mod("nano", &sha, &vpk).unwrap());
     publisher.confirmed_hero = Some("atlas".into());
     engine.handle_ui_command(UiCommand::ReportRoster {
@@ -1671,7 +1783,9 @@ fn off_pick_audio_survives_confirmation_and_preserves_local_skin() {
     let node = WinFspNode::Chunk(idx);
     for generation in 0..4 {
         let path = format!("sounds/glamour/nano/r{generation}/{stem}_c");
-        let bytes = read_bank_slot_bytes(&engine, "nano", &path, 512 + expected.len());
+        let header = read_bank_slot_bytes(&engine, "nano", &path, 4);
+        let file_size = u32::from_le_bytes(header.try_into().unwrap()) as usize;
+        let bytes = read_bank_slot_bytes(&engine, "nano", &path, file_size + expected.len());
         assert_eq!(VrfResource::parse(&bytes).unwrap().trailing_data, expected);
         let slot = engine.bank.chunks[idx].slots.iter().find(|s| s.path == path).unwrap();
         let mut windows = vec![0; bytes.len()];

@@ -572,17 +572,6 @@ enum UploadAttemptOutcome {
     Failed,
 }
 
-enum DecoupledSkinResolve {
-    GameBanana {
-        skin_sha: String,
-        skin_byte_size: u64,
-        skin_entry: ModIndexEntry,
-    },
-    NotGameBanana,
-    Blocked,
-    Cancelled,
-}
-
 enum AudioLayerPublishOutcome {
     Published(AudioLayerDescriptor),
     Blocked,
@@ -666,7 +655,7 @@ fn confirmed_hero_sha(local_hero: Option<&str>, sig: &[(String, String)]) -> Opt
 
 /// Decides whether a pending match-room `join` loadout update should be sent now.
 ///
-/// - Active confirmed hero's published `slice_sha256` changed -> flush immediately once the
+/// - First skin published or confirmed hero's slice changed -> flush immediately once the
 ///   400ms safety floor has elapsed so teammates receive our active skin without waiting for
 ///   background multi-hero uploads.
 /// - Idle (`batch_sync_depth == 0`) -> flush once `WS_JOIN_DEBOUNCE_IDLE` (900ms) has elapsed
@@ -677,9 +666,9 @@ fn confirmed_hero_sha(local_hero: Option<&str>, sig: &[(String, String)]) -> Opt
 fn should_flush_join_update(
     elapsed_since_last_join: Duration,
     batch_sync_depth: usize,
-    confirmed_hero_changed: bool,
+    urgent: bool,
 ) -> bool {
-    if confirmed_hero_changed {
+    if urgent {
         elapsed_since_last_join >= WS_JOIN_URGENT_MIN_INTERVAL
     } else if batch_sync_depth == 0 {
         elapsed_since_last_join >= WS_JOIN_DEBOUNCE_IDLE
@@ -1445,7 +1434,11 @@ impl SyncClient {
         if !self.is_loadout_still_active(slug, &slice_key) {
             return HeroSyncOutcome::Cancelled;
         }
-        if self.engine.is_slice_key_published(&slice_key) {
+        let split_audio = loadout.audio.as_ref().filter(|audio| {
+            loadout.skin.as_ref().is_some_and(|skin| skin.id != audio.id)
+        });
+        let published = self.engine.published_descriptor(&slice_key);
+        if published.as_ref().is_some_and(|d| split_audio.is_none() || d.audio_layer.is_some()) {
             return HeroSyncOutcome::Published;
         }
 
@@ -1458,91 +1451,67 @@ impl SyncClient {
             return HeroSyncOutcome::AlreadyInFlight;
         };
 
+        // Publish the skin first. A slow, blocked or failed voice pack must not
+        // delay the model, and a later sync can retry just the missing layer.
+        if published.is_none() {
+            let mut primary = loadout.clone();
+            if split_audio.is_some() {
+                primary.audio = None;
+            }
+            let outcome = self.publish_primary(
+                base_url, lib, slug, &primary, slice_key.clone(), report_part_progress_gen,
+                cancel_rx.clone(),
+            ).await;
+            if outcome != HeroSyncOutcome::Published {
+                return outcome;
+            }
+        }
+        let Some(audio) = split_audio else {
+            return HeroSyncOutcome::Published;
+        };
+        match self.resolve_or_upload_audio_layer(
+            base_url, lib, slug, &slice_key, audio, report_part_progress_gen, &mut cancel_rx,
+        ).await {
+            AudioLayerPublishOutcome::Published(layer) => {
+                let Some(mut desc) = self.engine.published_descriptor(&slice_key) else {
+                    return HeroSyncOutcome::Cancelled;
+                };
+                if *cancel_rx.borrow() || !self.is_loadout_still_active(slug, &slice_key) {
+                    return HeroSyncOutcome::Cancelled;
+                }
+                desc.has_audio = true;
+                desc.audio_layer = Some(layer);
+                self.engine.register_published_descriptor(slice_key, desc);
+                HeroSyncOutcome::Published
+            }
+            AudioLayerPublishOutcome::Blocked => HeroSyncOutcome::Blocked,
+            AudioLayerPublishOutcome::SkippedTooBig => HeroSyncOutcome::SkippedTooBig,
+            AudioLayerPublishOutcome::Cancelled => HeroSyncOutcome::Cancelled,
+            AudioLayerPublishOutcome::Failed => HeroSyncOutcome::Failed,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_primary(
+        &self,
+        base_url: &str,
+        lib: &crate::library::LocalModLibrary,
+        slug: &str,
+        loadout: &crate::engine::ActiveLocalHeroLoadout,
+        slice_key: String,
+        report_part_progress_gen: Option<u64>,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) -> HeroSyncOutcome {
         let display_name = loadout.display_name();
         let has_visuals = loadout.skin.is_some();
         let has_audio = loadout.audio.is_some();
-        // Fix dual-mod split-slot audio/visual leak (AGT-H5): only match `raw_vpk_sha256` when
-        // ALL asset slots of the source mod are active (never share disabled audio via raw hash).
+        // Raw hashes are valid only when all slots of the original mod are active.
         let single_mod = match (&loadout.skin, &loadout.audio) {
             (Some(s), None) if !s.has_audio => Some(s),
             (None, Some(a)) if !a.has_visuals => Some(a),
             (Some(s), Some(a)) if s.id == a.id => Some(s),
             _ => None,
         };
-
-        // 0. Decoupled GameBanana Skin + Custom Audio publishing:
-        //    When a separate Skin mod AND Audio mod are both equipped (`skin.id != audio.id`),
-        //    check if the Skin resolves as an indexed GameBanana mod first. If so, keep the
-        //    GameBanana Skin as the primary descriptor and publish the Audio mod independently
-        //    as `audio_layer` so strangers can auto-load the GameBanana skin immediately while
-        //    gating only the custom audio under `allowStrangerCustomAudio` / Trust!
-        if let (Some(skin), Some(audio)) = (&loadout.skin, &loadout.audio)
-            && skin.id != audio.id
-        {
-            match self
-                .try_resolve_gamebanana_skin(
-                    base_url,
-                    lib,
-                    slug,
-                    &slice_key,
-                    skin,
-                    &mut cancel_rx,
-                )
-                .await
-            {
-                DecoupledSkinResolve::GameBanana {
-                    skin_sha,
-                    skin_byte_size,
-                    skin_entry,
-                } => {
-                    match self
-                        .resolve_or_upload_audio_layer(
-                            base_url,
-                            lib,
-                            slug,
-                            &slice_key,
-                            audio,
-                            report_part_progress_gen,
-                            &mut cancel_rx,
-                        )
-                        .await
-                    {
-                        AudioLayerPublishOutcome::Published(audio_layer) => {
-                            let skin_report_count = skin_entry.effective_report_count();
-                            self.engine.register_published_descriptor(
-                                slice_key,
-                                HeroModDescriptor {
-                                    hero_slug: slug.to_string(),
-                                    slice_sha256: skin_sha,
-                                    source: skin_entry.source,
-                                    gb_mod_id: skin_entry.gb_mod_id,
-                                    gb_file_id: skin_entry.gb_file_id,
-                                    download_url: skin_entry.download_url,
-                                    display_name: skin.display_name.clone(),
-                                    byte_size: skin_byte_size,
-                                    has_visuals: true,
-                                    has_audio: true,
-                                    nsfw: skin_entry.nsfw,
-                                    verified_sfw: skin_entry.verified_sfw,
-                                    audio_layer: Some(audio_layer),
-                                    report_count: skin_report_count,
-                                },
-                            );
-                            return HeroSyncOutcome::Published;
-                        }
-                        AudioLayerPublishOutcome::Blocked => return HeroSyncOutcome::Blocked,
-                        AudioLayerPublishOutcome::SkippedTooBig => {
-                            return HeroSyncOutcome::SkippedTooBig;
-                        }
-                        AudioLayerPublishOutcome::Cancelled => return HeroSyncOutcome::Cancelled,
-                        AudioLayerPublishOutcome::Failed => return HeroSyncOutcome::Failed,
-                    }
-                }
-                DecoupledSkinResolve::Blocked => return HeroSyncOutcome::Blocked,
-                DecoupledSkinResolve::Cancelled => return HeroSyncOutcome::Cancelled,
-                DecoupledSkinResolve::NotGameBanana => {}
-            }
-        }
 
         // 1. Check raw VPK hash first for single-mod loadouts (catches unmodified GameBanana mods cleanly).
         if let Some(m) = single_mod {
@@ -1610,7 +1579,7 @@ impl SyncClient {
             return HeroSyncOutcome::Cancelled;
         }
 
-        // 2. Export standalone single-hero slice VPK (merging Skin + SFX if separate).
+        // 2. Export only the primary slice. The audio layer has its own hash and trust policy.
         let lib_clone = lib.clone();
         let skin_clone = loadout.skin.clone();
         let audio_clone = loadout.audio.clone();
@@ -1874,71 +1843,6 @@ impl SyncClient {
                 HeroSyncOutcome::Cancelled
             }
             UploadAttemptOutcome::Failed => HeroSyncOutcome::Failed,
-        }
-    }
-
-    async fn try_resolve_gamebanana_skin(
-        &self,
-        base_url: &str,
-        lib: &crate::library::LocalModLibrary,
-        slug: &str,
-        slice_key: &str,
-        skin: &crate::library::LocalHeroMod,
-        cancel_rx: &mut watch::Receiver<bool>,
-    ) -> DecoupledSkinResolve {
-        if *cancel_rx.borrow() || !self.is_loadout_still_active(slug, slice_key) {
-            return DecoupledSkinResolve::Cancelled;
-        }
-        // Check raw VPK hash first when the skin mod has no bundled audio.
-        if !skin.has_audio {
-            match self
-                .resolve_raw_vpk(base_url, skin, cancel_rx)
-                .await
-            {
-                ResolveHashOutcome::Found(entry) if entry.source == "gamebanana" => {
-                    return DecoupledSkinResolve::GameBanana {
-                        skin_sha: skin.raw_vpk_sha256.clone(),
-                        skin_byte_size: skin.raw_vpk_byte_size,
-                        skin_entry: entry,
-                    };
-                }
-                ResolveHashOutcome::Blocked => return DecoupledSkinResolve::Blocked,
-                ResolveHashOutcome::Cancelled => return DecoupledSkinResolve::Cancelled,
-                ResolveHashOutcome::Found(_) | ResolveHashOutcome::NotFound => {}
-            }
-        }
-        if *cancel_rx.borrow() || !self.is_loadout_still_active(slug, slice_key) {
-            return DecoupledSkinResolve::Cancelled;
-        }
-        // Check skin-only exported slice hash as well (covers multi-hero GB packs or combo skin mods).
-        let lib_clone = lib.clone();
-        let skin_clone = skin.clone();
-        let Ok(Ok((skin_bytes, skin_slice_sha))) = tokio::task::spawn_blocking(move || {
-            lib_clone.export_combined_hero_slice_vpk(Some(&skin_clone), None)
-        })
-        .await
-        else {
-            return DecoupledSkinResolve::NotGameBanana;
-        };
-        if *cancel_rx.borrow() || !self.is_loadout_still_active(slug, slice_key) {
-            return DecoupledSkinResolve::Cancelled;
-        }
-        match self
-            .resolve_hash(base_url, &skin_slice_sha, Some(cancel_rx))
-            .await
-        {
-            ResolveHashOutcome::Found(entry) if entry.source == "gamebanana" => {
-                DecoupledSkinResolve::GameBanana {
-                    skin_sha: skin_slice_sha,
-                    skin_byte_size: skin_bytes.len() as u64,
-                    skin_entry: entry,
-                }
-            }
-            ResolveHashOutcome::Blocked => DecoupledSkinResolve::Blocked,
-            ResolveHashOutcome::Cancelled => DecoupledSkinResolve::Cancelled,
-            ResolveHashOutcome::Found(_) | ResolveHashOutcome::NotFound => {
-                DecoupledSkinResolve::NotGameBanana
-            }
         }
     }
 
@@ -3123,6 +3027,7 @@ impl SyncClient {
                 };
 
             let (init_roster, init_mods) = self.engine.shareable_local_mods();
+            let mut sent_visuals = init_mods.values().any(|m| m.has_visuals);
             let mut last_join_sig = sig_from_mods(&init_mods);
             let join_json = serialize_join_payload(init_roster, init_mods);
             eprintln!(
@@ -3316,21 +3221,12 @@ impl SyncClient {
                                                     &peers,
                                                     deadline,
                                                 );
-                                            for (slug, peer_id, desc) in needed {
+                                            if !needed.is_empty() {
                                                 let client = self.clone();
                                                 let base = base_url.clone();
-                                                let cancel_watch = dl_cancel_rx.clone();
+                                                let cancel = dl_cancel_rx.clone();
                                                 tokio::spawn(async move {
-                                                    client
-                                                        .fetch_and_apply_peer_mod_cancellable(
-                                                            &base,
-                                                            match_epoch,
-                                                            Some(peer_id),
-                                                            &slug,
-                                                            &desc,
-                                                            cancel_watch,
-                                                        )
-                                                        .await;
+                                                    client.fetch_room_mods(base, match_epoch, needed, cancel).await;
                                                 });
                                             }
                                         }
@@ -3368,11 +3264,12 @@ impl SyncClient {
                             confirmed_hero_sha(local_hero.as_deref(), &next_sig);
                         let confirmed_hero_changed = local_hero.is_some()
                             && next_confirmed_hero_sha != last_confirmed_hero_sha;
+                        let has_visuals = next_mods.values().any(|m| m.has_visuals);
                         let batch_depth = self.batch_sync_depth.load(Ordering::SeqCst);
                         if should_flush_join_update(
                             last_join_sent_at.elapsed(),
                             batch_depth,
-                            confirmed_hero_changed,
+                            confirmed_hero_changed || (!sent_visuals && has_visuals),
                         ) {
                             let next_join_json = serialize_join_payload(next_roster, next_mods);
                             eprintln!(
@@ -3387,6 +3284,7 @@ impl SyncClient {
                                 break;
                             }
                             last_join_sig = next_sig;
+                            sent_visuals = has_visuals;
                             last_join_sent_at = Instant::now();
                             last_confirmed_hero_sha = next_confirmed_hero_sha;
                             loadout_dirty = false;
@@ -3650,52 +3548,52 @@ impl SyncClient {
         None
     }
 
-    /// Fetches, verifies, and applies a peer mod using the engine's currently configured server URL
-    /// (used when the player clicks Trust on an unverified peer mid-match).
-    pub async fn fetch_and_apply_peer_mod_default(
+    /// Roster and trust changes use the same priority queue as room updates.
+    pub(crate) async fn fetch_peer_updates(&self, peers: Vec<(String, HeroModDescriptor)>) {
+        let epoch = self.engine.match_epoch();
+        let pending = peers.into_iter().filter_map(|(slug, desc)| {
+            let peer = self.engine.peer_id_for_hero_hash(&slug, &desc.slice_sha256)?;
+            Some((slug, peer, desc))
+        }).collect();
+        let cancel = self.active_match_cancel.lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(ep, _)| *ep == epoch)
+            .map(|(_, rx)| rx.clone());
+        let (_keep_alive, fallback) = watch::channel(false);
+        let base = self.engine.effective_server_url().trim_end_matches('/').to_string();
+        self.fetch_room_mods(base, epoch, pending, cancel.unwrap_or(fallback)).await;
+    }
+
+    pub async fn fetch_and_apply_peer_mod_default(&self, hero_slug: &str, desc: &HeroModDescriptor) {
+        self.fetch_peer_updates(vec![(hero_slug.to_string(), desc.clone())]).await;
+    }
+
+    // Keep the backlog here instead of racing every hero onto the FIFO
+    // semaphore. This lets a blocked game read jump ahead of background packs.
+    async fn fetch_room_mods(
         &self,
-        hero_slug: &str,
-        desc: &HeroModDescriptor,
+        base: String,
+        epoch: u64,
+        mut pending: Vec<(String, String, HeroModDescriptor)>,
+        cancel: watch::Receiver<bool>,
     ) {
-        let base_url = self
-            .engine
-            .effective_server_url()
-            .trim_end_matches('/')
-            .to_string();
-        let req_epoch = self.engine.match_epoch();
-        let peer_id = self
-            .engine
-            .peer_id_for_hero_hash(hero_slug, &desc.slice_sha256);
-        let cancel_watch = {
-            let g = self
-                .active_match_cancel
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            g.as_ref()
-                .filter(|(ep, _)| *ep == req_epoch)
-                .map(|(_, rx)| rx.clone())
-        };
-        if let Some(rx) = cancel_watch {
-            self.fetch_and_apply_peer_mod_cancellable(
-                &base_url,
-                req_epoch,
-                peer_id,
-                hero_slug,
-                desc,
-                rx,
-            )
+        let queue = std::iter::from_fn(|| {
+            if *cancel.borrow() || self.engine.match_epoch() != epoch {
+                return None;
+            }
+            self.engine.next_peer_download(&mut pending)
+        });
+        futures_util::stream::iter(queue)
+            .for_each_concurrent(MAX_CONCURRENT_PEER_DOWNLOADS, |(slug, peer, desc)| {
+                let cancel = cancel.clone();
+                let base = &base;
+                async move {
+                    self.fetch_and_apply_peer_mod_cancellable(
+                        base, epoch, Some(peer), &slug, &desc, cancel,
+                    ).await;
+                }
+            })
             .await;
-        } else {
-            let _ = self
-                .fetch_and_apply_peer_mod_scoped(
-                    &base_url,
-                    req_epoch,
-                    peer_id.as_deref(),
-                    hero_slug,
-                    desc,
-                )
-                .await;
-        }
     }
 
     async fn fetch_and_apply_peer_mod_cancellable(

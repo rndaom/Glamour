@@ -180,7 +180,18 @@ pub(super) fn peer_layer_trust_policy(
 ) -> PeerLayerTrustPolicy {
     let settings = &st.settings;
     let own_pick = st.local_hero_slug.as_deref() == Some(hero_slug);
-    let local_skin = own_pick && super::loadout::resolve_selected_skin_id(st, hero_slug).is_some();
+    // TopBar can identify our hero only after Source 2 has cached its model. Until
+    // then, a background pack must not displace a dedicated local skin. A confirmed
+    // player can still supply their own hero, and audio remains independent.
+    let pending_pick = st.in_match && st.local_hero_slug.is_none()
+        && !settings.vanilla_when_peer_unmodded;
+    let local_skin = (own_pick || pending_pick)
+        && super::loadout::resolve_selected_skin_id(st, hero_slug).is_some_and(|id| {
+            own_pick || match st.peer_confirmed_heroes.get(peer_id) {
+                Some(pick) => pick != hero_slug,
+                None => st.library.find_mod(hero_slug, &id).is_some_and(|m| m.pack_hero_count <= 1),
+            }
+        });
     let local_audio = own_pick && super::loadout::resolve_selected_audio_id(st, hero_slug).is_some();
     let is_hidden = is_peer_hidden(settings, peer_id);
     let is_muted = is_peer_muted(settings, peer_id);
@@ -559,39 +570,48 @@ impl GlamourEngine {
             let mut roster_changed = loadout_changed;
             let mut local_hero_needs_audio_rotation = false;
 
-            if let Some(lh) = local_hero_slug {
-                let normalized = normalize_hero_slug(&lh);
-                if !normalized.is_empty()
-                    && st.local_hero_slug.as_deref() != Some(normalized.as_str())
-                {
-                    let prev_local = st.local_hero_slug.replace(normalized.clone());
-                    confirmed_to_broadcast = Some(normalized.clone());
-                    roster_changed = true;
-                    // Re-apply our newly confirmed local hero (and any previous local hero) so
-                    // `vanilla_when_peer_unmodded = true` immediately restores the local player's
-                    // own skin and audio instead of leaving them vanilla for the entire match.
-                    if st.in_match {
-                        if let Some(prev) = prev_local {
-                            reapply_stale.push(prev);
-                        }
-                        reapply_stale.push(normalized.clone());
-                        if st.settings.enabled
-                            && st.settings.vanilla_when_peer_unmodded
-                            && st.mount_mode.as_deref() != Some("direct")
-                            && super::loadout::resolve_selected_audio_id(&st, &normalized).is_some()
-                        {
-                            local_hero_needs_audio_rotation = true;
-                        }
+            // Early Panorama snapshots can still use hero_<id> before the
+            // dynamic ID map arrives. Never treat a placeholder as our pick.
+            let roster_slug = |raw: &str| {
+                let slug = normalize_hero_slug(raw);
+                if let Some(id) = slug.strip_prefix("hero_").and_then(|id| id.parse::<u32>().ok()) {
+                    self.catalog.by_id.get(&id).cloned()
+                } else {
+                    self.catalog.heroes.contains_key(&slug).then_some(slug)
+                }
+            };
+            if let Some(normalized) = local_hero_slug.as_deref().and_then(roster_slug)
+                .or_else(|| players.iter().find(|p| p.is_local).and_then(|p| roster_slug(&p.hero_slug)))
+                && st.local_hero_slug.as_deref() != Some(normalized.as_str())
+            {
+                let prev_local = st.local_hero_slug.replace(normalized.clone());
+                eprintln!("[glamour-match] local hero={normalized} model_already_read={}",
+                    self.bank.was_hero_visual_read(&normalized));
+                confirmed_to_broadcast = Some(normalized.clone());
+                roster_changed = true;
+                // Re-apply our newly confirmed local hero (and any previous local hero) so
+                // `vanilla_when_peer_unmodded = true` immediately restores the local player's
+                // own skin and audio instead of leaving them vanilla for the entire match.
+                if st.in_match {
+                    if let Some(prev) = prev_local {
+                        reapply_stale.push(prev);
+                    }
+                    reapply_stale.push(normalized.clone());
+                    if st.settings.enabled
+                        && st.settings.vanilla_when_peer_unmodded
+                        && st.mount_mode.as_deref() != Some("direct")
+                        && super::loadout::resolve_selected_audio_id(&st, &normalized).is_some()
+                    {
+                        local_hero_needs_audio_rotation = true;
                     }
                 }
             }
             if !players.is_empty() {
                 let mut next_roster: HashMap<String, String> = HashMap::with_capacity(players.len());
                 for p in players {
-                    let slug = normalize_hero_slug(&p.hero_slug);
-                    if slug.is_empty() {
+                    let Some(slug) = roster_slug(&p.hero_slug) else {
                         continue;
-                    }
+                    };
                     let safe_name = sanitize_display_text(&p.player_name, 48);
                     // Preserve any previously known non-empty player name rather than clobbering
                     // it with an empty/"Unnamed" transient roster report.
@@ -634,6 +654,10 @@ impl GlamourEngine {
             };
             (st.sound_gen, rotated)
         };
+        // Tell the room before potentially expensive local audio rematerialization.
+        if let Some(slug) = confirmed_to_broadcast {
+            let _ = self.hero_confirmed_tx.send(slug);
+        }
         if !reapply_stale.is_empty() {
             let unique_stale: HashSet<String> = reapply_stale.into_iter().collect();
             for stale in &unique_stale {
@@ -649,9 +673,6 @@ impl GlamourEngine {
             }
             self.update_crash_sentinel();
         }
-        if let Some(slug) = confirmed_to_broadcast {
-            let _ = self.hero_confirmed_tx.send(slug);
-        }
         to_fetch
     }
 
@@ -666,7 +687,10 @@ impl GlamourEngine {
             st.match_epoch = st.match_epoch.wrapping_add(1);
             // Bump `model_gen` for any previously mounted peer heroes so back-to-back matches
             // never reuse a stale slot generation or leak Match 1 peer 3D skins into Match 2.
-            let prev_peer_heroes: Vec<String> = st.peers_by_hero.keys().cloned().collect();
+            let prev_peer_heroes: Vec<String> = st.peers_by_hero.iter()
+                .filter(|(_, rec)| rec.mounted_in_bank && rec.verified && rec.visuals_allowed)
+                .map(|(slug, _)| slug.clone())
+                .collect();
             for slug in prev_peer_heroes {
                 let g = st.model_gen.entry(slug).or_insert(0);
                 *g = (*g + 1) % NUM_MODEL_ROTATING_GENS;
@@ -687,9 +711,7 @@ impl GlamourEngine {
             let can_hs = st.settings.enabled && st.mount_mode.as_deref() != Some("direct");
             (st.settings.max_download_wait_ms, st.match_epoch, can_hs)
         };
-        // Reset ALL heroes cleanly to local/vanilla (both 3D models and audio on the new sound_gen)
-        // BEFORE broadcasting so Match 1 peer skins can never leak into Match 2.
-        self.reapply_all_local_loadouts();
+        // Gate model reads before rebuilding large local loadouts.
         let hs_ms = if arm_handshake {
             let ms = (wait_ms / 2).clamp(500, 1500);
             self.bank
@@ -698,6 +720,7 @@ impl GlamourEngine {
         } else {
             0
         };
+        self.reapply_all_local_loadouts();
         eprintln!(
             "[glamour-match] match_found id={match_id} epoch={epoch} handshake_ms={hs_ms} wait_ms={wait_ms}"
         );
@@ -733,12 +756,13 @@ impl GlamourEngine {
                 } else if st.in_match && st.settings.enabled && !is_direct {
                     // Refresh the bounded match handshake barrier right as the match map starts
                     // loading (since `Lobby created` -> `remoteconnect` -> `Map: "start"` often
-                    // takes longer than the initial 1.5s barrier) if peers haven't arrived.
-                    let has_remote_peers = st
+                    // takes longer than the initial 1.5s barrier) if skins haven't arrived.
+                    let has_remote_visuals = st
                         .last_room_peers
                         .iter()
-                        .any(|p| p.device_id != self.identity.device_id);
-                    if !has_remote_peers {
+                        .any(|p| p.device_id != self.identity.device_id
+                            && p.mods.values().any(|m| m.has_visuals));
+                    if !has_remote_visuals {
                         let ms = (st.settings.max_download_wait_ms / 2).clamp(500, 1500);
                         self.bank
                             .begin_match_handshake(Instant::now() + Duration::from_millis(ms));
@@ -824,17 +848,16 @@ impl GlamourEngine {
             let prev_peer_heroes: Vec<(String, bool)> = st
                 .peers_by_hero
                 .iter()
-                .map(|(slug, rec)| (slug.clone(), rec.mounted_in_bank))
+                .filter(|(_, rec)| rec.mounted_in_bank)
+                .map(|(slug, rec)| (slug.clone(), rec.verified && rec.visuals_allowed))
                 .collect();
-            for (slug, mounted) in prev_peer_heroes {
-                if mounted {
-                    if self
-                        .bank
-                        .active_hero_state(&slug)
-                        .is_some_and(|state| state.files.keys().any(|k| k.starts_with("sounds/")))
-                    {
-                        had_mounted_peer_audio = true;
-                    }
+            for (slug, visuals) in prev_peer_heroes {
+                if self.bank.active_hero_state(&slug)
+                    .is_some_and(|state| state.files.keys().any(|k| k.starts_with("sounds/")))
+                {
+                    had_mounted_peer_audio = true;
+                }
+                if visuals {
                     let g = st.model_gen.entry(slug).or_insert(0);
                     *g = (*g + 1) % NUM_MODEL_ROTATING_GENS;
                 }
@@ -962,7 +985,11 @@ impl GlamourEngine {
             // Arm per-hero HeroSyncGates BEFORE releasing the match handshake barrier so any
             // blocked hero visual read transitions straight into its per-hero download gate.
             if !remote_peers.is_empty() {
-                self.bank.release_match_handshake();
+                // A peer can join while still publishing. Keep the existing bounded
+                // deadline through empty or audio-only snapshots, without extending it.
+                if remote_peers.iter().any(|p| p.mods.values().any(|m| m.has_visuals)) {
+                    self.bank.release_match_handshake();
+                }
                 let summary: Vec<String> = remote_peers
                     .iter()
                     .map(|p| {
@@ -1014,6 +1041,33 @@ impl GlamourEngine {
         to_fetch
     }
 
+    /// Recheck priority as each download finishes. Hero confirmations and the
+    /// game's first model reads often arrive after the initial room snapshot.
+    pub(crate) fn next_peer_download(
+        &self,
+        pending: &mut Vec<(String, String, HeroModDescriptor)>,
+    ) -> Option<(String, String, HeroModDescriptor)> {
+        let st = self.state.read().unwrap();
+        pending.retain(|(slug, peer, desc)| {
+            st.peers_by_hero.get(slug).is_some_and(|record| {
+                record.peer_id == *peer && record.descriptor.slice_sha256 == desc.slice_sha256
+                    && (record.primary_requested || record.audio_status.is_some())
+            })
+        });
+        let (index, _) = pending.iter().enumerate().min_by_key(|(_, (slug, peer, _))| {
+            if self.bank.has_waiting_visual_read(slug) {
+                0
+            } else if st.peer_confirmed_heroes.get(peer) == Some(slug) {
+                1
+            } else if st.roster_names_by_hero.contains_key(slug) {
+                2
+            } else {
+                3
+            }
+        })?;
+        Some(pending.remove(index))
+    }
+
     pub(super) fn evaluate_room_peers_locked(
         &self,
         st: &mut MutableState,
@@ -1062,7 +1116,11 @@ impl GlamourEngine {
                     && peer.mods[slug].slice_sha256 == rec.descriptor.slice_sha256
             });
             if !keep {
-                self.bank.complete_hero_sync(slug);
+                if winners.contains_key(slug) {
+                    self.bank.retarget_hero_sync(slug);
+                } else {
+                    self.bank.complete_hero_sync(slug);
+                }
                 reapply_stale.push(slug.clone());
             }
             keep
@@ -1080,7 +1138,10 @@ impl GlamourEngine {
             };
             targets[priority].push((slug, peer));
         }
-        for group in targets {
+        for mut group in targets {
+            group.sort_by_key(|(slug, peer)| {
+                peer.roster_heroes.iter().position(|hero| hero == *slug).unwrap_or(usize::MAX)
+            });
             for (slug, peer) in group {
                 let mut desc = peer.mods[slug].clone();
                 desc.display_name = sanitize_display_text(&desc.display_name, 64);
@@ -1151,6 +1212,7 @@ impl GlamourEngine {
                             descriptor: desc.clone(),
                             status: reason.into(),
                             primary_requested: false,
+                            visuals_allowed: false,
                             missed_window: false,
                             cached_vpk_path: kept_path,
                             verified: keep_verified,
@@ -1194,10 +1256,21 @@ impl GlamourEngine {
                     }
 
                     let mut need_fetch = false;
+                    // A combined slice may already be verified for audio while
+                    // its model was held back pending the local pick.
+                    let visuals_changed = existing.visuals_allowed != policy.visuals_allowed;
+                    existing.visuals_allowed = policy.visuals_allowed;
+                    if visuals_changed && existing.verified {
+                        let g = st.model_gen.entry(slug.clone()).or_insert(0);
+                        *g = (*g + 1) % NUM_MODEL_ROTATING_GENS;
+                        reapply_stale.push(slug.clone());
+                    }
                     let primary_requested = existing.primary_requested;
                     existing.primary_requested = policy.wants_primary;
                     if policy.wants_primary {
-                        if primary_requested && is_terminal_or_inflight_peer_status(&existing.status) {
+                        if primary_requested && !(visuals_changed && existing.verified)
+                            && is_terminal_or_inflight_peer_status(&existing.status)
+                        {
                             // Keep existing terminal or in-flight status intact.
                         } else if existing.verified
                             && existing
@@ -1316,6 +1389,7 @@ impl GlamourEngine {
                         descriptor: desc.clone(),
                         status: init_status.into(),
                         primary_requested: policy.wants_primary,
+                        visuals_allowed: policy.visuals_allowed,
                         missed_window: false,
                         cached_vpk_path: None,
                         verified: false,
@@ -1329,6 +1403,8 @@ impl GlamourEngine {
 
                 if policy.visuals_allowed {
                     self.bank.begin_hero_sync(slug, deadline);
+                } else {
+                    self.bank.complete_hero_sync(slug);
                 }
                 to_fetch.push((slug.clone(), peer.device_id.clone(), desc.clone()));
             }
@@ -1838,7 +1914,9 @@ impl GlamourEngine {
                     };
                     let mount_sound_gen = st.sound_gen;
                     debug_assert!(!allow_aud || prepared_sound_gen == mount_sound_gen);
-                    st.model_gen.insert(hero_slug.to_string(), next_model_gen);
+                    if allow_vis {
+                        st.model_gen.insert(hero_slug.to_string(), next_model_gen);
+                    }
                     if allow_aud && !vo_fallbacks.is_empty() {
                         self.bank
                             .register_vanilla_fallbacks(hero_slug, &vo_fallbacks);
@@ -2504,6 +2582,7 @@ impl GlamourEngine {
     ) {
         // PAN-H7: `missed_window` MUST be `false` on hard-blocked/failed downloads; only set
         // `true` when a valid mod genuinely completed after Deadlock's sync window expired.
+        let token = self.bank.current_sync_token(hero_slug);
         let updated = self.mark_peer_status_guarded(
             req_epoch,
             peer_id,
@@ -2513,7 +2592,9 @@ impl GlamourEngine {
             false,
         );
         if updated || req_epoch.is_none() {
-            self.bank.complete_hero_sync(hero_slug);
+            if let Some(token) = token {
+                self.bank.complete_hero_sync_if_token(hero_slug, token);
+            }
             self.broadcast_snapshot();
         }
     }

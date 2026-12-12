@@ -140,7 +140,7 @@ describe('roster reader and diffing', () => {
     watcher.stop();
   });
 
-  it('triggers immediate scan on Deadlock GameState* classes and fast-polls while inMatch with empty TopBar', () => {
+  it('scans on GameState changes and fast-polls until the local hero appears', () => {
     const env = createMockPanoramaEnv();
     const reports: Array<unknown> = [];
     const watcher = new GlamourRosterWatcher({
@@ -162,8 +162,13 @@ describe('roster reader and diffing', () => {
     expect(activeFastTimers).toHaveLength(1);
     expect(activeFastTimers[0]?.delay).toBe(0.25);
 
-    // Populate TopBar and emit each Deadlock client.dll GameState* global class -> scans immediately!
     const team = env.topBar.appendChild(new MockPanel('CitadelHudTopBarTeam'));
+    addTopBarPlayer(team, { heroId: 1, playerName: 'Teammate' });
+    env.flushScheduled();
+    expect(env.scheduled.find((j) => !j.cancelled)?.delay).toBe(0.25);
+    reports.length = 0;
+
+    // Populate the local slot and emit each Deadlock client.dll GameState* global class.
     addTopBarPlayer(team, { heroId: 6, playerName: 'FastPlayer', isLocal: true });
     env.emitGlobalClass('GameStateWaitingForPlayersToJoin');
     expect(reports).toHaveLength(1);
@@ -176,7 +181,7 @@ describe('roster reader and diffing', () => {
     env.emitGlobalClass('GameStateMatchIntro');
     expect(reports).toHaveLength(3);
 
-    // Once TopBar has players, the next scheduled poll relaxes back to standard 1.5s interval.
+    // Once TopBar has the local hero, the next poll returns to the standard interval.
     env.flushScheduled();
     const relaxedTimer = env.scheduled.find((j) => !j.cancelled);
     expect(relaxedTimer?.delay).toBe(1.5);

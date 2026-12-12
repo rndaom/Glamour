@@ -5,9 +5,8 @@
 //! talking to the REAL local Cloudflare Worker (`wrangler dev --local`: `workerd`, Durable
 //! Object `MatchRoom`, local R2, local KV, and WebCrypto Ed25519 verification).
 //!
-//! Implements a `Source2EngineSimulator` matching Deadlock's `filesystem_stdio.dll`
-//! (`CPackedStore::MapFile` + `CPackedStore::ReadData` + `gameinfo.gi` SearchPaths +
-//! `console.log` lifecycle + held `FILE_SHARE_READ` chunk file handles across matches).
+//! Exercises `gameinfo.gi` search paths, `console.log` lifecycle, and held chunk handles
+//! across matches. The simulator reads files directly and does not test memory-mapped pages.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -928,8 +927,7 @@ impl Drop for RealAgentHandle {
 /// Simulates Deadlock's `filesystem_stdio.dll` (`CPackedStore`) mounted on `<citadel_dir>/glamour/`.
 ///
 /// Opens and HOLDS OPEN OS file handles to `pak01_XXX.vpk` with `FILE_SHARE_READ` across
-/// Hideout -> Match 1 -> Disconnect & Rejoin -> Match 2, and strictly enforces the VPK v2
-/// `preload_bytes == 1` (`[0x00]`) invariant that disables Windows `CreateFileMappingA`/`MapViewOfFile`.
+/// Hideout -> Match 1 -> Disconnect & Rejoin -> Match 2.
 struct Source2EngineSimulator {
     mount_dir: PathBuf,
     dir_vpk: VpkArchive,
@@ -985,7 +983,7 @@ impl Source2EngineSimulator {
         })
     }
 
-    /// Exact `CPackedStore::MapFile` + `CPackedStore::ReadData` read on a held chunk handle.
+    /// Read a resource from its VPK entry offset on a held chunk handle.
     fn read_vrf_on_held_handle(&mut self, vpk_path: &str) -> VrfResource {
         let entry = self
             .dir_vpk
@@ -996,35 +994,21 @@ impl Source2EngineSimulator {
             entry.archive_index, VPK_INLINE_ARCHIVE,
             "expected hero chunk slot for '{vpk_path}'"
         );
-        // CRITICAL WINDOWS INVARIANT: every hero chunk slot MUST carry `preload == [0x00]` so
-        // Deadlock's `CPackedStore::MapFile` (`cmpw $0x0, 0x18(%rdx); jne return_null`) NEVER
-        // calls `CreateFileMappingA` / `MapViewOfFile` on WinFsp!
-        assert_eq!(
-            entry.preload,
-            vec![0x00],
-            "hero chunk slot '{vpk_path}' MUST have 1-byte [0x00] preload to prevent stale Windows mmap"
-        );
-
+        assert!(entry.preload.is_empty(), "unexpected VPK preload for {vpk_path}");
         let f = self.open_chunk_held(entry.archive_index);
-        f.seek(SeekFrom::Start(entry.entry_offset as u64))
-            .expect("seek chunk");
-        // Read VRF 16-byte header first (byte 0 from preload, bytes 1..16 from chunk), then exact resource!
-        let mut hdr_tail = [0u8; 15];
-        f.read_exact(&mut hdr_tail).expect("read VRF header tail");
+        f.seek(SeekFrom::Start(entry.entry_offset as u64)).expect("seek chunk");
         let mut hdr = [0u8; 16];
-        hdr[0] = entry.preload[0];
-        hdr[1..16].copy_from_slice(&hdr_tail);
+        f.read_exact(&mut hdr).expect("read VRF header");
         let file_size = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
         let header_ver = u16::from_le_bytes(hdr[4..6].try_into().unwrap());
         assert_eq!(header_ver, RESOURCE_HEADER_VERSION, "bad VRF header on {vpk_path}");
-        assert!(file_size >= 16 && file_size <= entry.entry_length as usize + 1);
+        assert!(file_size >= 16 && file_size <= entry.entry_length as usize);
 
         // Read enough to cover header + blocks + reasonable streaming tail (synthetic assets < 256 KiB).
-        let read_total = (file_size + 65536).min(entry.entry_length as usize + 1);
+        let read_total = (file_size + 65536).min(entry.entry_length as usize);
         let mut full = vec![0u8; read_total];
-        full[0] = entry.preload[0];
         f.seek(SeekFrom::Start(entry.entry_offset as u64)).unwrap();
-        f.read_exact(&mut full[1..]).expect("read VRF body");
+        f.read_exact(&mut full).expect("read VRF body");
         VrfResource::parse(&full)
             .unwrap_or_else(|e| panic!("VrfResource::parse failed for '{vpk_path}': {e}"))
     }
@@ -1138,7 +1122,7 @@ async fn e2e_real_agents_bidirectional_preload_and_handshake_race() {
         return;
     };
 
-    // Player A has a custom `nano` skin + audio mod; Player B has a custom `atlas` skin mod.
+    // A has one combined mod. B equips a skin and audio from separate R2 uploads.
     let dir_a = base.join("player_a");
     let dir_b = base.join("player_b");
     let cit_a = build_synthetic_citadel_dir(&dir_a, SYNTHETIC_HEROES);
@@ -1152,6 +1136,12 @@ async fn e2e_real_agents_bidirectional_preload_and_handshake_race() {
     std::fs::write(
         cit_b.join("addons/pak01_dir.vpk"),
         build_hero_mod_vpk("atlas", "mod_player_b_abrams", 0xBB, None),
+    )
+    .unwrap();
+
+    std::fs::write(
+        cit_b.join("addons/pak02_dir.vpk"),
+        build_vpk_bytes(&[("sounds/abilities/atlas/cast.vsnd_c", &make_pcm16_vsnd_bytes(2700))]),
     )
     .unwrap();
 
@@ -1174,6 +1164,12 @@ async fn e2e_real_agents_bidirectional_preload_and_handshake_race() {
     // Wait for BOTH real agents to upload their slices to real Cloudflare Worker R2 + KV!
     agent_a.wait_for_upload_idle(Duration::from_secs(20)).await;
     agent_b.wait_for_upload_idle(Duration::from_secs(20)).await;
+
+    let published = agent_b.published().await;
+    let atlas = &published["atlas"];
+    assert_eq!(atlas.source, "r2");
+    assert!(atlas.has_visuals && atlas.has_audio);
+    assert_ne!(atlas.slice_sha256, atlas.audio_layer.as_ref().unwrap().slice_sha256);
 
     // Attach Source2 simulators and hold open chunk handles in Hideout before Match 1!
     let mut s2_a = Source2EngineSimulator::attach(&cit_a);
@@ -1250,6 +1246,19 @@ async fn e2e_real_agents_bidirectional_preload_and_handshake_race() {
         .expect("Player A nano record on B");
     assert_eq!(peer_a_on_b.status, "Loaded");
     assert!(!peer_a_on_b.missed_window);
+
+    // Finishing the separate audio download must not replace the model or its dependencies.
+    for _ in 0..100 {
+        let state = agent_a.state().await;
+        if state.match_state.peers.iter().any(|p| {
+            p.hero_slug == "atlas" && p.audio_status.as_deref() == Some("Loaded")
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(s2_a.inspect_hero_audio_sample("atlas", agent_a.state().await.sound_gen), 2700);
+    assert_eq!(s2_a.inspect_hero_visual_chain("atlas").1, "mod_player_b_abrams");
 
     // Clean teardown: close held handles, shut down both agents cleanly, verify gameinfo.gi restored!
     s2_a.close_all_handles();
@@ -1851,7 +1860,7 @@ async fn e2e_real_deadlock_46_heroes_and_real_local_mod_two_binaries_through_wra
         );
 
         // Verify Player B's real mounted pak01_dir.vpk entry for this real Deadlock hero has
-        // preload == [0x00] and reads back a valid remapped VrfResource pointing into models/glamour/<hero>/!
+        // no preload and reads back a remapped model pointing into models/glamour/<hero>/.
         let real_stock = VpkArchive::open(&real_stock_dir_vpk).unwrap();
         let catalog = glamour_vrf::hero_catalog::HeroCatalog::from_stock_vpk(&real_stock).unwrap();
         let model_vmdl_c = catalog

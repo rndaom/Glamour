@@ -1588,6 +1588,14 @@ mod tests {
         );
         assert!(!engine.active_shareable_loadouts().contains_key("nano"));
 
+        // A local-only skin must not suppress a separately equipped, shareable sound.
+        std::fs::write(addons.join("pak02_dir.vpk"), &pak02_bytes).unwrap();
+        engine.rescan_local_library().unwrap();
+        let loadout = engine.active_shareable_loadouts().remove("nano").unwrap();
+        assert!(loadout.skin.is_none());
+        assert_eq!(loadout.audio.as_ref().unwrap().slice_sha256, m2.slice_sha256);
+        assert_eq!(engine.active_shareable_slice_key("nano"), loadout.slice_key());
+
         let _ = std::fs::remove_dir_all(&base);
     }
 
