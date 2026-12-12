@@ -1059,6 +1059,22 @@ async fn health_check_appends_desktop_checks_redacts_report_and_remediates() {
         sample_localconfig(""),
     )
     .unwrap();
+    // Only an older account has the correct launcher. The last login still needs setup.
+    std::fs::create_dir_all(steam_root.join("config")).unwrap();
+    std::fs::write(
+        steam_root.join("config/loginusers.vdf"),
+        r#""users" { "76561197960320049" { "MostRecent" "1" } }"#,
+    ).unwrap();
+    std::fs::create_dir_all(steam_root.join("userdata/11111/config")).unwrap();
+    let options = compose_launch_options("", &branding::expected_launcher_path(&prefix), cfg!(windows));
+    std::fs::write(
+        steam_root.join("userdata/11111/config/localconfig.vdf"),
+        patch_launch_options_in_vdf(&sample_localconfig(""), DEADLOCK_APP_ID, &options).unwrap(),
+    ).unwrap();
+    let steam = discover_steam_with_root(Some(&steam_root), Some(&prefix), Some(&citadel_dir));
+    assert!(steam.accounts[0].most_recent && !steam.accounts[0].glamour_configured);
+    assert!(steam.accounts[1].glamour_configured && !steam.accounts[1].launcher_needs_update);
+    assert!(!steam.launch_options_ready());
     let vpk_bytes = build_vpk_v2_dir(&[], &[]).unwrap();
     std::fs::write(citadel_dir.join("pak01_dir.vpk"), &vpk_bytes).unwrap();
     std::fs::write(

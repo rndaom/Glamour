@@ -510,10 +510,7 @@ async fn get_live_status() -> Result<LiveRuntimeStatus, String> {
     let (steam_configured, deadlock_found, default_server_url) =
         tokio::task::spawn_blocking(|| {
             let steam = steam_vdf::discover_steam(None, None);
-            let configured = steam
-                .accounts
-                .iter()
-                .any(|a| a.glamour_configured && !a.launcher_needs_update);
+            let configured = steam.launch_options_ready();
             let found = steam.deadlock_citadel_dir.is_some();
             let settings = GlamourSettings::load_or_default(&default_config_dir().join("settings.json"));
             (configured, found, settings.server_url)

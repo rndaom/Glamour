@@ -176,6 +176,7 @@ struct MutableState {
     in_hideout_during_match: bool,
     match_id: Option<String>,
     local_hero_slug: Option<String>,
+    previous_local_hero: Option<String>,
     /// Current loaded map name from `console.log` (e.g. `"dl_hideout"`, `"new_player_basics"`, `"start"`).
     current_map: Option<String>,
     /// True only when connected to a local solo listen server (`127.0.0.1` / `Spawn Server`), never remote party/match.
@@ -363,6 +364,7 @@ impl GlamourEngine {
                 in_hideout_during_match: false,
                 match_id: None,
                 local_hero_slug: None,
+                previous_local_hero: None,
                 current_map: None,
                 is_local_server: false,
                 last_server_was_local: false,

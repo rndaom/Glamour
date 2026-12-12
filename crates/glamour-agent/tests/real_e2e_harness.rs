@@ -1144,6 +1144,14 @@ async fn e2e_real_agents_bidirectional_preload_and_handshake_race() {
         build_vpk_bytes(&[("sounds/abilities/atlas/cast.vsnd_c", &make_pcm16_vsnd_bytes(2700))]),
     )
     .unwrap();
+    std::fs::write(
+        cit_a.join("addons/pak03_dir.vpk"),
+        build_hero_mod_vpk("forge", "mod_engineer", 0xCC, None),
+    ).unwrap();
+    std::fs::write(
+        cit_b.join("addons/pak03_dir.vpk"),
+        build_hero_mod_vpk("forge", "mod_other", 0xDD, None),
+    ).unwrap();
 
     let trusted_settings = GlamourSettings {
         allow_stranger_uploads: true,
@@ -1259,6 +1267,41 @@ async fn e2e_real_agents_bidirectional_preload_and_handshake_race() {
     }
     assert_eq!(s2_a.inspect_hero_audio_sample("atlas", agent_a.state().await.sound_gen), 2700);
     assert_eq!(s2_a.inspect_hero_visual_chain("atlas").1, "mod_player_b_abrams");
+
+    // The roster can change between reading the model and following its material references.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !agent_a.state().await.match_state.peers.iter().any(|p| p.hero_slug == "forge" && p.status == "Prefer Local") {
+        assert!(Instant::now() < deadline, "{}", agent_a.read_logs());
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let model = s2_a.read_vrf_on_held_handle("models/heroes_staging/forge/forge.vmdl_c");
+    let material = model.rerl_entries().unwrap()[0].path.clone();
+    agent_a.send_cmd(&UiCommand::ReportRoster {
+        local_hero_slug: Some("nano".into()),
+        players: vec![],
+    }).await;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !agent_a.state().await.match_state.peers.iter().any(|p| p.hero_slug == "forge" && p.missed_window) {
+        assert!(Instant::now() < deadline, "{}", agent_a.read_logs());
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let mat = s2_a.read_vrf_on_held_handle(&format!("{material}_c"));
+    let texture = mat.rerl_entries().unwrap()[0].path.clone();
+    let tex = s2_a.read_vrf_on_held_handle(&format!("{texture}_c"));
+    assert_eq!(tex.trailing_data.first(), Some(&0xCC));
+    assert_eq!(s2_a.inspect_hero_audio_sample("atlas", agent_a.state().await.sound_gen), 2700);
+
+    // Hiding a peer must finish outstanding dependencies but revoke the next model read.
+    let atlas_root = s2_a.read_vrf_on_held_handle("models/heroes_staging/atlas/atlas.vmdl_c");
+    let atlas_material = atlas_root.rerl_entries().unwrap()[0].path.clone();
+    agent_a.send_cmd(&UiCommand::SetPeerOverride {
+        peer_id: st_b.device_id,
+        hidden: Some(true),
+        muted: None,
+        trusted: None,
+    }).await;
+    s2_a.read_vrf_on_held_handle(&format!("{atlas_material}_c"));
+    assert!(!s2_a.inspect_hero_visual_chain("atlas").0.starts_with("models/glamour/"));
 
     // Clean teardown: close held handles, shut down both agents cleanly, verify gameinfo.gi restored!
     s2_a.close_all_handles();
@@ -1734,27 +1777,39 @@ async fn e2e_real_deadlock_46_heroes_and_real_local_mod_two_binaries_through_wra
     };
     let real_citadel = real_stock_dir_vpk.parent().unwrap();
     let real_addons = real_citadel.join("addons");
-    // Pick a real safe single-hero mod VPK from local addons if available (e.g., pak02_dir.vpk or similar).
-    let candidate_mod: Option<PathBuf> = std::fs::read_dir(&real_addons)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n.ends_with(".vpk") && !n.contains("_0"))
-        })
-        .find(|p| {
-            std::fs::metadata(p)
-                .map(|m| m.len() > 100_000 && m.len() < 25 * 1024 * 1024)
-                .unwrap_or(false)
-        });
-    let Some(real_mod_vpk) = candidate_mod else {
-        eprintln!("[real_e2e] skipping real Deadlock 46-hero E2E: no compact local addon VPK found");
+    // A size-only search can silently select a HUD or sound pack. Require an
+    // inline hero model with a remapped material and texture chain.
+    let stock = VpkArchive::open(&real_stock_dir_vpk).unwrap();
+    let catalog = glamour_vrf::hero_catalog::HeroCatalog::from_stock_vpk(&stock).unwrap();
+    let mut candidates: Vec<_> = std::fs::read_dir(&real_addons)
+        .into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "vpk")
+            && p.metadata().is_ok_and(|m| m.len() < 64 * 1024 * 1024))
+        .collect();
+    candidates.sort();
+    let candidate = candidates.into_iter().find_map(|path| {
+        let vpk = VpkArchive::open(&path).ok()?;
+        if vpk.entries.values().any(|e| e.archive_index != VPK_INLINE_ARCHIVE) {
+            return None;
+        }
+        let hero = catalog.heroes.values().find(|h| {
+            h.roots.model_vmdl_c.as_ref().is_some_and(|model| vpk.contains(model))
+        })?;
+        let roots = glamour_vrf::remap::HeroRootPaths {
+            hero_soundevents_c: None,
+            vo_soundevents_c: None,
+            ..hero.roots.clone()
+        };
+        let bundle = glamour_vrf::remap::remap_hero_mod(&stock, &vpk, &roots, 0).ok()?;
+        (bundle.materials_slotted > 0 && bundle.textures_slotted > 0)
+            .then_some((path, roots, bundle.materials_slotted, bundle.textures_slotted))
+    });
+    let Some((real_mod_vpk, roots, materials, textures)) = candidate else {
+        eprintln!("[real_e2e] skipping real Deadlock test: no compatible model with materials and textures");
         return;
     };
+    let hero_slug = roots.slug;
+    eprintln!("[real_e2e] checking {hero_slug} with {materials} materials and {textures} textures");
 
     let base = unique_e2e_dir("real_deadlock_46");
     let Some(srv) = try_start_real_wrangler(&base).await else {
@@ -1813,18 +1868,16 @@ async fn e2e_real_deadlock_46_heroes_and_real_local_mod_two_binaries_through_wra
         "real Deadlock install should expose full hero catalog (got {})",
         snap_a0.local_heroes.len()
     );
-    let modded_hero = snap_a0
-        .local_heroes
-        .iter()
-        .find(|h| h.active_skin_mod_id.is_some())
-        .map(|h| h.slug.clone());
+    assert!(snap_a0.local_heroes.iter().any(|h|
+        h.slug == hero_slug && h.active_skin_mod_id.is_some()
+    ), "expected an active {hero_slug} skin from {}", real_mod_vpk.display());
 
     agent_a.wait_for_upload_idle(Duration::from_secs(45)).await;
     agent_b.wait_for_upload_idle(Duration::from_secs(15)).await;
 
     let mut s2_b = Source2EngineSimulator::attach(&cit_b);
 
-    if let Some(hero_slug) = modded_hero {
+    {
         agent_a.append_console_line("12/10 19:25:00 Lobby 888000111 for Match 990004 created");
         agent_b.append_console_line("12/10 19:25:00 Lobby 888000111 for Match 990004 created");
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1859,22 +1912,24 @@ async fn e2e_real_deadlock_46_heroes_and_real_local_mod_two_binaries_through_wra
             agent_b.read_logs()
         );
 
-        // Verify Player B's real mounted pak01_dir.vpk entry for this real Deadlock hero has
-        // no preload and reads back a remapped model pointing into models/glamour/<hero>/.
-        let real_stock = VpkArchive::open(&real_stock_dir_vpk).unwrap();
-        let catalog = glamour_vrf::hero_catalog::HeroCatalog::from_stock_vpk(&real_stock).unwrap();
-        let model_vmdl_c = catalog
-            .get(&hero_slug)
-            .and_then(|h| h.roots.model_vmdl_c.clone())
-            .expect("hero model path");
-        let vrf = s2_b.read_vrf_on_held_handle(&model_vmdl_c);
-        assert!(
-            vrf.rerl_entries()
-                .unwrap()
-                .iter()
-                .any(|e| e.path.starts_with(&format!("models/glamour/{hero_slug}/r"))),
-            "real Deadlock hero '{hero_slug}' mounted via live VFS must serve remapped peer skin!"
-        );
+        // Follow every generated dependency on the held handle. A valid
+        // model header alone does not detect missing materials or textures.
+        let prefix = format!("models/glamour/{hero_slug}/r");
+        let mut paths = vec![roots.model_vmdl_c.unwrap()];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(path) = paths.pop() {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let vrf = s2_b.read_vrf_on_held_handle(&path);
+            for entry in vrf.rerl_entries().unwrap() {
+                if entry.path.starts_with(&prefix) {
+                    paths.push(format!("{}_c", entry.path.trim_end_matches("_c")));
+                }
+            }
+        }
+        assert_eq!(seen.iter().filter(|p| p.ends_with(".vmat_c")).count(), materials);
+        assert_eq!(seen.iter().filter(|p| p.ends_with(".vtex_c")).count(), textures);
     }
 
     s2_b.close_all_handles();

@@ -344,7 +344,7 @@ fn check_steam_launch_options(steam: &SteamDiscovery) -> HealthCheckItem {
             hint: Some("Run 1-click Steam Setup to update Launch Options cleanly.".into()),
             fix_action: Some("setup_steam".into()),
         }
-    } else if exact_count > 0 {
+    } else if exact_count > 0 && steam.launch_options_ready() {
         HealthCheckItem {
             id: "steam_launch_options".into(),
             name: "Steam Launch Options".into(),

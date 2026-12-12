@@ -51,6 +51,13 @@ pub struct SteamDiscovery {
     pub recommended_launch_options: String,
 }
 
+impl SteamDiscovery {
+    /// Discovery puts the most recent login first, matching Steam Setup's default account.
+    pub fn launch_options_ready(&self) -> bool {
+        self.accounts.first().is_some_and(|a| a.glamour_configured && !a.launcher_needs_update)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginUser {

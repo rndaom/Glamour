@@ -358,6 +358,13 @@ fn format_reqwest_error(err: &reqwest::Error) -> String {
     parts.join(": ")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FetchStage {
+    Primary,
+    AudioLayer,
+    Both,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerFetchSource {
     LocalCache,
@@ -3577,34 +3584,49 @@ impl SyncClient {
         mut pending: Vec<(String, String, HeroModDescriptor)>,
         cancel: watch::Receiver<bool>,
     ) {
-        let queue = std::iter::from_fn(|| {
-            if *cancel.borrow() || self.engine.match_epoch() != epoch {
-                return None;
-            }
-            self.engine.next_peer_download(&mut pending)
-        });
-        futures_util::stream::iter(queue)
-            .for_each_concurrent(MAX_CONCURRENT_PEER_DOWNLOADS, |(slug, peer, desc)| {
+        // A separate sound pack can take longer than the entire model read
+        // deadline. Return the worker to the skin queue as soon as the primary
+        // finishes, even on failure. Recheck policy when its audio gets a turn.
+        let mut audio = Vec::new();
+        let mut active = futures_util::stream::FuturesUnordered::new();
+        loop {
+            while active.len() < MAX_CONCURRENT_PEER_DOWNLOADS {
+                if *cancel.borrow() || self.engine.match_epoch() != epoch {
+                    return;
+                }
+                let (job, stage) = if let Some(job) = self.engine.next_peer_download(&mut pending) {
+                    (job, FetchStage::Primary)
+                } else if let Some(job) = self.engine.next_peer_download(&mut audio) {
+                    (job, FetchStage::AudioLayer)
+                } else {
+                    break;
+                };
                 let cancel = cancel.clone();
                 let base = &base;
-                async move {
-                    self.fetch_and_apply_peer_mod_cancellable(
-                        base, epoch, Some(peer), &slug, &desc, cancel,
-                    ).await;
-                }
-            })
-            .await;
+                active.push(async move {
+                    self.fetch_and_apply_peer_mod_cancellable(base, epoch, &job, stage, cancel).await;
+                    (stage == FetchStage::Primary && job.2.audio_layer.is_some()
+                        && self.engine.peer_fetch_plan(epoch, Some(&job.1), &job.0, &job.2).need_audio_layer)
+                        .then_some(job)
+                });
+            }
+            match active.next().await {
+                Some(Some(job)) => audio.push(job),
+                Some(None) => {}
+                None => break,
+            }
+        }
     }
 
     async fn fetch_and_apply_peer_mod_cancellable(
         &self,
         base_url: &str,
         req_epoch: u64,
-        peer_id: Option<String>,
-        hero_slug: &str,
-        desc: &HeroModDescriptor,
+        job: &(String, String, HeroModDescriptor),
+        stage: FetchStage,
         mut cancel_watch: watch::Receiver<bool>,
     ) {
+        let (hero_slug, peer_id, desc) = job;
         if *cancel_watch.borrow() {
             return;
         }
@@ -3620,18 +3642,16 @@ impl SyncClient {
             res = self.fetch_and_apply_peer_mod_scoped(
                 base_url,
                 req_epoch,
-                peer_id.as_deref(),
+                Some(peer_id),
                 hero_slug,
                 desc,
+                stage,
             ) => {
                 match res {
                     Ok(outcome) => {
                         eprintln!(
                             "[glamour-dl] ok hero={hero_slug} peer={} sha={} source={:?} elapsed_ms={}",
-                            peer_id
-                                .as_deref()
-                                .map(|s| short_prefix(s, 6))
-                                .unwrap_or_else(|| "?".to_string()),
+                            short_prefix(peer_id, 6),
                             short_prefix(&outcome.applied_sha256, 8),
                             outcome.source,
                             dl_started.elapsed().as_millis()
@@ -3640,10 +3660,7 @@ impl SyncClient {
                     Err(e) => {
                         eprintln!(
                             "[glamour-dl] failed hero={hero_slug} peer={} sha={} elapsed_ms={} err={e}",
-                            peer_id
-                                .as_deref()
-                                .map(|s| short_prefix(s, 6))
-                                .unwrap_or_else(|| "?".to_string()),
+                            short_prefix(peer_id, 6),
                             short_prefix(&desc.slice_sha256, 8),
                             dl_started.elapsed().as_millis()
                         );
@@ -3886,6 +3903,7 @@ impl SyncClient {
             peer_id.as_deref(),
             hero_slug,
             desc,
+            FetchStage::Both,
         )
         .await
     }
@@ -3897,6 +3915,7 @@ impl SyncClient {
         peer_id: Option<&str>,
         hero_slug: &str,
         desc: &HeroModDescriptor,
+        stage: FetchStage,
     ) -> Result<PeerFetchOutcome, PeerDownloadError> {
         let Some(expected_sha) = normalize_sha256(&desc.slice_sha256) else {
             self.engine.mark_peer_download_failed_for_epoch(
@@ -3927,7 +3946,7 @@ impl SyncClient {
             .engine
             .peer_fetch_plan(req_epoch, peer_id, hero_slug, desc);
         let mut primary_res: Option<Result<PeerFetchOutcome, PeerDownloadError>> = None;
-        if plan.need_primary {
+        if stage != FetchStage::AudioLayer && plan.need_primary {
             primary_res = Some(
                 self.fetch_and_apply_primary_slice_scoped(
                     base_url,
@@ -3942,10 +3961,9 @@ impl SyncClient {
             );
         }
 
-        let plan_after = self
-            .engine
-            .peer_fetch_plan(req_epoch, peer_id, hero_slug, desc);
-        if plan_after.need_audio_layer {
+        if stage != FetchStage::Primary
+            && self.engine.peer_fetch_plan(req_epoch, peer_id, hero_slug, desc).need_audio_layer
+        {
             let audio_res = self
                 .fetch_and_apply_audio_layer_scoped(
                     base_url,

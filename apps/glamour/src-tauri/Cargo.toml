@@ -1,6 +1,6 @@
 [package]
 name = "glamour"
-version = "0.2.16"
+version = "0.2.17"
 description = "Glamour — VAC-safe multiplayer cosmetic and audio mod sync companion for Deadlock"
 authors = ["Glamour Contributors"]
 license = "MIT"

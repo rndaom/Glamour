@@ -2209,6 +2209,22 @@ mod tests {
             "active VO override should be served while mounted"
         );
 
+        // An unrelated hero rotated audio. The cached event still points at r0.
+        let next_slot = vo_slot_path.replace("/r0/", "/r1/");
+        let voice = "sounds/vo/drifter/drifter_ping_01.vsnd_c".to_string();
+        bank.register_vanilla_fallbacks("drifter", &BTreeMap::from([(next_slot.clone(), voice)]));
+        bank.replace_hero_audio_layer(
+            "drifter", "vo@r1", 1, BTreeMap::from([(next_slot.clone(), mod_vo.clone())]),
+        ).unwrap();
+        assert_eq!(bank.read_chunk(0, vo_slot.offset, mod_vo.len()), mod_vo);
+        assert_eq!(bank.read_slot_exact_bytes(0, vo_slot_path).unwrap().as_slice(), mod_vo);
+
+        // Slot numbers alone cannot identify VO across different packs.
+        bank.register_vanilla_fallbacks("drifter", &BTreeMap::from([(
+            next_slot, "sounds/vo/drifter/drifter_other.vsnd_c".into(),
+        )]));
+        assert_eq!(bank.read_chunk(0, vo_slot.offset, stock_vo.len()), stock_vo);
+
         // Reverting drifter to vanilla (or swapping to a non-VO SFX mod) must serve the stock
         // vanilla VO bytes instead of all-zero bytes (`Invalid header version: 0 != 12`).
         bank.set_hero_state("drifter", HeroActiveState::vanilla())
@@ -2407,6 +2423,46 @@ mod tests {
     }
 
     #[test]
+    fn audio_stream_keeps_its_header_and_tail_together_across_a_live_switch() {
+        use crate::winfsp_fs::{WinFspFsState, WinFspNode};
+        use std::collections::BTreeMap;
+
+        let stock = build_synthetic_in_memory_vpk(&[]);
+        let hero = HeroRootPaths {
+            slug: "forge".into(),
+            model_vmdl_c: None,
+            hero_soundevents_c: None,
+            vo_soundevents_c: None,
+        };
+        let bank = Arc::new(VirtualVpkBank::build(&stock, &[hero], 4, false).unwrap());
+        let fs = WinFspFsState::new(Arc::clone(&bank));
+        let path = "sounds/glamour/forge/r0/sfx_sm_000.vsnd_c";
+        let slot = bank.chunks[0].slots.iter().find(|s| s.path == path).unwrap();
+        let first = make_synthetic_vrf_bytes("sounds/first.vsnd", 0x11, 16384);
+        let next = make_synthetic_vrf_bytes("sounds/second.vsnd", 0x22, 8192);
+        bank.replace_hero_audio_layer("forge", "first", 0, BTreeMap::from([
+            (path.to_string(), first.clone()),
+        ])).unwrap();
+        let head = bank.try_read_chunk_nonblocking(0, slot.offset, 4096).unwrap();
+        assert_eq!(head, first[..4096]);
+        bank.replace_hero_audio_layer("forge", "next", 1, BTreeMap::from([
+            (path.replace("/r0/", "/r1/"), next.clone()),
+        ])).unwrap();
+        bank.reset_audio_read_tracker();
+        assert_eq!(bank.read_slot_exact_bytes(0, path).unwrap().as_slice(), next);
+        let mut tail = vec![0; first.len() - head.len() + 17];
+        fs.read_node(WinFspNode::Chunk(0), slot.offset + 4096, &mut tail).unwrap();
+        assert_eq!(tail[0], 0x11);
+        assert_eq!(tail[..first.len() - head.len()], first[4096..]);
+        assert_eq!(&tail[tail.len() - 17..], &[0; 17]);
+        assert_eq!(bank.read_chunk(0, slot.offset, 4096), next[..4096]);
+        assert_eq!(bank.read_chunk(0, slot.offset + 4096, 32), next[4096..4128]);
+        bank.set_hero_state("forge", HeroActiveState::vanilla()).unwrap();
+        bank.begin_match_visual_reads();
+        assert_eq!(bank.read_chunk(0, slot.offset + 4096, 32), [0; 32]);
+    }
+
+    #[test]
     fn vrf_preload_guard_handshake_gate_and_visual_read_tracker() {
         use std::collections::{BTreeMap, HashMap};
         use std::time::{Duration, Instant};
@@ -2519,6 +2575,13 @@ mod tests {
         std::thread::sleep(Duration::from_millis(40));
         assert!(bank.has_waiting_visual_read("nano"));
         assert!(!bank.was_hero_visual_read("nano"));
+        // Streaming audio for the same hero must also bypass the skin download.
+        let sound = bank.try_read_chunk_nonblocking(0, sfx_slot.offset, 32)
+            .expect("audio read blocked by a visual download");
+        let mut dst = [0; 32];
+        assert_eq!(bank.read_chunk_into(0, sfx_slot.offset, &mut dst), 32);
+        assert_eq!(sound, dst);
+        assert!(bank.is_hero_syncing("nano"));
         // Now mount Mod A and complete per-hero gate; reader must see Mod A without timing out!
         let mut mod_a_files = BTreeMap::new();
         mod_a_files.insert("models/heroes/nano/nano.vmdl_c".into(), mod_a_mdl);

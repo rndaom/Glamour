@@ -593,6 +593,10 @@ impl GlamourEngine {
             let full_set: HashSet<String> = reapply_full.into_iter().collect();
             for slug in &full_set {
                 let _ = self.reapply_hero_effective_state(slug, new_sound_gen);
+                let st = self.state.read().unwrap();
+                if !st.settings.enabled || st.peers_by_hero.get(slug).is_some_and(|p| !p.visuals_allowed) {
+                    self.bank.refresh_model_on_next_read(slug);
+                }
             }
             if bump_all_audio {
                 self.bank.reset_audio_read_tracker();

@@ -191,7 +191,7 @@ impl SyncGateState {
     }
 }
 
-struct VanillaLruCache {
+struct PayloadLruCache {
     entries: HashMap<String, (Arc<Vec<u8>>, u64)>,
     order: VecDeque<(String, u64)>,
     total_bytes: usize,
@@ -200,7 +200,7 @@ struct VanillaLruCache {
     seq: u64,
 }
 
-impl VanillaLruCache {
+impl PayloadLruCache {
     fn new(max_bytes: usize, max_entries: usize) -> Self {
         Self {
             entries: HashMap::new(),
@@ -226,13 +226,20 @@ impl VanillaLruCache {
         Some(arc)
     }
 
+    fn remove(&mut self, key: &str) {
+        if let Some((old_val, _)) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_val.len());
+        }
+        if self.order.len() > self.entries.len().saturating_mul(4).saturating_add(64) {
+            self.compact_order();
+        }
+    }
+
     fn insert(&mut self, key: String, val: Arc<Vec<u8>>) {
+        self.remove(&key);
         let val_len = val.len();
         if self.max_bytes == 0 || self.max_entries == 0 || val_len > self.max_bytes {
             return;
-        }
-        if let Some((old_val, _)) = self.entries.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(old_val.len());
         }
         while !self.entries.is_empty()
             && (self.total_bytes.saturating_add(val_len) > self.max_bytes
@@ -280,6 +287,12 @@ impl VanillaLruCache {
         false
     }
 
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+
     fn compact_order(&mut self) {
         self.order.retain(|(k, s)| {
             self.entries
@@ -291,18 +304,27 @@ impl VanillaLruCache {
 
 pub type HeroVisualReadCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
+#[derive(Default)]
+struct VisualReads {
+    in_match: bool,
+    // Outside a match, record first reads without preventing live preview swaps.
+    heroes: HashMap<String, Option<Arc<HeroActiveState>>>,
+    refresh_on_next_root: HashSet<String>,
+}
+
 pub struct VirtualVpkBank {
     pub dir_vpk_bytes: Arc<Vec<u8>>,
     pub chunks: Vec<HeroChunkLayout>,
     vrf_preload_guard: bool,
     stock: Arc<VpkArchive>,
     active: RwLock<HashMap<String, Arc<HeroActiveState>>>,
-    vanilla_cache: Mutex<VanillaLruCache>,
+    vanilla_cache: Mutex<PayloadLruCache>,
+    audio_streams: Mutex<PayloadLruCache>,
     sync_gates: Mutex<SyncGateState>,
     sync_cv: Condvar,
     next_sync_token: AtomicU64,
     active_sync_count: AtomicUsize,
-    visual_reads_since_reset: RwLock<HashSet<String>>,
+    visual_reads_since_reset: RwLock<VisualReads>,
     audio_reads_since_reset: RwLock<HashSet<String>>,
     on_hero_visual_read: RwLock<Option<HeroVisualReadCallback>>,
     state_version: AtomicU64,
@@ -580,15 +602,16 @@ impl VirtualVpkBank {
             vrf_preload_guard,
             stock,
             active: RwLock::new(active_map),
-            vanilla_cache: Mutex::new(VanillaLruCache::new(
+            vanilla_cache: Mutex::new(PayloadLruCache::new(
                 VANILLA_CACHE_MAX_BYTES,
                 VANILLA_CACHE_MAX_ENTRIES,
             )),
+            audio_streams: Mutex::new(PayloadLruCache::new(64 * 1024 * 1024, 512)),
             sync_gates: Mutex::new(SyncGateState::default()),
             sync_cv: Condvar::new(),
             next_sync_token: AtomicU64::new(0),
             active_sync_count: AtomicUsize::new(0),
-            visual_reads_since_reset: RwLock::new(HashSet::new()),
+            visual_reads_since_reset: RwLock::new(VisualReads::default()),
             audio_reads_since_reset: RwLock::new(HashSet::new()),
             on_hero_visual_read: RwLock::new(None),
             state_version: AtomicU64::new(1),
@@ -720,11 +743,73 @@ impl VirtualVpkBank {
         *guard = cb;
     }
 
-    /// Resets the per-map visual model read tracker (called on match start, return to hideout,
-    /// rejoin map load, and match end).
+    /// Release the match's model snapshots when returning to the hideout or ending a match.
     pub fn reset_visual_read_tracker(&self) {
+        lock_or_recover(&self.audio_streams).clear();
+        *write_or_recover(&self.visual_reads_since_reset) = VisualReads::default();
+    }
+
+    /// Source 2 reads the root and its dependencies in separate, sometimes concurrent,
+    /// requests. Keep the first model's files together until the next map or rejoin.
+    pub fn begin_match_visual_reads(&self) {
+        lock_or_recover(&self.audio_streams).clear();
+        *write_or_recover(&self.visual_reads_since_reset) = VisualReads {
+            in_match: true,
+            ..VisualReads::default()
+        };
+    }
+
+    /// A user can revoke a skin while Source 2 is following its references.
+    /// Finish the current chain, then take a fresh snapshot on the next model open.
+    pub fn refresh_model_on_next_read(&self, slug: &str) {
         let mut reads = write_or_recover(&self.visual_reads_since_reset);
-        reads.clear();
+        if reads.in_match && reads.heroes.contains_key(slug) {
+            reads.refresh_on_next_root.insert(slug.to_string());
+        }
+    }
+
+    fn visual_snapshot(
+        &self,
+        slug: &str,
+        state: &HeroActiveState,
+        root: bool,
+    ) -> Option<Arc<HeroActiveState>> {
+        {
+            let reads = read_or_recover(&self.visual_reads_since_reset);
+            if let Some(snapshot) = reads.heroes.get(slug)
+                && !(root && reads.refresh_on_next_root.contains(slug))
+            {
+                return snapshot.clone();
+            }
+        }
+        if !root {
+            return None;
+        }
+        let mut reads = write_or_recover(&self.visual_reads_since_reset);
+        let refresh = reads.refresh_on_next_root.remove(slug);
+        if !refresh && let Some(snapshot) = reads.heroes.get(slug) {
+            return snapshot.clone();
+        }
+        let snapshot = reads.in_match.then(|| {
+            // Share payloads, but never retain a previous sound generation.
+            let files = state.files.iter()
+                .filter(|(path, _)| is_visual_slot(path))
+                .map(|(path, bytes)| (path.clone(), Arc::clone(bytes)))
+                .collect();
+            Arc::new(HeroActiveState {
+                label: state.label.clone(),
+                model_gen: state.model_gen,
+                files,
+                ..HeroActiveState::vanilla()
+            })
+        });
+        reads.heroes.insert(slug.to_string(), snapshot.clone());
+        drop(reads);
+        let cb = read_or_recover(&self.on_hero_visual_read).clone();
+        if !refresh && let Some(cb) = cb {
+            cb(slug);
+        }
+        snapshot
     }
 
     /// Returns `true` if Deadlock has already read `slug`'s root `.vmdl_c` since the last
@@ -732,7 +817,7 @@ impl VirtualVpkBank {
     pub fn was_hero_visual_read(&self, slug: &str) -> bool {
         let norm = normalize_slug(slug);
         let reads = read_or_recover(&self.visual_reads_since_reset);
-        reads.contains(&norm)
+        reads.heroes.contains_key(&norm)
     }
 
     /// Resets the audio slot read tracker (called on match start, `sound_gen` rotation, return to
@@ -759,7 +844,7 @@ impl VirtualVpkBank {
     }
 
     /// Registers a bounded wait gate on `slug` until `deadline` (e.g. 3.5 s on match load).
-    /// Any `read_chunk` call on `slug` waits until `complete_hero_sync(slug)` or `deadline`.
+    /// Model and soundevent reads wait until completion or the deadline. Audio streams bypass it.
     ///
     /// If an incomplete gate is already active for `slug` (deadline still in the future and not
     /// yet missed), its deadline is NOT extended (preventing starvation from repeated room_state
@@ -863,7 +948,11 @@ impl VirtualVpkBank {
         if self.active_sync_count.load(Ordering::Acquire) == 0 {
             return;
         }
-        let touches_visual = chunk_range_touches_visual(chunk, offset, size);
+        let kind = chunk_read_kind(chunk, offset, size);
+        if kind == ChunkReadKind::AudioStream {
+            return;
+        }
+        let touches_visual = kind == ChunkReadKind::Visual;
         let mut gates = lock_or_recover(&self.sync_gates);
 
         // Phase 1: Bounded match-room handshake barrier (visual reads only). Because `handshake`
@@ -1293,18 +1382,37 @@ impl VirtualVpkBank {
         }
     }
 
-    fn resolve_vanilla_fallback(&self, chunk: &HeroChunkLayout, slot_path: &str) -> Option<Arc<Vec<u8>>> {
+    fn resolve_slot_payload(
+        &self,
+        chunk: &HeroChunkLayout,
+        state: &HeroActiveState,
+        slot_path: &str,
+    ) -> Option<Arc<Vec<u8>>> {
+        if let Some(bytes) = state.slot_payload(slot_path) {
+            return Some(bytes);
+        }
         if let Some(sp) = chunk.vanilla_stock_paths.get(slot_path) {
             return self.load_vanilla_lazy(sp);
         }
         let dyn_stock_path = {
             let guard = read_or_recover(&self.dynamic_vanilla_fallbacks);
-            guard
-                .get(&chunk.slug)
-                .and_then(|m| m.get(slot_path))
-                .cloned()
+            let mappings = guard.get(&chunk.slug)?;
+            let stock_path = mappings.get(slot_path)?;
+            // A cached VO event can outlive a global sound rotation. VO slot
+            // numbers vary by pack, so require the same hero and stock cue.
+            if extract_vo_slot_gen(slot_path).is_some_and(|gen_idx| gen_idx != state.vo_gen)
+                && let Some((_, cue)) = slot_path.rsplit_once('/')
+            {
+                let current = format!("sounds/glamour/{}/r{}/{cue}", chunk.slug, state.vo_gen);
+                if mappings.get(&current) == Some(stock_path)
+                    && let Some(bytes) = state.files.get(&current)
+                {
+                    return Some(Arc::clone(bytes));
+                }
+            }
+            stock_path.clone()
         };
-        dyn_stock_path.and_then(|sp| self.load_vanilla_lazy(&sp))
+        self.load_vanilla_lazy(&dyn_stock_path)
     }
 
     /// Directly resolves the exact unpadded payload bytes for `(chunk_idx, slot_path)` from either
@@ -1320,13 +1428,8 @@ impl VirtualVpkBank {
         if slot.length == 0 {
             return None;
         }
-        let active_override = {
-            let guard = read_or_recover(&self.active);
-            guard
-                .get(&chunk.slug)
-                .and_then(|st| st.slot_payload(&norm))
-        };
-        let payload = active_override.or_else(|| self.resolve_vanilla_fallback(chunk, &norm))?;
+        let state = read_or_recover(&self.active).get(&chunk.slug).cloned()?;
+        let payload = self.resolve_slot_payload(chunk, &state, &norm)?;
         if payload.is_empty() {
             return None;
         }
@@ -1453,8 +1556,11 @@ impl VirtualVpkBank {
         if offset >= chunk.total_size || size == 0 {
             return Some(Vec::new());
         }
-        if self.active_sync_count.load(Ordering::Acquire) != 0 {
-            let touches_visual = chunk_range_touches_visual(chunk, offset, size);
+        if self.active_sync_count.load(Ordering::Acquire) != 0
+            && let kind = chunk_read_kind(chunk, offset, size)
+            && kind != ChunkReadKind::AudioStream
+        {
+            let touches_visual = kind == ChunkReadKind::Visual;
             let mut gates = lock_or_recover(&self.sync_gates);
             let now = Instant::now();
             if touches_visual && let Some(hs) = gates.handshake.as_ref() {
@@ -1524,7 +1630,7 @@ impl VirtualVpkBank {
             .min(size as u64)
             .min(MAX_SINGLE_READ_BYTES as u64) as usize;
         let mut out = vec![0u8; to_read];
-        self.fill_chunk_slice_with_state(chunk, state, offset, &mut out);
+        self.fill_chunk_slice_with_state(chunk, state, offset, &mut out, false);
         out
     }
 
@@ -1536,7 +1642,7 @@ impl VirtualVpkBank {
                 .map(Arc::clone)
                 .unwrap_or_else(|| Arc::new(HeroActiveState::vanilla()))
         };
-        self.fill_chunk_slice_with_state(chunk, &state, offset, out);
+        self.fill_chunk_slice_with_state(chunk, &state, offset, out, true);
     }
 
     fn fill_chunk_slice_with_state(
@@ -1545,6 +1651,7 @@ impl VirtualVpkBank {
         state: &HeroActiveState,
         offset: u64,
         out: &mut [u8],
+        track_audio_streams: bool,
     ) {
         let to_read = out.len();
 
@@ -1571,12 +1678,34 @@ impl VirtualVpkBank {
             let copy_span = (overlap_end - overlap_start) as usize;
             let dst_start = (overlap_start - offset) as usize;
 
-            let payload: Option<Arc<Vec<u8>>> = state
-                .slot_payload(&slot.path)
-                .or_else(|| self.resolve_vanilla_fallback(chunk, &slot.path));
-
+            let pinned = if is_visual_slot(&slot.path) {
+                self.visual_snapshot(&chunk.slug, state, slot_rel == 0 && slot.path.ends_with(".vmdl_c"))
+            } else {
+                None
+            };
+            let state = pinned.as_deref().unwrap_or(state);
+            // Native file reads have no resource handle. A VSND header and its later
+            // streaming reads must agree even if the active sound pack changes.
+            // WebDAV already supplies a snapshot for the entire response.
+            let stream = track_audio_streams && slot.path.ends_with(".vsnd_c");
+            let tail = if stream && slot_rel > 0 {
+                lock_or_recover(&self.audio_streams).get(&slot.path)
+            } else {
+                None
+            };
+            let payload = tail.or_else(|| self.resolve_slot_payload(chunk, state, &slot.path));
             let payload_len = payload.as_ref().map(|b| b.len()).unwrap_or(0);
             let logical_rel = slot_rel.saturating_add(slot.preload_len as usize);
+            if stream && slot_rel == 0 {
+                let mut streams = lock_or_recover(&self.audio_streams);
+                if let Some(bytes) = &payload
+                    && payload_len > logical_rel + copy_span
+                {
+                    streams.insert(slot.path.clone(), Arc::clone(bytes));
+                } else {
+                    streams.remove(&slot.path);
+                }
+            }
             if let Some(bytes) = &payload
                 && logical_rel < bytes.len()
             {
@@ -1586,20 +1715,7 @@ impl VirtualVpkBank {
             }
 
             if slot_rel == 0 {
-                if slot.path.ends_with(".vmdl_c") {
-                    let already_recorded = read_or_recover(&self.visual_reads_since_reset)
-                        .contains(&chunk.slug);
-                    if !already_recorded {
-                        let first_insert = write_or_recover(&self.visual_reads_since_reset)
-                            .insert(chunk.slug.clone());
-                        if first_insert {
-                            let cb = read_or_recover(&self.on_hero_visual_read).clone();
-                            if let Some(cb) = cb {
-                                cb(&chunk.slug);
-                            }
-                        }
-                    }
-                } else if slot.path.starts_with("sounds/") {
+                if slot.path.starts_with("sounds/") {
                     let already_recorded = read_or_recover(&self.audio_reads_since_reset)
                         .contains(&chunk.slug);
                     if !already_recorded {
@@ -1643,7 +1759,21 @@ pub(crate) fn normalize_slug(slug: &str) -> String {
     slug.trim().to_ascii_lowercase()
 }
 
-fn chunk_range_touches_visual(chunk: &HeroChunkLayout, offset: u64, size: usize) -> bool {
+fn is_visual_slot(path: &str) -> bool {
+    path.ends_with(".vmdl_c") || path.starts_with("models/glamour/")
+}
+
+#[derive(PartialEq, Eq)]
+enum ChunkReadKind {
+    Visual,
+    SoundEvents,
+    AudioStream,
+}
+
+// Cached soundevent roots still need their original gate. Streaming VSND data
+// must never wait behind a skin download or mark that download as late.
+fn chunk_read_kind(chunk: &HeroChunkLayout, offset: u64, size: usize) -> ChunkReadKind {
+    let mut kind = ChunkReadKind::AudioStream;
     let end_off = offset.saturating_add(size as u64);
     let mut idx = chunk
         .slots
@@ -1653,12 +1783,15 @@ fn chunk_range_touches_visual(chunk: &HeroChunkLayout, offset: u64, size: usize)
         if slot.offset >= end_off {
             break;
         }
-        if slot.path.ends_with(".vmdl_c") || slot.path.starts_with("models/glamour/") {
-            return true;
+        if is_visual_slot(&slot.path) {
+            return ChunkReadKind::Visual;
+        }
+        if !slot.path.ends_with(".vsnd_c") {
+            kind = ChunkReadKind::SoundEvents;
         }
         idx += 1;
     }
-    false
+    kind
 }
 
 pub(crate) fn extract_model_slot_gen(path: &str) -> Option<u8> {

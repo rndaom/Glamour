@@ -1220,6 +1220,7 @@ fn global_broad_pack_protection_respects_override_custom() {
 }
 
 struct MockReconnectState {
+    peers: Vec<PeerStateWire>,
     conn_counter: AtomicUsize,
     drop_first_conn: bool,
     events_tx: mpsc::UnboundedSender<(usize, Value)>,
@@ -1275,7 +1276,7 @@ async fn handle_reconnect_socket(
             let room_state = serde_json::json!({
                 "type": "room_state",
                 "matchId": match_id,
-                "peers": [],
+                "peers": st.peers,
             })
             .to_string();
             let _ = sender.send(Message::Text(room_state.into())).await;
@@ -1293,6 +1294,89 @@ async fn handle_reconnect_socket(
 }
 
 #[tokio::test]
+async fn slow_audio_layers_cannot_starve_cached_skins_in_the_same_room() {
+    let base = unique_temp_dir("slow_audio");
+    let stock = build_synthetic_stock_vpk(&base);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let engine = init_engine(&base, stock, Some(GlamourSettings {
+        server_url: format!("http://{}", listener.local_addr().unwrap()),
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
+        ..Default::default()
+    }));
+    let mut mods = BTreeMap::new();
+    let mut sounds = BTreeMap::new();
+    for &slug in &TEST_HEROES[..4] {
+        let skin = build_hero_skin_vpk_bytes(slug, "cached");
+        let sha = sha256_hex(&skin);
+        let cache = engine.cached_blob_path(&sha);
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(cache, &skin).unwrap();
+        let mut desc = make_descriptor(slug, sha, "r2", "Skin", skin.len() as u64, false, false);
+        let (audio, _) = build_hero_audio_vpk_bytes(slug, 2700);
+        desc.audio_layer = Some(AudioLayerDescriptor {
+            slice_sha256: sha256_hex(&audio),
+            byte_size: audio.len() as u64,
+            source: "r2".into(),
+            display_name: "Voice".into(),
+            gb_mod_id: None, gb_file_id: None, download_url: None,
+            nsfw: false, verified_sfw: false, report_count: None,
+        });
+        sounds.insert(sha256_hex(&audio), audio);
+        mods.insert(slug.to_string(), desc);
+    }
+    let state = Arc::new(MockReconnectState {
+        conn_counter: AtomicUsize::new(0),
+        drop_first_conn: false,
+        events_tx: mpsc::unbounded_channel().0,
+        seen_match_ids: Mutex::new(Vec::new()),
+        peers: vec![PeerStateWire {
+            device_id: "publisher".into(),
+            roster_heroes: vec![],
+            confirmed_hero: None,
+            mods,
+        }],
+    });
+    let (release, hold) = tokio::sync::watch::channel(false);
+    let app = Router::new()
+        .route("/v1/match/{match_id}/ws", get(mock_reconnect_ws))
+        .route("/v1/slices/{hash}", get(move |AxumPath(hash): AxumPath<String>| {
+            let bytes = sounds[&hash].clone();
+            let mut hold = hold.clone();
+            async move {
+                hold.wait_for(|released| *released).await.unwrap();
+                bytes
+            }
+        }))
+        .with_state(state);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = SyncClient::new(Arc::clone(&engine));
+    let budget = engine.on_match_found("slow_audio".into());
+    let (tx, rx) = mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        client.run_match_session("slow_audio".into(), budget, rx).await;
+    });
+    for with_audio in [false, true] {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let peers = engine.snapshot().match_state.peers;
+                if peers.len() == 4 && peers.iter().all(|p| p.status == "Loaded"
+                    && !p.missed_window && (!with_audio || p.audio_status.as_deref() == Some("Loaded")))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap_or_else(|_| panic!("room stalled with_audio={with_audio}"));
+        release.send_replace(true);
+    }
+    tx.send(()).await.unwrap();
+    task.await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[tokio::test]
 async fn live_ws_match_session_reconnects_reannounces_loadout_and_sends_hero_confirmed() {
     let base = unique_temp_dir("ws_reconnect");
     let stock = build_synthetic_stock_vpk(&base);
@@ -1305,6 +1389,7 @@ async fn live_ws_match_session_reconnects_reannounces_loadout_and_sends_hero_con
 
     let (events_tx, mut events_rx) = mpsc::unbounded_channel::<(usize, Value)>();
     let srv_state = Arc::new(MockReconnectState {
+        peers: vec![],
         conn_counter: AtomicUsize::new(0),
         drop_first_conn: true,
         events_tx,
@@ -1670,6 +1755,100 @@ fn confirmed_publisher_takes_over_a_waiting_model_read_without_exposing_vanilla(
 }
 
 #[test]
+fn previous_solo_badge_after_map_start_does_not_confirm_the_wrong_hero() {
+    let base = unique_temp_dir("stale_badge");
+    let engine = init_engine(&base, build_synthetic_stock_vpk(&base), None);
+    let report = |slug: &str, multiplayer: bool| {
+        let mut players = vec![RosterPlayerReport {
+            hero_slug: slug.into(),
+            player_name: "Local".into(),
+            is_local: true,
+            team: "ally".into(),
+        }];
+        if multiplayer {
+            players.push(RosterPlayerReport {
+                hero_slug: "atlas".into(),
+                player_name: "Ally".into(),
+                is_local: false,
+                team: "ally".into(),
+            });
+        }
+        engine.handle_ui_command(UiCommand::ReportRoster {
+            local_hero_slug: Some(slug.into()),
+            players,
+        }).unwrap();
+    };
+    for pick in ["forge", "nano"] {
+        engine.on_returned_to_hideout();
+        report("nano", false);
+        engine.on_match_found(pick.into());
+        engine.on_map_loading("start");
+        let mut confirmations = engine.subscribe_hero_confirmed();
+        report("nano", false);
+        assert_eq!(engine.local_hero_slug(), None);
+        assert!(confirmations.try_recv().is_err());
+        report(pick, pick == "nano");
+        assert_eq!(engine.local_hero_slug().as_deref(), Some(pick));
+        assert_eq!(confirmations.try_recv().unwrap(), pick);
+        engine.on_match_ended();
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn off_pick_confirmation_cannot_cancel_a_skin_download_over_a_local_pack() {
+    let base = unique_temp_dir("broad_pack_waiting");
+    let stock = build_synthetic_stock_vpk(&base);
+    std::fs::create_dir_all(base.join("library")).unwrap();
+    std::fs::write(
+        base.join("library/no_cloth.vpk"),
+        build_broad_skin_pack_vpk_bytes(TEST_HEROES, "pack"),
+    ).unwrap();
+    let engine = init_engine(&base, stock, Some(GlamourSettings {
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
+        ..Default::default()
+    }));
+    let skin = build_hero_skin_vpk_bytes("forge", "engineer");
+    let sha = sha256_hex(&skin);
+    let mut desc = make_descriptor("forge", sha.clone(), "r2", "Engineer", skin.len() as u64, false, false);
+    let (audio, _) = build_hero_audio_vpk_bytes("forge", 2700);
+    desc.audio_layer = Some(AudioLayerDescriptor {
+        slice_sha256: sha256_hex(&audio),
+        byte_size: audio.len() as u64,
+        source: "r2".into(),
+        display_name: "Voice".into(),
+        gb_mod_id: None,
+        gb_file_id: None,
+        download_url: None,
+        nsfw: false,
+        verified_sfw: false,
+        report_count: None,
+    });
+    let mut peer = PeerStateWire {
+        device_id: "publisher".into(),
+        roster_heroes: vec!["forge".into()],
+        confirmed_hero: None,
+        mods: BTreeMap::from([("forge".into(), desc.clone())]),
+    };
+    engine.on_match_found("broad_pack".into());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    assert_eq!(engine.process_room_state(std::slice::from_ref(&peer), deadline).len(), 1);
+    let token = engine.bank.current_sync_token("forge").unwrap();
+    peer.confirmed_hero = Some("atlas".into());
+    assert!(engine.process_room_state(&[peer], deadline).is_empty());
+    let plan = engine.peer_fetch_plan(engine.match_epoch(), Some("publisher"), "forge", &desc);
+    assert!(plan.need_primary && plan.need_audio_layer);
+    assert_eq!(engine.bank.current_sync_token("forge"), Some(token));
+    assert!(engine.apply_downloaded_peer_mod("forge", &sha, &skin).unwrap());
+    let root = "models/heroes_staging/forge/forge.vmdl_c";
+    let state = engine.bank.active_hero_state("forge").unwrap();
+    let bytes = read_bank_slot_bytes(&engine, "forge", root, state.files[root].len());
+    assert!(bytes.windows(8).any(|part| part == b"engineer"));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn late_topbar_preserves_local_model_on_first_read_then_releases_other_heroes() {
     use glamour_vfs::winfsp_fs::{WinFspFsState, WinFspNode};
 
@@ -1707,6 +1886,8 @@ fn late_topbar_preserves_local_model_on_first_read_then_releases_other_heroes() 
         assert_eq!(fs.read_node(WinFspNode::Chunk(idx), slot.offset, payload).unwrap(), payload.len());
         assert_eq!(bytes.as_slice(), local.as_slice());
         assert_eq!(read_bank_slot_bytes(&engine, "forge", root, local.len()), bytes);
+        let material = "models/glamour/forge/r0/mat_00.vmat_c";
+        let original = engine.bank.active_hero_state("forge").unwrap().files[material].clone();
         engine.handle_ui_command(UiCommand::ReportRoster {
             local_hero_slug: Some(format!("hero_{}", engine.catalog.heroes[pick].hero_id)),
             players: vec![],
@@ -1716,6 +1897,22 @@ fn late_topbar_preserves_local_model_on_first_read_then_releases_other_heroes() 
         assert_eq!(state.files[root] == local, pick == "forge");
         assert!(state.files.keys().any(|p| p.ends_with(".vsnd_c")));
         assert_eq!(engine.snapshot().match_state.peers[0].missed_window, pick != "forge");
+        // Source 2 reads the model, then follows its material references in separate requests.
+        let mat_slot = engine.bank.chunks[idx].slots.iter().find(|s| s.path == material).unwrap();
+        let mut mat = vec![0; original.len()];
+        fs.read_node(WinFspNode::Chunk(idx), mat_slot.offset, &mut mat).unwrap();
+        assert_eq!(u16::from_le_bytes([mat[4], mat[5]]), 12, "invalid VRF header after pick={pick}");
+        assert_eq!(mat.as_slice(), original.as_slice());
+        assert_eq!(engine.bank.try_read_chunk_nonblocking(idx, mat_slot.offset, mat.len()).unwrap(), mat);
+        let mut tail = vec![0; local.len() - 16];
+        fs.read_node(WinFspNode::Chunk(idx), slot.offset + 16, &mut tail).unwrap();
+        assert_eq!(tail, local[16..]);
+        if pick != "forge" {
+            engine.on_returned_to_hideout();
+            engine.on_map_loading("start");
+            let staged = &state.files[root];
+            assert_eq!(read_bank_slot_bytes(&engine, "forge", root, staged.len()), staged.as_slice());
+        }
         engine.on_match_ended();
         publisher.confirmed_hero = None;
     }

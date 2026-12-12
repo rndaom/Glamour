@@ -75,6 +75,7 @@ impl Drop for HeroSyncGateGuard<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PeerLayerTrustPolicy {
     pub local_audio: bool,
+    pub cache_only_skin: bool,
     pub visuals_allowed: bool,
     pub audio_allowed: bool,
     pub overall_blocked_reason: Option<&'static str>,
@@ -187,10 +188,8 @@ pub(super) fn peer_layer_trust_policy(
         && !settings.vanilla_when_peer_unmodded;
     let local_skin = (own_pick || pending_pick)
         && super::loadout::resolve_selected_skin_id(st, hero_slug).is_some_and(|id| {
-            own_pick || match st.peer_confirmed_heroes.get(peer_id) {
-                Some(pick) => pick != hero_slug,
-                None => st.library.find_mod(hero_slug, &id).is_some_and(|m| m.pack_hero_count <= 1),
-            }
+            own_pick || (st.peer_confirmed_heroes.get(peer_id).is_none_or(|pick| pick != hero_slug)
+                && st.library.find_mod(hero_slug, &id).is_some_and(|m| m.pack_hero_count <= 1))
         });
     let local_audio = own_pick && super::loadout::resolve_selected_audio_id(st, hero_slug).is_some();
     let is_hidden = is_peer_hidden(settings, peer_id);
@@ -204,14 +203,17 @@ pub(super) fn peer_layer_trust_policy(
     let primary_gb = is_trusted_gamebanana_descriptor(desc);
     let primary_vis_trusted = primary_gb || trusted_peer || settings.allow_stranger_custom_skins;
 
-    let visuals_allowed = desc.has_visuals
-        && !local_skin
+    // Verify the peer's skin while our pick is unknown, but never displace a
+    // dedicated local skin or block its first read on that background download.
+    let fetch_visuals = desc.has_visuals
+        && (!local_skin || pending_pick)
         && !is_hidden
         && !primary_quarantined
         && !prefer_local
         && !primary_streamer_blocked
         && !primary_nsfw_blocked
         && primary_vis_trusted;
+    let visuals_allowed = fetch_visuals && !local_skin;
 
     let (
         audio_allowed,
@@ -277,7 +279,7 @@ pub(super) fn peer_layer_trust_policy(
 
     let overall_blocked_reason = if is_hidden {
         Some("Hidden")
-    } else if visuals_allowed
+    } else if fetch_visuals
         || audio_allowed
         || (desc.audio_layer.is_none() && audio_allowed_if_unmuted)
     {
@@ -303,15 +305,16 @@ pub(super) fn peer_layer_trust_policy(
     };
 
     let wants_primary = if desc.audio_layer.is_some() {
-        visuals_allowed
+        fetch_visuals
     } else {
-        !is_hidden && (visuals_allowed || audio_allowed || audio_allowed_if_unmuted)
+        !is_hidden && (fetch_visuals || audio_allowed || audio_allowed_if_unmuted)
     };
     let wants_audio_layer = desc.audio_layer.is_some() && !is_hidden && audio_allowed;
     let audio_pending_approval = visuals_allowed && audio_blocked_only_by_untrusted;
 
     PeerLayerTrustPolicy {
         local_audio,
+        cache_only_skin: fetch_visuals && local_skin && !audio_allowed,
         visuals_allowed,
         audio_allowed,
         overall_blocked_reason,
@@ -437,7 +440,9 @@ impl GlamourEngine {
                             let already_read = policy.visuals_allowed
                                 && self.bank.was_hero_visual_read(slug);
                             peer.missed_window = !is_direct_mode && already_read;
-                            peer.status = if is_direct_mode {
+                            peer.status = if policy.cache_only_skin {
+                                "Prefer Local".into()
+                            } else if is_direct_mode {
                                 STATIC_MODE_NEEDS_WINFSP.into()
                             } else if already_read {
                                 "Vanilla fallback".into()
@@ -542,6 +547,9 @@ impl GlamourEngine {
                 let _ = self.reapply_hero_audio_only(slug, new_sound_gen);
             } else {
                 let _ = self.reapply_hero_effective_state(slug, new_sound_gen);
+                if hidden == Some(true) || trusted == Some(false) {
+                    self.bank.refresh_model_on_next_read(slug);
+                }
             }
         }
         if bumped_sound {
@@ -584,6 +592,14 @@ impl GlamourEngine {
                 .or_else(|| players.iter().find(|p| p.is_local).and_then(|p| roster_slug(&p.hero_slug)))
                 && st.local_hero_slug.as_deref() != Some(normalized.as_str())
             {
+                // The hideout's lone badge can survive even the first "Map: start"
+                // report. Wait for a changed pick or the multiplayer TopBar.
+                if st.in_match && st.local_hero_slug.is_none()
+                    && st.previous_local_hero.as_ref() == Some(&normalized)
+                    && matches!(players.as_slice(), [only] if only.is_local)
+                {
+                    return to_fetch;
+                }
                 let prev_local = st.local_hero_slug.replace(normalized.clone());
                 eprintln!("[glamour-match] local hero={normalized} model_already_read={}",
                     self.bank.was_hero_visual_read(&normalized));
@@ -678,12 +694,17 @@ impl GlamourEngine {
 
     /// Called when `console.log` prints `Lobby <lid> for Match <mid> created`.
     pub fn on_match_found(&self, match_id: String) -> Duration {
+        let started = Instant::now();
         self.bank.clear_all_sync_gates();
-        self.bank.reset_visual_read_tracker();
+        self.bank.begin_match_visual_reads();
         self.bank.reset_audio_read_tracker();
         self.clear_crash_sentinel();
-        let (wait_ms, epoch, arm_handshake) = {
+        let (wait_ms, epoch, arm_handshake, audio_only) = {
             let mut st = self.state.write().unwrap();
+            // This runs before connecting to the room. Keep the already mounted solo
+            // skins when the match starts with exactly the same visual selection.
+            let keep_skins = !st.in_match && st.peers_by_hero.is_empty()
+                && !st.settings.vanilla_when_peer_unmodded;
             st.match_epoch = st.match_epoch.wrapping_add(1);
             // Bump `model_gen` for any previously mounted peer heroes so back-to-back matches
             // never reuse a stale slot generation or leak Match 1 peer 3D skins into Match 2.
@@ -700,7 +721,7 @@ impl GlamourEngine {
             st.is_local_server = false;
             st.pending_skin_reload = false;
             st.match_id = Some(match_id.clone());
-            st.local_hero_slug = None;
+            st.previous_local_hero = st.local_hero_slug.take();
             st.peers_by_hero.clear();
             st.roster_names_by_hero.clear();
             st.peer_confirmed_heroes.clear();
@@ -709,7 +730,7 @@ impl GlamourEngine {
             // slots (except Windows direct-materialized mode, which remains pinned to r0).
             advance_sound_gen(&mut st);
             let can_hs = st.settings.enabled && st.mount_mode.as_deref() != Some("direct");
-            (st.settings.max_download_wait_ms, st.match_epoch, can_hs)
+            (st.settings.max_download_wait_ms, st.match_epoch, can_hs, keep_skins.then_some(st.sound_gen))
         };
         // Gate model reads before rebuilding large local loadouts.
         let hs_ms = if arm_handshake {
@@ -720,9 +741,16 @@ impl GlamourEngine {
         } else {
             0
         };
-        self.reapply_all_local_loadouts();
+        if let Some(sound_gen) = audio_only {
+            for slug in self.catalog.heroes.keys() {
+                let _ = self.reapply_hero_audio_only(slug, sound_gen);
+            }
+        } else {
+            self.reapply_all_local_loadouts();
+        }
         eprintln!(
-            "[glamour-match] match_found id={match_id} epoch={epoch} handshake_ms={hs_ms} wait_ms={wait_ms}"
+            "[glamour-match] match_found id={match_id} epoch={epoch} handshake_ms={hs_ms} wait_ms={wait_ms} setup_ms={}",
+            started.elapsed().as_millis()
         );
         self.broadcast_snapshot();
         Duration::from_millis(wait_ms)
@@ -740,7 +768,7 @@ impl GlamourEngine {
             if map_name != "dl_hideout" {
                 st.in_hideout_during_match = false;
                 if was_in_hideout_rejoin {
-                    self.bank.reset_visual_read_tracker();
+                    self.bank.begin_match_visual_reads();
                     self.bank.reset_audio_read_tracker();
                     if !is_direct {
                         for peer in st.peers_by_hero.values_mut() {
@@ -868,6 +896,7 @@ impl GlamourEngine {
             st.pending_skin_reload = false;
             st.match_id = None;
             st.local_hero_slug = None;
+            st.previous_local_hero = None;
             st.roster_names_by_hero.clear();
             st.peer_confirmed_heroes.clear();
             st.last_room_peers.clear();
@@ -1264,6 +1293,11 @@ impl GlamourEngine {
                         let g = st.model_gen.entry(slug.clone()).or_insert(0);
                         *g = (*g + 1) % NUM_MODEL_ROTATING_GENS;
                         reapply_stale.push(slug.clone());
+                    } else if visuals_changed && policy.visuals_allowed && !is_direct
+                        && !self.bank.was_hero_visual_read(slug)
+                        && matches!(existing.status.as_str(), "Downloading" | "Verifying")
+                    {
+                        self.bank.begin_hero_sync(slug, deadline);
                     }
                     let primary_requested = existing.primary_requested;
                     existing.primary_requested = policy.wants_primary;
@@ -1281,7 +1315,9 @@ impl GlamourEngine {
                             let already_read = policy.visuals_allowed
                                 && self.bank.was_hero_visual_read(slug);
                             existing.missed_window = !is_direct && already_read;
-                            existing.status = if is_direct {
+                            existing.status = if policy.cache_only_skin {
+                                "Prefer Local".into()
+                            } else if is_direct {
                                 STATIC_MODE_NEEDS_WINFSP.into()
                             } else if already_read {
                                 "Vanilla fallback".into()
@@ -1897,6 +1933,8 @@ impl GlamourEngine {
                         p.audio_pending_approval = policy.audio_pending_approval;
                         p.status = if is_hidden {
                             "Hidden".into()
+                        } else if policy.cache_only_skin {
+                            "Prefer Local".into()
                         } else {
                             "Loaded".into()
                         };
