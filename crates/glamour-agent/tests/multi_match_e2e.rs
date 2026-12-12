@@ -1591,6 +1591,137 @@ fn build_hero_audio_vpk_with_trailing_marker(
 }
 
 #[test]
+fn missing_pack_ids_recover_without_enabling_default_slots_or_disabled_sharing() {
+    let base = unique_temp_dir("updated_pack");
+    let stock = build_synthetic_stock_vpk(&base);
+    let library = base.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    let mut settings = GlamourSettings::default();
+    for slug in ["atlas", "forge", "nano"] {
+        let bytes = build_hero_combined_vpk_bytes(slug, "updated", 2400);
+        std::fs::write(library.join(format!("{slug}.vpk")), bytes).unwrap();
+        settings.local_selected_skin.insert(slug.into(), Some("old-skin".into()));
+        settings.local_selected_audio.insert(slug.into(), Some("old-audio".into()));
+    }
+    settings.local_selected_audio.insert("forge".into(), None);
+    settings.per_hero_share.insert("nano".into(), false);
+    let engine = init_engine(&base, stock, Some(settings));
+    let shared = engine.active_shareable_loadouts();
+    assert!(shared["atlas"].skin.is_some() && shared["atlas"].audio.is_some());
+    assert!(shared["forge"].skin.is_some() && shared["forge"].audio.is_none());
+    assert!(!shared.contains_key("nano"));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn off_pick_audio_survives_confirmation_and_preserves_local_skin() {
+    let base = unique_temp_dir("off_pick_audio");
+    let stock = build_synthetic_stock_vpk(&base);
+    let library = base.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::write(library.join("nano.vpk"), build_hero_skin_vpk_bytes("nano", "local")).unwrap();
+    let engine = init_engine(&base, stock, Some(GlamourSettings {
+        allow_stranger_custom_audio: true,
+        allow_stranger_custom_skins: true,
+        ..Default::default()
+    }));
+    engine.on_match_found("off_pick".into());
+    let (vpk, raw) = build_hero_audio_vpk_bytes("nano", 3200);
+    let sha = sha256_hex(&vpk);
+    let mut mods = BTreeMap::new();
+    for &slug in &TEST_HEROES[..10] {
+        mods.insert(slug.into(), make_descriptor(
+            slug, sha256_hex(slug.as_bytes()), "r2", "Skin", 1234, false, false,
+        ));
+    }
+    let mut audio = make_descriptor("nano", sha.clone(), "r2", "SFX", vpk.len() as u64, false, false);
+    audio.has_audio = true;
+    audio.has_visuals = false;
+    mods.insert("nano".into(), audio);
+    let mut publisher = PeerStateWire {
+        device_id: "publisher".into(),
+        roster_heroes: vec![],
+        confirmed_hero: None,
+        mods,
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    assert_eq!(engine.process_room_state(std::slice::from_ref(&publisher), deadline).len(), 10);
+    assert!(engine.apply_downloaded_peer_mod("nano", &sha, &vpk).unwrap());
+    publisher.confirmed_hero = Some("atlas".into());
+    engine.handle_ui_command(UiCommand::ReportRoster {
+        local_hero_slug: Some("nano".into()),
+        players: vec![RosterPlayerReport {
+            hero_slug: "atlas".into(),
+            player_name: "Publisher".into(),
+            is_local: false,
+            team: "ally".into(),
+        }],
+    }).unwrap();
+    assert!(engine.process_room_state(std::slice::from_ref(&publisher), deadline).is_empty());
+    let snapshot = engine.snapshot();
+    assert_eq!(snapshot.match_state.peers.len(), 10);
+    assert!(snapshot.match_state.peers.iter().all(|p| p.player_name == "Publisher"));
+    let stem = &engine.sound_plans["nano"].stock_to_slot_stem["sounds/abilities/nano/cast.vsnd"];
+    let slot = format!("sounds/glamour/nano/r{}/{stem}_c", snapshot.sound_gen);
+    // CDR rewrites the resource header. Compare the actual PCM stream.
+    let expected = VrfResource::parse(&raw).unwrap().trailing_data;
+    use glamour_vfs::winfsp_fs::{WinFspFsState, WinFspNode};
+    let fs = WinFspFsState::new(Arc::clone(&engine.bank));
+    let idx = engine.bank.chunks.iter().position(|c| c.slug == "nano").unwrap();
+    let node = WinFspNode::Chunk(idx);
+    for generation in 0..4 {
+        let path = format!("sounds/glamour/nano/r{generation}/{stem}_c");
+        let bytes = read_bank_slot_bytes(&engine, "nano", &path, 512 + expected.len());
+        assert_eq!(VrfResource::parse(&bytes).unwrap().trailing_data, expected);
+        let slot = engine.bank.chunks[idx].slots.iter().find(|s| s.path == path).unwrap();
+        let mut windows = vec![0; bytes.len()];
+        let payload = &mut windows[slot.preload_len as usize..];
+        assert_eq!(fs.read_node(node, slot.offset, payload).unwrap(), payload.len());
+        assert_eq!(windows, bytes);
+    }
+    let (_, files) = engine.bank.active_hero_files("nano").unwrap();
+    assert!(files.keys().any(|k| k.ends_with(".vmdl_c")));
+
+    // A second publisher wins only their own hero, independent of room ordering.
+    let mut rival = publisher.clone();
+    rival.device_id = "rival".into();
+    rival.confirmed_hero = Some("forge".into());
+    let changed = engine.process_room_state(&[rival.clone(), publisher.clone()], deadline);
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].0, "forge");
+    assert_eq!(changed[0].1, "rival");
+    assert!(engine.process_room_state(&[publisher, rival], deadline).is_empty());
+    engine.handle_ui_command(UiCommand::SetPeerOverride {
+        peer_id: "rival".into(),
+        hidden: Some(true),
+        muted: None,
+        trusted: None,
+    }).unwrap();
+    let switched = engine.snapshot();
+    assert!(switched.match_state.peers.iter().any(|p| p.hero_slug == "forge" && p.peer_id == "publisher"));
+    // A combined upload must still supply audio when our own skin takes priority.
+    let combined = build_hero_combined_vpk_bytes("nano", "peer", 4200);
+    let combined_sha = sha256_hex(&combined);
+    let mut combo = make_descriptor("nano", combined_sha.clone(), "r2", "Combo", combined.len() as u64, false, false);
+    combo.has_audio = true;
+    let needed = engine.process_room_state(&[PeerStateWire {
+        device_id: "publisher".into(),
+        roster_heroes: vec![],
+        confirmed_hero: Some("atlas".into()),
+        mods: BTreeMap::from([("nano".into(), combo)]),
+    }], deadline);
+    assert_eq!(needed.len(), 1);
+    assert!(engine.apply_downloaded_peer_mod("nano", &combined_sha, &combined).unwrap());
+    let (_, mixed) = engine.bank.active_hero_files("nano").unwrap();
+    let model = files.keys().find(|k| k.ends_with(".vmdl_c")).unwrap();
+    assert_eq!(mixed.get(model), files.get(model));
+    assert!(mixed.keys().any(|k| k.ends_with(".vsnd_c")));
+    engine.process_room_state(&[], deadline);
+    assert!(!engine.bank.has_active_file("nano", &slot));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn granular_stranger_skin_vs_audio_policy_gates_independently() {
     let base = unique_temp_dir("granular_stranger");
     let stock = build_synthetic_stock_vpk(&base);
@@ -2219,6 +2350,74 @@ async fn decoupled_publishing_keeps_gamebanana_skin_and_uploads_audio_layer() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[test]
+fn freeing_local_slots_requests_missing_peer_layers_without_a_room_update() {
+    let base = unique_temp_dir("free_local_slots");
+    let stock = build_synthetic_stock_vpk(&base);
+    let library = base.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::write(library.join("local.vpk"), build_hero_combined_vpk_bytes("nano", "local", 1100)).unwrap();
+    let engine = init_engine(&base, stock, Some(GlamourSettings {
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
+        ..Default::default()
+    }));
+    engine.on_match_found("free_slots".into());
+    engine.handle_ui_command(UiCommand::ReportRoster {
+        local_hero_slug: Some("nano".into()),
+        players: vec![],
+    }).unwrap();
+    let (audio, _) = build_hero_audio_vpk_bytes("nano", 3500);
+    let skin = build_hero_skin_vpk_bytes("nano", "remote");
+    let mut desc = make_descriptor("nano", sha256_hex(&skin), "r2", "Skin", skin.len() as u64, false, false);
+    desc.has_audio = true;
+    desc.audio_layer = Some(AudioLayerDescriptor {
+        slice_sha256: sha256_hex(&audio),
+        source: "r2".into(),
+        gb_mod_id: None,
+        gb_file_id: None,
+        download_url: None,
+        display_name: "Audio".into(),
+        byte_size: audio.len() as u64,
+        nsfw: false,
+        verified_sfw: false,
+        report_count: None,
+    });
+    let room = [PeerStateWire {
+        device_id: "publisher".into(),
+        roster_heroes: vec![],
+        confirmed_hero: Some("atlas".into()),
+        mods: BTreeMap::from([("nano".into(), desc.clone())]),
+    }];
+    let deadline = Instant::now() + Duration::from_secs(3);
+    assert!(engine.process_room_state(&room, deadline).is_empty());
+    for slot in ["audio", "skin"] {
+        let effects = engine.handle_ui_command(UiCommand::SelectLocalMod {
+            hero_slug: "nano".into(),
+            mod_id: None,
+            slot: Some(slot.into()),
+        }).unwrap().into_vec();
+        assert!(effects.iter().any(|e| matches!(e, UiCommandEffect::SyncHeroLoadout(_))));
+        assert!(effects.iter().any(|e| matches!(e, UiCommandEffect::FetchTrustedPeers(v) if v.len() == 1)),
+            "freeing {slot} must schedule a peer fetch");
+        assert!(engine.process_room_state(&room, deadline).is_empty());
+        let plan = engine.peer_fetch_plan(engine.match_epoch(), Some("publisher"), "nano", &desc);
+        assert_eq!(plan.need_primary, slot == "skin");
+        assert_eq!(plan.need_audio_layer, slot == "audio");
+        if slot == "audio" {
+            assert!(engine.apply_downloaded_peer_audio_layer("nano", &sha256_hex(&audio), &audio).unwrap());
+        } else {
+            assert!(engine.apply_downloaded_peer_mod("nano", &sha256_hex(&skin), &skin).unwrap());
+        }
+    }
+    let (_, files) = engine.bank.active_hero_files("nano").unwrap();
+    assert!(files.keys().any(|k| k.ends_with(".vsnd_c")));
+    assert!(files.keys().any(|k| k.ends_with(".vmdl_c")));
+    engine.set_mount_mode("direct");
+    assert_eq!(engine.snapshot().match_state.peers[0].audio_status.as_deref(), Some("Static Mode (Needs WinFsp)"));
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[tokio::test]
 async fn decoupled_audio_first_survives_primary_mount_and_primary_failure_rotates_on_match_end() {
     let base = unique_temp_dir("decoupled_audio_first_race");
@@ -2320,6 +2519,29 @@ async fn decoupled_audio_first_survives_primary_mount_and_primary_failure_rotate
         "primary skin mount must atomically preserve already-mounted decoupled audio_layer"
     );
 
+    // Switching just the audio must invalidate a late result for the previous layer.
+    let mut replacement = desc.clone();
+    let (next_bytes, _) = build_hero_audio_vpk_bytes("nano", 2600);
+    let next_sha = sha256_hex(&next_bytes);
+    replacement.audio_layer.as_mut().unwrap().slice_sha256 = next_sha.clone();
+    let next = engine.process_room_state(
+        &[PeerStateWire {
+            device_id: "peer_audio_first".into(),
+            roster_heroes: vec!["nano".into()],
+            confirmed_hero: Some("nano".into()),
+            mods: BTreeMap::from([("nano".into(), replacement)]),
+        }],
+        Instant::now() + Duration::from_secs(3),
+    );
+    assert_eq!(next.len(), 1);
+    assert!(!engine.apply_downloaded_peer_audio_layer("nano", &audio_sha, &audio_vpk).unwrap());
+    engine.mark_peer_audio_download_failed_for_epoch(
+        epoch1, Some("peer_audio_first"), Some(&skin_sha), "nano", &audio_sha, "Download error",
+    );
+    assert_eq!(engine.snapshot().match_state.peers[0].audio_status.as_deref(), Some("Downloading"));
+    assert!(engine.apply_downloaded_peer_audio_layer("nano", &next_sha, &next_bytes).unwrap());
+    assert_eq!(engine.snapshot().match_state.peers[0].audio_status.as_deref(), Some("Loaded"));
+
     // Match 2: decoupled audio_layer mounts first, then primary skin FAILS ->
     // `mounted_in_bank` must stay true so `on_match_ended()` rotates `sound_gen` cleanly!
     engine.on_match_ended();
@@ -2369,7 +2591,7 @@ async fn decoupled_audio_first_survives_primary_mount_and_primary_failure_rotate
 }
 
 #[tokio::test]
-async fn round2_agent_hide_audio_vanilla_local_confirmed_eviction_muted_unquarantine_and_server_url() {
+async fn round2_agent_hide_audio_vanilla_local_muted_unquarantine_and_server_url() {
     let base = unique_temp_dir("round2_agent_regressions");
     let stock = build_synthetic_stock_vpk(&base);
     let skin_vpk = build_hero_skin_vpk_bytes("nano", "peer_skin");
@@ -2525,7 +2747,7 @@ async fn round2_agent_hide_audio_vanilla_local_confirmed_eviction_muted_unquaran
         "hiding peer must unmount peer audio files"
     );
 
-    // 3. Confirmed vanilla peer on `nano` must evict a prior speculative peer claiming `nano`!
+    // 3. A vanilla player leaves the hero available to another publisher.
     let _ = engine.process_room_state(
         &[
             PeerStateWire {
@@ -2544,13 +2766,13 @@ async fn round2_agent_hide_audio_vanilla_local_confirmed_eviction_muted_unquaran
         Instant::now() + Duration::from_secs(3),
     );
     assert!(
-        !engine
+        engine
             .snapshot()
             .match_state
             .peers
             .iter()
             .any(|p| p.peer_id == "speculative_peer" && p.hero_slug == "nano"),
-        "confirmed vanilla peer must evict speculative peer from nano"
+        "a vanilla peer has no conflicting mod"
     );
 
     // 4. Muted peer with blocked primary + decoupled audio_layer must NOT stay at "Downloading",

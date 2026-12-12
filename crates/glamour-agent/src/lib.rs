@@ -929,7 +929,7 @@ mod tests {
     }
 
     #[test]
-    fn live_rescan_discovers_dropped_vpk_and_roster_filters_peer_downloads() {
+    fn live_rescan_discovers_dropped_vpk_and_roster_preserves_peer_downloads() {
         use crate::config::RosterPlayerReport;
         use crate::engine::UiCommandEffect;
 
@@ -1008,7 +1008,7 @@ mod tests {
             "SelectLocalMod must emit SyncHeroLoadout for live background re-upload"
         );
 
-        // 3. Verify hero_confirmed broadcast on local hero change + 3-way process_room_state filtering.
+        // 3. Verify hero_confirmed broadcast on local hero change + room-wide mod selection.
         let mut confirmed_rx = engine.subscribe_hero_confirmed();
         let _wait = engine.on_match_found("424242".into());
         assert_eq!(engine.local_hero_slug(), None);
@@ -1065,7 +1065,7 @@ mod tests {
         peer_mods.insert("chrono".into(), mk_desc("chrono", '2'));
         peer_mods.insert("inferno".into(), mk_desc("inferno", '3'));
 
-        // With roster reported (`atlas`, `nano`) and peer unconfirmed, strictly filter to roster heroes (`nano` only!).
+        // Roster heroes are queued first, followed by the remaining heroes.
         let needed_roster = engine.process_room_state(
             &[PeerStateWire {
                 device_id: "peer_multi".into(),
@@ -1078,11 +1078,10 @@ mod tests {
         let fetched_roster_slugs: Vec<String> = needed_roster.iter().map(|(s, _, _)| s.clone()).collect();
         assert_eq!(
             fetched_roster_slugs,
-            vec!["nano".to_string()],
-            "unconfirmed peer downloads must filter strictly to match roster heroes"
+            vec!["nano", "chrono", "inferno"]
         );
 
-        // Once peer confirms `chrono`, target ONLY `chrono` and prune earlier speculative `nano` entry!
+        // Confirmation keeps existing downloads in flight.
         let needed_confirmed = engine.process_room_state(
             &[PeerStateWire {
                 device_id: "peer_multi".into(),
@@ -1092,18 +1091,17 @@ mod tests {
             }],
             Instant::now() + Duration::from_secs(3),
         );
-        let fetched_confirmed_slugs: Vec<String> =
-            needed_confirmed.iter().map(|(s, _, _)| s.clone()).collect();
-        assert_eq!(fetched_confirmed_slugs, vec!["chrono".to_string()]);
+        assert!(needed_confirmed.is_empty());
         assert_eq!(engine.peer_confirmed_hero("peer_multi").as_deref(), Some("chrono"));
-        let active_peer_slugs: Vec<String> = engine
+        let mut active_peer_slugs: Vec<String> = engine
             .snapshot()
             .match_state
             .peers
             .iter()
             .map(|p| p.hero_slug.clone())
             .collect();
-        assert_eq!(active_peer_slugs, vec!["chrono".to_string()]);
+        active_peer_slugs.sort();
+        assert_eq!(active_peer_slugs, vec!["chrono", "inferno", "nano"]);
 
         // Pre-roster lobby (before Panorama reports any roster) falls back to all peer.mods.keys().
         let _wait2 = engine.on_match_found("424243".into());
@@ -1766,7 +1764,7 @@ mod tests {
             active_files.keys().take(5).collect::<Vec<_>>()
         );
 
-        // 4. Connected peer playing an unmodded hero (or >6 pre-roster mods) MUST stay visible in UI,
+        // 4. Connected peer playing an unmodded hero MUST stay visible in UI,
         //    and departing peers must be pruned cleanly.
         let mk_desc = |slug: &str, ch: char| HeroModDescriptor {
             hero_slug: slug.into(),
@@ -1792,7 +1790,7 @@ mod tests {
             many_mods.insert((*slug).to_string(), mk_desc(slug, char::from(b'1' + (i as u8))));
         }
 
-        // Pre-roster with >6 mods -> 0 speculative fetches, 1 clean "Waiting" peer card!
+        // All shared audio packs should be queued before the roster arrives.
         let pre_fetch = engine.process_room_state(
             &[PeerStateWire {
                 device_id: "win_friend".into(),
@@ -1802,13 +1800,9 @@ mod tests {
             }],
             Instant::now() + Duration::from_secs(3),
         );
-        assert!(pre_fetch.is_empty(), ">6 pre-roster mods must wait for roster/confirm");
-        let waiting_peers = engine.snapshot().match_state.peers;
-        assert_eq!(waiting_peers.len(), 1);
-        assert_eq!(waiting_peers[0].peer_id, "win_friend");
-        assert_eq!(waiting_peers[0].status, "Waiting");
+        assert_eq!(pre_fetch.len(), many_mods.len());
 
-        // Confirmed unmodded hero (`warden` not in `many_mods`) -> still visible as "No mod"!
+        // Confirming an unmodded hero keeps the other audio packs visible.
         let _ = engine.process_room_state(
             &[PeerStateWire {
                 device_id: "win_friend".into(),
@@ -1819,10 +1813,8 @@ mod tests {
             Instant::now() + Duration::from_secs(3),
         );
         let unmodded_peers = engine.snapshot().match_state.peers;
-        assert_eq!(unmodded_peers.len(), 1);
-        assert_eq!(unmodded_peers[0].peer_id, "win_friend");
-        assert_eq!(unmodded_peers[0].hero_slug, "warden");
-        assert_eq!(unmodded_peers[0].status, "No mod");
+        assert_eq!(unmodded_peers.len(), pre_fetch.len());
+        assert!(unmodded_peers.iter().all(|p| p.peer_id == "win_friend" && p.has_audio));
 
         // Peer disconnects -> pruned from UI completely!
         let _ = engine.process_room_state(&[], Instant::now() + Duration::from_secs(3));

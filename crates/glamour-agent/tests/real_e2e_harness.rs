@@ -1273,11 +1273,11 @@ async fn e2e_real_agents_bidirectional_preload_and_handshake_race() {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 2: Exact Dec 10 Match 1 Repro (>8 mods, late confirm -> honest LATE -> Rejoin -> Match 2 isolation)
+// Scenario 2: Large loadouts, off-pick audio, and match isolation
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn e2e_real_agents_many_mods_late_confirm_honest_reload_and_match2_isolation() {
+async fn e2e_real_agents_many_mods_survive_confirmation_and_clear_on_match_end() {
     if !live_vfs_supported() {
         eprintln!("[real_e2e] skipping: live VFS (FUSE3/WinFsp) unavailable on this host");
         return;
@@ -1295,12 +1295,12 @@ async fn e2e_real_agents_many_mods_late_confirm_honest_reload_and_match2_isolati
     let cit_a = build_synthetic_citadel_dir(&dir_a, SYNTHETIC_HEROES);
     let cit_b = build_synthetic_citadel_dir(&dir_b, SYNTHETIC_HEROES);
 
-    // Player A installs 10 hero mods (> MAX_SPECULATIVE_PRE_ROSTER_MODS = 8), reproducing rndaom's Match 1!
+    // Player A installs 10 hero mods including audio for a hero they will not play.
     for (idx, &slug) in SYNTHETIC_HEROES.iter().take(10).enumerate() {
         let vpk_name = format!("pak{:02}_dir.vpk", idx + 1);
         std::fs::write(
             cit_a.join("addons").join(vpk_name),
-            build_hero_mod_vpk(slug, &format!("mod_multi_{slug}"), (0x30 + idx) as u8, None),
+            build_hero_mod_vpk(slug, &format!("mod_multi_{slug}"), (0x30 + idx) as u8, (slug == "nano").then_some(4400)),
         )
         .unwrap();
     }
@@ -1325,49 +1325,17 @@ async fn e2e_real_agents_many_mods_late_confirm_honest_reload_and_match2_isolati
     agent_b.append_console_line("12/10 19:15:00 Lobby 666000111 for Match 990002 created");
     tokio::time::sleep(Duration::from_millis(600)).await;
 
-    // Deadlock loads `Map: "start"` and reads `drifter.vmdl_c` BEFORE `ReportRoster` confirms Drifter!
-    agent_b.append_console_line("12/10 19:15:01 [Client] Map: \"start\"");
-    let (pre_mat, _, _) = s2_b.inspect_hero_visual_chain("drifter");
-    assert!(
-        !pre_mat.starts_with("models/glamour/"),
-        "before >8-mod hero confirmation, Player B's initial load reads vanilla drifter"
-    );
-
-    // Safe non-mounting background pre-download: reading `drifter.vmdl_c` while Player A is
-    // unconfirmed caches the verified blob on disk WITHOUT mounting it onto `drifter`!
-    let cached_blobs_dir = {
-        #[cfg(target_os = "windows")]
-        {
-            dir_b.join("localappdata/Glamour/cache/blobs")
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            dir_b.join("cache/glamour/blobs")
-        }
-    };
-    let mut saw_prefetched_blob = false;
-    for _ in 0..50 {
-        if let Ok(rd) = std::fs::read_dir(&cached_blobs_dir)
-            && rd
-                .flatten()
-                .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("vpk"))
-        {
-            saw_prefetched_blob = true;
+    for _ in 0..100 {
+        let snap = agent_b.state().await;
+        if snap.match_state.peers.iter().filter(|p| p.status == "Loaded").count() == 10 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(
-        saw_prefetched_blob,
-        "reading unconfirmed drifter.vmdl_c during Map: start must pre-download blob to {}\nLogs B:\n{}",
-        cached_blobs_dir.display(),
-        agent_b.read_logs()
-    );
-    let (still_vanilla_mat, _, _) = s2_b.inspect_hero_visual_chain("drifter");
-    assert!(
-        !still_vanilla_mat.starts_with("models/glamour/"),
-        "background prefetch MUST NOT mount onto unconfirmed drifter before hero confirmation"
-    );
+    let before = agent_b.state().await;
+    assert_eq!(before.match_state.peers.iter().filter(|p| p.status == "Loaded").count(), 10,
+        "all ten mods should load before confirmation\n{}", agent_b.read_logs());
+    assert_eq!(s2_b.inspect_hero_audio_sample("nano", before.sound_gen), 4400);
 
     // Now Player A's Panorama `#TopBar` reports local hero `drifter` (just like Match 1 at T+16s!).
     agent_a
@@ -1382,65 +1350,16 @@ async fn e2e_real_agents_many_mods_late_confirm_honest_reload_and_match2_isolati
         })
         .await;
 
-    // Wait for Player B to download & mount Player A's Drifter skin.
-    let mut saw_late = false;
-    for _ in 0..100 {
-        let snap = agent_b.state().await;
-        if let Some(p) = snap.match_state.peers.iter().find(|p| p.hero_slug == "drifter")
-            && (p.status == "Vanilla fallback" || p.status == "Loaded")
-        {
-            // CRITICAL ASSERTION: MUST report `missedWindow == true` + `Vanilla fallback` (NEVER fake green `Loaded`!)
-            assert!(
-                p.missed_window,
-                "Player B MUST honestly report missedWindow=true after drifter.vmdl_c was already read! status={}\nLogs B:\n{}",
-                p.status,
-                agent_b.read_logs()
-            );
-            assert_eq!(p.status, "Vanilla fallback");
-            saw_late = true;
+    for _ in 0..80 {
+        if agent_b.read_logs().contains("hero=drifter mods=10") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(
-        saw_late,
-        "Player B did not finish late drifter download\nLogs B:\n{}",
-        agent_b.read_logs()
-    );
-
-    // Player B clicks "Disconnect & Reload Skins": visits `dl_hideout`, reconnects to the
-    // dedicated match server (`ConnectToAddress` + `CL: Connected to`), then loads `Map: "start"`!
-    agent_b.append_console_line("12/10 19:15:20 Loading map \"dl_hideout\"");
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    agent_b.append_console_line(
-        "12/10 19:15:21 CCitadelClientGCSystem::ConnectToAddress( =[A:1:83559427:52896] )",
-    );
-    agent_b.append_console_line(
-        "12/10 19:15:21 [Client] CL:  Connected to '=[A:1:83559427:52896]'",
-    );
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    agent_b.append_console_line("12/10 19:15:22 [Client] Map: \"start\"");
-
-    // Wait for rejoin promotion (`missedWindow -> false`, `status -> Loaded`).
-    let mut promoted = false;
-    for _ in 0..40 {
-        let snap = agent_b.state().await;
-        if let Some(p) = snap.match_state.peers.iter().find(|p| p.hero_slug == "drifter")
-            && p.status == "Loaded"
-            && !p.missed_window
-        {
-            promoted = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        promoted,
-        "rejoining match map must promote late peer to Loaded with missedWindow=false\nLogs B:\n{}",
-        agent_b.read_logs()
-    );
-
-    // Reading `drifter` on the EXACT SAME HELD OS HANDLE must now serve Player A's Drifter skin + texture!
+    assert!(agent_b.read_logs().contains("hero=drifter mods=10"));
+    let after = agent_b.state().await;
+    assert_eq!(after.match_state.peers.len(), 10);
+    assert_eq!(s2_b.inspect_hero_audio_sample("nano", after.sound_gen), 4400);
     let (rejoin_mat, rejoin_var, rejoin_tex) = s2_b.inspect_hero_visual_chain("drifter");
     assert!(rejoin_mat.starts_with("models/glamour/drifter/r"));
     assert_eq!(rejoin_var, "mod_multi_drifter");

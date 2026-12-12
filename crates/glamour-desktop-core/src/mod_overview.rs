@@ -21,7 +21,7 @@ use glamour_vrf::sound_switch::HeroSoundSlotPlan;
 use glamour_vrf::vpk::{VPK_SIGNATURE, VpkArchive};
 use glamour_vrf::vrf::VrfResource;
 
-use crate::runtime_status::forward_live_command;
+use crate::runtime_status::forward_config_command;
 use crate::{Error, Result};
 
 static PORTRAIT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -409,30 +409,12 @@ fn resolve_offline_selected_skin_id(
     library: &LocalModLibrary,
     slug: &str,
 ) -> Option<String> {
-    if let Some(explicit) = settings.local_selected_skin.get(slug) {
-        return explicit
-            .as_deref()
-            .filter(|id| {
-                library
-                    .find_mod(slug, id)
-                    .is_some_and(|m| !m.corrupt && m.has_visuals)
-            })
-            .map(str::to_string);
-    }
-    if let Some(legacy) = settings.local_selected_mod.get(slug) {
-        return match legacy {
-            None => None,
-            Some(id) => library
-                .find_mod(slug, id)
-                .filter(|m| !m.corrupt && m.has_visuals)
-                .map(|m| m.id.clone()),
-        };
-    }
-    let list = library.by_hero.get(slug)?;
-    list.iter()
-        .find(|m| !m.corrupt && m.has_visuals && m.pack_hero_count <= 1)
-        .or_else(|| list.iter().find(|m| !m.corrupt && m.has_visuals))
-        .map(|m| m.id.clone())
+    library.selected_slot_id(
+        slug,
+        settings.local_selected_skin.get(slug)
+            .or_else(|| settings.local_selected_mod.get(slug)),
+        |m| m.has_visuals,
+    )
 }
 
 fn resolve_offline_selected_audio_id(
@@ -440,30 +422,12 @@ fn resolve_offline_selected_audio_id(
     library: &LocalModLibrary,
     slug: &str,
 ) -> Option<String> {
-    if let Some(explicit) = settings.local_selected_audio.get(slug) {
-        return explicit
-            .as_deref()
-            .filter(|id| {
-                library
-                    .find_mod(slug, id)
-                    .is_some_and(|m| !m.corrupt && m.has_audio)
-            })
-            .map(str::to_string);
-    }
-    if let Some(legacy) = settings.local_selected_mod.get(slug) {
-        return match legacy {
-            None => None,
-            Some(id) => library
-                .find_mod(slug, id)
-                .filter(|m| !m.corrupt && m.has_audio)
-                .map(|m| m.id.clone()),
-        };
-    }
-    let list = library.by_hero.get(slug)?;
-    list.iter()
-        .find(|m| !m.corrupt && m.has_audio && m.pack_hero_count <= 1)
-        .or_else(|| list.iter().find(|m| !m.corrupt && m.has_audio))
-        .map(|m| m.id.clone())
+    library.selected_slot_id(
+        slug,
+        settings.local_selected_audio.get(slug)
+            .or_else(|| settings.local_selected_mod.get(slug)),
+        |m| m.has_audio,
+    )
 }
 
 /// Validates a `.vpk` file (extension + `0x55AA1234` magic + readable header) and copies it
@@ -725,7 +689,7 @@ pub async fn update_settings_and_sync(
 ) -> Result<SettingsUpdateResult> {
     let settings = apply_settings_patch_offline(config_dir, &patch)?;
     let cmd = serde_json::to_value(UiCommand::UpdateSettings { patch })?;
-    let forwarded_live = forward_live_command(&cmd).await.unwrap_or(false);
+    let forwarded_live = forward_config_command(config_dir, &cmd).await.unwrap_or(false);
     Ok(SettingsUpdateResult {
         settings,
         forwarded_live,
@@ -836,7 +800,7 @@ pub async fn select_hero_slot(
         mod_id: mod_id.clone(),
         slot: Some(norm_slot.to_string()),
     })?;
-    let forwarded_live = forward_live_command(&cmd).await.unwrap_or(false);
+    let forwarded_live = forward_config_command(config_dir, &cmd).await.unwrap_or(false);
 
     Ok(SlotSelectResult {
         hero_slug: slug,
@@ -956,7 +920,7 @@ pub async fn select_global_pack(
         slot: Some(norm_slot.to_string()),
         override_custom,
     })?;
-    Ok(forward_live_command(&cmd).await.unwrap_or(false))
+    Ok(forward_config_command(config_dir, &cmd).await.unwrap_or(false))
 }
 
 /// Updates per-hero `share_mine` (`per_hero_share`) and/or `see_others` (`!per_hero_prefer_local`)
@@ -1037,7 +1001,7 @@ pub async fn set_peer_override(
         muted,
         trusted,
     })?;
-    let forwarded_live = forward_live_command(&cmd).await.unwrap_or(false);
+    let forwarded_live = forward_config_command(config_dir, &cmd).await.unwrap_or(false);
     Ok(SettingsUpdateResult {
         settings,
         forwarded_live,
@@ -1167,7 +1131,7 @@ pub async fn add_trusted_peer(
         muted: None,
         trusted: Some(true),
     })?;
-    let forwarded_live = forward_live_command(&cmd).await.unwrap_or(false);
+    let forwarded_live = forward_config_command(config_dir, &cmd).await.unwrap_or(false);
     Ok(SettingsUpdateResult {
         settings,
         forwarded_live,
@@ -1198,7 +1162,7 @@ pub async fn remove_trusted_peer(config_dir: &Path, peer_id: &str) -> Result<boo
             muted: None,
             trusted: Some(false),
         })?;
-        let _ = forward_live_command(&cmd).await;
+        let _ = forward_config_command(config_dir, &cmd).await;
     }
     Ok(removed)
 }

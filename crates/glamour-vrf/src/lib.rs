@@ -1365,6 +1365,7 @@ mod tests {
         let plan_vrf = VrfResource::parse(&lazy_plan.compiled_soundevents).unwrap();
         let plan_doc = Kv3Document::parse(&plan_vrf.blocks[0].data).unwrap();
         let ev = plan_doc.root.get("hero.cast").unwrap();
+        assert_eq!(ev.get("vsnd_files_track_01"), ev.get("vsnd_files_r0"));
         for g in 0..4u8 {
             let f = ev.get(&format!("vsnd_files_r{g}")).expect("all 4 r0..r3 must be populated");
             assert_eq!(f.flag, 1);

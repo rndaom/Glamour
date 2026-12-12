@@ -130,10 +130,11 @@ export function HealthView({
   const hasLiveRuntimeCheck = checks.some((c) => c.id === 'live_runtime' && c.status !== 'pass');
   const liveAlertCount = !hasLiveRuntimeCheck && (liveDirectMode || liveStaleAgent) ? 1 : 0;
   const problems = checks.filter((c) => c.status !== 'pass').length + liveAlertCount;
+  const serverChecked = checks.some((c) => c.id === 'network_server' || c.id === 'sync_relay');
   const verdict = !report
     ? 'Checking\u2026'
     : problems === 0
-      ? 'Everything looks ready'
+      ? (serverChecked ? 'Health checks passed' : 'Local checks passed')
       : problems === 1
         ? '1 item needs attention'
         : `${problems} items need attention`;
@@ -166,7 +167,9 @@ export function HealthView({
               {!report
                 ? 'Checking Deadlock, Steam, and your mod setup\u2026'
                 : problems === 0
-                  ? 'Deadlock, Steam and your mods are set up the way Glamour needs.'
+                  ? (serverChecked
+                      ? 'Glamour can reach the sync server.'
+                      : 'Turn on “Include server check” and run again to check connectivity.')
                   : 'Each one below says what is wrong and how to fix it.'}
             </p>
           </div>

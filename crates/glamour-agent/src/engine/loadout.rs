@@ -600,12 +600,14 @@ impl GlamourEngine {
             let mut peer_visuals_active: Option<String> = None;
             let p_audio = st.peers_by_hero.get(hero_slug).and_then(|p| {
                 let policy = super::peer_sync::peer_layer_trust_policy(
-                    &st.settings,
+                    &st,
                     hero_slug,
                     &p.peer_id,
                     &p.descriptor,
                 );
-                if p.mounted_in_bank && policy.visuals_allowed && p.verified {
+                if p.mounted_in_bank && policy.visuals_allowed && p.verified && !policy.local_audio
+                    && (p.descriptor.has_audio || p.descriptor.audio_layer.is_some())
+                {
                     peer_visuals_active = Some(p.descriptor.display_name.clone());
                 }
                 if !policy.audio_allowed {
@@ -771,7 +773,7 @@ impl GlamourEngine {
                 let mg = *st.model_gen.get(hero_slug).unwrap_or(&0);
                 let p_info = st.peers_by_hero.get(hero_slug).and_then(|p| {
                     let policy = super::peer_sync::peer_layer_trust_policy(
-                        &st.settings,
+                        &st,
                         hero_slug,
                         &p.peer_id,
                         &p.descriptor,
@@ -797,7 +799,8 @@ impl GlamourEngine {
                     if skin_path.is_none() && audio_path.is_none() {
                         return None;
                     }
-                    Some((skin_path, audio_path, p.descriptor.display_name.clone()))
+                    let skin_only = policy.local_audio || (!p.descriptor.has_audio && p.descriptor.audio_layer.is_none());
+                    Some((skin_path, audio_path, p.descriptor.display_name.clone(), skin_only))
                 });
 
                 let allow_local = !st.in_match
@@ -850,7 +853,7 @@ impl GlamourEngine {
                 return Ok(());
             }
 
-            if let Some((skin_path, audio_path, label)) = peer_info {
+            if let Some((skin_path, audio_path, label, skin_only)) = peer_info {
                 let skin_vpk = skin_path
                     .as_deref()
                     .and_then(|p| VpkArchive::open_untrusted_inline(p, MAX_UNTRUSTED_VPK_BYTES).ok());
@@ -870,13 +873,13 @@ impl GlamourEngine {
                 if skin_vpk.is_some() || audio_vpk_ref.is_some() {
                     match self.apply_hero_vpks(
                         hero_slug,
-                        skin_vpk.as_ref(),
-                        audio_vpk_ref,
+                        skin_vpk.as_ref().or(local_skin_vpk.as_deref()),
+                        if skin_only { local_audio_vpk.as_deref() } else { audio_vpk_ref },
                         &label,
                         model_gen,
                         cur_sg,
                         Some(expected_epoch),
-                        true,
+                        !skin_only,
                     ) {
                         Ok(ApplyHeroVpkOutcome::Applied) => {
                             self.set_peer_mounted_flag(hero_slug, true);
@@ -1047,57 +1050,19 @@ fn normalize_slot_arg(slot: Option<&str>) -> Result<&'static str> {
 }
 
 pub(super) fn resolve_selected_skin_id(st: &MutableState, slug: &str) -> Option<String> {
-    if let Some(explicit) = st.settings.local_selected_skin.get(slug) {
-        return explicit
-            .as_deref()
-            .filter(|id| {
-                st.library
-                    .find_mod(slug, id)
-                    .is_some_and(|m| !m.corrupt && m.has_visuals)
-            })
-            .map(str::to_string);
-    }
-    if let Some(legacy) = st.settings.local_selected_mod.get(slug) {
-        return match legacy {
-            None => None,
-            Some(id) => st
-                .library
-                .find_mod(slug, id)
-                .filter(|m| !m.corrupt && m.has_visuals)
-                .map(|m| m.id.clone()),
-        };
-    }
-    let list = st.library.by_hero.get(slug)?;
-    list.iter()
-        .find(|m| !m.corrupt && m.has_visuals && m.pack_hero_count <= 1)
-        .or_else(|| list.iter().find(|m| !m.corrupt && m.has_visuals))
-        .map(|m| m.id.clone())
+    st.library.selected_slot_id(
+        slug,
+        st.settings.local_selected_skin.get(slug)
+            .or_else(|| st.settings.local_selected_mod.get(slug)),
+        |m| m.has_visuals,
+    )
 }
 
 pub(super) fn resolve_selected_audio_id(st: &MutableState, slug: &str) -> Option<String> {
-    if let Some(explicit) = st.settings.local_selected_audio.get(slug) {
-        return explicit
-            .as_deref()
-            .filter(|id| {
-                st.library
-                    .find_mod(slug, id)
-                    .is_some_and(|m| !m.corrupt && m.has_audio)
-            })
-            .map(str::to_string);
-    }
-    if let Some(legacy) = st.settings.local_selected_mod.get(slug) {
-        return match legacy {
-            None => None,
-            Some(id) => st
-                .library
-                .find_mod(slug, id)
-                .filter(|m| !m.corrupt && m.has_audio)
-                .map(|m| m.id.clone()),
-        };
-    }
-    let list = st.library.by_hero.get(slug)?;
-    list.iter()
-        .find(|m| !m.corrupt && m.has_audio && m.pack_hero_count <= 1)
-        .or_else(|| list.iter().find(|m| !m.corrupt && m.has_audio))
-        .map(|m| m.id.clone())
+    st.library.selected_slot_id(
+        slug,
+        st.settings.local_selected_audio.get(slug)
+            .or_else(|| st.settings.local_selected_mod.get(slug)),
+        |m| m.has_audio,
+    )
 }

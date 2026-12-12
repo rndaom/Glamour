@@ -1085,6 +1085,7 @@ async fn health_check_appends_desktop_checks_redacts_report_and_remediates() {
     })
     .await;
 
+    assert!(!report.checks.iter().any(|c| matches!(c.id.as_str(), "network_server" | "network_bridge")));
     assert!(report.checks.iter().any(|c| c.id == "steam_install"));
     let launch_check = report
         .checks
@@ -1536,6 +1537,7 @@ async fn add_and_remove_trusted_peer_validates_friend_code_and_persists_names() 
     )
     .await
     .unwrap();
+    assert!(!added.forwarded_live, "temporary profiles must not change live trust");
     assert!(added.settings.trusted_peers.contains(&friend_code_lower));
     assert!(added.settings.hidden_peers.contains(&friend_code_lower));
     assert_eq!(

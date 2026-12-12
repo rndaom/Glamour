@@ -132,6 +132,8 @@ struct ActivePeerRecord {
     player_name: String,
     descriptor: HeroModDescriptor,
     status: String,
+    /// When false, status may describe only the independent audio layer.
+    primary_requested: bool,
     missed_window: bool,
     cached_vpk_path: Option<PathBuf>,
     /// True ONLY after the primary cached peer VPK passed `validate_hero_files` and Audio CDR.
@@ -608,7 +610,7 @@ impl GlamourEngine {
         }
         let Some(rec) = st.peers_by_hero.get(hero_slug) else {
             let pid = peer_id.unwrap_or("");
-            let policy = peer_sync::peer_layer_trust_policy(&st.settings, hero_slug, pid, desc);
+            let policy = peer_sync::peer_layer_trust_policy(&st, hero_slug, pid, desc);
             return PeerFetchPlan {
                 need_primary: policy.wants_primary,
                 need_audio_layer: policy.wants_audio_layer,
@@ -633,7 +635,7 @@ impl GlamourEngine {
             };
         }
         let policy = peer_sync::peer_layer_trust_policy(
-            &st.settings,
+            &st,
             hero_slug,
             &rec.peer_id,
             &rec.descriptor,
@@ -647,7 +649,9 @@ impl GlamourEngine {
                 .is_some_and(|p| p.exists());
         PeerFetchPlan {
             need_primary: policy.wants_primary && !primary_ready,
-            need_audio_layer: policy.wants_audio_layer && !audio_ready,
+            need_audio_layer: policy.wants_audio_layer && !audio_ready
+                && rec.descriptor.audio_layer.as_ref().map(|a| &a.slice_sha256)
+                    == desc.audio_layer.as_ref().map(|a| &a.slice_sha256),
         }
     }
 

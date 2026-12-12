@@ -537,6 +537,8 @@ pub struct UiPeerEntry {
     #[serde(default)]
     pub audio_pending_approval: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_layer_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_layer_bytes: Option<u64>,

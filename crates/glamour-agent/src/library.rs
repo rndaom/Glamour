@@ -843,6 +843,27 @@ impl LocalModLibrary {
             .find(|m| m.id == mod_id)
     }
 
+    /// A saved null means vanilla. A missing slice ID can result from updating a pack,
+    /// so resolve it the same way as a fresh install without rewriting the saved choice.
+    pub fn selected_slot_id(
+        &self,
+        slug: &str,
+        selection: Option<&Option<String>>,
+        supports: fn(&LocalHeroMod) -> bool,
+    ) -> Option<String> {
+        let list = self.by_hero.get(slug)?;
+        if let Some(saved) = selection {
+            let id = saved.as_deref()?;
+            if let Some(found) = self.find_mod(slug, id) {
+                return (!found.corrupt && supports(found)).then(|| found.id.clone());
+            }
+        }
+        list.iter()
+            .filter(|m| !m.corrupt && supports(m))
+            .min_by_key(|m| m.pack_hero_count > 1)
+            .map(|m| m.id.clone())
+    }
+
     pub fn find_universal_pack(&self, pack_id: &str) -> Option<&LocalUniversalPack> {
         self.universal_packs.iter().find(|p| p.pack_id == pack_id)
     }

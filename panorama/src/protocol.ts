@@ -155,6 +155,7 @@ export interface MatchPeerState {
   byteSize?: number;
   reportCount?: number;
   audioPendingApproval?: boolean;
+  audioStatus?: string | null;
   audioLayerName?: string | null;
   audioLayerBytes?: number | null;
 }
@@ -536,6 +537,7 @@ function normalizeMatchPeer(raw: unknown): MatchPeerState | null {
   const rawByteSize = raw.byteSize ?? raw.byte_size;
   const rawReportCount = raw.reportCount ?? raw.report_count;
   const rawAudioPending = raw.audioPendingApproval ?? raw.audio_pending_approval;
+  const rawAudioStatus = raw.audioStatus ?? raw.audio_status;
   const rawAudioLayerName = raw.audioLayerName ?? raw.audio_layer_name;
   const rawAudioLayerBytes = raw.audioLayerBytes ?? raw.audio_layer_bytes;
 
@@ -565,6 +567,7 @@ function normalizeMatchPeer(raw: unknown): MatchPeerState | null {
         ? Math.floor(rawReportCount)
         : 0,
     audioPendingApproval: typeof rawAudioPending === 'boolean' ? rawAudioPending : false,
+    audioStatus: typeof rawAudioStatus === 'string' ? rawAudioStatus : null,
     audioLayerName:
       typeof rawAudioLayerName === 'string' && rawAudioLayerName.trim()
         ? rawAudioLayerName.trim()

@@ -4599,16 +4599,17 @@ impl SyncClient {
         peer_id: Option<String>,
         descriptor_sha: String,
         hero_slug: String,
-        applied_audio_sha: String,
-        vpk_bytes: Vec<u8>,
+        wire_audio_sha: String,
+        (applied_audio_sha, vpk_bytes): (String, Vec<u8>),
     ) -> Result<bool, PeerDownloadError> {
         let engine = Arc::clone(&self.engine);
         tokio::task::spawn_blocking(move || {
-            engine.apply_downloaded_peer_audio_layer_for_epoch(
-                req_epoch,
+            engine.apply_downloaded_peer_audio_layer_inner(
+                Some(req_epoch),
                 peer_id.as_deref(),
                 Some(&descriptor_sha),
                 &hero_slug,
+                &wire_audio_sha,
                 &applied_audio_sha,
                 &vpk_bytes,
             )
@@ -4643,7 +4644,7 @@ impl SyncClient {
                                 descriptor_sha.to_string(),
                                 hero_slug.to_string(),
                                 expected_audio_sha.to_string(),
-                                bytes,
+                                (expected_audio_sha.to_string(), bytes),
                             )
                             .await
                         {
@@ -4682,8 +4683,8 @@ impl SyncClient {
                                 peer_id.map(str::to_string),
                                 descriptor_sha.to_string(),
                                 hero_slug.to_string(),
-                                derived_sha.clone(),
-                                bytes,
+                                expected_audio_sha.to_string(),
+                                (derived_sha.clone(), bytes),
                             )
                             .await
                         {
@@ -4718,6 +4719,7 @@ impl SyncClient {
                 peer_id,
                 Some(descriptor_sha),
                 hero_slug,
+                &audio_layer.slice_sha256,
                 "Blocked: Hash Mismatch",
             );
             return Err(PeerDownloadError::InvalidHash(
@@ -4728,7 +4730,7 @@ impl SyncClient {
         let dedup_key = (
             req_epoch,
             hero_slug.to_string(),
-            format!("audio:{expected_audio_sha}"),
+            format!("audio:{descriptor_sha}:{expected_audio_sha}"),
             peer_id.map(str::to_string),
         );
         let _dl_guard = {
@@ -4804,6 +4806,7 @@ impl SyncClient {
                     peer_id,
                     Some(descriptor_sha),
                     hero_slug,
+                    &audio_layer.slice_sha256,
                     "Blocked: Unsafe URL",
                 );
                 return Err(PeerDownloadError::UnsafeUrl(reason));
@@ -4826,6 +4829,7 @@ impl SyncClient {
                     peer_id,
                     Some(descriptor_sha),
                     hero_slug,
+                    &audio_layer.slice_sha256,
                     status,
                 );
                 return Err(PeerDownloadError::Unavailable(status.into()));
@@ -4876,8 +4880,8 @@ impl SyncClient {
                                     peer_id.map(str::to_string),
                                     descriptor_sha.to_string(),
                                     hero_slug.to_string(),
-                                    applied_sha.clone(),
-                                    resolved.vpk_bytes,
+                                    expected_audio_sha.to_string(),
+                                    (applied_sha.clone(), resolved.vpk_bytes),
                                 )
                                 .await
                             {
@@ -4908,6 +4912,7 @@ impl SyncClient {
                             peer_id,
                             Some(descriptor_sha),
                             hero_slug,
+                            &audio_layer.slice_sha256,
                             "Blocked: Unsafe Archive",
                         );
                         return Err(PeerDownloadError::UnsafeArchive(msg));
@@ -4930,6 +4935,7 @@ impl SyncClient {
                     peer_id,
                     Some(descriptor_sha),
                     hero_slug,
+                    &audio_layer.slice_sha256,
                     "Blocked: Unsafe URL",
                 );
                 return Err(PeerDownloadError::UnsafeUrl(reason));
@@ -4940,6 +4946,7 @@ impl SyncClient {
                     peer_id,
                     Some(descriptor_sha),
                     hero_slug,
+                    &audio_layer.slice_sha256,
                     "Blocked: Unsafe URL",
                 );
                 return Err(PeerDownloadError::BlockedRedirect(reason));
@@ -4987,6 +4994,7 @@ impl SyncClient {
                         peer_id,
                         Some(descriptor_sha),
                         hero_slug,
+                        &audio_layer.slice_sha256,
                         "Blocked: Oversized",
                     );
                     return Err(PeerDownloadError::Oversized);
@@ -4997,6 +5005,7 @@ impl SyncClient {
                         peer_id,
                         Some(descriptor_sha),
                         hero_slug,
+                        &audio_layer.slice_sha256,
                         "Blocked: Unsafe URL",
                     );
                     return Err(PeerDownloadError::UnsafeUrl(reason));
@@ -5007,6 +5016,7 @@ impl SyncClient {
                         peer_id,
                         Some(descriptor_sha),
                         hero_slug,
+                        &audio_layer.slice_sha256,
                         "Blocked: Unsafe URL",
                     );
                     return Err(PeerDownloadError::BlockedRedirect(reason));
@@ -5025,6 +5035,7 @@ impl SyncClient {
                     peer_id,
                     Some(descriptor_sha),
                     hero_slug,
+                    &audio_layer.slice_sha256,
                     "Blocked: Hash Mismatch",
                 );
                 Err(PeerDownloadError::HashMismatch)
@@ -5035,6 +5046,7 @@ impl SyncClient {
                     peer_id,
                     Some(descriptor_sha),
                     hero_slug,
+                    &audio_layer.slice_sha256,
                     "Blocked: Oversized",
                 );
                 Err(PeerDownloadError::Oversized)
@@ -5045,6 +5057,7 @@ impl SyncClient {
                     peer_id,
                     Some(descriptor_sha),
                     hero_slug,
+                    &audio_layer.slice_sha256,
                     "Vanilla fallback",
                 );
                 Err(PeerDownloadError::Unavailable(reason))
@@ -5075,6 +5088,7 @@ impl SyncClient {
                     peer_id,
                     Some(descriptor_sha),
                     hero_slug,
+                    expected_audio_sha,
                     "Blocked: Oversized",
                 );
                 return Err(PeerDownloadError::Oversized);
@@ -5085,6 +5099,7 @@ impl SyncClient {
                     peer_id,
                     Some(descriptor_sha),
                     hero_slug,
+                    expected_audio_sha,
                     "Blocked: Unsafe URL",
                 );
                 return Err(PeerDownloadError::UnsafeUrl(reason));
@@ -5095,6 +5110,7 @@ impl SyncClient {
                     peer_id,
                     Some(descriptor_sha),
                     hero_slug,
+                    expected_audio_sha,
                     "Blocked: Unsafe URL",
                 );
                 return Err(PeerDownloadError::BlockedRedirect(reason));
@@ -5105,6 +5121,7 @@ impl SyncClient {
                     peer_id,
                     Some(descriptor_sha),
                     hero_slug,
+                    expected_audio_sha,
                     "Vanilla fallback",
                 );
                 return Err(PeerDownloadError::Unavailable(format!("HTTP {code}")));
@@ -5115,6 +5132,7 @@ impl SyncClient {
                     peer_id,
                     Some(descriptor_sha),
                     hero_slug,
+                    expected_audio_sha,
                     "Vanilla fallback",
                 );
                 return Err(PeerDownloadError::Unavailable(msg));
@@ -5153,6 +5171,7 @@ impl SyncClient {
                 peer_id,
                 Some(descriptor_sha),
                 hero_slug,
+                expected_audio_sha,
                 "Blocked: Corrupt VPK",
             );
             return Err(PeerDownloadError::CorruptVpk(
@@ -5166,6 +5185,7 @@ impl SyncClient {
                 peer_id,
                 Some(descriptor_sha),
                 hero_slug,
+                expected_audio_sha,
                 "Blocked: Hash Mismatch",
             );
             return Err(PeerDownloadError::HashMismatch);
@@ -5184,6 +5204,7 @@ impl SyncClient {
                         peer_id,
                         Some(descriptor_sha),
                         hero_slug,
+                        expected_audio_sha,
                         "Blocked: Corrupt VPK",
                     );
                     PeerDownloadError::CorruptVpk(format!("SYNC decode worker failed: {e}"))
@@ -5194,6 +5215,7 @@ impl SyncClient {
                         peer_id,
                         Some(descriptor_sha),
                         hero_slug,
+                        expected_audio_sha,
                         "Blocked: Corrupt VPK",
                     );
                     PeerDownloadError::CorruptVpk(e.to_string())
@@ -5205,6 +5227,7 @@ impl SyncClient {
                         peer_id,
                         Some(descriptor_sha),
                         hero_slug,
+                        expected_audio_sha,
                         "Blocked: Corrupt VPK",
                     );
                     return Err(PeerDownloadError::CorruptVpk(
@@ -5223,8 +5246,8 @@ impl SyncClient {
                 peer_id.map(str::to_string),
                 descriptor_sha.to_string(),
                 hero_slug.to_string(),
-                applied_sha.clone(),
-                vpk_bytes,
+                expected_audio_sha.to_string(),
+                (applied_sha.clone(), vpk_bytes),
             )
             .await
         {

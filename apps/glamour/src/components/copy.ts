@@ -177,7 +177,7 @@ interface CheckCopy {
 const CHECK_COPY: Readonly<Record<string, CheckCopy>> = {
   deadlock_install: { name: 'Deadlock', ok: 'Installed and found.' },
   gameinfo_gi: { name: 'Game mod list', ok: 'Clean, and other HUD mods are untouched.' },
-  mount_backend: { name: 'Mod loading', ok: 'Ready to load other players\u2019 mods live.' },
+  mount_backend: { name: 'Mod loading', ok: 'Live loading support is installed.' },
   vfs_mount: { name: 'Mod loading', ok: 'Ready to load mods while you play.' },
   panorama_ui: { name: 'In-game menu', ok: 'Installed.' },
   local_mods: { name: 'Your mods', ok: 'Checked and safe to share.' },
@@ -186,7 +186,7 @@ const CHECK_COPY: Readonly<Record<string, CheckCopy>> = {
   steam_launch_options: { name: 'Steam launch option', ok: 'Glamour starts with Deadlock.' },
   runtime_bundle: { name: 'Glamour game files', ok: 'Up to date.' },
   live_runtime: { name: 'Live session', ok: 'Running the current version with live mod loading.' },
-  network_bridge: { name: 'Local bridge', ok: 'Reachable on this computer.' },
+  network_bridge: { name: 'Web bridge', ok: 'Reachable.' },
   network_server: { name: 'Sync server', ok: 'Reachable.' },
   sync_relay: { name: 'Sync server', ok: 'Reachable.' },
 };

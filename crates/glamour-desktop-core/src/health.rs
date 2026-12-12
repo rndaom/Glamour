@@ -145,6 +145,7 @@ pub async fn run_health_check(opts: HealthCheckOptions) -> HealthCheckReport {
     let mut checks: Vec<HealthCheckItem> = doctor
         .checks
         .into_iter()
+        .filter(|c| opts.check_network || !matches!(c.id.as_str(), "network_server" | "network_bridge"))
         .map(|c| map_doctor_check(c, has_quarantine))
         .collect();
 
@@ -503,6 +504,17 @@ pub(crate) fn check_live_runtime_beacon(
         beacon.pid, beacon.mount_mode
     );
 
+    if !is_direct && !glamour_agent::doctor::is_live_mount_mode(&beacon.mount_mode) {
+        return Some(HealthCheckItem {
+            id: "live_runtime".into(),
+            name: "Live session".into(),
+            status: DoctorStatus::Warn,
+            summary: "Glamour could not confirm a live mod mount for this session.".into(),
+            detail: Some(detail),
+            hint: Some("Restart Deadlock through Glamour and check the live session again.".into()),
+            fix_action: None,
+        });
+    }
     if is_direct && is_stale_version {
         return Some(HealthCheckItem {
             id: "live_runtime".into(),
@@ -1119,5 +1131,10 @@ mod live_beacon_health_tests {
         let item = check_live_runtime_beacon(Some(&beacon), APP_VERSION).expect("live check");
         assert_eq!(item.status, DoctorStatus::Pass);
         assert!(check_live_runtime_beacon(None, APP_VERSION).is_none());
+        for mode in ["no_mount", "", "unknown"] {
+            let beacon = mk_beacon(mode, APP_VERSION);
+            let check = check_live_runtime_beacon(Some(&beacon), APP_VERSION).unwrap();
+            assert_eq!(check.status, DoctorStatus::Warn);
+        }
     }
 }

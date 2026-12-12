@@ -1908,6 +1908,7 @@ describe('GlamourEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     const { env, ui, htmlPanel } = setupUiEnv();
     const mkSnap = (opts: {
       audioPendingApproval?: boolean;
+      audioStatus?: string;
       audioLayerName?: string | null;
       audioLayerBytes?: number | null;
       allowSkins?: boolean;
@@ -2008,6 +2009,7 @@ describe('GlamourEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
             byteSize: 16_000_000,
             reportCount: 0,
             audioPendingApproval: opts.audioPendingApproval ?? true,
+            audioStatus: opts.audioStatus,
             audioLayerName: opts.audioLayerName ?? null,
             audioLayerBytes: opts.audioLayerBytes ?? 2_202_009,
           },
@@ -2082,9 +2084,11 @@ describe('GlamourEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     // Once approved (audioPendingApproval: false), button collapses in-place
     env.emitHtmlTitle(
       htmlPanel,
-      `GLAMOUR:1:5:${JSON.stringify(mkSnap({ audioPendingApproval: false, allowSkins: true, allowAudio: false }))}`,
+      `GLAMOUR:1:5:${JSON.stringify(mkSnap({ audioPendingApproval: false, audioLayerName: 'Harbor Bell SFX', audioStatus: 'Download error', allowSkins: true, allowAudio: false }))}`,
     );
     expect(decAudioRow.style.visibility).toBe('collapse');
+    const mod = env.escapeMenu.FindChildTraverse('GlamourPeerMod_p_decoupled__lash') as MockPanel;
+    expect(mod.text).toBe('GameBanana Ringmaster + Harbor Bell SFX (Download error)');
 
     // Settings tab reflects split toggles independently in-place
     ui.selectTab('settings');

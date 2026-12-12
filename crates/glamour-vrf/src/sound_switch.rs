@@ -443,6 +443,14 @@ impl HeroSoundSlotPlan {
                 }
 
                 if any_mapped {
+                    // Events using the standard field instead of the 8-track selector
+                    // still need a virtual cue. The bank resolves r0 to the live SFX.
+                    let field = if ev_node.get("vsnd_files").is_some() {
+                        "vsnd_files"
+                    } else {
+                        "vsnd_files_track_01"
+                    };
+                    ev_node.set_field(field, gen_nodes[0].1.clone())?;
                     ev_node.set_field("vsnd_convar_enable", Kv3Node::bool(true))?;
                     for (k, v) in gen_nodes {
                         ev_node.set_field(k, v)?;

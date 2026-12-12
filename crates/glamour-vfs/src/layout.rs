@@ -65,6 +65,20 @@ pub struct HeroActiveState {
 }
 
 impl HeroActiveState {
+    // Panorama and the audio thread can observe a generation change at different times.
+    // Resolve the same SFX cue on the current generation before falling back to stock.
+    fn slot_payload(&self, path: &str) -> Option<Arc<Vec<u8>>> {
+        if let Some(bytes) = self.files.get(path) {
+            return Some(Arc::clone(bytes));
+        }
+        if self.files.is_empty() || extract_sfx_slot_gen(path)? == self.sfx_gen {
+            return None;
+        }
+        let (prefix, cue) = path.rsplit_once('/')?;
+        let (hero, _) = prefix.rsplit_once('/')?;
+        self.files.get(&format!("{hero}/r{}/{cue}", self.sfx_gen)).cloned()
+    }
+
     pub fn vanilla() -> Self {
         Self {
             label: "vanilla".into(),
@@ -1288,7 +1302,7 @@ impl VirtualVpkBank {
             let guard = read_or_recover(&self.active);
             guard
                 .get(&chunk.slug)
-                .and_then(|st| st.files.get(&norm).cloned())
+                .and_then(|st| st.slot_payload(&norm))
         };
         let payload = active_override.or_else(|| self.resolve_vanilla_fallback(chunk, &norm))?;
         if payload.is_empty() {
@@ -1535,9 +1549,7 @@ impl VirtualVpkBank {
             let dst_start = (overlap_start - offset) as usize;
 
             let payload: Option<Arc<Vec<u8>>> = state
-                .files
-                .get(&slot.path)
-                .cloned()
+                .slot_payload(&slot.path)
                 .or_else(|| self.resolve_vanilla_fallback(chunk, &slot.path));
 
             let payload_len = payload.as_ref().map(|b| b.len()).unwrap_or(0);

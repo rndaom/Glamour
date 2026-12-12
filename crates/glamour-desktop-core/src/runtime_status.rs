@@ -319,9 +319,32 @@ pub async fn forward_live_command_at(
     beacon_path: &Path,
     cmd: &serde_json::Value,
 ) -> Result<bool> {
+    forward_scoped_command(beacon_path, None, cmd).await
+}
+
+pub(crate) async fn forward_config_command(
+    config_dir: &Path,
+    cmd: &serde_json::Value,
+) -> Result<bool> {
+    forward_scoped_command(&runtime_beacon_path(), Some(config_dir), cmd).await
+}
+
+async fn forward_scoped_command(
+    beacon_path: &Path,
+    config_dir: Option<&Path>,
+    cmd: &serde_json::Value,
+) -> Result<bool> {
     let Some(beacon) = read_live_beacon_at(beacon_path, is_pid_alive) else {
         return Ok(false);
     };
+    if let Some(dir) = config_dir {
+        let live = Path::new(&beacon.config_dir);
+        if dir != live && !matches!((dir.canonicalize(), live.canonicalize()),
+            (Ok(a), Ok(b)) if a == b)
+        {
+            return Ok(false);
+        }
+    }
     let client = bridge_http_client()?;
     let url = format!("http://127.0.0.1:{}/api/cmd", beacon.port);
     let resp = match client

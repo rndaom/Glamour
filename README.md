@@ -108,7 +108,8 @@ Press **Escape** in Hideout, Hero Sandbox, or a match and click **GLAMOUR**.
 
 ### This Match
 
-- Shows other Glamour users in your current match with their hero, active mod name, and status (`Active`, `Downloading...`, `Needs Approval`, `Hidden (NSFW)`, `Blocked (Unsafe)`, `Auto-Disabled`).
+- Shows shared hero mods from everyone in the match, including mods for heroes nobody picked. Glamour queues heroes in the match first.
+- One player supplies each hero's shared loadout. Among allowed sources, the player using that hero takes priority, followed by trusted players. Your own pick keeps its local mods when a shared loadout conflicts. A shared sound pack can play alongside a local skin.
 - Per-player controls:
   - **Allow / Allowed:** Approve a friend's custom (non-GameBanana) upload so it downloads and stays trusted across matches.
   - **Hide Skin / Show Skin:** Hide a specific player's skin locally.

@@ -2266,11 +2266,16 @@ fn extract_r2_slice_hashes_from_published(val: &serde_json::Value) -> Vec<String
             hashes.push(sha);
         }
     };
+    // Check audio before the bounded sample fills up with skins from broad packs.
     for item in arr {
-        push_if_r2(&mut hashes, item);
         if let Some(audio_layer) = item.get("audioLayer") {
             push_if_r2(&mut hashes, audio_layer);
+        } else if item.get("hasAudio").and_then(|v| v.as_bool()) == Some(true) {
+            push_if_r2(&mut hashes, item);
         }
+    }
+    for item in arr {
+        push_if_r2(&mut hashes, item);
         if hashes.len() >= 16 {
             break;
         }
@@ -2878,6 +2883,10 @@ struct LiveBeaconInfo {
     version: String,
 }
 
+pub fn is_live_mount_mode(mode: &str) -> bool {
+    matches!(mode.to_ascii_lowercase().as_str(), "fuse" | "fuse3" | "winfsp" | "webdav")
+}
+
 fn check_live_runtime_beacon(
     live_beacon: Option<&LiveBeaconInfo>,
     expected_version: &str,
@@ -2896,6 +2905,16 @@ fn check_live_runtime_beacon(
         beacon.port, beacon.mount_mode
     );
 
+    if !is_direct && !is_live_mount_mode(&beacon.mount_mode) {
+        return Some(DoctorCheck {
+            id: "live_runtime".into(),
+            name: "Live session".into(),
+            status: DoctorStatus::Warn,
+            summary: "Glamour could not confirm a live mod mount for this session.".into(),
+            detail: Some(detail),
+            hint: Some("Restart Deadlock through Glamour and check the live session again.".into()),
+        });
+    }
     if is_direct && is_stale_version {
         return Some(DoctorCheck {
             id: "live_runtime".into(),
@@ -3111,7 +3130,8 @@ mod tests {
         let parsed: DoctorReport =
             serde_json::from_str(&json_str).expect("doctor JSON deserialization");
         assert_eq!(parsed.ok, report.ok);
-        assert_eq!(parsed.checks.len(), 8);
+        assert_eq!(parsed.checks.len(), report.checks.len());
+        assert_eq!(parsed.checks.iter().filter(|c| c.id != "live_runtime").count(), 8);
 
         // deadlock_install passes with 46 active heroes.
         let dl = report
@@ -3601,6 +3621,14 @@ glamour /mnt/games/Steam\\040Library/Deadlock/game/citadel/glamour fuse.glamour 
             ]
         });
         let hashes = extract_r2_slice_hashes_from_published(&payload);
-        assert_eq!(hashes, vec![audio_sha, primary_r2]);
+        assert_eq!(hashes, vec![audio_sha.clone(), primary_r2]);
+
+        let mut broad: Vec<_> = (10..30).map(|n| serde_json::json!({
+            "source": "r2", "sliceSha256": format!("{n:064x}")
+        })).collect();
+        broad.push(payload["slices"][0].clone());
+        let sample = extract_r2_slice_hashes_from_published(&serde_json::json!({"slices": broad}));
+        assert_eq!(sample.len(), 16);
+        assert_eq!(sample[0], audio_sha);
     }
 }

@@ -77,6 +77,12 @@ impl GlamourEngine {
                     byte_size: p.descriptor.byte_size,
                     report_count,
                     audio_pending_approval: p.audio_pending_approval,
+                    audio_status: match p.audio_status.as_deref() {
+                        Some("Loaded") if st.mount_mode.as_deref() == Some("direct") => {
+                            Some(super::peer_sync::STATIC_MODE_NEEDS_WINFSP.into())
+                        }
+                        _ => p.audio_status.clone(),
+                    },
                     audio_layer_name: p
                         .descriptor
                         .audio_layer
@@ -139,6 +145,7 @@ impl GlamourEngine {
                     byte_size: 0,
                     report_count: 0,
                     audio_pending_approval: false,
+                    audio_status: None,
                     audio_layer_name: None,
                     audio_layer_bytes: None,
                 });
@@ -238,6 +245,18 @@ impl GlamourEngine {
         }
     }
 
+    // A local slot can stop shadowing a peer even when our published loadout
+    // never changes (for example when sharing is disabled for this hero).
+    fn local_loadout_effect(&self, publish: UiCommandEffect) -> UiCommandEffect {
+        let fetch = self.refresh_roster_and_loadout(None, Vec::new(), true);
+        self.broadcast_snapshot();
+        if fetch.is_empty() {
+            publish
+        } else {
+            UiCommandEffect::from_vec(vec![publish, UiCommandEffect::FetchTrustedPeers(fetch)])
+        }
+    }
+
     /// Handles a command from the Panorama Escape menu UI.
     pub fn handle_ui_command(&self, cmd: UiCommand) -> Result<UiCommandEffect> {
         match cmd {
@@ -247,7 +266,7 @@ impl GlamourEngine {
             }
             UiCommand::RescanLibrary => {
                 self.rescan_local_library()?;
-                Ok(UiCommandEffect::SyncAllLocalLoadouts)
+                Ok(self.local_loadout_effect(UiCommandEffect::SyncAllLocalLoadouts))
             }
             UiCommand::SelectLocalMod {
                 hero_slug,
@@ -255,8 +274,7 @@ impl GlamourEngine {
                 slot,
             } => {
                 self.select_local_mod_slot(&hero_slug, mod_id, slot.as_deref())?;
-                self.broadcast_snapshot();
-                Ok(UiCommandEffect::SyncHeroLoadout(hero_slug))
+                Ok(self.local_loadout_effect(UiCommandEffect::SyncHeroLoadout(hero_slug)))
             }
             UiCommand::SelectGlobalPack {
                 pack_id,
@@ -270,8 +288,7 @@ impl GlamourEngine {
                     slot.as_deref(),
                     override_custom,
                 )?;
-                self.broadcast_snapshot();
-                Ok(UiCommandEffect::SyncAllLocalLoadouts)
+                Ok(self.local_loadout_effect(UiCommandEffect::SyncAllLocalLoadouts))
             }
             UiCommand::SetPeerOverride {
                 peer_id,
@@ -403,7 +420,7 @@ impl GlamourEngine {
                 local_hero_slug,
                 players,
             } => {
-                let to_fetch = self.apply_roster_report(local_hero_slug, players);
+                let to_fetch = self.refresh_roster_and_loadout(local_hero_slug, players, false);
                 self.broadcast_snapshot();
                 if to_fetch.is_empty() {
                     Ok(UiCommandEffect::None)

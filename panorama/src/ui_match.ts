@@ -147,6 +147,11 @@ export class MatchTabView {
   }
 
   private formatPeerModText(peer: MatchPeerState): string {
+    if (peer.audioLayerName && !peer.audioPendingApproval) {
+      const status = peer.muted ? 'Muted' : peer.audioStatus;
+      const audio = status ? `${peer.audioLayerName} (${status})` : peer.audioLayerName;
+      return peer.modName ? `${peer.modName} + ${audio}` : audio;
+    }
     return (
       peer.modName ??
       (peer.status === 'Waiting'
