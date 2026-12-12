@@ -187,7 +187,9 @@ fn retry_backoff_duration(attempt_idx: usize, headers: Option<&reqwest::header::
         && let Some(raw) = hdrs.get("retry-after").and_then(|v| v.to_str().ok())
         && let Ok(secs) = raw.trim().parse::<u64>()
     {
-        return Duration::from_secs(secs.clamp(1, 3));
+        // The Worker's fixed window lasts up to a minute. Shortening Retry-After
+        // can exhaust all three upload attempts before that window resets.
+        return Duration::from_secs(secs.clamp(1, 60));
     }
     match attempt_idx {
         0 => Duration::from_millis(250),
@@ -5198,6 +5200,17 @@ mod upload_tests {
 
     use crate::config::GlamourSettings;
     use crate::identity::DeviceIdentity;
+
+    #[test]
+    fn retry_after_covers_the_worker_rate_limit_window() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (value, seconds) in [("0", 1), ("38", 38), ("60", 60), ("3600", 60)] {
+            headers.insert(reqwest::header::RETRY_AFTER, value.parse().unwrap());
+            assert_eq!(retry_backoff_duration(0, Some(&headers)), Duration::from_secs(seconds));
+        }
+        headers.insert(reqwest::header::RETRY_AFTER, "invalid".parse().unwrap());
+        assert_eq!(retry_backoff_duration(1, Some(&headers)), Duration::from_millis(750));
+    }
 
     fn minimal_test_engine(srv_url: &str) -> (Arc<GlamourEngine>, PathBuf) {
         static SEQ: AtomicU64 = AtomicU64::new(1);

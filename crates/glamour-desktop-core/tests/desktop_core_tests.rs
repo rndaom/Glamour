@@ -1687,10 +1687,11 @@ fn round2_desktop_core_sync_no_server_stamp_multichunk_vpk_import_and_quote_unes
         .unwrap()
         .expect("must auto-sync on drift");
     assert!(synced.files_copied >= 1);
-    let sh_after = std::fs::read_to_string(prefix.join("glamour-launch.sh")).unwrap();
+    let script = if cfg!(windows) { "glamour-launch.ps1" } else { "glamour-launch.sh" };
+    let launcher = std::fs::read_to_string(prefix.join(script)).unwrap();
     assert!(
-        !sh_after.contains("custom.relay.example"),
-        "auto-sync must not stamp settings.json server_url into launcher script: {sh_after}"
+        !launcher.contains("custom.relay.example"),
+        "auto-sync must not stamp settings.json server_url into launcher script: {launcher}"
     );
 
     // 2. Multi-chunk *_dir.vpk import: rejects missing sibling chunk, copies chunks atomically,
