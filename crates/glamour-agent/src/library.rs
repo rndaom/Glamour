@@ -67,6 +67,7 @@ pub struct LocalHeroMod {
     pub pack_id: String,
     pub pack_hero_count: usize,
     pub raw_vpk_sha256: String,
+    pub raw_vpk_byte_size: u64,
     pub slice_sha256: String,
     pub slice_byte_size: u64,
     pub has_visuals: bool,
@@ -737,6 +738,7 @@ impl LocalModLibrary {
                     pack_id: pack_id.clone(),
                     pack_hero_count: 1,
                     raw_vpk_sha256: entry.vpk_sha256.clone(),
+                    raw_vpk_byte_size: entry.file_size,
                     slice_sha256: outcome.slice_sha256,
                     slice_byte_size: outcome.slice_byte_size,
                     has_visuals: outcome.has_visuals,
@@ -2084,6 +2086,7 @@ mod tests {
         assert_eq!(a.pack_id, b.pack_id);
         assert_eq!(a.pack_hero_count, b.pack_hero_count);
         assert_eq!(a.raw_vpk_sha256, b.raw_vpk_sha256);
+        assert_eq!(a.raw_vpk_byte_size, b.raw_vpk_byte_size);
         assert_eq!(a.slice_sha256, b.slice_sha256);
         assert_eq!(a.slice_byte_size, b.slice_byte_size);
         assert_eq!(a.has_visuals, b.has_visuals);

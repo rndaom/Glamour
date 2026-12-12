@@ -2085,24 +2085,29 @@ async fn decoupled_publishing_keeps_gamebanana_skin_and_uploads_audio_layer() {
     let skin_raw_sha = sha256_hex(&skin_vpk);
     let (audio_vpk, _) = build_hero_audio_vpk_bytes("nano", 3400);
     std::fs::write(library.join("01_gb_skin.vpk"), &skin_vpk).unwrap();
-    std::fs::write(library.join("02_custom_audio.vpk"), &audio_vpk).unwrap();
+    let audio_slice_sha = sha256_hex(&audio_vpk);
+    // Sparse padding simulates an indexed pack too large for peers to download.
+    let pack_path = library.join("02_custom_audio.vpk");
+    std::fs::write(&pack_path, &audio_vpk).unwrap();
+    std::fs::File::options().write(true).open(pack_path).unwrap()
+        .set_len(200 * 1024 * 1024).unwrap();
 
     let uploaded_headers: Arc<Mutex<Vec<(String, String, String)>>> =
         Arc::new(Mutex::new(Vec::new()));
-    let skin_sha_for_srv = skin_raw_sha.clone();
+    let slice_sha_for_srv = audio_slice_sha.clone();
     let uploaded_for_srv = Arc::clone(&uploaded_headers);
 
     let app = Router::new()
         .route(
             "/v1/resolve-hash",
             post(move |axum::Json(body): axum::Json<Value>| {
-                let gb_sha = skin_sha_for_srv.clone();
+                let slice_sha = slice_sha_for_srv.clone();
                 async move {
                     let sha = body
                         .get("sha256")
                         .and_then(|v| v.as_str())
                         .unwrap_or_default();
-                    if sha.eq_ignore_ascii_case(&gb_sha) {
+                    if sha != slice_sha {
                         axum::Json(serde_json::json!({
                             "found": true,
                             "entry": {
@@ -2193,8 +2198,18 @@ async fn decoupled_publishing_keeps_gamebanana_skin_and_uploads_audio_layer() {
     assert_eq!(al.source, "r2");
     assert!(!al.verified_sfw);
 
+    assert_eq!(al.slice_sha256, audio_slice_sha);
+    assert_eq!(al.byte_size, audio_vpk.len() as u64);
+
+    engine.select_local_mod_slot("nano", None, Some("skin")).unwrap();
+    client.sync_hero_loadout("nano").await;
+    let (_, standalone) = engine.shareable_local_mods();
+    assert_eq!(standalone["nano"].slice_sha256, audio_slice_sha);
+    assert!(standalone["nano"].has_audio);
+    assert!(!standalone["nano"].has_visuals);
+
     let uploads = uploaded_headers.lock().unwrap();
-    assert_eq!(uploads.len(), 1, "only the custom audio slice should be uploaded to R2");
+    assert_eq!(uploads.len(), 2, "both paths must upload the hero audio slice");
     assert_eq!(uploads[0].0, al.slice_sha256);
     assert_eq!(uploads[0].1, "false", "audio_layer upload must have has_visuals=false");
     assert_eq!(uploads[0].2, "true", "audio_layer upload must have has_audio=true");

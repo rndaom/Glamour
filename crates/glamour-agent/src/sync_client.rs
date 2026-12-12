@@ -1550,7 +1550,7 @@ impl SyncClient {
                 return HeroSyncOutcome::Cancelled;
             }
             match self
-                .resolve_hash(base_url, &m.raw_vpk_sha256, Some(&mut cancel_rx))
+                .resolve_raw_vpk(base_url, m, &mut cancel_rx)
                 .await
             {
                 ResolveHashOutcome::Found(entry) => {
@@ -1565,7 +1565,7 @@ impl SyncClient {
                             gb_file_id: entry.gb_file_id,
                             download_url: entry.download_url,
                             display_name,
-                            byte_size: m.slice_byte_size,
+                            byte_size: m.raw_vpk_byte_size,
                             has_visuals,
                             has_audio,
                             nsfw: entry.nsfw,
@@ -1892,13 +1892,13 @@ impl SyncClient {
         // Check raw VPK hash first when the skin mod has no bundled audio.
         if !skin.has_audio {
             match self
-                .resolve_hash(base_url, &skin.raw_vpk_sha256, Some(cancel_rx))
+                .resolve_raw_vpk(base_url, skin, cancel_rx)
                 .await
             {
                 ResolveHashOutcome::Found(entry) if entry.source == "gamebanana" => {
                     return DecoupledSkinResolve::GameBanana {
                         skin_sha: skin.raw_vpk_sha256.clone(),
-                        skin_byte_size: skin.slice_byte_size,
+                        skin_byte_size: skin.raw_vpk_byte_size,
                         skin_entry: entry,
                     };
                 }
@@ -1961,7 +1961,7 @@ impl SyncClient {
         // 1. Check raw VPK hash first when the audio mod is audio-only.
         if !audio.has_visuals {
             match self
-                .resolve_hash(base_url, &audio.raw_vpk_sha256, Some(cancel_rx))
+                .resolve_raw_vpk(base_url, audio, cancel_rx)
                 .await
             {
                 ResolveHashOutcome::Found(entry) => {
@@ -1980,7 +1980,7 @@ impl SyncClient {
                         gb_file_id: entry.gb_file_id,
                         download_url,
                         display_name: audio_name,
-                        byte_size: audio.slice_byte_size,
+                        byte_size: audio.raw_vpk_byte_size,
                         nsfw: entry.nsfw,
                         verified_sfw: entry.verified_sfw,
                         report_count,
@@ -2207,6 +2207,25 @@ impl SyncClient {
             }
             UploadAttemptOutcome::Cancelled => AudioLayerPublishOutcome::Cancelled,
             UploadAttemptOutcome::Failed => AudioLayerPublishOutcome::Failed,
+        }
+    }
+
+    async fn resolve_raw_vpk(
+        &self,
+        base_url: &str,
+        local_mod: &crate::library::LocalHeroMod,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> ResolveHashOutcome {
+        // A raw hash names the entire pack. If it exceeds the descriptor limit,
+        // fall through to per-hero export while still honoring registry blocks.
+        match self
+            .resolve_hash(base_url, &local_mod.raw_vpk_sha256, Some(cancel_rx))
+            .await
+        {
+            ResolveHashOutcome::Found(_) if local_mod.raw_vpk_byte_size > MAX_DIRECT_SLICE_BYTES as u64 => {
+                ResolveHashOutcome::NotFound
+            }
+            outcome => outcome,
         }
     }
 
