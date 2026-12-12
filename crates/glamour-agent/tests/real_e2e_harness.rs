@@ -621,8 +621,10 @@ async fn try_start_real_wrangler_at(persist_dir: PathBuf) -> Option<WranglerServ
     }
 
     std::fs::create_dir_all(&persist_dir).unwrap();
-    let port = pick_free_port();
+    let http_listener = TcpListener::bind(("127.0.0.1", 0)).expect("reserve Wrangler port");
+    let port = http_listener.local_addr().unwrap().port();
     let insp_port = pick_free_port();
+    drop(http_listener);
     let base_url = format!("http://127.0.0.1:{port}");
 
     let mut cmd = Command::new(&wrangler_bin);
@@ -653,7 +655,7 @@ async fn try_start_real_wrangler_at(persist_dir: PathBuf) -> Option<WranglerServ
     }
 
     let child = cmd.spawn().expect("spawn wrangler dev");
-    let srv = WranglerServer {
+    let mut srv = WranglerServer {
         child,
         base_url: base_url.clone(),
         _persist_dir: persist_dir,
@@ -663,23 +665,24 @@ async fn try_start_real_wrangler_at(persist_dir: PathBuf) -> Option<WranglerServ
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
-    let mut ok = false;
-    for _ in 0..100 {
-        if let Ok(resp) = http.get(format!("{base_url}/health")).send().await
-            && resp.status().is_success()
-            && let Ok(val) = resp.json::<serde_json::Value>().await
-            && val["ok"] == true
-            && val["service"] == "glamour-server"
-        {
-            ok = true;
-            break;
+    tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            if let Some(status) = srv.child.try_wait().expect("poll wrangler dev") {
+                panic!("wrangler dev exited with {status} before {base_url}/health was ready");
+            }
+            if let Ok(resp) = http.get(format!("{base_url}/health")).send().await
+                && resp.status().is_success()
+                && let Ok(val) = resp.json::<serde_json::Value>().await
+                && val["ok"] == true
+                && val["service"] == "glamour-server"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    assert!(
-        ok,
-        "real wrangler dev did not become healthy at {base_url}/health within 25s"
-    );
+    })
+    .await
+    .unwrap_or_else(|_| panic!("wrangler dev did not become healthy at {base_url}/health within 25s"));
     Some(srv)
 }
 

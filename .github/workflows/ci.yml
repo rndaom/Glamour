@@ -204,9 +204,13 @@ jobs:
       - name: Run workspace tests & real Windows WinFsp + wrangler E2E
         env:
           GLAMOUR_E2E_REQUIRE_WRANGLER: "1"
+          # Avoid simultaneous Wrangler startups on the Windows runner.
+          RUST_TEST_THREADS: "1"
         run: |
           cargo test --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p glamour-vfs -- winfsp --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p glamour-agent --test real_e2e_harness -- --nocapture
 
       - name: Lint and test Glamour Tauri backend (Windows)

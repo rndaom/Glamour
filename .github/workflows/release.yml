@@ -267,8 +267,10 @@ jobs:
       - name: Run live Windows VFS & two-agent WinFsp + wrangler E2E gate
         env:
           GLAMOUR_E2E_REQUIRE_WRANGLER: "1"
+          RUST_TEST_THREADS: "1"
         run: |
           cargo test -p glamour-vfs -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p glamour-agent --test real_e2e_harness -- --nocapture
 
       - name: Build glamour-agent.exe (Windows)
