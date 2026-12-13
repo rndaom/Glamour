@@ -231,11 +231,11 @@ export function formatPendingAudioLabel(
 
 export function friendlyPeerStatus(
   status: string,
-  peer?: Pick<MatchPeerState, 'hasVisuals' | 'hasAudio'>,
+  peer?: Pick<MatchPeerState, 'hasVisuals' | 'hasAudio' | 'muted'>,
 ): string {
   switch (status) {
     case 'Loaded':
-      return 'Active';
+      return peer?.muted && peer.hasAudio && !peer.hasVisuals ? 'Muted' : 'Active';
     case 'Downloading':
       return 'Downloading...';
     case 'Verifying':
@@ -259,7 +259,7 @@ export function friendlyPeerStatus(
     case 'Blocked: Safety':
       return 'Blocked (Unsafe)';
     case 'Blocked: Crash Quarantine':
-      return 'Auto-Disabled';
+      return 'Quarantined';
     case 'Blocked: Unsafe URL':
       return 'Blocked (URL)';
     case 'Blocked: Oversized':

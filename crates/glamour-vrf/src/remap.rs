@@ -17,10 +17,10 @@ use crate::{Error, Result};
 /// Total virtual chunk footprint per hero across 4 SFX gens + 2 visual gens + 2 VO gens:
 /// - Root model (~36 MiB) + Root VO SE (1 MiB)
 /// - Visuals (`r0..r1`): 2 × (2×6M + 24×64K + 20×2M + 10×8M + 8×24M) = 651 MiB (handles external `.vmesh_c` + 4K BC7 PBR sets)
-/// - Ability/weapon SFX (`r0..r3`): 4 × (264×512K + 16×8M) = 1,040 MiB (280 cues/hero -> 100% of all 46 heroes + all `_lp` loops)
-/// - Hero VO (`r0..r1`): 2 × (1450×96K + 32×512K) = 304 MiB (1,482 VO cues/hero -> full voice packs)
+/// - Ability/weapon SFX (`r0..r3`): 4 × (320×1M + 32×8M) = 2,304 MiB, including secondary tracks
+/// - Hero VO (`r0..r1`): 2 × (2048×512K + 192×1M) = 2,432 MiB, including long PCM lines
 ///
-/// Total = ~2,032 MiB < 2,048 MiB (`i32::MAX` signed offset safety limit).
+/// The VFS splits the virtual layout across archives to keep offsets below `i32::MAX`.
 pub const NUM_MODEL_ROTATING_GENS: u8 = 2;
 pub const NUM_SFX_ROTATING_GENS: u8 = 4;
 pub const NUM_VO_ROTATING_GENS: u8 = 2;
@@ -40,17 +40,17 @@ pub const SLOT_TEX_LG_COUNT: usize = 10;
 pub const SLOT_TEX_XL_SIZE: u32 = 24 * 1024 * 1024; // 24 MiB (fits 4096x4096 BC7 + 11 mips = 21.34 MiB)
 pub const SLOT_TEX_XL_COUNT: usize = 8;
 
-pub const SLOT_SFX_SM_SIZE: u32 = 512 * 1024; // 512 KiB
-pub const SLOT_SFX_SM_COUNT: usize = 264;
+pub const SLOT_SFX_SM_SIZE: u32 = 1024 * 1024; // 1 MiB
+pub const SLOT_SFX_SM_COUNT: usize = 320;
 
 pub const SLOT_SFX_LG_SIZE: u32 = 8 * 1024 * 1024; // 8 MiB
-pub const SLOT_SFX_LG_COUNT: usize = 16;
+pub const SLOT_SFX_LG_COUNT: usize = 32;
 
-pub const SLOT_VO_SM_SIZE: u32 = 96 * 1024; // 96 KiB
-pub const SLOT_VO_SM_COUNT: usize = 1450;
+pub const SLOT_VO_SM_SIZE: u32 = 512 * 1024; // 512 KiB
+pub const SLOT_VO_SM_COUNT: usize = 2048;
 
-pub const SLOT_VO_LG_SIZE: u32 = 512 * 1024; // 512 KiB
-pub const SLOT_VO_LG_COUNT: usize = 32;
+pub const SLOT_VO_LG_SIZE: u32 = 1024 * 1024; // 1 MiB
+pub const SLOT_VO_LG_COUNT: usize = 192;
 
 pub const SLOT_ROOT_MODEL_MIN_SIZE: u32 = 36 * 1024 * 1024; // 36 MiB
 pub const SLOT_ROOT_SE_SIZE: u32 = 256 * 1024; // 256 KiB
@@ -661,7 +661,7 @@ fn remap_hero_soundevents(
                 None
             };
             // Size VO slots to accommodate the larger of modded bytes and stock vanilla fallback
-            // so unloading mid-match never truncates a >96 KiB stock VO clip in a vo_sm slot.
+            // so unloading mid-match never truncates a >512 KiB stock VO clip in a vo_sm slot.
             let alloc_len = match stock_len {
                 Some(slen) if slen <= vo_lg_cap => vsnd_bytes.len().max(slen),
                 _ => vsnd_bytes.len(),
@@ -1021,7 +1021,7 @@ mod tests {
             bundle
                 .files
                 .contains_key("sounds/glamour/atlas/r0/vo_lg_00.vsnd_c"),
-            "small VO mod overriding >96 KiB stock clip must use vo_lg slot so vanilla fallback fits"
+            "small VO mod overriding >512 KiB stock clip must use vo_lg slot so vanilla fallback fits"
         );
         assert_eq!(
             bundle

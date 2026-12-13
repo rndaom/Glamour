@@ -2117,13 +2117,17 @@ mod tests {
             .iter()
             .map(|e| e.name.as_str())
             .collect();
-        assert_eq!(all_names, vec!["pak01_001.vpk", "pak01_002.vpk", "pak01_dir.vpk"]);
+        let mut expected: Vec<_> = (1..=bank.chunks.len())
+            .map(|n| format!("pak01_{n:03}.vpk"))
+            .collect();
+        expected.push("pak01_dir.vpk".into());
+        assert_eq!(all_names, expected);
         let after_first: Vec<&str> = fs
             .entries_after_marker(Some("PAK01_001.VPK"))
             .iter()
             .map(|e| e.name.as_str())
             .collect();
-        assert_eq!(after_first, vec!["pak01_002.vpk", "pak01_dir.vpk"]);
+        assert_eq!(after_first, expected[1..]);
         assert!(fs.entries_after_marker(Some("pak01_dir.vpk")).is_empty());
 
         // Direct non-cached reads across live hero state swap.
@@ -2165,6 +2169,27 @@ mod tests {
             Ok(modded_model.len())
         );
         assert_eq!(slot_buf, modded_model);
+
+        // Read a voice line from a second archive using only the directory entry,
+        // just as a client with a held VPK handle does.
+        let voice = "sounds/glamour/nano/r1/vo_sm_000.vsnd_c";
+        let dir = VpkArchive::from_bytes(dir_buf).unwrap();
+        let entry = dir.get(voice).unwrap();
+        assert!(entry.archive_index as usize > heroes.len());
+        assert!(entry.preload.is_empty());
+        assert!(bank.locate_slot("abrams", voice).is_none());
+        assert_eq!(bank.active_status().len(), heroes.len());
+        let node = WinFspNode::Chunk(entry.archive_index as usize - 1);
+        for audio in [b"voice one", b"voice two"] {
+            bank.replace_hero_audio_layer("nano", "voice", 1, BTreeMap::from([
+                (voice.into(), audio.to_vec()),
+            ])).unwrap();
+            let mut data = vec![0xff; entry.entry_length as usize];
+            assert_eq!(fs.read_node(node, entry.entry_offset.into(), &mut data), Ok(data.len()));
+            assert_eq!(&data[..audio.len()], audio);
+            assert!(data[audio.len()..].iter().all(|&b| b == 0));
+            assert_eq!(bank.read_chunk(0, model_slot.offset, modded_model.len()), modded_model);
+        }
     }
 
     #[test]

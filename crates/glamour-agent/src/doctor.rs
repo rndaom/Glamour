@@ -1876,8 +1876,33 @@ fn check_local_mods(
 
     let addons_dir = citadel_dir.join("addons");
     let library_dir = opts.config_dir.join("library");
-    let addons_vpks = list_matching_vpks(&addons_dir, true);
-    let library_vpks = list_matching_vpks(&library_dir, false);
+    let quarantine_count = settings.quarantined_hashes.len();
+    if quarantine_count > 0 {
+        let noun = if quarantine_count == 1 { "file" } else { "files" };
+        warnings.push(format!("{quarantine_count} peer {noun} in crash quarantine"));
+        hints.push(format!(
+            "Glamour blocked {quarantine_count} peer {noun} after an unclean exit. Review Blocked mods in Settings before retrying."
+        ));
+    }
+
+    let mut scan_dir = |dir: &Path| {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("vpk"))
+                && path.is_symlink()
+                && !path.is_file()
+            {
+                warnings.push(format!("broken VPK link {}", path.display()));
+                let name = entry.file_name();
+                hints.push(format!("Restore the file linked by {} and rescan.", name.to_string_lossy()));
+            }
+        }
+        let mut paths = crate::library::list_mod_vpks(dir).unwrap_or_default();
+        paths.sort();
+        paths
+    };
+    let addons_vpks = scan_dir(&addons_dir);
+    let library_vpks = scan_dir(&library_dir);
     let total_vpks = addons_vpks.len() + library_vpks.len();
 
     for path in addons_vpks.iter().chain(library_vpks.iter()) {
@@ -1902,8 +1927,9 @@ fn check_local_mods(
         let mut sound_plans = BTreeMap::new();
         for (slug, hero) in &catalog.heroes {
             if let Some(se_path) = &hero.roots.hero_soundevents_c
-                && let Ok(plan) = HeroSoundSlotPlan::build_lazy(
+                && let Ok(plan) = HeroSoundSlotPlan::build_lazy_for_catalog(
                     stock,
+                    catalog,
                     slug,
                     se_path,
                     crate::engine::NUM_ROTATING_GENS,
@@ -1924,6 +1950,15 @@ fn check_local_mods(
             Ok((lib, stats)) => {
                 scan_stats = Some(stats);
                 heroes_covered = lib.by_hero.len();
+                if heroes_covered == 0
+                    && settings.local_selected_skin.values()
+                        .chain(settings.local_selected_audio.values())
+                        .chain(settings.local_selected_mod.values())
+                        .any(Option::is_some)
+                {
+                    warnings.push("saved hero mods are missing".into());
+                    hints.push("No installed hero mods match your saved selections. Add the VPKs to your library and rescan.".into());
+                }
                 for (slug, mods) in &lib.by_hero {
                     for m in mods {
                         if m.corrupt {
@@ -1995,7 +2030,7 @@ fn check_local_mods(
         DoctorStatus::Warn
     };
 
-    let summary = if scan_skipped {
+    let mut summary = if scan_skipped {
         format!(
             "Config {config_state}; {total_vpks} VPK(s) found (hero classification skipped without pak01_dir.vpk)"
         )
@@ -2009,6 +2044,9 @@ fn check_local_mods(
         )
     };
 
+    if quarantine_count > 0 {
+        summary.push_str(&format!("; {quarantine_count} peer file(s) quarantined"));
+    }
     if corrupt_hero_mods > 0 {
         hints.push(
             "Review corrupt VPKs in citadel/addons/ or library/; corrupt mods are blocked locally and during sync."
@@ -2622,46 +2660,6 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn list_matching_vpks(dir: &Path, addons_only: bool) -> Vec<PathBuf> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut out: Vec<PathBuf> = rd
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.is_file()
-                && p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
-                    let low = n.to_ascii_lowercase();
-                    if addons_only {
-                        low.starts_with("pak") && low.ends_with("_dir.vpk")
-                    } else {
-                        low.ends_with(".vpk")
-                    }
-                })
-        })
-        .collect();
-    if !addons_only {
-        let all_names_lower: std::collections::HashSet<String> = out
-            .iter()
-            .filter_map(|p| {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .map(str::to_ascii_lowercase)
-            })
-            .collect();
-        out.retain(|p| {
-            let low = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(str::to_ascii_lowercase)
-                .unwrap_or_default();
-            !crate::library::is_split_vpk_chunk_with_dir(&low, &all_names_lower)
-        });
-    }
-    out.sort();
-    out
-}
-
 fn probe_dir_writable(dir: &Path) -> (bool, bool, Option<String>) {
     let exists = dir.exists();
     let target = if exists {
@@ -3103,6 +3101,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn local_mods_warns_about_quarantined_peers_and_missing_link_targets() {
+        let tmp = unique_tmp_dir("quarantine");
+        let opts = DoctorOptions {
+            citadel_dir: tmp.join("citadel"),
+            config_dir: tmp.join("config"),
+            cache_dir: tmp.join("cache"),
+            ..Default::default()
+        };
+        let library = opts.config_dir.join("library");
+        std::fs::create_dir_all(&library).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(tmp.join("missing.vpk"), library.join("skin.vpk")).unwrap();
+        let mut settings = GlamourSettings::default();
+        settings.quarantined_hashes.insert("ab".repeat(32));
+        settings.save(&opts.config_dir.join("settings.json")).unwrap();
+        let loaded = read_settings_readonly(&opts.config_dir);
+        let (check, _) = check_local_mods(&opts.citadel_dir, &opts, None, &loaded, false);
+        assert_eq!(check.status, DoctorStatus::Warn);
+        let hint = check.hint.unwrap();
+        assert!(hint.contains("1 peer file after an unclean exit"));
+        #[cfg(unix)]
+        assert!(hint.contains("skin.vpk"));
+        assert_eq!(read_settings_readonly(&opts.config_dir).settings.quarantined_hashes.len(), 1);
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     #[tokio::test]

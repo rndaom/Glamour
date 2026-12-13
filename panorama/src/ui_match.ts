@@ -75,10 +75,11 @@ export class MatchTabView {
       ms.peers.filter((p) => this.isReloadableLatePeer(p)).map((p) => p.peerId),
     ).size;
     if (ms.inMatch) {
+      const localChanged = ms.pendingSkinReload && state.mountMode !== 'direct';
       const box = this.ctx.make('Panel', body, 'GlamourReconnectBox', 'GlamourReconnectBox');
-      box.style.visibility = missedCount > 0 ? 'visible' : 'collapse';
+      box.style.visibility = localChanged || missedCount > 0 ? 'visible' : 'collapse';
       const desc = this.ctx.make('Label', box, 'GlamourReconnectText', 'GlamourReconnectText');
-      desc.text = missedCount > 0 ? this.formatReconnectDesc(missedCount) : '';
+      desc.text = this.formatReconnectDesc(missedCount, localChanged);
       desc.hittest = false;
 
       const btn = this.ctx.make(
@@ -147,6 +148,13 @@ export class MatchTabView {
   }
 
   private formatPeerModText(peer: MatchPeerState): string {
+    if (peer.status === 'Blocked: Crash Quarantine') {
+      const mod = peer.sliceSha256 ? `Mod ${peer.sliceSha256.slice(0, 8)}` : 'Mod';
+      return `${mod} blocked after an unclean exit. Review Settings → Blocked mods in the desktop app.`;
+    }
+    if (peer.audioStatus === 'Blocked: Crash Quarantine') {
+      return `${peer.audioLayerName || 'Audio'} blocked after an unclean exit. Review Settings → Blocked mods in the desktop app.`;
+    }
     if (peer.audioLayerName && !peer.audioPendingApproval) {
       const status = peer.muted ? 'Muted' : peer.audioStatus;
       const audio = status ? `${peer.audioLayerName} (${status})` : peer.audioLayerName;
@@ -160,6 +168,11 @@ export class MatchTabView {
           ? 'No custom mod'
           : 'Default')
     );
+  }
+
+  private canApproveAudio(peer: MatchPeerState): boolean {
+    return Boolean(peer.audioPendingApproval && !peer.hidden && !peer.muted && !peer.trusted
+      && (peer.status === 'Loaded' || peer.missedWindow || peer.audioLayerName));
   }
 
   private peerStatusKind(status: string): 'loaded' | 'blocked' | 'warn' | 'info' | 'neutral' {
@@ -196,7 +209,11 @@ export class MatchTabView {
     return 'Allow';
   }
 
-  private formatReconnectDesc(missedCount: number): string {
+  private formatReconnectDesc(missedCount: number, localChanged: boolean): string {
+    if (localChanged) {
+      return 'Your skin selection changed after the map loaded. Rejoin to reload skins.';
+    }
+    if (missedCount === 0) return '';
     return missedCount === 1
       ? "1 player's mod finished downloading after the map loaded. Disconnect and click Rejoin to see their skin."
       : `${missedCount} players' mods finished downloading after the map loaded. Disconnect and click Rejoin to see their skins.`;
@@ -222,12 +239,13 @@ export class MatchTabView {
       ms.peers.filter((p) => this.isReloadableLatePeer(p)).map((p) => p.peerId),
     ).size;
     const reconBox = body.FindChildTraverse('GlamourReconnectBox');
+    const localChanged = ms.pendingSkinReload && state.mountMode !== 'direct';
     if (isPanelValid(reconBox)) {
-      reconBox.style.visibility = ms.inMatch && missedCount > 0 ? 'visible' : 'collapse';
+      reconBox.style.visibility = ms.inMatch && (localChanged || missedCount > 0) ? 'visible' : 'collapse';
     }
     const reconText = body.FindChildTraverse('GlamourReconnectText');
-    if (isPanelValid(reconText) && missedCount > 0) {
-      reconText.text = this.formatReconnectDesc(missedCount);
+    if (isPanelValid(reconText)) {
+      reconText.text = this.formatReconnectDesc(missedCount, localChanged);
     }
     setFlag(body.FindChildTraverse('GlamourReconnectBtn'), 'GlamourArmed', this.reconnectArmed);
     const reconBtnLbl = body.FindChildTraverse('GlamourReconnectBtnLabel');
@@ -316,7 +334,7 @@ export class MatchTabView {
     hint.hittest = false;
     hint.style.visibility = needsTrust ? 'visible' : 'collapse';
 
-    const hasPendingAudio = peer.status === 'Loaded' && Boolean(peer.audioPendingApproval);
+    const hasPendingAudio = this.canApproveAudio(peer);
     const audioRow = this.ctx.make('Panel', card, `GlamourAudioRow_${cardKey}`, 'GlamourPeerAudioRow');
     audioRow.style.visibility = hasPendingAudio ? 'visible' : 'collapse';
     const loadAudioBtn = this.ctx.make(
@@ -509,7 +527,7 @@ export class MatchTabView {
       hint.style.visibility = needsTrust ? 'visible' : 'collapse';
     }
 
-    const hasPendingAudio = peer.status === 'Loaded' && Boolean(peer.audioPendingApproval);
+    const hasPendingAudio = this.canApproveAudio(peer);
     const audioRow = body.FindChildTraverse(`GlamourAudioRow_${cardKey}`);
     if (isPanelValid(audioRow)) {
       audioRow.style.visibility = hasPendingAudio ? 'visible' : 'collapse';

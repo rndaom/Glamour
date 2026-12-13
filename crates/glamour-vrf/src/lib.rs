@@ -375,10 +375,7 @@ mod tests {
 
     #[test]
     fn kv3_ast_roundtrips_all_soundstacks_and_hero_soundevents_and_builds_convar_switcher() {
-        let (Some(stock_path), Some(ed_path)) = (
-            discover_stock_vpk_path(),
-            env_test_vpk_path("GLAMOUR_TEST_SFX_VPK"),
-        ) else {
+        let Some(stock_path) = discover_stock_vpk_path() else {
             return;
         };
         use crate::kv3_ast::Kv3Document;
@@ -455,6 +452,38 @@ mod tests {
                 })
                 .and_then(|n| n.as_str());
             assert_eq!(field_val, Some("@final_track1_field_name.output"));
+            let op = |name: &str| {
+                arr.iter()
+                    .find(|node| node.get("name").and_then(|n| n.as_str()) == Some(name))
+                    .unwrap()
+            };
+            let public = op("public").get("operator_variables").unwrap();
+            for track in 2..=5 {
+                let gate = format!("vsnd_convar_enable_t{track}");
+                let default = public.get(&gate).unwrap().get("value").unwrap();
+                assert_eq!(default.as_str(), Some("false"));
+                let select = op(&format!("final_track{track}_field_name"));
+                for (key, expected) in [
+                    ("input_switch", format!("@public.{gate}")),
+                    ("input1", format!("@public.track_{track}.vsnd_files_field_name")),
+                    ("input2", format!("@pick_track{track}_field.output_string")),
+                ] {
+                    assert_eq!(select.get(key).unwrap().as_str(), Some(expected.as_str()));
+                }
+                let pick = op(&format!("pick_track{track}_field"));
+                assert_eq!(pick.get("input1").unwrap().as_str(), Some("@pick_rN.output"));
+                let suffix = pick.get("input2").unwrap().as_str().unwrap();
+                for g in 0..4 {
+                    assert!(public.get(&format!("vsnd_files_r{g}{suffix}")).is_some());
+                }
+                let import = op(&format!("track{track}_parameters"));
+                let field = import.get("operator_variables").unwrap()
+                    .get("vsnd_files_field_name").unwrap().get("value").unwrap();
+                assert_eq!(field.as_str().unwrap(), format!("@final_track{track}_field_name.output"));
+            }
+            for track in 6..=8 {
+                assert!(op(&format!("track{track}_parameters")).get("operator_variables").is_none());
+            }
         } else {
             panic!("operators is not an array");
         }
@@ -464,6 +493,9 @@ mod tests {
         );
 
         // Build multi-gen Abrams soundevents (r0..r3) and materialize r0=EdEddnEddy, r1=Vanilla!
+        let Some(ed_path) = env_test_vpk_path("GLAMOUR_TEST_SFX_VPK") else {
+            return;
+        };
         let ed_mod = VpkArchive::open(ed_path).unwrap();
         let plan =
             HeroSoundSlotPlan::build(&stock, "abrams", "soundevents/hero/abrams.vsndevts_c", 4)
@@ -529,7 +561,7 @@ mod tests {
             return;
         };
         use crate::hero_catalog::HeroCatalog;
-        use crate::kv3_ast::{Kv3Document, Kv3Value};
+        use crate::kv3_ast::Kv3Document;
         use crate::sound_switch::HeroSoundSlotPlan;
         use crate::vpk;
         use std::collections::BTreeSet;
@@ -595,7 +627,7 @@ mod tests {
         );
 
         // 3. Every active hero with a stock soundevent must map 100% of its unique existing `.vsnd_c`
-        //    cues in `HeroSoundSlotPlan` (no silent drops from an undersized SFX slot cap).
+        //    hero-owned cues in both SFX and VO scripts.
         let mut seen_se = BTreeSet::new();
         let mut covered_heroes = 0usize;
         for (slug, info) in &catalog.heroes {
@@ -615,42 +647,41 @@ mod tests {
                 seen_se.insert(se_path.to_string()),
                 "hero '{slug}' collided on soundevent '{se_path}' with another hero"
             );
-            let plan = HeroSoundSlotPlan::build_lazy(&stock, slug, se_path, 4).unwrap();
-            let raw = stock.read_entry(se_path).unwrap();
-            let vrf = VrfResource::parse(&raw).unwrap();
-            let data_blk = vrf.blocks.iter().find(|b| &b.tag == b"DATA").unwrap();
-            let doc = Kv3Document::parse(&data_blk.data).unwrap();
-            let mut stock_cues = BTreeSet::new();
-            if let Some(events) = doc.root.as_object() {
-                for (_, ev) in events {
-                    let Some(vf) = ev.get("vsnd_files") else { continue; };
-                    match &vf.value {
-                        Kv3Value::String(s) => {
-                            let norm = vpk::normalize_path(s);
-                            if norm.ends_with(".vsnd") && stock.contains(&format!("{norm}_c")) {
-                                stock_cues.insert(norm);
-                            }
+            let plan = HeroSoundSlotPlan::build_lazy_for_catalog(&stock, &catalog, slug, se_path, 4)
+                .unwrap();
+            let check_cues = |path: &str, slots: &HeroSoundSlotPlan| {
+                let raw = stock.read_entry(path).unwrap();
+                let vrf = VrfResource::parse(&raw).unwrap();
+                let data_blk = vrf.blocks.iter().find(|b| &b.tag == b"DATA").unwrap();
+                let doc = Kv3Document::parse(&data_blk.data).unwrap();
+                let stock_cues: BTreeSet<_> = doc
+                    .collect_strings()
+                    .into_iter()
+                    .filter_map(|s| {
+                        let norm = vpk::normalize_path(&s);
+                        let logical = norm.strip_suffix("_c").unwrap_or(&norm);
+                        if !logical.ends_with(".vsnd") {
+                            return None;
                         }
-                        Kv3Value::Array(items) => {
-                            for it in items {
-                                if let Some(s) = it.as_str() {
-                                    let norm = vpk::normalize_path(s);
-                                    if norm.ends_with(".vsnd") && stock.contains(&format!("{norm}_c")) {
-                                        stock_cues.insert(norm);
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                        let compiled = format!("{logical}_c");
+                        (stock.contains(&compiled) && catalog.owners_of(&compiled).contains(slug))
+                            .then(|| logical.to_string())
+                    })
+                    .collect();
+                assert_eq!(
+                    slots.stock_to_slot_stem.keys().cloned().collect::<BTreeSet<_>>(),
+                    stock_cues,
+                    "'{path}' must cover every owned cue and leave other heroes' cues alone"
+                );
+                let patched = VrfResource::parse(&slots.compiled_soundevents).unwrap();
+                for cue in patched.kv3_strings_in(b"DATA").unwrap() {
+                    assert!(!stock_cues.contains(&cue), "'{path}' still uses '{cue}' directly");
                 }
+            };
+            check_cues(se_path, &plan);
+            if let Some(voice_path) = &info.roots.vo_soundevents_c {
+                check_cues(voice_path, plan.voice.as_deref().expect("missing voice plan"));
             }
-            assert_eq!(
-                plan.stock_to_slot_stem.len(),
-                stock_cues.len(),
-                "hero '{slug}' dropped {} sound cues from HeroSoundSlotPlan",
-                stock_cues.len().saturating_sub(plan.stock_to_slot_stem.len())
-            );
         }
         assert!(
             covered_heroes >= 44,
@@ -1650,8 +1681,8 @@ mod tests {
         assert_eq!(parsed_v4.root.get("a").and_then(|n| match n.value { Kv3Value::Int16(v) => Some(v), _ => None }), Some(-123));
         assert_eq!(parsed_v4.root.get("b").and_then(|n| match n.value { Kv3Value::UInt16(v) => Some(v), _ => None }), Some(4567));
 
-        // 2. VO 3-tier priority: a mandatory-large modded VO (>96 KiB) MUST get vo_lg_00 even when
-        //    32 earlier cues (filling SLOT_VO_LG_COUNT) have >96 KiB stock sizes and small modded overrides.
+        // 2. VO 3-tier priority: a mandatory-large modded VO (>512 KiB) MUST get vo_lg_00 even when
+        //    32 earlier cues have >512 KiB stock sizes and small modded overrides.
         let mk_vpk = |files: BTreeMap<String, Vec<u8>>| -> VpkArchive {
             let mut inline = Vec::new();
             let mut specs = Vec::new();
@@ -1681,7 +1712,7 @@ mod tests {
         let mut stock_files = BTreeMap::new();
         let mut mod_files = BTreeMap::new();
         let mut se_entries = Vec::new();
-        let large_bytes = vec![0x11u8; 150_000]; // > 96 KiB SLOT_VO_SM_SIZE, <= 512 KiB SLOT_VO_LG_SIZE
+        let large_bytes = vec![0x11u8; crate::remap::SLOT_VO_SM_SIZE as usize + 1];
         let small_bytes = vec![0x22u8; 16_384];
         for i in 0..33 {
             let p = format!("sounds/vo/nano/line_{i:02}.vsnd");
@@ -1722,7 +1753,7 @@ mod tests {
                 .get("sounds/glamour/nano/r0/vo_lg_00.vsnd_c")
                 .map(Vec::len),
             Some(large_bytes.len()),
-            "mandatory-large modded VO line_32 (>96 KiB) must receive vo_lg_00 before 32 stock-only-large cues"
+            "mandatory-large modded VO line_32 (>512 KiB) must receive vo_lg_00 before 32 stock-only-large cues"
         );
 
         // 3. Deferred XL-first texture allocation: 37 small textures on mat_00 must NOT starve a 10 MiB

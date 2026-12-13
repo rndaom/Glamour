@@ -1154,6 +1154,26 @@ describe('GlamourEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     expect(peerCard.valid).toBe(false);
     expect(env.escapeMenu.FindChildTraverse('GlamourPeer_peer_1__nano')).not.toBeNull();
     expect(env.escapeMenu.FindChildTraverse('GlamourPeer_peer_2__atlas')).not.toBeNull();
+
+    const quarantined = mkMatchSnap([{
+      peerId: 'peer_1',
+      heroSlug: 'nano',
+      playerName: 'RivalPlayer',
+      sliceSha256: 'cafebabe99',
+      status: 'Blocked: Crash Quarantine',
+      missedWindow: true,
+    }]);
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:6:${JSON.stringify(quarantined)}`);
+    const blocked = env.escapeMenu.FindChildTraverse('GlamourPeerMod_peer_1__nano') as MockPanel;
+    expect(blocked.text).toContain('cafebabe');
+    expect(blocked.text).toContain('Blocked mods');
+    const reloadBox = env.escapeMenu.FindChildTraverse('GlamourReconnectBox') as MockPanel;
+    expect(reloadBox.style.visibility).toBe('collapse');
+    quarantined.matchState.pendingSkinReload = true;
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:7:${JSON.stringify(quarantined)}`);
+    expect(reloadBox.style.visibility).toBe('visible');
+    const reloadText = env.escapeMenu.FindChildTraverse('GlamourReconnectText') as MockPanel;
+    expect(reloadText.text).toContain('Your skin');
   });
 
   it('displays concise LOCAL ONLY reasons from sliceByteSize and safetyReason with inline local explanation', () => {
@@ -2089,6 +2109,21 @@ describe('GlamourEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     expect(decAudioRow.style.visibility).toBe('collapse');
     const mod = env.escapeMenu.FindChildTraverse('GlamourPeerMod_p_decoupled__lash') as MockPanel;
     expect(mod.text).toBe('GameBanana Ringmaster + Harbor Bell SFX (Download error)');
+    env.emitHtmlTitle(
+      htmlPanel,
+      `GLAMOUR:1:6:${JSON.stringify(mkSnap({ audioPendingApproval: false, audioLayerName: 'Harbor Bell SFX', audioStatus: 'Blocked: Crash Quarantine', allowSkins: true, allowAudio: false }))}`,
+    );
+    expect(mod.text).toContain('Harbor Bell SFX blocked');
+    expect(mod.text).toContain('Blocked mods');
+    const late = mkSnap({ audioPendingApproval: true, allowSkins: true, allowAudio: false });
+    const latePeer = late.matchState.peers.find((p) => p.peerId === 'p_decoupled')!;
+    latePeer.status = 'Vanilla fallback';
+    latePeer.missedWindow = true;
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:7:${JSON.stringify(late)}`);
+    expect(decAudioRow.style.visibility).toBe('visible');
+    latePeer.muted = true;
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:8:${JSON.stringify(late)}`);
+    expect(decAudioRow.style.visibility).toBe('collapse');
 
     // Settings tab reflects split toggles independently in-place
     ui.selectTab('settings');

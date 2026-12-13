@@ -18,8 +18,8 @@ interface HeroDrawerProps {
   onWardrobe: (overview: WardrobeOverview) => void;
 }
 
-function modCaption(mod: ModSlotCard): string | null {
-  const reason = localOnlyReason(mod);
+function modCaption(mod: ModSlotCard, slot: ModSlot): string | null {
+  const reason = localOnlyReason(mod, slot);
   if (reason) return reason;
   if (mod.nsfw) return 'Marked as adult.';
   if (mod.packHeroCount > 1) return `Part of a pack for ${mod.packHeroCount} heroes.`;
@@ -116,7 +116,7 @@ export function HeroDrawer({ hero, onClose, onWardrobe }: HeroDrawerProps) {
 
             <div className="drawer-body">
               <OptionGroup
-                title="Skin"
+                slot="skin"
                 empty={`No skins for ${h.displayName} yet. Add a .vpk from the Mods page.`}
                 mods={h.skins}
                 activeId={h.activeSkinId}
@@ -124,7 +124,7 @@ export function HeroDrawer({ hero, onClose, onWardrobe }: HeroDrawerProps) {
                 onPick={(id) => void pick('skin', id)}
               />
               <OptionGroup
-                title="Audio"
+                slot="audio"
                 empty={`No audio mods for ${h.displayName} yet.`}
                 mods={h.audios}
                 activeId={h.activeAudioId}
@@ -168,20 +168,21 @@ function DrawerBackdrop({ slug }: { slug: string }) {
 }
 
 function OptionGroup({
-  title,
+  slot,
   empty,
   mods,
   activeId,
   busy,
   onPick,
 }: {
-  title: string;
+  slot: ModSlot;
   empty: string;
   mods: ModSlotCard[];
   activeId: string | null;
   busy: boolean;
   onPick: (id: string | null) => void;
 }) {
+  const title = slot === 'skin' ? 'Skin' : 'Audio';
   return (
     <section className="card drawer-card">
       <h3 className="card-title">{title}</h3>
@@ -204,7 +205,7 @@ function OptionGroup({
             <li key={m.id}>
               <Option
                 name={m.name}
-                caption={modCaption(m)}
+                caption={modCaption(m, slot)}
                 selected={activeId === m.id}
                 disabled={busy || m.corrupt}
                 onSelect={() => onPick(m.id)}

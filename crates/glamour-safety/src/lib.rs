@@ -47,12 +47,21 @@ mod tests {
         if addons_dir.exists() {
             let scanned = scan_addons_dir(&catalog, &addons_dir).unwrap();
             println!("[DIAG] Scanned {} installed VPKs in addons/", scanned.len());
-            if let Some(pak01) = scanned.iter().find(|c| c.vpk_path.ends_with("pak01_dir.vpk")) {
-                assert!(
-                    pak01.heroes.is_empty(),
-                    "HUD pack pak01_dir.vpk should be global-only, got heroes: {:?}",
-                    pak01.heroes.keys().collect::<Vec<_>>()
-                );
+            // The first archive may be a skin. Check the contents of every
+            // exported slice regardless of the user's addon numbering.
+            for archive in scanned {
+                for slice in archive.heroes.values() {
+                    for path in slice.model_files.iter()
+                        .chain(&slice.material_files)
+                        .chain(&slice.texture_files)
+                        .chain(&slice.sound_files)
+                        .chain(&slice.particle_files)
+                        .chain(&slice.other_files)
+                    {
+                        assert!(!glamour_vrf::hero_catalog::is_shared_global_asset(path),
+                            "global asset {path} in hero {}", slice.hero_slug);
+                    }
+                }
             }
         }
 

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use glamour_safety::validator::{sanitize_display_text, validate_hero_files};
 use glamour_vfs::layout::{HeroActiveState, VirtualVpkBank};
-use glamour_vrf::remap::{NUM_MODEL_ROTATING_GENS, remap_hero_mod};
+use glamour_vrf::remap::{HeroRootPaths, NUM_MODEL_ROTATING_GENS, NUM_VO_ROTATING_GENS, remap_hero_mod};
 use glamour_vrf::vpk::{MAX_UNTRUSTED_VPK_BYTES, VpkArchive};
 
 use crate::Result;
@@ -312,9 +312,26 @@ pub(super) fn peer_layer_trust_policy(
     let wants_audio_layer = desc.audio_layer.is_some() && !is_hidden && audio_allowed;
     let audio_pending_approval = visuals_allowed && audio_blocked_only_by_untrusted;
 
+    // The direct fallback rewrites the player's on-disk VPK from the bank.
+    // Staging a peer here would replace the local selection on the next refresh.
+    if st.mount_mode.as_deref() == Some("direct") {
+        return PeerLayerTrustPolicy {
+            local_audio,
+            cache_only_skin: false,
+            visuals_allowed: false,
+            audio_allowed: false,
+            overall_blocked_reason: overall_blocked_reason.or(Some(STATIC_MODE_NEEDS_WINFSP)),
+            audio_pending_approval: false,
+            wants_primary: false,
+            wants_audio_layer: false,
+        };
+    }
+
     PeerLayerTrustPolicy {
         local_audio,
-        cache_only_skin: fetch_visuals && local_skin && !audio_allowed,
+        // A separate audio layer can load independently. It doesn't make
+        // the deferred primary a mounted skin.
+        cache_only_skin: fetch_visuals && local_skin && (!audio_allowed || desc.audio_layer.is_some()),
         visuals_allowed,
         audio_allowed,
         overall_blocked_reason,
@@ -341,7 +358,50 @@ fn is_terminal_or_inflight_peer_status(status: &str) -> bool {
     )
 }
 
+/// With preassigned stock cues, only the slot name changes when a download
+/// finishes after a rotation. Move the validated PCM buffers without decoding
+/// the pack again. Legacy event scripts contain paths and need a full rebuild.
+pub(super) fn retarget_static_audio<T>(
+    slug: &str,
+    target: u8,
+    files: &mut BTreeMap<String, T>,
+) -> bool {
+    if !files.keys().all(|path| path.ends_with(".vsnd_c")) {
+        return false;
+    }
+    for (path, bytes) in std::mem::take(files) {
+        let cue = path.rsplit('/').next().unwrap();
+        let generation = if cue.starts_with("vo_") {
+            target % NUM_VO_ROTATING_GENS
+        } else {
+            target
+        };
+        files.insert(format!("sounds/glamour/{slug}/r{generation}/{cue}"), bytes);
+    }
+    true
+}
+
 impl GlamourEngine {
+    fn rebuild_legacy_peer_audio(
+        &self,
+        hero_slug: &str,
+        vpk: &VpkArchive,
+        roots: &HeroRootPaths,
+        target: u8,
+        fallbacks: &mut BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, Vec<u8>>> {
+        let bundle = remap_hero_mod(&self.stock, vpk, roots, target)?;
+        let mut raw = bundle.files;
+        if let Some(plan) = self.sound_plans.get(hero_slug) {
+            raw.extend(plan.materialize_mod_overrides(target, vpk)?.0);
+        }
+        if raw.is_empty() {
+            return Err(crate::Error::InvalidConfig(format!("empty audio remap for {hero_slug}")));
+        }
+        *fallbacks = bundle.slot_stock_fallbacks;
+        self.disarm_peer_audio_map(raw)
+    }
+
     pub(super) fn apply_peer_override(
         &self,
         peer_id: &str,
@@ -671,13 +731,23 @@ impl GlamourEngine {
             (st.sound_gen, rotated)
         };
         // Tell the room before potentially expensive local audio rematerialization.
-        if let Some(slug) = confirmed_to_broadcast {
-            let _ = self.hero_confirmed_tx.send(slug);
+        if let Some(slug) = &confirmed_to_broadcast {
+            let _ = self.hero_confirmed_tx.send(slug.clone());
         }
         if !reapply_stale.is_empty() {
             let unique_stale: HashSet<String> = reapply_stale.into_iter().collect();
             for stale in &unique_stale {
                 let _ = self.reapply_hero_effective_state(stale, sound_gen);
+            }
+            if let Some(slug) = confirmed_to_broadcast {
+                let mut st = self.state.write().unwrap();
+                if st.in_match && st.local_hero_slug.as_ref() == Some(&slug)
+                    && st.settings.enabled && st.mount_mode.as_deref() != Some("direct")
+                    && super::loadout::resolve_selected_skin_id(&st, &slug).is_some()
+                    && self.bank.refresh_model_on_next_read(&slug)
+                {
+                    st.pending_skin_reload = true;
+                }
             }
             if rotated_audio {
                 self.bank.reset_audio_read_tracker();
@@ -698,13 +768,12 @@ impl GlamourEngine {
         self.bank.clear_all_sync_gates();
         self.bank.begin_match_visual_reads();
         self.bank.reset_audio_read_tracker();
-        self.clear_crash_sentinel();
         let (wait_ms, epoch, arm_handshake, audio_only) = {
             let mut st = self.state.write().unwrap();
             // This runs before connecting to the room. Keep the already mounted solo
             // skins when the match starts with exactly the same visual selection.
             let keep_skins = !st.in_match && st.peers_by_hero.is_empty()
-                && !st.settings.vanilla_when_peer_unmodded;
+                && (!st.settings.vanilla_when_peer_unmodded || st.mount_mode.as_deref() == Some("direct"));
             st.match_epoch = st.match_epoch.wrapping_add(1);
             // Bump `model_gen` for any previously mounted peer heroes so back-to-back matches
             // never reuse a stale slot generation or leak Match 1 peer 3D skins into Match 2.
@@ -726,12 +795,14 @@ impl GlamourEngine {
             st.roster_names_by_hero.clear();
             st.peer_confirmed_heroes.clear();
             st.last_room_peers.clear();
+            st.r2_fallbacks.clear();
             // Rotate sound generation once per match so every hero starts on fresh uncached audio
             // slots (except Windows direct-materialized mode, which remains pinned to r0).
             advance_sound_gen(&mut st);
             let can_hs = st.settings.enabled && st.mount_mode.as_deref() != Some("direct");
             (st.settings.max_download_wait_ms, st.match_epoch, can_hs, keep_skins.then_some(st.sound_gen))
         };
+        self.update_crash_sentinel();
         // Gate model reads before rebuilding large local loadouts.
         let hs_ms = if arm_handshake {
             let ms = (wait_ms / 2).clamp(500, 1500);
@@ -772,7 +843,7 @@ impl GlamourEngine {
                     self.bank.reset_audio_read_tracker();
                     if !is_direct {
                         for peer in st.peers_by_hero.values_mut() {
-                            if peer.mounted_in_bank && peer.missed_window {
+                            if peer.mounted_in_bank && peer.verified && peer.visuals_allowed && peer.missed_window {
                                 peer.missed_window = false;
                                 if peer.status == "Vanilla fallback" {
                                     peer.status = "Loaded".into();
@@ -864,7 +935,6 @@ impl GlamourEngine {
         self.bank.clear_all_sync_gates();
         self.bank.reset_visual_read_tracker();
         self.bank.reset_audio_read_tracker();
-        self.clear_crash_sentinel();
         eprintln!("[glamour-match] match_ended");
         {
             let mut st = self.state.write().unwrap();
@@ -900,21 +970,40 @@ impl GlamourEngine {
             st.roster_names_by_hero.clear();
             st.peer_confirmed_heroes.clear();
             st.last_room_peers.clear();
+            st.r2_fallbacks.clear();
             st.peers_by_hero.clear();
             if had_mounted_peer_audio {
                 advance_sound_gen(&mut st);
             }
         }
+        self.update_crash_sentinel();
         self.reapply_all_local_loadouts();
         self.broadcast_snapshot();
     }
 
-    /// Removes the active-peer crash sentinel breadcrumb on clean match end or shutdown.
+    /// Remove the breadcrumb without stopping subsequent match updates.
     pub fn clear_crash_sentinel(&self) {
-        let _ = std::fs::remove_file(self.cache_dir.join("active_peers.json"));
+        let closed = self.sentinel_closed.lock().unwrap();
+        if !*closed {
+            let _ = std::fs::remove_file(self.cache_dir.join("active_peers.json"));
+        }
+    }
+
+    /// Blocking download tasks can outlive their match session. Freeze the last
+    /// active set on a crash and never let a late write undo a clean shutdown.
+    pub fn finish_crash_sentinel(&self, clean: bool) {
+        let mut closed = self.sentinel_closed.lock().unwrap();
+        *closed = true;
+        if clean {
+            let _ = std::fs::remove_file(self.cache_dir.join("active_peers.json"));
+        }
     }
 
     pub(super) fn update_crash_sentinel(&self) {
+        let closed = self.sentinel_closed.lock().unwrap();
+        if *closed {
+            return;
+        }
         let active_hashes: Vec<String> = {
             let st = self.state.read().unwrap();
             let mut unique: BTreeSet<String> = BTreeSet::new();
@@ -928,12 +1017,14 @@ impl GlamourEngine {
                     &p.peer_id,
                     &p.descriptor,
                 );
-                if p.verified && (policy.visuals_allowed || (p.descriptor.audio_layer.is_none() && policy.audio_allowed)) {
+                let mounted_audio = p.mounted_audio_path.is_some() && policy.audio_allowed;
+                if p.verified && (policy.visuals_allowed || (mounted_audio && p.descriptor.audio_layer.is_none())) {
                     unique.insert(p.descriptor.slice_sha256.clone());
                 }
                 if let Some(ref al) = p.descriptor.audio_layer
                     && p.audio_verified
-                    && policy.audio_allowed
+                    && mounted_audio
+                    && p.mounted_audio_path == p.cached_audio_vpk_path
                 {
                     unique.insert(al.slice_sha256.clone());
                 }
@@ -1077,6 +1168,9 @@ impl GlamourEngine {
         pending: &mut Vec<(String, String, HeroModDescriptor)>,
     ) -> Option<(String, String, HeroModDescriptor)> {
         let st = self.state.read().unwrap();
+        if !st.settings.enabled {
+            return None;
+        }
         pending.retain(|(slug, peer, desc)| {
             st.peers_by_hero.get(slug).is_some_and(|record| {
                 record.peer_id == *peer && record.descriptor.slice_sha256 == desc.slice_sha256
@@ -1084,7 +1178,11 @@ impl GlamourEngine {
             })
         });
         let (index, _) = pending.iter().enumerate().min_by_key(|(_, (slug, peer, _))| {
-            if self.bank.has_waiting_visual_read(slug) {
+            // Standalone SFX packs also arrive as primary slices. They can
+            // switch live, while a model has only its first read to load.
+            let record = &st.peers_by_hero[slug];
+            let needs_model = record.visuals_allowed && !record.verified;
+            let priority = if self.bank.has_waiting_visual_read(slug) {
                 0
             } else if st.peer_confirmed_heroes.get(peer) == Some(slug) {
                 1
@@ -1092,7 +1190,8 @@ impl GlamourEngine {
                 2
             } else {
                 3
-            }
+            };
+            (!needs_model, priority)
         })?;
         Some(pending.remove(index))
     }
@@ -1104,6 +1203,15 @@ impl GlamourEngine {
         reapply_stale: &mut Vec<String>,
     ) -> Vec<(String, String, HeroModDescriptor)> {
         let mut to_fetch = Vec::new();
+        // Evaluate the source we actually fetched, including when a repeated
+        // room snapshot still advertises the original GameBanana URL.
+        for peer in &mut st.last_room_peers {
+            if let Some(hashes) = st.r2_fallbacks.get(&peer.device_id) {
+                for desc in peer.mods.values_mut() {
+                    super::apply_r2_origins(desc, hashes);
+                }
+            }
+        }
         let room_peers = st.last_room_peers.clone();
 
         // Pick one publisher per hero before touching the bank. A confirmation gives
@@ -1247,6 +1355,7 @@ impl GlamourEngine {
                             verified: keep_verified,
                             cached_audio_vpk_path: kept_audio_path,
                             audio_verified: keep_audio_verified,
+                            mounted_audio_path: None,
                             audio_status: None,
                             audio_pending_approval: policy.audio_pending_approval,
                             mounted_in_bank: false,
@@ -1289,6 +1398,11 @@ impl GlamourEngine {
                     // its model was held back pending the local pick.
                     let visuals_changed = existing.visuals_allowed != policy.visuals_allowed;
                     existing.visuals_allowed = policy.visuals_allowed;
+                    if visuals_changed && !policy.visuals_allowed {
+                        // Our pick can claim the model while we still need
+                        // this peer's combined slice for its sound pack.
+                        self.bank.complete_hero_sync(slug);
+                    }
                     if visuals_changed && existing.verified {
                         let g = st.model_gen.entry(slug.clone()).or_insert(0);
                         *g = (*g + 1) % NUM_MODEL_ROTATING_GENS;
@@ -1303,7 +1417,8 @@ impl GlamourEngine {
                     existing.primary_requested = policy.wants_primary;
                     if policy.wants_primary {
                         if primary_requested && !(visuals_changed && existing.verified)
-                            && is_terminal_or_inflight_peer_status(&existing.status)
+                            && (is_terminal_or_inflight_peer_status(&existing.status)
+                                || (policy.cache_only_skin && existing.verified && existing.status == "Prefer Local"))
                         {
                             // Keep existing terminal or in-flight status intact.
                         } else if existing.verified
@@ -1351,9 +1466,6 @@ impl GlamourEngine {
                             {
                                 if existing.audio_status.as_deref() != Some("Loaded") {
                                     existing.audio_status = Some("Loaded".into());
-                                    if !policy.wants_primary {
-                                        existing.status = if is_direct { STATIC_MODE_NEEDS_WINFSP } else { "Loaded" }.into();
-                                    }
                                     reapply_stale.push(slug.clone());
                                 }
                             } else if !existing
@@ -1368,16 +1480,25 @@ impl GlamourEngine {
                                         "Downloading"
                                     };
                                 existing.audio_status = Some(al_status.into());
-                                if !policy.wants_primary {
-                                    existing.status = al_status.into();
-                                }
                                 need_fetch = true;
                             }
-                        } else if existing.audio_verified {
-                            if existing.audio_status.as_deref() == Some("Loaded") {
-                                existing.audio_status = None;
+                            if !policy.wants_primary && let Some(status) = &existing.audio_status {
+                                // Our pick can take over the skin after its first read.
+                                // Keep the audio and drop the obsolete skin reload warning.
+                                existing.missed_window = false;
+                                existing.status = if is_direct && status == "Loaded" {
+                                    STATIC_MODE_NEEDS_WINFSP.into()
+                                } else {
+                                    status.clone()
+                                };
                             }
-                            reapply_stale.push(slug.clone());
+                        } else if matches!(existing.audio_status.as_deref(), Some("Downloading" | "Verifying" | "Loaded")) {
+                            // A queued layer can be skipped when policy changes between
+                            // the skin and audio stages. Allow the next approval to requeue it.
+                            existing.audio_status = None;
+                            if existing.audio_verified {
+                                reapply_stale.push(slug.clone());
+                            }
                         }
                     }
 
@@ -1431,6 +1552,7 @@ impl GlamourEngine {
                         verified: false,
                         cached_audio_vpk_path: None,
                         audio_verified: false,
+                        mounted_audio_path: None,
                         audio_status: init_audio_status,
                         audio_pending_approval: policy.audio_pending_approval,
                         mounted_in_bank: false,
@@ -1653,12 +1775,7 @@ impl GlamourEngine {
         let audio_overrides = if let Some(plan) = self.sound_plans.get(hero_slug) {
             match plan.materialize_mod_overrides(sound_gen, &peer_vpk) {
                 Ok((files, _)) => {
-                    for (stock_logical, stem) in &plan.stock_to_slot_stem {
-                        let slot_p = format!("sounds/glamour/{hero_slug}/r{sound_gen}/{stem}_c");
-                        if files.contains_key(&slot_p) {
-                            stock_sound_lookup.insert(slot_p, format!("{stock_logical}_c"));
-                        }
-                    }
+                    stock_sound_lookup = plan.stock_sound_lookup(sound_gen, &files);
                     check_files.extend(files.clone());
                     Some(files)
                 }
@@ -1812,8 +1929,7 @@ impl GlamourEngine {
         // single `state.write()` critical section (eliminating TOCTOU races across match transitions).
         //
         // When `allow_aud` mounts AFTER map load or after Deadlock has already read audio/visual
-        // slots for this hero, rotate `sound_gen` onto a fresh generation (after running Audio CDR
-        // for the target generation) so `soundsystem.dll` immediately switches away from cached
+        // slots for this hero, rotate `sound_gen` so `soundsystem.dll` switches away from cached
         // vanilla `.vsnd_c` handles without requiring a rejoin.
         const MAX_SOUND_GEN_SYNC_ATTEMPTS: usize = 8;
         let mut attempts = 0usize;
@@ -1830,6 +1946,10 @@ impl GlamourEngine {
                     gate_guard.disarm();
                     return Ok(false);
                 }
+                // The pick can make a previously cache-only skin eligible
+                // during validation. The matching record still owns the gate.
+                gate_guard.token = self.bank.current_sync_token(hero_slug);
+                gate_guard.armed = gate_guard.token.is_some();
                 if !st.settings.enabled {
                     if let Some(p) = st.peers_by_hero.get_mut(hero_slug) {
                         p.verified = true;
@@ -1906,6 +2026,12 @@ impl GlamourEngine {
                     st.sound_gen
                 };
 
+                if allow_aud && prepared_sound_gen != target_mount_sg
+                    && vo_fallbacks.is_empty()
+                    && retarget_static_audio(hero_slug, target_mount_sg, &mut prepared_audio)
+                {
+                    prepared_sound_gen = target_mount_sg;
+                }
                 if allow_aud && prepared_sound_gen != target_mount_sg {
                     if attempts < MAX_SOUND_GEN_SYNC_ATTEMPTS {
                         Some(target_mount_sg)
@@ -1968,21 +2094,16 @@ impl GlamourEngine {
                     }
                     let wants_decoupled_audio =
                         use_decoupled_audio && peer_rec.audio_verified && policy.audio_allowed;
-                    let mut preserved_decoupled_audio = false;
-                    // Keep an independent audio layer when a skin finishes second.
-                    let skin_only = policy.local_audio || (!peer_rec.descriptor.has_audio && !use_decoupled_audio);
-                    if (wants_decoupled_audio || skin_only)
-                        && rotated_to_sg.is_none()
-                        && let Some(active) = self.bank.active_hero_state(hero_slug)
-                        && active.generation == mount_sound_gen
-                    {
-                        for (k, v) in active.files {
-                            if k.starts_with("sounds/") || k.ends_with(".vsndevts_c") {
-                                final_files.insert(k, (*v).clone());
-                                preserved_decoupled_audio = true;
-                            }
-                        }
-                    }
+                    let use_local_audio = policy.local_audio
+                        || (!peer_rec.descriptor.has_audio && !use_decoupled_audio);
+                    // A skin may finish after a mute, a pick, or a change of audio pack.
+                    // Preserve only the source that is still selected.
+                    let preserve_audio = match &peer_rec.mounted_audio_path {
+                        Some(path) => wants_decoupled_audio
+                            && peer_rec.cached_audio_vpk_path.as_ref() == Some(path),
+                        None => use_local_audio,
+                    };
+                    let mut preserved_audio = false;
                     let label =
                         format!("peer:{}@r{mount_sound_gen}", short_prefix(expected_sha256, 8));
                     // Sample `already_read` BEFORE publishing `set_hero_state` and waking parked
@@ -1991,10 +2112,22 @@ impl GlamourEngine {
                     // `was_hero_visual_read(hero_slug) = true` and falsely mark the peer missed.
                     let already_read = allow_vis && self.bank.was_hero_visual_read(hero_slug);
                     let mounted = if allow_vis {
-                        self.bank.set_hero_state(
-                            hero_slug,
-                            HeroActiveState::from_files(label, mount_sound_gen, final_files),
-                        )
+                        let mut next = HeroActiveState::from_files(label, mount_sound_gen, final_files);
+                        if preserve_audio
+                            && rotated_to_sg.is_none()
+                            && let Some(active) = self.bank.active_hero_state(hero_slug)
+                            && active.generation == mount_sound_gen
+                        {
+                            for (k, v) in active.files {
+                                if k.starts_with("sounds/") || k.ends_with(".vsndevts_c") {
+                                    next.files.insert(k, v);
+                                    preserved_audio = true;
+                                }
+                            }
+                            next.sfx_gen = active.sfx_gen;
+                            next.vo_gen = active.vo_gen;
+                        }
+                        self.bank.set_hero_state(hero_slug, next)
                     } else {
                         self.bank.replace_hero_audio_layer(hero_slug, label, mount_sound_gen, final_files)
                     };
@@ -2020,9 +2153,14 @@ impl GlamourEngine {
                     } else {
                         "Loaded"
                     };
-                    let reapply_decoupled_audio =
-                        wants_decoupled_audio && !preserved_decoupled_audio;
+                    let reapply_audio = !preserved_audio && (wants_decoupled_audio
+                        || (use_local_audio && super::loadout::resolve_selected_audio_id(&st, hero_slug).is_some()));
                     if let Some(peer) = st.peers_by_hero.get_mut(hero_slug) {
+                        if allow_aud {
+                            peer.mounted_audio_path = Some(blob_path.clone());
+                        } else if !preserved_audio {
+                            peer.mounted_audio_path = None;
+                        }
                         peer.cached_vpk_path = Some(blob_path);
                         peer.verified = true;
                         peer.mounted_in_bank = true;
@@ -2037,7 +2175,7 @@ impl GlamourEngine {
                         policy.audio_pending_approval
                     );
                     drop(st);
-                    if reapply_decoupled_audio {
+                    if reapply_audio {
                         let _ = self.reapply_hero_audio_only(hero_slug, mount_sound_gen);
                     }
                     if let Some(new_sg) = rotated_to_sg {
@@ -2057,23 +2195,11 @@ impl GlamourEngine {
 
             if let Some(target_sg) = need_audio_regen {
                 attempts += 1;
-                let mut refreshed_raw = BTreeMap::new();
-                let mut refreshed_fallbacks = BTreeMap::new();
-                if (vo_roots.vo_soundevents_c.is_some() || vo_roots.hero_soundevents_c.is_some())
-                    && let Ok(b) = remap_hero_mod(&self.stock, &peer_vpk, &vo_roots, target_sg)
-                {
-                    refreshed_fallbacks.extend(b.slot_stock_fallbacks);
-                    refreshed_raw.extend(b.files);
-                }
-                if let Some(plan) = self.sound_plans.get(hero_slug)
-                    && let Ok((files, _)) = plan.materialize_mod_overrides(target_sg, &peer_vpk)
-                {
-                    refreshed_raw.extend(files);
-                }
-                match self.disarm_peer_audio_map(refreshed_raw) {
+                match self.rebuild_legacy_peer_audio(
+                    hero_slug, &peer_vpk, &vo_roots, target_sg, &mut vo_fallbacks,
+                ) {
                     Ok(clean) => {
                         prepared_audio = clean;
-                        vo_fallbacks = refreshed_fallbacks;
                         prepared_sound_gen = target_sg;
                     }
                     Err(e) => {
@@ -2242,12 +2368,7 @@ impl GlamourEngine {
         if let Some(plan) = self.sound_plans.get(hero_slug) {
             match plan.materialize_mod_overrides(sound_gen, &audio_vpk) {
                 Ok((files, _)) => {
-                    for (stock_logical, stem) in &plan.stock_to_slot_stem {
-                        let slot_p = format!("sounds/glamour/{hero_slug}/r{sound_gen}/{stem}_c");
-                        if files.contains_key(&slot_p) {
-                            stock_sound_lookup.insert(slot_p, format!("{stock_logical}_c"));
-                        }
-                    }
+                    stock_sound_lookup = plan.stock_sound_lookup(sound_gen, &files);
                     check_files.extend(files.clone());
                     raw_audio_files.extend(files);
                 }
@@ -2418,6 +2539,12 @@ impl GlamourEngine {
                     st.sound_gen
                 };
 
+                if prepared_sound_gen != target_mount_sg
+                    && vo_fallbacks.is_empty()
+                    && retarget_static_audio(hero_slug, target_mount_sg, &mut prepared_audio)
+                {
+                    prepared_sound_gen = target_mount_sg;
+                }
                 if prepared_sound_gen != target_mount_sg {
                     if attempts < MAX_SOUND_GEN_SYNC_ATTEMPTS {
                         Some(target_mount_sg)
@@ -2464,6 +2591,7 @@ impl GlamourEngine {
 
                     let is_hidden = is_peer_hidden(&st.settings, &peer_rec.peer_id);
                     if let Some(peer) = st.peers_by_hero.get_mut(hero_slug) {
+                        peer.mounted_audio_path = Some(blob_path.clone());
                         peer.cached_audio_vpk_path = Some(blob_path);
                         peer.audio_verified = true;
                         peer.audio_status = Some("Loaded".into());
@@ -2502,23 +2630,11 @@ impl GlamourEngine {
 
             if let Some(target_sg) = need_audio_regen {
                 attempts += 1;
-                let mut refreshed_raw = BTreeMap::new();
-                let mut refreshed_fallbacks = BTreeMap::new();
-                if (vo_roots.vo_soundevents_c.is_some() || vo_roots.hero_soundevents_c.is_some())
-                    && let Ok(b) = remap_hero_mod(&self.stock, &audio_vpk, &vo_roots, target_sg)
-                {
-                    refreshed_fallbacks.extend(b.slot_stock_fallbacks);
-                    refreshed_raw.extend(b.files);
-                }
-                if let Some(plan) = self.sound_plans.get(hero_slug)
-                    && let Ok((files, _)) = plan.materialize_mod_overrides(target_sg, &audio_vpk)
-                {
-                    refreshed_raw.extend(files);
-                }
-                match self.disarm_peer_audio_map(refreshed_raw) {
+                match self.rebuild_legacy_peer_audio(
+                    hero_slug, &audio_vpk, &vo_roots, target_sg, &mut vo_fallbacks,
+                ) {
                     Ok(clean) => {
                         prepared_audio = clean;
-                        vo_fallbacks = refreshed_fallbacks;
                         prepared_sound_gen = target_sg;
                     }
                     Err(e) => {
@@ -2657,6 +2773,7 @@ impl GlamourEngine {
             peer.mounted_in_bank = peer.descriptor.audio_layer.is_some()
                 && peer.audio_verified
                 && peer.audio_status.as_deref() == Some("Loaded");
+            self.bank.complete_hero_sync(hero_slug);
             return true;
         }
         false
@@ -2762,12 +2879,7 @@ impl GlamourEngine {
         if let Some(plan) = self.sound_plans.get(hero_slug) {
             match plan.materialize_mod_overrides(0, &peer_vpk) {
                 Ok((files, _)) => {
-                    for (stock_logical, stem) in &plan.stock_to_slot_stem {
-                        let slot_p = format!("sounds/glamour/{hero_slug}/r0/{stem}_c");
-                        if files.contains_key(&slot_p) {
-                            stock_sound_lookup.insert(slot_p, format!("{stock_logical}_c"));
-                        }
-                    }
+                    stock_sound_lookup = plan.stock_sound_lookup(0, &files);
                     check_files.extend(files.clone());
                     raw_audio_files.extend(files);
                 }

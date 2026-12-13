@@ -54,6 +54,23 @@ pub struct HeroChunkLayout {
     pub vanilla_stock_paths: HashMap<String, String>,
 }
 
+impl HeroChunkLayout {
+    fn new(slug: String, index: usize) -> Result<Self> {
+        if index >= VPK_INLINE_ARCHIVE as usize {
+            return Err(Error::Layout("too many virtual VPK archives".into()));
+        }
+        Ok(Self {
+            slug,
+            archive_index: index as u16,
+            file_name: format!("pak01_{index:03}.vpk"),
+            total_size: 0,
+            slots: Vec::new(),
+            slot_by_path: HashMap::new(),
+            vanilla_stock_paths: HashMap::new(),
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HeroActiveState {
     pub label: String,
@@ -66,17 +83,24 @@ pub struct HeroActiveState {
 
 impl HeroActiveState {
     // Panorama and the audio thread can observe a generation change at different times.
-    // Resolve the same SFX cue on the current generation before falling back to stock.
-    fn slot_payload(&self, path: &str) -> Option<Arc<Vec<u8>>> {
+    // Only slots assigned from stock have the same cue number across all packs.
+    fn slot_payload(&self, path: &str, stable_slot: bool) -> Option<Arc<Vec<u8>>> {
         if let Some(bytes) = self.files.get(path) {
             return Some(Arc::clone(bytes));
         }
-        if self.files.is_empty() || extract_sfx_slot_gen(path)? == self.sfx_gen {
+        if self.files.is_empty() {
             return None;
         }
+        let current_gen = if let Some(g) = extract_sfx_slot_gen(path) {
+            (g != self.sfx_gen).then_some(self.sfx_gen)?
+        } else if stable_slot && extract_vo_slot_gen(path)? != self.vo_gen {
+            self.vo_gen
+        } else {
+            return None;
+        };
         let (prefix, cue) = path.rsplit_once('/')?;
         let (hero, _) = prefix.rsplit_once('/')?;
-        self.files.get(&format!("{hero}/r{}/{cue}", self.sfx_gen)).cloned()
+        self.files.get(&format!("{hero}/r{current_gen}/{cue}")).cloned()
     }
 
     pub fn vanilla() -> Self {
@@ -315,6 +339,7 @@ struct VisualReads {
 pub struct VirtualVpkBank {
     pub dir_vpk_bytes: Arc<Vec<u8>>,
     pub chunks: Vec<HeroChunkLayout>,
+    chunks_by_hero: HashMap<String, Vec<usize>>,
     vrf_preload_guard: bool,
     stock: Arc<VpkArchive>,
     active: RwLock<HashMap<String, Arc<HeroActiveState>>>,
@@ -373,8 +398,8 @@ impl VirtualVpkBank {
     /// Full production builder:
     /// - Packs `static_inline_files` (patched soundstack, multi-gen hero soundevents, Panorama UI)
     ///   inline in `pak01_dir.vpk` (`archive_index = 0x7FFF`).
-    /// - Allocates one virtual chunk (`pak01_001.vpk` .. `pak01_NNN.vpk`) per hero without eagerly
-    ///   reading vanilla `.vmdl_c`/`.vsnd_c` payloads into RAM.
+    /// - Allocates virtual chunks per hero, each below the signed 2 GiB offset limit.
+    ///   Slot capacity is virtual. Stock payloads are read only on demand.
     /// - Accepts `extra_vanilla_fallbacks` (`hero_slug -> (slot_path_c -> stock_vpk_path_c)`) so
     ///   unmodded sound generations lazily serve 100% stock vanilla audio.
     pub fn build_with_options(
@@ -453,9 +478,13 @@ impl VirtualVpkBank {
             }
         }
 
-        let mut chunks = Vec::with_capacity(heroes.len());
+        // Reserve the first archive for each hero up front so adding overflow archives
+        // never changes another hero's root archive number.
+        let mut chunks = heroes.iter().enumerate()
+            .map(|(idx, hero)| HeroChunkLayout::new(normalize_slug(&hero.slug), idx + 1))
+            .collect::<Result<Vec<_>>>()?;
+        let mut chunks_by_hero = HashMap::with_capacity(heroes.len());
         let mut active_map = HashMap::with_capacity(heroes.len());
-        let mut seen_slugs: HashSet<String> = HashSet::with_capacity(heroes.len());
         let mut vo_soundevents_by_hero: HashMap<String, String> = HashMap::new();
 
         for (idx, hero) in heroes.iter().enumerate() {
@@ -463,24 +492,14 @@ impl VirtualVpkBank {
             if norm_slug.is_empty() {
                 return Err(Error::Layout("hero slug cannot be empty".into()));
             }
-            if !seen_slugs.insert(norm_slug.clone()) {
+            if chunks_by_hero.contains_key(&norm_slug) {
                 return Err(Error::Layout(format!(
                     "duplicate normalized hero slug '{norm_slug}'"
                 )));
             }
 
-            let archive_index = u16::try_from(idx + 1).map_err(|_| {
-                Error::Layout("hero count exceeds VPK 16-bit archive_index limit".into())
-            })?;
-            if archive_index == VPK_INLINE_ARCHIVE {
-                return Err(Error::Layout(
-                    "hero count collided with VPK_INLINE_ARCHIVE sentinel".into(),
-                ));
-            }
-            let file_name = format!("pak01_{archive_index:03}.vpk");
-            let mut offset: u64 = 0;
-            let mut slots = Vec::new();
-            let mut slot_by_path: HashMap<String, usize> = HashMap::new();
+            let mut chunk_idx = idx;
+            let mut indices = vec![idx];
             let mut vanilla_stock_paths = norm_extra_fallbacks
                 .remove(&norm_slug)
                 .unwrap_or_default();
@@ -495,41 +514,35 @@ impl VirtualVpkBank {
                         )));
                     }
                     let chunk_len = length - preload_len as u32;
-                    let off_u32 = u32::try_from(offset).map_err(|_| {
-                        Error::Layout(format!(
-                            "chunk '{file_name}' exceeded 4 GiB offset at '{norm}'"
-                        ))
-                    })?;
-                    let next_offset = align_up_u64(
-                        offset.saturating_add(chunk_len as u64),
-                        CHUNK_ALIGN,
-                    );
-                    if offset.saturating_add(chunk_len as u64) > (i32::MAX as u64)
-                        || next_offset > (i32::MAX as u64)
-                    {
-                        return Err(Error::Layout(format!(
-                            "chunk '{file_name}' exceeded 2 GiB safe signed offset limit at '{norm}'"
-                        )));
+                    let aligned_len = align_up_u64(chunk_len as u64, CHUNK_ALIGN);
+                    if aligned_len > i32::MAX as u64 {
+                        return Err(Error::Layout(format!("slot '{norm}' exceeds 2 GiB")));
                     }
+                    if chunks[chunk_idx].total_size + aligned_len > i32::MAX as u64 {
+                        chunk_idx = chunks.len();
+                        chunks.push(HeroChunkLayout::new(norm_slug.clone(), chunk_idx + 1)?);
+                        indices.push(chunk_idx);
+                    }
+                    let chunk = &mut chunks[chunk_idx];
+                    let offset = chunk.total_size;
                     dir_specs.push(VpkDirSpec {
                         path: norm.clone(),
                         crc32: 0,
-                        archive_index,
-                        entry_offset: off_u32,
+                        archive_index: chunk.archive_index,
+                        entry_offset: offset as u32,
                         entry_length: chunk_len,
                     });
-                    let slot_idx = slots.len();
-                    slots.push(VirtualSlot {
+                    chunk.slot_by_path.insert(norm.clone(), chunk.slots.len());
+                    chunk.slots.push(VirtualSlot {
                         path: norm.clone(),
                         offset,
                         length: chunk_len,
                         preload_len,
                     });
-                    slot_by_path.insert(norm.clone(), slot_idx);
-                    if let Some(sp) = vanilla_stock_path {
-                        vanilla_stock_paths.insert(norm, normalize_path(&sp));
+                    if let Some(sp) = vanilla_stock_path.or_else(|| vanilla_stock_paths.remove(&norm)) {
+                        chunk.vanilla_stock_paths.insert(norm, normalize_path(&sp));
                     }
-                    offset = next_offset;
+                    chunk.total_size += aligned_len;
                     Ok(())
                 };
 
@@ -571,21 +584,22 @@ impl VirtualVpkBank {
                 }
             }
 
+            // Keep the model tree and early SFX generations in the primary archive.
+            // Large voice banks can span the remaining capacity and a second archive.
+            let mut voice_slots = Vec::new();
             for gen_idx in 0..num_generations {
-                for (slot_path, slot_len) in hero_generation_slots(&norm_slug, gen_idx) {
-                    push_slot(slot_path, slot_len, None)?;
+                for (path, len) in hero_generation_slots(&norm_slug, gen_idx) {
+                    if extract_vo_slot_gen(&path).is_some() {
+                        voice_slots.push((path, len));
+                    } else {
+                        push_slot(path, len, None)?;
+                    }
                 }
             }
-
-            chunks.push(HeroChunkLayout {
-                slug: norm_slug.clone(),
-                archive_index,
-                file_name,
-                total_size: offset,
-                slots,
-                slot_by_path,
-                vanilla_stock_paths,
-            });
+            for (path, len) in voice_slots {
+                push_slot(path, len, None)?;
+            }
+            chunks_by_hero.insert(norm_slug.clone(), indices);
             active_map.insert(norm_slug, Arc::new(HeroActiveState::vanilla()));
         }
 
@@ -599,6 +613,7 @@ impl VirtualVpkBank {
         Ok(Self {
             dir_vpk_bytes,
             chunks,
+            chunks_by_hero,
             vrf_preload_guard,
             stock,
             active: RwLock::new(active_map),
@@ -759,13 +774,22 @@ impl VirtualVpkBank {
         };
     }
 
-    /// A user can revoke a skin while Source 2 is following its references.
-    /// Finish the current chain, then take a fresh snapshot on the next model open.
-    pub fn refresh_model_on_next_read(&self, slug: &str) {
+    /// Finish the current dependency chain, then apply a changed local selection
+    /// or a revoked peer skin on the next model open.
+    pub fn refresh_model_on_next_read(&self, slug: &str) -> bool {
+        let active = read_or_recover(&self.active);
         let mut reads = write_or_recover(&self.visual_reads_since_reset);
-        if reads.in_match && reads.heroes.contains_key(slug) {
-            reads.refresh_on_next_root.insert(slug.to_string());
+        let Some(Some(pinned)) = reads.heroes.get(slug) else {
+            return false;
+        };
+        if let Some(current) = active.get(slug)
+            && current.files.iter().filter(|(p, _)| is_visual_slot(p)).count() == pinned.files.len()
+            && pinned.files.iter().all(|(p, bytes)| current.files.get(p) == Some(bytes))
+        {
+            return false;
         }
+        reads.refresh_on_next_root.insert(slug.to_string());
+        true
     }
 
     fn visual_snapshot(
@@ -1031,6 +1055,21 @@ impl VirtualVpkBank {
         }
     }
 
+    pub(crate) fn primary_chunks(&self) -> &[HeroChunkLayout] {
+        &self.chunks[..self.chunks_by_hero.len()]
+    }
+
+    pub(crate) fn hero_chunks(&self, slug: &str) -> impl Iterator<Item = (usize, &HeroChunkLayout)> {
+        self.chunks_by_hero.get(slug).into_iter().flatten().map(|&idx| (idx, &self.chunks[idx]))
+    }
+
+    /// Resolve an already normalized hero and path to the archive and slot declared in the VPK.
+    pub fn locate_slot(&self, slug: &str, path: &str) -> Option<(usize, &VirtualSlot)> {
+        self.hero_chunks(slug).find_map(|(idx, chunk)| {
+            chunk.slot_by_path.get(path).map(|&slot| (idx, &chunk.slots[slot]))
+        })
+    }
+
     fn normalize_slot_payload(
         &self,
         norm_path: &str,
@@ -1063,18 +1102,13 @@ impl VirtualVpkBank {
 
     pub fn set_hero_state(&self, slug: &str, mut state: HeroActiveState) -> Result<()> {
         let norm_slug = normalize_slug(slug);
-        let chunk = self
-            .chunks
-            .iter()
-            .find(|c| c.slug == norm_slug)
-            .ok_or_else(|| Error::Layout(format!("unknown hero slug '{slug}'")))?;
+        if !self.chunks_by_hero.contains_key(&norm_slug) {
+            return Err(Error::Layout(format!("unknown hero slug '{slug}'")));
+        }
         let mut normalized_files = HashMap::with_capacity(state.files.len());
         for (path, bytes) in state.files {
             let norm_path = normalize_path(&path);
-            let slot = chunk
-                .slot_by_path
-                .get(&norm_path)
-                .and_then(|&idx| chunk.slots.get(idx))
+            let (_, slot) = self.locate_slot(&norm_slug, &norm_path)
                 .ok_or_else(|| {
                     Error::Layout(format!("path '{norm_path}' not in hero '{norm_slug}' layout"))
                 })?;
@@ -1111,18 +1145,13 @@ impl VirtualVpkBank {
         extra_files: BTreeMap<String, Vec<u8>>,
     ) -> Result<()> {
         let norm_slug = normalize_slug(slug);
-        let chunk = self
-            .chunks
-            .iter()
-            .find(|c| c.slug == norm_slug)
-            .ok_or_else(|| Error::Layout(format!("unknown hero slug '{slug}'")))?;
+        if !self.chunks_by_hero.contains_key(&norm_slug) {
+            return Err(Error::Layout(format!("unknown hero slug '{slug}'")));
+        }
         let mut norm_extra = Vec::with_capacity(extra_files.len());
         for (path, bytes) in extra_files {
             let norm = normalize_path(&path);
-            let slot = chunk
-                .slot_by_path
-                .get(&norm)
-                .and_then(|&idx| chunk.slots.get(idx))
+            let (_, slot) = self.locate_slot(&norm_slug, &norm)
                 .ok_or_else(|| {
                     Error::Layout(format!("path '{norm}' not in hero '{norm_slug}' layout"))
                 })?;
@@ -1206,18 +1235,13 @@ impl VirtualVpkBank {
         clear_unreplaced_vo: bool,
     ) -> Result<()> {
         let norm_slug = normalize_slug(slug);
-        let chunk = self
-            .chunks
-            .iter()
-            .find(|c| c.slug == norm_slug)
-            .ok_or_else(|| Error::Layout(format!("unknown hero slug '{slug}'")))?;
+        if !self.chunks_by_hero.contains_key(&norm_slug) {
+            return Err(Error::Layout(format!("unknown hero slug '{slug}'")));
+        }
         let mut norm_audio = Vec::with_capacity(audio_files.len());
         for (path, bytes) in audio_files {
             let norm = normalize_path(&path);
-            let slot = chunk
-                .slot_by_path
-                .get(&norm)
-                .and_then(|&idx| chunk.slots.get(idx))
+            let (_, slot) = self.locate_slot(&norm_slug, &norm)
                 .ok_or_else(|| {
                     Error::Layout(format!("path '{norm}' not in hero '{norm_slug}' layout"))
                 })?;
@@ -1344,7 +1368,7 @@ impl VirtualVpkBank {
 
     pub fn active_status(&self) -> Vec<(String, String, u8, usize)> {
         let guard = read_or_recover(&self.active);
-        self.chunks
+        self.primary_chunks()
             .iter()
             .map(|c| {
                 let st = guard.get(&c.slug);
@@ -1388,10 +1412,11 @@ impl VirtualVpkBank {
         state: &HeroActiveState,
         slot_path: &str,
     ) -> Option<Arc<Vec<u8>>> {
-        if let Some(bytes) = state.slot_payload(slot_path) {
+        let stock_path = chunk.vanilla_stock_paths.get(slot_path);
+        if let Some(bytes) = state.slot_payload(slot_path, stock_path.is_some()) {
             return Some(bytes);
         }
-        if let Some(sp) = chunk.vanilla_stock_paths.get(slot_path) {
+        if let Some(sp) = stock_path {
             return self.load_vanilla_lazy(sp);
         }
         let dyn_stock_path = {

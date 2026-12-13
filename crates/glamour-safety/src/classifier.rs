@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 use glamour_vrf::hero_catalog::{HeroCatalog, is_shared_global_asset};
 use glamour_vrf::kv3_ast::Kv3Document;
+use glamour_vrf::remap::SLOT_MESH_COUNT;
 use glamour_vrf::vpk::{VPK_INLINE_ARCHIVE, VpkArchive, normalize_path};
 use glamour_vrf::vrf::VrfResource;
 
@@ -73,6 +74,14 @@ pub fn classify_vpk(catalog: &HeroCatalog, vpk: &VpkArchive) -> Result<VpkClassi
         let norm = normalize_path(path);
         if is_shared_global_asset(&norm) {
             global_only_entries += 1;
+            continue;
+        }
+        // A hero directory may also contain readmes, source files and other
+        // unrelated content. Only compiled hero assets belong in a peer slice.
+        if !matches!(
+            norm.rsplit('.').next(),
+            Some("vmdl_c" | "vmesh_c" | "vmat_c" | "vtex_c" | "vsnd_c" | "vsndevts_c" | "vpcf_c")
+        ) {
             continue;
         }
         let owners = catalog.owners_of(&norm);
@@ -142,8 +151,6 @@ pub fn classify_vpk(catalog: &HeroCatalog, vpk: &VpkArchive) -> Result<VpkClassi
                 summary.sound_files.push(norm.clone());
             } else if norm.ends_with(".vpcf_c") {
                 summary.particle_files.push(norm.clone());
-            } else {
-                summary.other_files.push(norm.clone());
             }
         }
     }
@@ -162,6 +169,37 @@ pub fn classify_vpk(catalog: &HeroCatalog, vpk: &VpkArchive) -> Result<VpkClassi
     })
 }
 
+/// Finds standalone and directory VPKs, ignoring disabled files and paired data chunks.
+pub fn list_mod_vpks(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    let mut directories = BTreeSet::new();
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let Some(stem) = name.strip_suffix(".vpk") else { continue };
+        if name.starts_with('.') || !path.is_file() {
+            continue;
+        }
+        if let Some(prefix) = stem.strip_suffix("_dir") {
+            directories.insert(prefix.to_string());
+        }
+        let base = stem.strip_suffix("_dir").unwrap_or(stem);
+        if matches!(base.rsplit(['.', '_', '-', ' ']).next(), Some("disabled" | "bak" | "backup")) {
+            continue;
+        }
+        paths.push(path);
+    }
+    paths.retain(|path| {
+        let Some(stem) = path.file_stem() else { return false };
+        let stem = stem.to_string_lossy();
+        !stem.rsplit_once('_').is_some_and(|(prefix, idx)| {
+            idx.len() >= 3 && idx.bytes().all(|b| b.is_ascii_digit())
+                && directories.contains(&prefix.to_ascii_lowercase())
+        })
+    });
+    Ok(paths)
+}
+
 /// Scans an entire `game/citadel/addons/` directory in Deadlock load order (`pak01`..`pak99`).
 pub fn scan_addons_dir(
     catalog: &HeroCatalog,
@@ -171,18 +209,7 @@ pub fn scan_addons_dir(
     if !addons_dir.exists() {
         return Ok(Vec::new());
     }
-    let mut vpk_paths: Vec<PathBuf> = std::fs::read_dir(addons_dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.is_file()
-                && p.file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| {
-                        let lower = n.to_ascii_lowercase();
-                        lower.ends_with("_dir.vpk") && lower.starts_with("pak")
-                    })
-        })
-        .collect();
+    let mut vpk_paths = list_mod_vpks(addons_dir)?;
     vpk_paths.sort_by(|a, b| {
         fn pak_sort_key(p: &Path) -> (u32, String) {
             let lower = p
@@ -243,9 +270,11 @@ fn propagate_rerl_owners(
     asset_path: &str,
     owners: &BTreeSet<String>,
     per_file_heroes: &mut BTreeMap<String, BTreeSet<String>>,
-    depth: u8,
+    depth: usize,
 ) {
-    if depth >= 3 {
+    // A root can lead through both external mesh slots before reaching a
+    // material and its texture. Follow the same asset types as the remapper.
+    if depth >= SLOT_MESH_COUNT + 2 {
         return;
     }
     let Ok(raw) = vpk.read_entry(asset_path) else {
@@ -262,7 +291,12 @@ fn propagate_rerl_owners(
         if !child_c.ends_with("_c") {
             child_c.push_str("_c");
         }
-        if is_shared_global_asset(&child_c) || !vpk.contains(&child_c) {
+        let supported = if asset_path.ends_with(".vmat_c") {
+            child_c.ends_with(".vtex_c")
+        } else {
+            child_c.ends_with(".vmesh_c") || child_c.ends_with(".vmat_c")
+        };
+        if !supported || is_shared_global_asset(&child_c) || !vpk.contains(&child_c) {
             continue;
         }
         let entry = per_file_heroes.entry(child_c.clone()).or_default();

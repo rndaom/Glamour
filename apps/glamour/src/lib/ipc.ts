@@ -70,6 +70,7 @@ export interface LivePeerEntry {
   byteSize?: number;
   reportCount?: number;
   audioPendingApproval?: boolean;
+  audioStatus?: string | null;
   audioLayerName?: string | null;
   audioLayerBytes?: number | null;
 }

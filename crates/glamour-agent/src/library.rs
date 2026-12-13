@@ -1,7 +1,7 @@
 //! Zero-config local mod scanner (`addons/` + `glamour/library/`) and standalone hero slice exporter.
 //!
 //! Scans both:
-//! 1. `<Deadlock>/game/citadel/addons/pak*_dir.vpk` (Deadlock Mod Manager / execs / manual installs)
+//! 1. `<Deadlock>/game/citadel/addons/*.vpk` (Deadlock Mod Manager / execs / manual installs)
 //! 2. `<config_dir>/library/*.vpk` (optional extra skins/SFX for the solo live no-restart switcher)
 //!
 //! Automatically extracts per-hero slices, runs `glamour-safety` independently for Skin vs Audio,
@@ -32,24 +32,7 @@ use crate::{Error, Result};
 #[path = "scan_cache.rs"]
 mod scan_cache;
 
-pub(crate) fn is_split_vpk_chunk_with_dir(
-    file_name_lower: &str,
-    all_names_lower: &HashSet<String>,
-) -> bool {
-    let Some(stem) = file_name_lower.strip_suffix(".vpk") else {
-        return false;
-    };
-    let Some((prefix, idx_str)) = stem.rsplit_once('_') else {
-        return false;
-    };
-    if prefix.is_empty()
-        || idx_str.len() != 3
-        || !idx_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return false;
-    }
-    all_names_lower.contains(&format!("{prefix}_dir.vpk"))
-}
+pub use glamour_safety::classifier::list_mod_vpks;
 
 pub(crate) use scan_cache::validate_vpk_dir_header;
 use scan_cache::{
@@ -70,6 +53,8 @@ pub struct LocalHeroMod {
     pub raw_vpk_byte_size: u64,
     pub slice_sha256: String,
     pub slice_byte_size: u64,
+    skin_byte_size: u64,
+    audio_byte_size: u64,
     pub has_visuals: bool,
     pub has_audio: bool,
     pub safety_ok: bool,
@@ -83,16 +68,24 @@ pub struct LocalHeroMod {
 }
 
 impl LocalHeroMod {
+    /// Even if one slot cannot be used, the original VPK still contains both layers.
+    pub fn has_both_layers(&self) -> bool {
+        self.skin_byte_size > 0 && self.audio_byte_size > 0
+    }
+
+    pub fn skin_byte_size(&self) -> u64 {
+        self.skin_byte_size
+    }
+
+    pub fn audio_byte_size(&self) -> u64 {
+        self.audio_byte_size
+    }
+
     pub fn is_local_only(&self) -> bool {
         if self.corrupt {
             return false;
         }
-        if self.slice_byte_size > MAX_UNTRUSTED_VPK_BYTES as u64 {
-            return true;
-        }
-        let skin_blocked = self.has_visuals && !self.skin_safety_ok;
-        let audio_blocked = self.has_audio && !self.audio_safety_ok;
-        !self.safety_ok || skin_blocked || audio_blocked
+        !(self.has_visuals && self.skin_safety_ok || self.has_audio && self.audio_safety_ok)
     }
 
     pub fn to_ui(&self) -> UiInstalledMod {
@@ -224,7 +217,7 @@ struct ResolvedCandidate {
 }
 
 impl LocalModLibrary {
-    /// Scans `addons_dir` (`pak*_dir.vpk`) and `library_dir` (`*.vpk`), classifying per-hero
+    /// Scans `addons_dir` (`*.vpk`) and `library_dir` (`*.vpk`), classifying per-hero
     /// mods and running deterministic binary safety checks on each slice.
     pub fn scan(
         stock: &VpkArchive,
@@ -246,7 +239,7 @@ impl LocalModLibrary {
         Ok(lib)
     }
 
-    /// Scans `addons_dir` (`pak*_dir.vpk`) and `library_dir` (`*.vpk`) with an optional
+    /// Scans `addons_dir` (`*.vpk`) and `library_dir` (`*.vpk`) with an optional
     /// persistent disk cache in `cache_dir` (`<cache_dir>/scan_cache.json`) and parallel
     /// cold classification/validation across bounded worker threads.
     pub fn scan_with_cache(
@@ -354,15 +347,7 @@ impl LocalModLibrary {
         let mut dir_prefixes: Vec<String> = Vec::new();
         if addons_dir.exists() {
             dir_prefixes.push(normalize_dir_prefix(addons_dir));
-            let mut vpk_paths: Vec<PathBuf> = std::fs::read_dir(addons_dir)?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| {
-                    p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
-                        let lower = n.to_ascii_lowercase();
-                        lower.starts_with("pak") && lower.ends_with("_dir.vpk")
-                    })
-                })
-                .collect();
+            let mut vpk_paths = list_mod_vpks(addons_dir)?;
             vpk_paths.sort_by(|a, b| compare_addon_vpk_paths(a, b));
             for p in vpk_paths {
                 candidates.push((p, "addons".into()));
@@ -371,34 +356,7 @@ impl LocalModLibrary {
 
         if library_dir.exists() {
             dir_prefixes.push(normalize_dir_prefix(library_dir));
-            let all_lib_vpks: Vec<PathBuf> = std::fs::read_dir(library_dir)?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| {
-                    p.is_file()
-                        && p.file_name()
-                            .and_then(|s| s.to_str())
-                            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".vpk"))
-                })
-                .collect();
-            let all_names_lower: HashSet<String> = all_lib_vpks
-                .iter()
-                .filter_map(|p| {
-                    p.file_name()
-                        .and_then(|s| s.to_str())
-                        .map(str::to_ascii_lowercase)
-                })
-                .collect();
-            let mut lib_paths: Vec<PathBuf> = all_lib_vpks
-                .into_iter()
-                .filter(|p| {
-                    let lower = p
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .map(str::to_ascii_lowercase)
-                        .unwrap_or_default();
-                    !is_split_vpk_chunk_with_dir(&lower, &all_names_lower)
-                })
-                .collect();
+            let mut lib_paths = list_mod_vpks(library_dir)?;
             lib_paths.sort_by(|a, b| compare_case_insensitive_paths(a, b));
             for p in lib_paths {
                 candidates.push((p, "library".into()));
@@ -442,7 +400,7 @@ impl LocalModLibrary {
                 .and_then(|s| s.to_str())
                 .unwrap_or("mod");
             let base_name =
-                if stem.len() > 4 && stem[stem.len() - 4..].eq_ignore_ascii_case("_dir") {
+                if stem.len() > 4 && file_name_lower.ends_with("_dir.vpk") {
                     stem[..stem.len() - 4].to_string()
                 } else {
                     stem.to_string()
@@ -584,9 +542,13 @@ impl LocalModLibrary {
                                 heroes.push(CachedHeroOutcome {
                                     hero_slug: item.slug,
                                     slice_sha256: validation.slice_sha256,
-                                    slice_byte_size: item.summary.total_bytes,
-                                    has_visuals: item.has_skin,
-                                    has_audio: item.has_audio,
+                                    slice_byte_size: validation.slice_byte_size,
+                                    skin_byte_size: validation.skin_byte_size,
+                                    audio_byte_size: validation.audio_byte_size,
+                                    has_visuals: item.has_skin
+                                        && (validation.corrupt || !validation.skin_unusable),
+                                    has_audio: item.has_audio
+                                        && (validation.corrupt || !validation.audio_unusable),
                                     safety_ok: validation.safety_ok,
                                     skin_safety_ok: validation.skin_safety_ok,
                                     audio_safety_ok: validation.audio_safety_ok,
@@ -741,6 +703,8 @@ impl LocalModLibrary {
                     raw_vpk_byte_size: entry.file_size,
                     slice_sha256: outcome.slice_sha256,
                     slice_byte_size: outcome.slice_byte_size,
+                    skin_byte_size: outcome.skin_byte_size,
+                    audio_byte_size: outcome.audio_byte_size,
                     has_visuals: outcome.has_visuals,
                     has_audio: outcome.has_audio,
                     safety_ok: outcome.safety_ok,
@@ -871,30 +835,51 @@ impl LocalModLibrary {
     /// Exports a self-contained single-hero VPK v2 (inline archive `0x7FFF`, valid `0x55AA1234`
     /// magic) containing strictly that hero's files, ready for deduplicated R2 upload.
     pub fn export_hero_slice_vpk(&self, local_mod: &LocalHeroMod) -> Result<(Vec<u8>, String)> {
-        let vpk = self
-            .archives
-            .get(&local_mod.source_vpk_path)
-            .ok_or_else(|| Error::InvalidConfig("source VPK archive not cached".into()))?;
+        self.export_combined_hero_slice_vpk(
+            local_mod.has_visuals.then_some(local_mod),
+            local_mod.has_audio.then_some(local_mod),
+        )
+    }
 
-        let mut all_paths: Vec<&str> = Vec::new();
-        for list in [
-            &local_mod.summary.model_files,
-            &local_mod.summary.material_files,
-            &local_mod.summary.texture_files,
-            &local_mod.summary.sound_files,
-            &local_mod.summary.particle_files,
-            &local_mod.summary.other_files,
-        ] {
-            for p in list {
-                all_paths.push(p.as_str());
+    /// Exports a single-hero inline VPK v2 combining an active Skin mod and/or Audio mod.
+    /// A partially usable or partially selected pack must export only the requested slot.
+    pub fn export_combined_hero_slice_vpk(
+        &self,
+        skin_mod: Option<&LocalHeroMod>,
+        audio_mod: Option<&LocalHeroMod>,
+    ) -> Result<(Vec<u8>, String)> {
+        if skin_mod.is_some_and(|m| !m.has_visuals || m.corrupt)
+            || audio_mod.is_some_and(|m| !m.has_audio || m.corrupt)
+        {
+            return Err(Error::InvalidConfig("requested mod slot is unavailable".into()));
+        }
+        if let (Some(s), Some(a)) = (skin_mod, audio_mod)
+            && s.hero_slug != a.hero_slug
+        {
+            return Err(Error::InvalidConfig("cannot combine mods from different heroes".into()));
+        }
+        let mut all_paths = BTreeMap::new();
+        if let Some(skin) = skin_mod {
+            let vpk = self.archives.get(&skin.source_vpk_path)
+                .ok_or_else(|| Error::InvalidConfig("skin VPK archive not cached".into()))?;
+            for path in skin_paths(&skin.summary) {
+                all_paths.insert(path, vpk);
             }
         }
-        all_paths.sort_unstable();
-        all_paths.dedup();
+        if let Some(audio) = audio_mod {
+            let vpk = self.archives.get(&audio.source_vpk_path)
+                .ok_or_else(|| Error::InvalidConfig("audio VPK archive not cached".into()))?;
+            for path in &audio.summary.sound_files {
+                all_paths.insert(path.as_str(), vpk);
+            }
+        }
+        if all_paths.is_empty() {
+            return Err(Error::InvalidConfig("no active hero mod to export".into()));
+        }
 
         let mut specs = Vec::with_capacity(all_paths.len());
         let mut inline_data = Vec::new();
-        for p in all_paths {
+        for (p, vpk) in all_paths {
             let bytes = vpk.read_entry(p)?;
             let offset = u32::try_from(inline_data.len())
                 .map_err(|_| Error::InvalidConfig("hero slice exceeds 4 GiB".into()))?;
@@ -913,73 +898,6 @@ impl LocalModLibrary {
         let vpk_bytes = build_vpk_v2_dir(&specs, &inline_data)?;
         let sha = hex_sha256(&vpk_bytes);
         Ok((vpk_bytes, sha))
-    }
-
-    /// Exports a single-hero inline VPK v2 combining an active Skin mod and/or Audio mod.
-    /// If both refer to the same mod (or only one is set), delegates directly to `export_hero_slice_vpk`.
-    pub fn export_combined_hero_slice_vpk(
-        &self,
-        skin_mod: Option<&LocalHeroMod>,
-        audio_mod: Option<&LocalHeroMod>,
-    ) -> Result<(Vec<u8>, String)> {
-        match (skin_mod, audio_mod) {
-            (None, None) => Err(Error::InvalidConfig("no active hero mod to export".into())),
-            (Some(m), None) if !m.has_audio => self.export_hero_slice_vpk(m),
-            (None, Some(m)) if !m.has_visuals => self.export_hero_slice_vpk(m),
-            (Some(s), Some(a)) if s.id == a.id => self.export_hero_slice_vpk(s),
-            (skin_opt, audio_opt) => {
-                let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-                if let Some(s) = skin_opt {
-                    let skin_vpk = self
-                        .archives
-                        .get(&s.source_vpk_path)
-                        .ok_or_else(|| Error::InvalidConfig("skin VPK archive not cached".into()))?;
-                    for list in [
-                        &s.summary.model_files,
-                        &s.summary.material_files,
-                        &s.summary.texture_files,
-                        &s.summary.particle_files,
-                        &s.summary.other_files,
-                    ] {
-                        for p in list {
-                            let bytes = skin_vpk.read_entry(p)?;
-                            files.insert(p.clone(), bytes);
-                        }
-                    }
-                }
-                if let Some(a) = audio_opt {
-                    let audio_vpk = self
-                        .archives
-                        .get(&a.source_vpk_path)
-                        .ok_or_else(|| Error::InvalidConfig("audio VPK archive not cached".into()))?;
-                    for p in &a.summary.sound_files {
-                        let bytes = audio_vpk.read_entry(p)?;
-                        files.insert(p.clone(), bytes);
-                    }
-                }
-
-                let mut specs = Vec::with_capacity(files.len());
-                let mut inline_data = Vec::new();
-                for (path, bytes) in files {
-                    let offset = u32::try_from(inline_data.len())
-                        .map_err(|_| Error::InvalidConfig("hero slice exceeds 4 GiB".into()))?;
-                    let len = u32::try_from(bytes.len())
-                        .map_err(|_| Error::InvalidConfig("hero file exceeds 4 GiB".into()))?;
-                    specs.push(VpkDirSpec {
-                        path,
-                        crc32: crc32(&bytes),
-                        archive_index: VPK_INLINE_ARCHIVE,
-                        entry_offset: offset,
-                        entry_length: len,
-                    });
-                    inline_data.extend_from_slice(&bytes);
-                }
-
-                let vpk_bytes = build_vpk_v2_dir(&specs, &inline_data)?;
-                let sha = hex_sha256(&vpk_bytes);
-                Ok((vpk_bytes, sha))
-            }
-        }
     }
 }
 
@@ -1471,13 +1389,53 @@ pub fn humanize_mod_stem(stem: &str) -> String {
 }
 
 struct SliceValidation {
+    slice_byte_size: u64,
+    skin_byte_size: u64,
+    audio_byte_size: u64,
     slice_sha256: String,
+    skin_unusable: bool,
+    audio_unusable: bool,
     safety_ok: bool,
     skin_safety_ok: bool,
     audio_safety_ok: bool,
     corrupt: bool,
     safety_reason: Option<String>,
     safety_notes: Vec<String>,
+}
+
+fn skin_paths(summary: &HeroSliceSummary) -> impl Iterator<Item = &str> {
+    summary.model_files.iter()
+        .chain(&summary.material_files)
+        .chain(&summary.texture_files)
+        .chain(&summary.particle_files)
+        .map(String::as_str)
+}
+
+// Check the same path and entry limits peers enforce without copying the payloads.
+fn inspect_layer_layout(vpk: &VpkArchive, paths: &[&str]) -> (u64, Option<String>) {
+    if paths.is_empty() {
+        return (0, None);
+    }
+    let mut size = 0u64;
+    let mut specs = Vec::with_capacity(paths.len());
+    for &path in paths {
+        let Some(entry) = vpk.get(path) else {
+            return (size, Some(format!("missing entry '{path}'")));
+        };
+        size += entry.entry_length as u64 + entry.preload.len() as u64;
+        specs.push(VpkDirSpec {
+            path: path.into(),
+            crc32: 0,
+            archive_index: VPK_INLINE_ARCHIVE,
+            entry_offset: 0,
+            entry_length: 0,
+        });
+    }
+    let check = build_vpk_v2_dir(&specs, &[]).and_then(|tree| {
+        size += tree.len() as u64;
+        VpkArchive::open_untrusted_inline_from_bytes(tree, MAX_UNTRUSTED_VPK_BYTES)
+    });
+    (size, check.err().map(|e| e.to_string()))
 }
 
 fn is_hard_corruption(kind: &ViolationKind) -> bool {
@@ -1499,25 +1457,17 @@ fn inspect_and_validate_slice(
     policy: &SafetyPolicy,
 ) -> SliceValidation {
     // Compute deterministic hash over sorted (path, bytes) so slice identity is stable.
-    let mut all_paths: Vec<&str> = Vec::new();
-    for list in [
-        &summary.model_files,
-        &summary.material_files,
-        &summary.texture_files,
-        &summary.sound_files,
-        &summary.particle_files,
-        &summary.other_files,
-    ] {
-        for p in list {
-            all_paths.push(p.as_str());
-        }
-    }
+    let mut all_paths: Vec<_> = skin_paths(summary).collect();
+    let (skin_byte_size, skin_layout_error) = inspect_layer_layout(mod_vpk, &all_paths);
+    let sounds: Vec<_> = summary.sound_files.iter().map(String::as_str).collect();
+    let (audio_byte_size, audio_layout_error) = inspect_layer_layout(mod_vpk, &sounds);
+    all_paths.extend(sounds);
     all_paths.sort_unstable();
-    all_paths.dedup();
 
     let mut safety_notes: Vec<String> = Vec::new();
     let mut first_reason: Option<String> = None;
-    let mut corrupt = false;
+    let mut skin_unusable = false;
+    let mut audio_unusable = false;
 
     let mut slice_hasher = Sha256::new();
     for p in &all_paths {
@@ -1530,7 +1480,11 @@ fn inspect_and_validate_slice(
                 slice_hasher.update(&b);
             }
             Err(e) => {
-                corrupt = true;
+                if p.ends_with(".vsnd_c") || p.ends_with(".vsndevts_c") {
+                    audio_unusable = true;
+                } else {
+                    skin_unusable = true;
+                }
                 let msg = format!("Unreadable VPK entry '{p}': {e}");
                 if first_reason.is_none() {
                     first_reason = Some(msg.clone());
@@ -1554,7 +1508,7 @@ fn inspect_and_validate_slice(
         .and_then(|p| stock.read_entry(p).ok());
 
     // 1. Validate Skin / Visuals independently.
-    let mut skin_safety_ok = !corrupt;
+    let mut skin_safety_ok = !skin_unusable;
     if has_skin {
         let visual_roots = HeroRootPaths {
             slug: hero_info.roots.slug.clone(),
@@ -1563,6 +1517,13 @@ fn inspect_and_validate_slice(
             vo_soundevents_c: None,
         };
         match remap_hero_mod(stock, mod_vpk, &visual_roots, 0) {
+            Ok(bundle) if !bundle.model_remapped => {
+                skin_unusable = true;
+                skin_safety_ok = false;
+                let msg = "No skin assets in this mod match Deadlock's current hero model".to_string();
+                first_reason.get_or_insert_with(|| msg.clone());
+                safety_notes.push(msg);
+            }
             Ok(bundle) => {
                 let rep = validate_hero_files(
                     policy,
@@ -1575,7 +1536,7 @@ fn inspect_and_validate_slice(
                     skin_safety_ok = false;
                     for v in &rep.violations {
                         if is_hard_corruption(&v.kind) {
-                            corrupt = true;
+                            skin_unusable = true;
                         }
                         if first_reason.is_none() {
                             first_reason = Some(v.detail.clone());
@@ -1586,7 +1547,7 @@ fn inspect_and_validate_slice(
             }
             Err(e) => {
                 skin_safety_ok = false;
-                corrupt = true;
+                skin_unusable = true;
                 let msg = format!("Skin remap failed: {e}");
                 if first_reason.is_none() {
                     first_reason = Some(msg.clone());
@@ -1597,25 +1558,29 @@ fn inspect_and_validate_slice(
     }
 
     // 2. Validate Audio (ability/weapon + VO) independently.
-    let mut audio_safety_ok = !corrupt;
+    let mut audio_safety_ok = !audio_unusable;
     if has_audio {
         let mut audio_files = BTreeMap::new();
         let mut stock_sound_lookup = BTreeMap::new();
 
         if let Some(plan) = sound_plan {
-            match plan.materialize_mod_overrides(0, mod_vpk) {
-                Ok((files, _)) => {
-                    for (stock_logical, stem) in &plan.stock_to_slot_stem {
-                        let slot_p = format!("sounds/glamour/{}/r0/{stem}_c", hero_info.slug);
-                        if files.contains_key(&slot_p) {
-                            stock_sound_lookup.insert(slot_p, format!("{stock_logical}_c"));
-                        }
+            match plan.materialize_mod_overrides_detailed(0, mod_vpk) {
+                Ok(overrides) => {
+                    if let Some((path, size, limit)) = overrides.skipped_oversized.first() {
+                        let detail = format!(
+                            "{} audio cues exceed their sound slots, including '{path}' ({size} bytes, limit {limit})",
+                            overrides.skipped_oversized.len()
+                        );
+                        first_reason.get_or_insert_with(|| detail.clone());
+                        safety_notes.push(detail);
                     }
+                    let files = overrides.files;
+                    stock_sound_lookup = plan.stock_sound_lookup(0, &files);
                     audio_files.extend(files);
                 }
                 Err(e) => {
                     audio_safety_ok = false;
-                    corrupt = true;
+                    audio_unusable = true;
                     let msg = format!("Audio materialize failed: {e}");
                     if first_reason.is_none() {
                         first_reason = Some(msg.clone());
@@ -1636,7 +1601,7 @@ fn inspect_and_validate_slice(
                 }
                 Err(e) => {
                     audio_safety_ok = false;
-                    corrupt = true;
+                    audio_unusable = true;
                     let msg = format!("Hero soundevent remap failed: {e}");
                     if first_reason.is_none() {
                         first_reason = Some(msg.clone());
@@ -1646,7 +1611,9 @@ fn inspect_and_validate_slice(
             }
         }
 
-        if hero_info.roots.vo_soundevents_c.is_some() {
+        if hero_info.roots.vo_soundevents_c.is_some()
+            && sound_plan.is_none_or(|plan| plan.voice.is_none())
+        {
             let vo_roots = HeroRootPaths {
                 slug: hero_info.roots.slug.clone(),
                 model_vmdl_c: None,
@@ -1659,7 +1626,7 @@ fn inspect_and_validate_slice(
                 }
                 Err(e) => {
                     audio_safety_ok = false;
-                    corrupt = true;
+                    audio_unusable = true;
                     let msg = format!("VO remap failed: {e}");
                     if first_reason.is_none() {
                         first_reason = Some(msg.clone());
@@ -1681,7 +1648,7 @@ fn inspect_and_validate_slice(
                 audio_safety_ok = false;
                 for v in &rep.violations {
                     if is_hard_corruption(&v.kind) {
-                        corrupt = true;
+                        audio_unusable = true;
                     }
                     if first_reason.is_none() {
                         first_reason = Some(v.detail.clone());
@@ -1689,10 +1656,8 @@ fn inspect_and_validate_slice(
                     safety_notes.push(format!("{:?}: {}", v.kind, v.detail));
                 }
             }
-        } else if sound_plan.is_some()
-            || hero_info.roots.hero_soundevents_c.is_some()
-            || hero_info.roots.vo_soundevents_c.is_some()
-        {
+        } else if !audio_unusable {
+            audio_unusable = true;
             audio_safety_ok = false;
             let msg = "No audio cues in this mod match Deadlock's current hero soundevents".to_string();
             if first_reason.is_none() {
@@ -1702,31 +1667,55 @@ fn inspect_and_validate_slice(
         }
     }
 
-    // 3. Enforce raw slice size cap for online sync even when individual slots pass.
-    if summary.total_bytes > policy.max_bundle_bytes as u64 {
-        let detail = format!(
-            "Slice {:.1} MiB exceeds {} MiB online sync cap",
-            summary.total_bytes as f64 / (1024.0 * 1024.0),
-            policy.max_bundle_bytes / (1024 * 1024)
-        );
-        if has_skin && (!has_audio || !summary.texture_files.is_empty() || !summary.model_files.is_empty()) {
-            skin_safety_ok = false;
+    // The sender can transfer skin and audio separately, including from a single pack.
+    let limit = policy.max_bundle_bytes.min(MAX_UNTRUSTED_VPK_BYTES) as u64;
+    for (slot, size, error, present, passed) in [
+        ("Skin", skin_byte_size, skin_layout_error, has_skin, &mut skin_safety_ok),
+        ("Audio", audio_byte_size, audio_layout_error, has_audio, &mut audio_safety_ok),
+    ] {
+        if !present {
+            continue;
         }
-        if has_audio {
-            audio_safety_ok = false;
-        }
-        if first_reason.is_none() {
-            first_reason = Some(detail.clone());
-        }
-        if !safety_notes.iter().any(|n| n.contains("OversizedBundle")) {
+        if let Some(error) = error {
+            *passed = false;
+            let detail = format!("{slot} slice cannot be opened by peers: {error}");
+            first_reason.get_or_insert_with(|| detail.clone());
+            safety_notes.push(detail);
+        } else if size > limit {
+            *passed = false;
+            let detail = format!(
+                "{slot} slice {:.1} MiB exceeds {} MiB online sync cap",
+                size as f64 / (1024.0 * 1024.0),
+                limit / (1024 * 1024)
+            );
+            first_reason.get_or_insert_with(|| detail.clone());
             safety_notes.push(format!("OversizedBundle: {detail}"));
         }
     }
 
-    let safety_ok = (!has_skin || skin_safety_ok) && (!has_audio || audio_safety_ok) && !corrupt;
+    // Leave a wholly unsupported pack visible for diagnosis, but only let users
+    // select the working slot when its companion cannot be mounted.
+    let corrupt = (!has_skin || skin_unusable) && (!has_audio || audio_unusable);
+    let safety_ok = !corrupt
+        && (!has_skin || skin_unusable || skin_safety_ok)
+        && (!has_audio || audio_unusable || audio_safety_ok);
+
+    // The disjoint sound and visual extension groups share only the 28-byte
+    // VPK header and final directory terminator when sent together.
+    let slice_byte_size = match (has_skin && !skin_unusable, has_audio && !audio_unusable) {
+        (true, false) => skin_byte_size,
+        (false, true) => audio_byte_size,
+        _ if skin_byte_size == 0 || audio_byte_size == 0 => skin_byte_size.max(audio_byte_size),
+        _ => skin_byte_size.saturating_add(audio_byte_size).saturating_sub(29),
+    };
 
     SliceValidation {
+        slice_byte_size,
+        skin_byte_size,
+        audio_byte_size,
         slice_sha256: slice_sha,
+        skin_unusable,
+        audio_unusable,
         safety_ok,
         skin_safety_ok,
         audio_safety_ok,
@@ -2110,6 +2099,8 @@ mod tests {
         assert_eq!(a.raw_vpk_byte_size, b.raw_vpk_byte_size);
         assert_eq!(a.slice_sha256, b.slice_sha256);
         assert_eq!(a.slice_byte_size, b.slice_byte_size);
+        assert_eq!(a.skin_byte_size(), b.skin_byte_size());
+        assert_eq!(a.audio_byte_size(), b.audio_byte_size());
         assert_eq!(a.has_visuals, b.has_visuals);
         assert_eq!(a.has_audio, b.has_audio);
         assert_eq!(a.safety_ok, b.safety_ok);
@@ -2515,6 +2506,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!((s3.cache_hits, s3.cache_misses), (0, 2));
+
+        // A game update can exchange dependencies without changing their count.
+        let mut changed = catalog.clone();
+        let texture = "custom/paint.vtex_c";
+        changed.asset_owners.insert(texture.into(), BTreeSet::from(["nano".into()]));
+        let fp = compute_catalog_fingerprint(&stock, &changed, &plans);
+        changed.asset_owners.insert(texture.into(), BTreeSet::from(["forge".into()]));
+        assert_ne!(fp, compute_catalog_fingerprint(&stock, &changed, &plans));
 
         // Schema version bump on disk -> global invalidation and rewrite with current version.
         let cache_path = cache.join(SCAN_CACHE_FILENAME);

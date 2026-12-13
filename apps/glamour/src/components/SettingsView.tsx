@@ -703,7 +703,7 @@ function PeopleSection({
         <div className="settings-block">
           <Disclosure label="Blocked mods" count={blocked.length} countTone="attention">
             <div className="setting-caption" style={{ marginTop: 0 }}>
-              Glamour stopped these from loading because they failed a safety check.
+              These mods were active when the game exited unexpectedly. Unblock only mods you trust.
             </div>
             <ul className="list-plain">
               {blocked.map((hash) => (

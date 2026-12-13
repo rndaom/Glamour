@@ -67,6 +67,7 @@ const WS_JOIN_DEBOUNCE_IDLE: Duration = Duration::from_millis(900);
 const WS_JOIN_BATCH_INTERVAL: Duration = Duration::from_millis(3000);
 const WS_JOIN_FLUSH_CHECK_INTERVAL: Duration = Duration::from_millis(300);
 const UPLOAD_MAX_ATTEMPTS: usize = 3;
+const FETCH_MAX_ATTEMPTS: usize = 3;
 const MAX_CONCURRENT_PEER_DOWNLOADS: usize = 3;
 const MAX_CONCURRENT_BATCH_RESOLVES: usize = 4;
 const MAX_CONCURRENT_UPLOADS: usize = 2;
@@ -1443,9 +1444,7 @@ impl SyncClient {
         if !self.is_loadout_still_active(slug, &slice_key) {
             return HeroSyncOutcome::Cancelled;
         }
-        let split_audio = loadout.audio.as_ref().filter(|audio| {
-            loadout.skin.as_ref().is_some_and(|skin| skin.id != audio.id)
-        });
+        let split_audio = loadout.audio.as_ref().filter(|_| loadout.requires_split_upload());
         let published = self.engine.published_descriptor(&slice_key);
         if published.as_ref().is_some_and(|d| split_audio.is_none() || d.audio_layer.is_some()) {
             return HeroSyncOutcome::Published;
@@ -1462,16 +1461,31 @@ impl SyncClient {
 
         // Publish the skin first. A slow, blocked or failed voice pack must not
         // delay the model, and a later sync can retry just the missing layer.
-        if published.is_none() {
+        if published.as_ref().is_none_or(|d| !d.has_visuals) {
             let mut primary = loadout.clone();
             if split_audio.is_some() {
                 primary.audio = None;
             }
+            let upgrading_audio = published.is_some();
             let outcome = self.publish_primary(
                 base_url, lib, slug, &primary, slice_key.clone(), report_part_progress_gen,
-                cancel_rx.clone(),
+                cancel_rx.clone(), published,
             ).await;
+            if upgrading_audio {
+                return outcome;
+            }
             if outcome != HeroSyncOutcome::Published {
+                // A separate sound pack is still usable if the skin is blocked,
+                // too large, or unavailable. Keep the composite key so a later
+                // resync can retry the missing skin.
+                if split_audio.is_some() && outcome != HeroSyncOutcome::Cancelled {
+                    let mut audio_only = loadout.clone();
+                    audio_only.skin = None;
+                    return self.publish_primary(
+                        base_url, lib, slug, &audio_only, slice_key, report_part_progress_gen,
+                        cancel_rx, None,
+                    ).await;
+                }
                 return outcome;
             }
         }
@@ -1510,14 +1524,35 @@ impl SyncClient {
         slice_key: String,
         report_part_progress_gen: Option<u64>,
         mut cancel_rx: watch::Receiver<bool>,
+        published_audio: Option<HeroModDescriptor>,
     ) -> HeroSyncOutcome {
         let display_name = loadout.display_name();
         let has_visuals = loadout.skin.is_some();
         let has_audio = loadout.audio.is_some();
+        // Upgrade a published sound-only fallback atomically. Re-resolving it
+        // could remove working audio on a second network failure.
+        let register = |key, mut desc: HeroModDescriptor| {
+            if let Some(audio) = published_audio {
+                desc.has_audio = true;
+                desc.audio_layer = Some(AudioLayerDescriptor {
+                    slice_sha256: audio.slice_sha256,
+                    source: audio.source,
+                    gb_mod_id: audio.gb_mod_id,
+                    gb_file_id: audio.gb_file_id,
+                    download_url: audio.download_url,
+                    display_name: audio.display_name,
+                    byte_size: audio.byte_size,
+                    nsfw: audio.nsfw,
+                    verified_sfw: audio.verified_sfw,
+                    report_count: audio.report_count,
+                });
+            }
+            self.engine.register_published_descriptor(key, desc);
+        };
         // Raw hashes are valid only when all slots of the original mod are active.
         let single_mod = match (&loadout.skin, &loadout.audio) {
-            (Some(s), None) if !s.has_audio => Some(s),
-            (None, Some(a)) if !a.has_visuals => Some(a),
+            (Some(s), None) if !s.has_both_layers() => Some(s),
+            (None, Some(a)) if !a.has_both_layers() => Some(a),
             (Some(s), Some(a)) if s.id == a.id => Some(s),
             _ => None,
         };
@@ -1533,7 +1568,7 @@ impl SyncClient {
             {
                 ResolveHashOutcome::Found(entry) => {
                     let report_count = entry.effective_report_count();
-                    self.engine.register_published_descriptor(
+                    register(
                         slice_key,
                         HeroModDescriptor {
                             hero_slug: slug.to_string(),
@@ -1626,7 +1661,7 @@ impl SyncClient {
         {
             ResolveHashOutcome::Found(entry) => {
                 let report_count = entry.effective_report_count();
-                self.engine.register_published_descriptor(
+                register(
                     slice_key,
                     HeroModDescriptor {
                         hero_slug: slug.to_string(),
@@ -1693,7 +1728,7 @@ impl SyncClient {
                 {
                     ResolveHashOutcome::Found(entry) => {
                         let report_count = entry.effective_report_count();
-                        self.engine.register_published_descriptor(
+                        register(
                             slice_key,
                             HeroModDescriptor {
                                 hero_slug: slug.to_string(),
@@ -1841,7 +1876,7 @@ impl SyncClient {
                         report_count: None,
                     },
                 };
-                self.engine.register_published_descriptor(slice_key, desc);
+                register(slice_key, desc);
                 HeroSyncOutcome::Published
             }
             UploadAttemptOutcome::Cancelled => {
@@ -1872,7 +1907,7 @@ impl SyncClient {
         }
 
         // 1. Check raw VPK hash first when the audio mod is audio-only.
-        if !audio.has_visuals {
+        if !audio.has_both_layers() {
             match self
                 .resolve_raw_vpk(base_url, audio, cancel_rx)
                 .await
@@ -1905,7 +1940,7 @@ impl SyncClient {
             }
         }
 
-        let mut heavy_permit = if audio.slice_byte_size > SINGLE_PUT_MAX_BYTES as u64 {
+        let mut heavy_permit = if audio.audio_byte_size() > SINGLE_PUT_MAX_BYTES as u64 {
             let permit = tokio::select! {
                 biased;
                 _ = wait_cancelled(cancel_rx) => return AudioLayerPublishOutcome::Cancelled,
@@ -2151,35 +2186,47 @@ impl SyncClient {
         if is_cancelled_opt(cancel_rx.as_deref()) {
             return ResolveHashOutcome::Cancelled;
         }
-        let req_fut = self
-            .http
-            .post(format!("{base_url}/v1/resolve-hash"))
-            .json(&serde_json::json!({ "sha256": sha256 }))
-            .send();
-        let resp = tokio::select! {
+        // A temporary lookup failure must not immediately turn a known
+        // GameBanana mod into an unrelated custom slice.
+        let lookup = async {
+            let mut attempt = 0;
+            loop {
+                let response = self.http
+                    .post(format!("{base_url}/v1/resolve-hash"))
+                    .json(&serde_json::json!({ "sha256": sha256 }))
+                    .send().await;
+                let can_retry = attempt + 1 < FETCH_MAX_ATTEMPTS;
+                let delay = match response {
+                    Ok(r) if !r.status().is_success() => {
+                        if !can_retry || !is_retryable_http_status(r.status()) {
+                            eprintln!("[glamour-sync] resolve-hash({}) failed HTTP {}", short_prefix(sha256, 12), r.status());
+                            return None;
+                        }
+                        retry_backoff_duration(attempt, Some(r.headers()))
+                    }
+                    Ok(r) => match r.json::<ResolveHashResp>().await {
+                        Ok(body) => return Some(body),
+                        Err(e) if can_retry && e.is_body() => retry_backoff_duration(attempt, None),
+                        Err(_) => return None,
+                    },
+                    Err(e) => {
+                        if !can_retry {
+                            eprintln!("[glamour-sync] resolve-hash({}) transport error: {}",
+                                short_prefix(sha256, 12), format_reqwest_error(&e));
+                            return None;
+                        }
+                        retry_backoff_duration(attempt, None)
+                    }
+                };
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+            }
+        };
+        let Some(body) = tokio::select!(
             biased;
             _ = wait_cancelled_opt(cancel_rx) => return ResolveHashOutcome::Cancelled,
-            res = req_fut => match res {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!(
-                        "[glamour-sync] resolve-hash({}) transport error: {}",
-                        short_prefix(sha256, 12),
-                        format_reqwest_error(&e)
-                    );
-                    return ResolveHashOutcome::NotFound;
-                }
-            },
-        };
-        if !resp.status().is_success() {
-            let status = resp.status();
-            eprintln!(
-                "[glamour-sync] resolve-hash({}) failed HTTP {status}",
-                short_prefix(sha256, 12)
-            );
-            return ResolveHashOutcome::NotFound;
-        }
-        let Ok(body) = resp.json::<ResolveHashResp>().await else {
+            body = lookup => body,
+        ) else {
             return ResolveHashOutcome::NotFound;
         };
         if body.found
@@ -3316,12 +3363,14 @@ impl SyncClient {
     }
 
     fn prioritize_unpublished_hero_sync(&self, hero_slug: &str) {
-        let (_, published) = self.engine.shareable_local_mods();
-        if published.contains_key(hero_slug) {
-            return;
-        }
         let shareable = self.engine.active_shareable_loadouts();
-        if !shareable.contains_key(hero_slug) {
+        let Some(loadout) = shareable.get(hero_slug) else {
+            return;
+        };
+        if let Some(key) = loadout.slice_key()
+            && let Some(published) = self.engine.published_descriptor(&key)
+            && (!loadout.requires_split_upload() || published.audio_layer.is_some())
+        {
             return;
         }
         let client = self.clone();
@@ -3359,23 +3408,42 @@ impl SyncClient {
         )
         .map_err(DownloadFailure::UnsafeUrl)?;
 
-        let mut resp = self
-            .transfer_http
-            .get(validated_url)
-            .send()
-            .await
-            .map_err(|e| {
-                let full_msg = format_reqwest_error(&e);
-                if e.is_redirect() || full_msg.contains("blocked redirect") {
-                    DownloadFailure::BlockedRedirect(full_msg)
-                } else {
-                    DownloadFailure::Transport(full_msg)
+        // A failed fetch is terminal for this descriptor in the room. Retry
+        // transient failures here, discarding any partial body and digest.
+        let mut attempt = 0;
+        loop {
+            let can_retry = attempt + 1 < FETCH_MAX_ATTEMPTS;
+            let delay = match self.transfer_http.get(validated_url.clone()).send().await {
+                Ok(resp) if !resp.status().is_success() => {
+                    if !can_retry || !is_retryable_http_status(resp.status()) {
+                        return Err(DownloadFailure::HttpStatus(resp.status().as_u16()));
+                    }
+                    retry_backoff_duration(attempt, Some(resp.headers()))
                 }
-            })?;
-
-        if !resp.status().is_success() {
-            return Err(DownloadFailure::HttpStatus(resp.status().as_u16()));
+                Ok(resp) => match Self::read_download_body(resp, max_bytes).await {
+                    Err(DownloadFailure::Transport(_)) if can_retry => retry_backoff_duration(attempt, None),
+                    result => return result,
+                },
+                Err(e) => {
+                    let msg = format_reqwest_error(&e);
+                    if e.is_redirect() || msg.contains("blocked redirect") {
+                        return Err(DownloadFailure::BlockedRedirect(msg));
+                    }
+                    if !can_retry {
+                        return Err(DownloadFailure::Transport(msg));
+                    }
+                    retry_backoff_duration(attempt, None)
+                }
+            };
+            tokio::time::sleep(delay).await;
+            attempt += 1;
         }
+    }
+
+    async fn read_download_body(
+        mut resp: reqwest::Response,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, String), DownloadFailure> {
         if resp
             .content_length()
             .is_some_and(|len| len > max_bytes as u64)

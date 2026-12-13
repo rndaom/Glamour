@@ -706,11 +706,11 @@ function PeerRow({
   onMute: (on: boolean) => void;
   onAllow: (on: boolean) => void;
 }) {
-  const hasMod = peer.status !== 'Vanilla fallback' && peer.modName && peer.modName !== 'Vanilla';
+  const hasMod = (peer.status !== 'Vanilla fallback' || peer.missedWindow) && peer.modName && peer.modName !== 'Vanilla';
   const tone = peerTone(peer, hidden);
   const needsTrust = !hidden && !trusted && peer.status === 'Blocked: Unverified Upload';
-  const hasPendingAudio =
-    !hidden && !trusted && peer.status === 'Loaded' && Boolean(peer.audioPendingApproval);
+  const hasPendingAudio = !hidden && !muted && !trusted && peer.audioPendingApproval
+    && (peer.status === 'Loaded' || peer.missedWindow || peer.audioLayerName);
   const allowLabel = trusted
     ? 'Allowed'
     : needsTrust

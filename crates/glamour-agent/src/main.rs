@@ -1113,12 +1113,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     tailer.abort();
+    let clean = clean_exit.load(Ordering::Acquire);
+    engine.finish_crash_sentinel(clean);
     shutdown_notify.notify_waiters();
     let _ = tokio::time::timeout(Duration::from_millis(250), bridge_handle).await;
     cancel_active_match(&mut active_match_cancel, &mut active_match_task).await;
-    if clean_exit.load(Ordering::Acquire) {
-        engine.clear_crash_sentinel();
-    } else {
+    if !clean {
         eprintln!(
             "[glamour-agent] unclean game exit reported (?clean=false); preserving crash sentinel for next-launch quarantine"
         );

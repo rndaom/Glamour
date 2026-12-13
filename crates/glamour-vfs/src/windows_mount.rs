@@ -442,7 +442,7 @@ pub fn materialize_compact_fallback(
     let mut heroes_with_active_vo: HashSet<String> = HashSet::new();
     let mut active_heroes = 0usize;
 
-    for (chunk_idx, chunk) in bank.chunks.iter().enumerate() {
+    for chunk in bank.primary_chunks() {
         let Some(hero_state) = bank.active_hero_state(&chunk.slug) else {
             continue;
         };
@@ -480,15 +480,17 @@ pub fn materialize_compact_fallback(
                 .iter()
                 .map(|g| format!("sounds/glamour/{}/r{g}/sfx_", chunk.slug))
                 .collect();
-            for slot in &chunk.slots {
-                if !sfx_prefixes.iter().any(|p| slot.path.starts_with(p))
-                    || active_mod_files.contains_key(&slot.path)
-                    || !bank.has_vanilla_fallback(chunk, &slot.path)
-                {
-                    continue;
-                }
-                if let Some(bytes) = read_exact_slot_bytes(bank, chunk_idx, slot) {
-                    active_mod_files.insert(slot.path.clone(), bytes);
+            for (chunk_idx, part) in bank.hero_chunks(&chunk.slug) {
+                for slot in &part.slots {
+                    if !sfx_prefixes.iter().any(|p| slot.path.starts_with(p))
+                        || active_mod_files.contains_key(&slot.path)
+                        || !bank.has_vanilla_fallback(part, &slot.path)
+                    {
+                        continue;
+                    }
+                    if let Some(bytes) = read_exact_slot_bytes(bank, chunk_idx, slot) {
+                        active_mod_files.insert(slot.path.clone(), bytes);
+                    }
                 }
             }
         }
@@ -503,15 +505,17 @@ pub fn materialize_compact_fallback(
                 .iter()
                 .map(|g| format!("sounds/glamour/{}/r{g}/vo_", chunk.slug))
                 .collect();
-            for slot in &chunk.slots {
-                if !vo_prefixes.iter().any(|p| slot.path.starts_with(p))
-                    || active_mod_files.contains_key(&slot.path)
-                    || !bank.has_vanilla_fallback(chunk, &slot.path)
-                {
-                    continue;
-                }
-                if let Some(bytes) = read_exact_slot_bytes(bank, chunk_idx, slot) {
-                    active_mod_files.insert(slot.path.clone(), bytes);
+            for (chunk_idx, part) in bank.hero_chunks(&chunk.slug) {
+                for slot in &part.slots {
+                    if !vo_prefixes.iter().any(|p| slot.path.starts_with(p))
+                        || active_mod_files.contains_key(&slot.path)
+                        || !bank.has_vanilla_fallback(part, &slot.path)
+                    {
+                        continue;
+                    }
+                    if let Some(bytes) = read_exact_slot_bytes(bank, chunk_idx, slot) {
+                        active_mod_files.insert(slot.path.clone(), bytes);
+                    }
                 }
             }
         }

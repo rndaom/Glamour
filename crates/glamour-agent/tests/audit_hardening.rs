@@ -505,20 +505,13 @@ fn make_descriptor(
 }
 
 fn read_hero_audio_slot_bytes(engine: &GlamourEngine, slug: &str, sound_gen: u8) -> Vec<u8> {
-    let (chunk_idx, chunk) = engine
-        .bank
-        .chunks
-        .iter()
-        .enumerate()
-        .find(|(_, c)| c.slug == slug)
-        .unwrap();
     let plan = engine.sound_plans.get(slug).unwrap();
     let stem = plan
         .stock_to_slot_stem
         .get(&format!("sounds/abilities/{slug}/cast.vsnd"))
         .unwrap();
     let slot_path = format!("sounds/glamour/{slug}/r{sound_gen}/{stem}_c");
-    let slot = chunk.slots.iter().find(|s| s.path == slot_path).unwrap();
+    let (chunk_idx, slot) = engine.bank.locate_slot(slug, &slot_path).unwrap();
     engine
         .bank
         .read_logical_slot(chunk_idx, slot, slot.logical_capacity())
@@ -633,6 +626,11 @@ fn agt_c1_audio_cdr_preserved_on_rotation_and_blocked_vpk_never_cached_or_mounte
     assert!(ok_audio);
     let gen0 = engine.sound_gen();
     let mounted0 = read_hero_audio_slot_bytes(&engine, "nano", gen0);
+    let active_sound = || {
+        engine.bank.active_hero_state("nano").unwrap().files.into_iter()
+            .find(|(path, _)| path.ends_with(".vsnd_c")).unwrap().1
+    };
+    let first_buffer = active_sound();
     assert!(
         !mounted0.windows(marker.len()).any(|w| w == marker),
         "initial peer audio mount must be disarmed by Audio CDR"
@@ -650,6 +648,9 @@ fn agt_c1_audio_cdr_preserved_on_rotation_and_blocked_vpk_never_cached_or_mounte
     let gen1 = engine.sound_gen();
     assert_ne!(gen1, gen0);
     let mounted1 = read_hero_audio_slot_bytes(&engine, "nano", gen1);
+    assert_eq!(mounted1, mounted0);
+    assert!(Arc::ptr_eq(&first_buffer, &active_sound()),
+        "rotating a different peer must reuse the verified sound buffer");
     assert!(
         !mounted1.windows(marker.len()).any(|w| w == marker),
         "audio rotation (reapply_hero_audio_only) must STILL mount CDR-disarmed bytes"
@@ -673,10 +674,28 @@ fn agt_c1_audio_cdr_preserved_on_rotation_and_blocked_vpk_never_cached_or_mounte
         })
         .unwrap();
     let mounted2 = read_hero_audio_slot_bytes(&engine, "nano", engine.sound_gen());
+    assert_eq!(mounted2, mounted0);
     assert!(
         !mounted2.windows(marker.len()).any(|w| w == marker),
         "Hide->Unhide (reapply_hero_effective_state) must STILL mount CDR-disarmed bytes"
     );
+
+    // A structurally valid but different cached VPK must not inherit the old verification.
+    for hidden in [true, false] {
+        if !hidden {
+            std::fs::write(engine.cached_blob_path(&audio_sha), build_audio_vpk("nano", 4700, None)).unwrap();
+        }
+        engine.handle_ui_command(UiCommand::SetPeerOverride {
+            peer_id: "peer_audio".into(),
+            hidden: Some(hidden),
+            muted: None,
+            trusted: None,
+        }).unwrap();
+    }
+    assert!(engine.bank.active_hero_state("nano").is_none());
+    let snap = engine.snapshot();
+    let peer = snap.match_state.peers.iter().find(|p| p.hero_slug == "nano").unwrap();
+    assert_eq!(peer.status, "Blocked: Hash Mismatch");
 
     engine.clear_crash_sentinel();
     let _ = std::fs::remove_dir_all(&base);
@@ -944,15 +963,13 @@ async fn agt_c5_l3_crash_sentinel_clean_flag_and_quarantine_recovery() {
     let skin_vpk = build_skin_vpk("atlas", "crasher", false);
     let skin_sha = sha256_hex(&skin_vpk);
     let desc = make_descriptor("atlas", &skin_sha, skin_vpk.len() as u64, true, false, "r2", false);
-    let _ = engine.process_room_state(
-        &[PeerStateWire {
-            device_id: "peer_crash".into(),
-            roster_heroes: vec!["atlas".into()],
-            confirmed_hero: Some("atlas".into()),
-            mods: BTreeMap::from([("atlas".into(), desc)]),
-        }],
-        Instant::now() + Duration::from_secs(5),
-    );
+    let peers = [PeerStateWire {
+        device_id: "peer_crash".into(),
+        roster_heroes: vec!["atlas".into()],
+        confirmed_hero: Some("atlas".into()),
+        mods: BTreeMap::from([("atlas".into(), desc)]),
+    }];
+    let _ = engine.process_room_state(&peers, Instant::now() + Duration::from_secs(5));
     assert!(engine.apply_downloaded_peer_mod("atlas", &skin_sha, &skin_vpk).unwrap());
 
     let sentinel_path = base.join("cache/active_peers.json");
@@ -985,6 +1002,9 @@ async fn agt_c5_l3_crash_sentinel_clean_flag_and_quarantine_recovery() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(!clean_exit.load(Ordering::Acquire), "clean=false must clear clean_exit flag");
+    engine.finish_crash_sentinel(false);
+    engine.on_match_ended();
+    assert!(sentinel_path.exists(), "a late teardown must not erase crash recovery");
     handle.abort();
     drop(engine);
 
@@ -1010,6 +1030,11 @@ async fn agt_c5_l3_crash_sentinel_clean_flag_and_quarantine_recovery() {
     let cleared = engine2.clear_quarantined_hashes().unwrap();
     assert_eq!(cleared, 1);
     assert!(engine2.settings().quarantined_hashes.is_empty());
+    engine2.on_match_found("clean_match".into());
+    engine2.process_room_state(&peers, Instant::now() + Duration::from_secs(5));
+    engine2.finish_crash_sentinel(true);
+    assert!(engine2.apply_downloaded_peer_mod("atlas", &skin_sha, &skin_vpk).unwrap());
+    assert!(!sentinel_path.exists(), "a late download must not undo a clean shutdown");
 
     let _ = std::fs::remove_dir_all(&base);
 }

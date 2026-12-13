@@ -1532,7 +1532,7 @@ mod tests {
         // Verify >MAX_UNTRUSTED_VPK_BYTES (160 MiB) slice is local-only: selectable locally (`!corrupt`),
         // excluded from online shareables.
         let pad_path = format!(
-            "{}__pad_dummy.txt",
+            "{}__pad_dummy.vtex_c",
             nano.dir_prefixes
                 .first()
                 .unwrap_or(&"models/heroes_staging/nano/".to_string())

@@ -1690,8 +1690,13 @@ fn e2e_real_platform_launcher_mounts_verifies_vpk_and_cleans_up() {
 fn e2e_direct_materialized_mode_never_lies_with_loaded_status() {
     let base = unique_e2e_dir("direct_honesty");
     let cit = build_synthetic_citadel_dir(&base, &["atlas", "nano"]);
+    std::fs::write(
+        cit.join("addons/pak01_dir.vpk"),
+        build_hero_mod_vpk("nano", "local", 0x77, Some(3800)),
+    ).unwrap();
     let stock = Arc::new(VpkArchive::open(cit.join("pak01_dir.vpk")).unwrap());
     let settings = GlamourSettings {
+        vanilla_when_peer_unmodded: true,
         allow_stranger_uploads: true,
         allow_stranger_custom_skins: true,
         allow_stranger_custom_audio: true,
@@ -1713,6 +1718,9 @@ fn e2e_direct_materialized_mode_never_lies_with_loaded_status() {
     .unwrap();
     engine.set_mount_mode("direct");
 
+    let local = engine.bank.active_hero_state("nano").unwrap();
+    assert!(local.files.keys().any(|p| p.ends_with(".vsnd_c")));
+    assert!(local.files.keys().any(|p| p.ends_with(".vmdl_c")));
     let _ = engine.on_match_found("direct_match_1".into());
     let mod_vpk = build_hero_mod_vpk("nano", "mod_direct_test", 0xEE, None);
     let sha = glamour_agent::identity::sha256_hex(&mod_vpk);
@@ -1736,7 +1744,7 @@ fn e2e_direct_materialized_mode_never_lies_with_loaded_status() {
             report_count: None,
         },
     );
-    let _ = engine.process_room_state(
+    let queued = engine.process_room_state(
         &[glamour_agent::config::PeerStateWire {
             device_id: "peer_direct_test".into(),
             roster_heroes: vec!["nano".into()],
@@ -1745,7 +1753,15 @@ fn e2e_direct_materialized_mode_never_lies_with_loaded_status() {
         }],
         Instant::now() + Duration::from_secs(3),
     );
-    assert!(engine.apply_downloaded_peer_mod("nano", &sha, &mod_vpk).unwrap());
+    assert!(queued.is_empty());
+    assert!(!engine.apply_downloaded_peer_mod("nano", &sha, &mod_vpk).unwrap());
+    let out = base.join("direct");
+    glamour_vfs::windows_mount::materialize_compact_fallback(&engine.bank, &out).unwrap();
+    let disk = VpkArchive::open(out.join("pak01_dir.vpk")).unwrap();
+    for (path, bytes) in &local.files {
+        assert_eq!(disk.read_entry(path).unwrap().as_slice(), bytes.as_slice(), "{path}");
+    }
+    assert!(!base.join("cache/active_peers.json").exists());
 
     let snap = engine.snapshot();
     let peer = snap
@@ -1854,6 +1870,11 @@ async fn e2e_real_deadlock_46_heroes_and_real_local_mod_two_binaries_through_wra
     let dir_b = base.join("player_b");
     let cit_a = setup_isolated_real_citadel(&dir_a, true);
     let cit_b = setup_isolated_real_citadel(&dir_b, false);
+    // Optional separate sound pack for the same hero, including large VO sets.
+    let audio_pack = glamour_vrf::env_test_vpk_path("GLAMOUR_TEST_PEER_AUDIO_VPK");
+    if let Some(path) = &audio_pack {
+        std::fs::copy(path, cit_a.join("addons/pak02_dir.vpk")).unwrap();
+    }
 
     let trusted = GlamourSettings {
         allow_stranger_uploads: true,
@@ -1879,6 +1900,17 @@ async fn e2e_real_deadlock_46_heroes_and_real_local_mod_two_binaries_through_wra
     agent_b.wait_for_upload_idle(Duration::from_secs(15)).await;
 
     let mut s2_b = Source2EngineSimulator::attach(&cit_b);
+    let audio_plan = audio_pack.as_ref().map(|path| {
+        let hero = &catalog.heroes[&hero_slug];
+        let plan = glamour_vrf::sound_switch::HeroSoundSlotPlan::build_lazy_for_catalog(
+            &stock, &catalog, &hero_slug, hero.roots.hero_soundevents_c.as_deref().unwrap(), 4,
+        ).unwrap();
+        for script in std::iter::once(&plan).chain(plan.voice.as_deref()) {
+            // The engine can read these before the room exists.
+            assert_eq!(s2_b.dir_vpk.read_entry(&script.soundevents_path_c).unwrap(), script.compiled_soundevents);
+        }
+        (plan, VpkArchive::open(path).unwrap())
+    });
 
     {
         agent_a.append_console_line("12/10 19:25:00 Lobby 888000111 for Match 990004 created");
@@ -1897,10 +1929,11 @@ async fn e2e_real_deadlock_46_heroes_and_real_local_mod_two_binaries_through_wra
             .await;
 
         let mut synced = false;
-        for _ in 0..160 {
+        for _ in 0..if audio_plan.is_some() { 600 } else { 160 } {
             let snap = agent_b.state().await;
             if let Some(p) = snap.match_state.peers.iter().find(|p| p.hero_slug == hero_slug)
                 && p.status == "Loaded"
+                && (audio_plan.is_none() || p.audio_status.as_deref() == Some("Loaded"))
             {
                 synced = true;
                 break;
@@ -1933,6 +1966,33 @@ async fn e2e_real_deadlock_46_heroes_and_real_local_mod_two_binaries_through_wra
         }
         assert_eq!(seen.iter().filter(|p| p.ends_with(".vmat_c")).count(), materials);
         assert_eq!(seen.iter().filter(|p| p.ends_with(".vtex_c")).count(), textures);
+
+        if let Some((plan, pack)) = audio_plan {
+            let generation = agent_b.state().await.sound_gen;
+            let (clips, count) = plan.materialize_mod_overrides(generation, &pack).unwrap();
+            assert!(count > 0, "expected audio matching {hero_slug}");
+            let policy = glamour_safety::validator::SafetyPolicy::default();
+            for (slot, raw) in clips {
+                let clean = glamour_safety::audio_cdr::disarm_vsnd_bytes(
+                    &raw,
+                    glamour_vrf::sound_switch::max_sound_slot_payload_bytes(&slot),
+                    policy.max_loop_audio_duration_secs.max(policy.max_audio_duration_secs),
+                ).unwrap();
+                // Also exercise a cached r0 path when the match uses another generation.
+                let cue = slot.rsplit('/').next().unwrap();
+                for path in [&slot, &format!("sounds/glamour/{hero_slug}/r0/{cue}")] {
+                    let entry = s2_b.dir_vpk.get(path).unwrap().clone();
+                    assert!(entry.preload.is_empty());
+                    assert!(clean.len() <= entry.entry_length as usize);
+                    let chunk = s2_b.open_chunk_held(entry.archive_index);
+                    chunk.seek(SeekFrom::Start(entry.entry_offset.into())).unwrap();
+                    let mut bytes = vec![0u8; clean.len()];
+                    chunk.read_exact(&mut bytes).unwrap();
+                    assert!(bytes == clean, "wrong clip in {path}");
+                }
+            }
+            eprintln!("[real_e2e] verified {count} peer clips in active and cached slots");
+        }
     }
 
     s2_b.close_all_handles();

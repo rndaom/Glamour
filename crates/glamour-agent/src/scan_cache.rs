@@ -24,7 +24,7 @@ use glamour_vrf::vpk::{
     VPK_INLINE_ARCHIVE, VPK_SIGNATURE, VPK_TERMINATOR, VpkArchive, VpkEntry, normalize_path,
 };
 
-pub(crate) const SCAN_CACHE_SCHEMA_VERSION: u32 = 1;
+pub(crate) const SCAN_CACHE_SCHEMA_VERSION: u32 = 2;
 pub(crate) const SCAN_CACHE_FILENAME: &str = "scan_cache.json";
 const SAFETY_RULES_VERSION: &str = "glamour-safety-rules-v3";
 const PAYLOAD_SAMPLE_BYTES: u64 = 4096;
@@ -85,6 +85,8 @@ pub(crate) struct CachedHeroOutcome {
     pub hero_slug: String,
     pub slice_sha256: String,
     pub slice_byte_size: u64,
+    pub skin_byte_size: u64,
+    pub audio_byte_size: u64,
     pub has_visuals: bool,
     pub has_audio: bool,
     pub safety_ok: bool,
@@ -367,7 +369,7 @@ pub(crate) fn compute_policy_fingerprint(policy: &SafetyPolicy) -> String {
 }
 
 /// Computes a deterministic SHA-256 fingerprint covering the stock VPK directory metadata,
-/// every hero in [`HeroCatalog`] (slugs, IDs, roots, stock root CRCs, prefixes), and all
+/// every hero in [`HeroCatalog`] (slugs, IDs, roots, owned assets, CRCs, prefixes), and all
 /// [`HeroSoundSlotPlan`] mappings.
 pub(crate) fn compute_catalog_fingerprint(
     stock: &VpkArchive,
@@ -375,19 +377,19 @@ pub(crate) fn compute_catalog_fingerprint(
     sound_plans: &BTreeMap<String, HeroSoundSlotPlan>,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"glamour-catalog-fp-v1\0");
+    hasher.update(b"glamour-catalog-fp-v2\0");
     hasher.update(stock.version.to_le_bytes());
     hasher.update(stock.tree_end.to_le_bytes());
     hasher.update((stock.entries.len() as u64).to_le_bytes());
     hasher.update((catalog.heroes.len() as u64).to_le_bytes());
     hasher.update((catalog.asset_owners.len() as u64).to_le_bytes());
 
-    let hash_opt_root = |h: &mut Sha256, root: Option<&str>| match root {
+    let hash_asset = |h: &mut Sha256, root: Option<&str>| match root {
         Some(p) => {
             h.update([1u8]);
             h.update((p.len() as u64).to_le_bytes());
             h.update(p.as_bytes());
-            if let Some(entry) = stock.get(p) {
+            if let Some(entry) = stock.entries.get(p) {
                 h.update([1u8]);
                 h.update(entry.crc32.to_le_bytes());
                 h.update(entry.entry_length.to_le_bytes());
@@ -399,15 +401,28 @@ pub(crate) fn compute_catalog_fingerprint(
         None => h.update([0u8]),
     };
 
+    // A stock material can switch textures, or a clip can change duration, without
+    // changing a root path, its CRC or the total number of owned assets.
+    let mut owned_assets: Vec<_> = catalog.asset_owners.iter().collect();
+    owned_assets.sort_unstable_by_key(|(path, _)| *path);
+    for (path, owners) in owned_assets {
+        hash_asset(&mut hasher, Some(path));
+        hasher.update((owners.len() as u64).to_le_bytes());
+        for slug in owners {
+            hasher.update((slug.len() as u64).to_le_bytes());
+            hasher.update(slug.as_bytes());
+        }
+    }
+
     for (slug, info) in &catalog.heroes {
         hasher.update((slug.len() as u64).to_le_bytes());
         hasher.update(slug.as_bytes());
         hasher.update(info.hero_id.to_le_bytes());
         hasher.update((info.key.len() as u64).to_le_bytes());
         hasher.update(info.key.as_bytes());
-        hash_opt_root(&mut hasher, info.roots.model_vmdl_c.as_deref());
-        hash_opt_root(&mut hasher, info.roots.hero_soundevents_c.as_deref());
-        hash_opt_root(&mut hasher, info.roots.vo_soundevents_c.as_deref());
+        hash_asset(&mut hasher, info.roots.model_vmdl_c.as_deref());
+        hash_asset(&mut hasher, info.roots.hero_soundevents_c.as_deref());
+        hash_asset(&mut hasher, info.roots.vo_soundevents_c.as_deref());
         hasher.update((info.dir_prefixes.len() as u64).to_le_bytes());
         for prefix in &info.dir_prefixes {
             hasher.update((prefix.len() as u64).to_le_bytes());
@@ -419,14 +434,17 @@ pub(crate) fn compute_catalog_fingerprint(
     for (slug, plan) in sound_plans {
         hasher.update((slug.len() as u64).to_le_bytes());
         hasher.update(slug.as_bytes());
-        hasher.update((plan.soundevents_path_c.len() as u64).to_le_bytes());
-        hasher.update(plan.soundevents_path_c.as_bytes());
-        hasher.update((plan.stock_to_slot_stem.len() as u64).to_le_bytes());
-        for (stock_logical, stem) in &plan.stock_to_slot_stem {
-            hasher.update((stock_logical.len() as u64).to_le_bytes());
-            hasher.update(stock_logical.as_bytes());
-            hasher.update((stem.len() as u64).to_le_bytes());
-            hasher.update(stem.as_bytes());
+        hasher.update([plan.voice.is_some() as u8]);
+        for plan in std::iter::once(plan).chain(plan.voice.as_deref()) {
+            hasher.update((plan.soundevents_path_c.len() as u64).to_le_bytes());
+            hasher.update(plan.soundevents_path_c.as_bytes());
+            hasher.update((plan.stock_to_slot_stem.len() as u64).to_le_bytes());
+            for (stock_logical, stem) in &plan.stock_to_slot_stem {
+                hasher.update((stock_logical.len() as u64).to_le_bytes());
+                hasher.update(stock_logical.as_bytes());
+                hasher.update((stem.len() as u64).to_le_bytes());
+                hasher.update(stem.as_bytes());
+            }
         }
     }
 

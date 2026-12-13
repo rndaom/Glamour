@@ -81,6 +81,9 @@ impl GlamourEngine {
                         Some("Loaded") if st.mount_mode.as_deref() == Some("direct") => {
                             Some(super::peer_sync::STATIC_MODE_NEEDS_WINFSP.into())
                         }
+                        _ if p.descriptor.audio_layer.as_ref().is_some_and(|layer| {
+                            super::peer_sync::is_hash_quarantined(&st.settings, &layer.slice_sha256)
+                        }) => Some("Blocked: Crash Quarantine".into()),
                         _ => p.audio_status.clone(),
                     },
                     audio_layer_name: p
@@ -525,6 +528,16 @@ impl GlamourEngine {
                 advance_sound_gen(&mut st);
                 if !enabled_now {
                     self.bank.clear_all_sync_gates();
+                    // Pending jobs stop at the next policy check. Re-enable must
+                    // request them again even if the room has not changed.
+                    for peer in st.peers_by_hero.values_mut() {
+                        if matches!(peer.status.as_str(), "Downloading" | "Verifying") {
+                            peer.primary_requested = false;
+                        }
+                        if matches!(peer.audio_status.as_deref(), Some("Downloading" | "Verifying")) {
+                            peer.audio_status = None;
+                        }
+                    }
                 } else if st.in_match && !st.last_room_peers.is_empty() {
                     let deadline = Instant::now()
                         + Duration::from_millis(st.settings.max_download_wait_ms);
@@ -535,44 +548,28 @@ impl GlamourEngine {
                     }
                 }
                 reapply_full = self.catalog.heroes.keys().cloned().collect();
-            } else if st.in_match && enabled_now {
-                if peer_filter_changed || !prefer_local_changed.is_empty() {
-                    let existing_peer_heroes: Vec<String> =
-                        st.peers_by_hero.keys().cloned().collect();
-                    let deadline = Instant::now()
-                        + Duration::from_millis(st.settings.max_download_wait_ms);
-                    let mut stale = Vec::new();
-                    let fetched = self.evaluate_room_peers_locked(&mut st, deadline, &mut stale);
-                    for (slug, _peer_id, desc) in fetched {
-                        to_fetch.push((slug, desc));
-                    }
-                    let mut touched: HashSet<String> = HashSet::new();
-                    touched.extend(existing_peer_heroes);
-                    touched.extend(stale);
-                    touched.extend(prefer_local_changed);
-                    if !touched.is_empty() {
-                        advance_sound_gen(&mut st);
-                        bump_all_audio = true;
-                        reapply_full.extend(touched);
-                    }
+            } else if st.in_match
+                && enabled_now
+                && (peer_filter_changed || !prefer_local_changed.is_empty() || vanilla_unmodded_changed)
+            {
+                let mut touched: HashSet<String> = st.peers_by_hero.keys().cloned().collect();
+                let deadline = Instant::now() + Duration::from_millis(st.settings.max_download_wait_ms);
+                let mut stale = Vec::new();
+                let fetched = self.evaluate_room_peers_locked(&mut st, deadline, &mut stale);
+                for (slug, _peer_id, desc) in fetched {
+                    to_fetch.push((slug, desc));
                 }
+                touched.extend(stale);
+                touched.extend(prefer_local_changed);
                 if vanilla_unmodded_changed {
-                    let local_slug = st.local_hero_slug.clone();
-                    let mounted_peer_heroes: HashSet<String> = st
-                        .peers_by_hero
-                        .iter()
-                        .filter(|(_, p)| p.mounted_in_bank)
-                        .map(|(k, _)| k.clone())
-                        .collect();
+                    // A mounted peer can supply just one slot. Re-evaluate the
+                    // other slot's local fallback and any pending pick together.
+                    touched.extend(st.library.by_hero.keys().cloned());
+                }
+                if !touched.is_empty() {
                     advance_sound_gen(&mut st);
                     bump_all_audio = true;
-                    for slug in self.catalog.heroes.keys() {
-                        if local_slug.as_deref() != Some(slug.as_str())
-                            && !mounted_peer_heroes.contains(slug)
-                        {
-                            reapply_full.push(slug.clone());
-                        }
-                    }
+                    reapply_full.extend(touched);
                 }
             }
 
@@ -594,7 +591,7 @@ impl GlamourEngine {
             for slug in &full_set {
                 let _ = self.reapply_hero_effective_state(slug, new_sound_gen);
                 let st = self.state.read().unwrap();
-                if !st.settings.enabled || st.peers_by_hero.get(slug).is_some_and(|p| !p.visuals_allowed) {
+                if enabled_changed || st.peers_by_hero.get(slug).is_none_or(|p| !p.visuals_allowed) {
                     self.bank.refresh_model_on_next_read(slug);
                 }
             }

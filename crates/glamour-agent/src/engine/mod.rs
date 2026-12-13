@@ -5,7 +5,7 @@ mod loadout;
 mod peer_sync;
 mod snapshot;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -15,7 +15,7 @@ use glamour_vrf::hero_catalog::HeroCatalog;
 use glamour_vrf::sound_switch::{
     EIGHT_TRACK_SOUNDSTACK_PATH, HeroSoundSlotPlan, build_convar_8track_soundstack,
 };
-use glamour_vrf::vpk::VpkArchive;
+use glamour_vrf::vpk::{MAX_UNTRUSTED_VPK_BYTES, VpkArchive};
 use tokio::sync::broadcast;
 
 use crate::Result;
@@ -83,12 +83,12 @@ impl ActiveLocalHeroLoadout {
     pub fn slice_key(&self) -> Option<String> {
         match (&self.skin, &self.audio) {
             (None, None) => None,
-            (Some(s), None) => Some(if s.has_audio {
+            (Some(s), None) => Some(if s.has_both_layers() {
                 format!("{}+vanilla-audio", s.slice_sha256)
             } else {
                 s.slice_sha256.clone()
             }),
-            (None, Some(a)) => Some(if a.has_visuals {
+            (None, Some(a)) => Some(if a.has_both_layers() {
                 format!("vanilla-skin+{}", a.slice_sha256)
             } else {
                 a.slice_sha256.clone()
@@ -108,13 +108,21 @@ impl ActiveLocalHeroLoadout {
         }
     }
 
-    /// Largest individual transfer. Independently equipped slots have separate size limits.
+    pub fn requires_split_upload(&self) -> bool {
+        matches!((&self.skin, &self.audio), (Some(s), Some(a))
+            if s.id != a.id || s.slice_byte_size > MAX_UNTRUSTED_VPK_BYTES as u64
+                || s.summary.file_count() > glamour_vrf::vpk::MAX_UNTRUSTED_VPK_ENTRIES)
+    }
+
+    /// Apply the transfer limit to the files that will actually be sent.
     pub fn estimated_byte_size(&self) -> u64 {
         match (&self.skin, &self.audio) {
-            (Some(s), Some(a)) if s.id != a.id => {
-                s.slice_byte_size.max(a.slice_byte_size)
+            (Some(s), Some(a)) if self.requires_split_upload() => {
+                s.skin_byte_size().max(a.audio_byte_size())
             }
-            (Some(m), _) | (_, Some(m)) => m.slice_byte_size,
+            (Some(m), Some(_)) => m.slice_byte_size,
+            (Some(s), None) => s.skin_byte_size(),
+            (None, Some(a)) => a.audio_byte_size(),
             (None, None) => 0,
         }
     }
@@ -144,6 +152,8 @@ struct ActivePeerRecord {
     cached_audio_vpk_path: Option<PathBuf>,
     /// True ONLY after `cached_audio_vpk_path` passed `validate_hero_files` and Audio CDR.
     audio_verified: bool,
+    /// The verified blob supplying the currently mounted audio, including combined packs.
+    mounted_audio_path: Option<PathBuf>,
     /// In-flight or terminal status of the decoupled audio layer (if any).
     audio_status: Option<String>,
     /// True when the peer has custom audio held back strictly pending trust approval.
@@ -192,6 +202,8 @@ struct MutableState {
     /// Latest peer list received from `MatchRoom` (used for unmodded/waiting UI cards, departure
     /// pruning, and re-evaluation when `ReportRoster` or settings arrive later).
     last_room_peers: Vec<PeerStateWire>,
+    /// Actual R2 downloads by publisher and digest, retained across roster and room refreshes.
+    r2_fallbacks: HashMap<String, HashSet<String>>,
     /// Active peers mapped by `hero_slug` -> `ActivePeerRecord`.
     peers_by_hero: BTreeMap<String, ActivePeerRecord>,
     /// Remote descriptors resolved/uploaded for our own local mods (`slice_sha256 -> HeroModDescriptor`).
@@ -211,6 +223,8 @@ pub struct GlamourEngine {
     pub cache_dir: PathBuf,
     state: RwLock<MutableState>,
     cache_evict_lock: Mutex<()>,
+    // Serialize peer snapshots through rename, including the final shutdown decision.
+    sentinel_closed: Mutex<bool>,
     ui_tx: broadcast::Sender<String>,
     hero_confirmed_tx: broadcast::Sender<String>,
     loadout_updated_tx: broadcast::Sender<()>,
@@ -257,7 +271,7 @@ impl GlamourEngine {
                     }
                 }
                 if newly_quarantined > 0 {
-                    let _ = settings.save(&config_path);
+                    settings.save(&config_path)?;
                     eprintln!(
                         "[glamour-sentinel] auto-quarantined {newly_quarantined} peer slice(s) after unclean exit"
                     );
@@ -278,12 +292,18 @@ impl GlamourEngine {
         for (slug, info) in &catalog.heroes {
             if let Some(se_path) = &info.roots.hero_soundevents_c
                 && let Ok(plan) =
-                    HeroSoundSlotPlan::build_lazy(&stock, slug, se_path, NUM_ROTATING_GENS)
+                    HeroSoundSlotPlan::build_lazy_for_catalog(&stock, &catalog, slug, se_path, NUM_ROTATING_GENS)
             {
                 static_inline_files.insert(
                     plan.soundevents_path_c.clone(),
                     plan.compiled_soundevents.clone(),
                 );
+                if let Some(voice) = &plan.voice {
+                    static_inline_files.insert(
+                        voice.soundevents_path_c.clone(),
+                        voice.compiled_soundevents.clone(),
+                    );
+                }
                 extra_vanilla_fallbacks.insert(
                     slug.clone(),
                     plan.lazy_vanilla_fallback_map(NUM_ROTATING_GENS),
@@ -315,14 +335,14 @@ impl GlamourEngine {
         let shareable_heroes = library
             .by_hero
             .values()
-            .filter(|mods| mods.iter().any(|m| !m.corrupt && m.safety_ok))
+            .filter(|mods| mods.iter().any(|m| !m.corrupt && !m.is_local_only()))
             .count();
         let total_mods: usize = library.by_hero.values().map(Vec::len).sum();
         let unsafe_or_corrupt_mods: usize = library
             .by_hero
             .values()
             .flat_map(|v| v.iter())
-            .filter(|m| m.corrupt || !m.safety_ok)
+            .filter(|m| m.corrupt || m.is_local_only())
             .count();
         eprintln!(
             "[glamour-scan] scanned {} VPK(s) in {}ms (cache hits={}, misses={}, mods={}, shareable_heroes={}, local_only_or_corrupt={})",
@@ -372,10 +392,12 @@ impl GlamourEngine {
                 roster_names_by_hero: HashMap::new(),
                 peer_confirmed_heroes: HashMap::new(),
                 last_room_peers: Vec::new(),
+                r2_fallbacks: HashMap::new(),
                 peers_by_hero: BTreeMap::new(),
                 published_local_descriptors: HashMap::new(),
             }),
             cache_evict_lock: Mutex::new(()),
+            sentinel_closed: Mutex::new(false),
             ui_tx,
             hero_confirmed_tx,
             loadout_updated_tx,
@@ -555,15 +577,15 @@ impl GlamourEngine {
         if !st.in_match || st.match_epoch != req_epoch {
             return;
         }
-        if let Some(rec) = st.peers_by_hero.get_mut(hero_slug)
+        let MutableState { peers_by_hero, r2_fallbacks, .. } = &mut *st;
+        if let Some(rec) = peers_by_hero.get_mut(hero_slug)
             && peer_id.is_none_or(|pid| rec.peer_id == pid)
             && rec.descriptor.slice_sha256 == descriptor_sha256
             && rec.descriptor.source == "gamebanana"
         {
-            rec.descriptor.source = "r2".into();
-            rec.descriptor.download_url = None;
-            rec.descriptor.gb_file_id = None;
-            rec.descriptor.verified_sfw = false;
+            let hashes = r2_fallbacks.entry(rec.peer_id.clone()).or_default();
+            hashes.insert(descriptor_sha256.into());
+            apply_r2_origins(&mut rec.descriptor, hashes);
         }
     }
 
@@ -581,17 +603,17 @@ impl GlamourEngine {
         if !st.in_match || st.match_epoch != req_epoch {
             return;
         }
-        if let Some(rec) = st.peers_by_hero.get_mut(hero_slug)
+        let MutableState { peers_by_hero, r2_fallbacks, .. } = &mut *st;
+        if let Some(rec) = peers_by_hero.get_mut(hero_slug)
             && peer_id.is_none_or(|pid| rec.peer_id == pid)
             && rec.descriptor.slice_sha256 == descriptor_sha256
-            && let Some(ref mut al) = rec.descriptor.audio_layer
+            && let Some(ref al) = rec.descriptor.audio_layer
             && al.slice_sha256 == audio_sha256
             && al.source == "gamebanana"
         {
-            al.source = "r2".into();
-            al.download_url = None;
-            al.gb_file_id = None;
-            al.verified_sfw = false;
+            let hashes = r2_fallbacks.entry(rec.peer_id.clone()).or_default();
+            hashes.insert(audio_sha256.into());
+            apply_r2_origins(&mut rec.descriptor, hashes);
         }
     }
 
@@ -700,14 +722,29 @@ impl GlamourEngine {
     }
 }
 
+fn apply_r2_origins(desc: &mut HeroModDescriptor, hashes: &HashSet<String>) {
+    if hashes.contains(&desc.slice_sha256) {
+        desc.source = "r2".into();
+        desc.download_url = None;
+        desc.gb_file_id = None;
+        desc.verified_sfw = false;
+    }
+    if let Some(al) = &mut desc.audio_layer && hashes.contains(&al.slice_sha256) {
+        al.source = "r2".into();
+        al.download_url = None;
+        al.gb_file_id = None;
+        al.verified_sfw = false;
+    }
+}
+
 fn advance_sound_gen(st: &mut MutableState) -> u8 {
+    st.sound_gen_epoch = st.sound_gen_epoch.wrapping_add(1);
     // Windows DirectMaterialized fallback writes a static r0-only VPK on disk; rotating away from
     // r0 would point Deadlock's ConVar sound switcher at non-existent r1..r3 entries.
     if st.mount_mode.as_deref() == Some("direct") {
         st.sound_gen = 0;
     } else {
         st.sound_gen = (st.sound_gen + 1) % NUM_ROTATING_GENS;
-        st.sound_gen_epoch = st.sound_gen_epoch.wrapping_add(1);
     }
     st.sound_gen
 }

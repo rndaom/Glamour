@@ -217,7 +217,7 @@ pub fn get_wardrobe_overview_with_cache(
         for (slug, hero) in &catalog.heroes {
             if let Some(se_path) = &hero.roots.hero_soundevents_c
                 && let Ok(plan) =
-                    HeroSoundSlotPlan::build_lazy(stock, slug, se_path, NUM_ROTATING_GENS)
+                    HeroSoundSlotPlan::build_lazy_for_catalog(stock, catalog, slug, se_path, NUM_ROTATING_GENS)
             {
                 sound_plans.insert(slug.clone(), plan);
             }
@@ -351,9 +351,9 @@ pub fn get_wardrobe_overview_with_cache(
         .collect();
 
     let addons_count = citadel_dir
-        .map(|c| count_vpk_files(&c.join("addons"), true))
+        .map(|c| count_vpk_files(&c.join("addons")))
         .unwrap_or(0);
-    let library_count = count_vpk_files(&library_dir, false);
+    let library_count = count_vpk_files(&library_dir);
     let cache_bytes = dir_total_bytes(&cache_dir.join("blobs"));
     let cache_cap_bytes = settings.cache_cap_mb.saturating_mul(1024 * 1024);
 
@@ -841,7 +841,7 @@ pub async fn select_global_pack(
             for (slug, hero) in &catalog.heroes {
                 if let Some(se_path) = &hero.roots.hero_soundevents_c
                     && let Ok(plan) =
-                        HeroSoundSlotPlan::build_lazy(&stock, slug, se_path, NUM_ROTATING_GENS)
+                        HeroSoundSlotPlan::build_lazy_for_catalog(&stock, &catalog, slug, se_path, NUM_ROTATING_GENS)
                 {
                     sound_plans.insert(slug.clone(), plan);
                 }
@@ -1391,45 +1391,8 @@ fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&hasher.finalize().to_be_bytes());
 }
 
-fn is_split_vpk_chunk_with_dir(path: &Path, file_name_lower: &str) -> bool {
-    let Some(stem) = file_name_lower.strip_suffix(".vpk") else {
-        return false;
-    };
-    let Some((prefix, suffix)) = stem.rsplit_once('_') else {
-        return false;
-    };
-    if prefix.is_empty() || suffix.len() != 3 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    let raw_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(file_name_lower);
-    let raw_prefix = &raw_name[..prefix.len()];
-    parent.join(format!("{raw_prefix}_dir.vpk")).is_file()
-        || parent.join(format!("{prefix}_dir.vpk")).is_file()
-}
-
-fn count_vpk_files(dir: &Path, addons_only: bool) -> usize {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    rd.filter_map(|e| e.ok())
-        .filter(|e| e.path().is_file())
-        .filter(|e| {
-            e.file_name().to_str().is_some_and(|n| {
-                let low = n.to_ascii_lowercase();
-                if addons_only {
-                    low.starts_with("pak") && low.ends_with("_dir.vpk")
-                } else {
-                    low.ends_with(".vpk") && !is_split_vpk_chunk_with_dir(&e.path(), &low)
-                }
-            })
-        })
-        .count()
+fn count_vpk_files(dir: &Path) -> usize {
+    glamour_agent::library::list_mod_vpks(dir).map_or(0, |paths| paths.len())
 }
 
 fn dir_total_bytes(dir: &Path) -> u64 {

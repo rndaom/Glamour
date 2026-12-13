@@ -475,17 +475,7 @@ fn build_broad_skin_pack_vpk_bytes(slugs: &[&str], variant: &str) -> Vec<u8> {
 }
 
 fn read_bank_slot_bytes(engine: &GlamourEngine, slug: &str, slot_path: &str, len: usize) -> Vec<u8> {
-    let (chunk_idx, chunk) = engine
-        .bank
-        .chunks
-        .iter()
-        .enumerate()
-        .find(|(_, c)| c.slug == slug)
-        .expect("hero chunk must exist");
-    let slot = chunk
-        .slots
-        .iter()
-        .find(|s| s.path == slot_path)
+    let (chunk_idx, slot) = engine.bank.locate_slot(slug, slot_path)
         .expect("expected virtual slot in hero chunk");
     engine.bank.read_logical_slot(chunk_idx, slot, len)
 }
@@ -1306,7 +1296,19 @@ async fn slow_audio_layers_cannot_starve_cached_skins_in_the_same_room() {
     }));
     let mut mods = BTreeMap::new();
     let mut sounds = BTreeMap::new();
-    for &slug in &TEST_HEROES[..4] {
+    // Even when the roster sorts three standalone SFX packs first, none
+    // should occupy a worker needed by the match's waiting models.
+    let audio_only = ["atlas", "bebop", "chrono"];
+    for slug in audio_only {
+        let (audio, _) = build_hero_audio_vpk_bytes(slug, 2400);
+        let sha = sha256_hex(&audio);
+        let mut desc = make_descriptor(slug, sha.clone(), "r2", "SFX", audio.len() as u64, false, false);
+        desc.has_visuals = false;
+        desc.has_audio = true;
+        sounds.insert(sha, audio);
+        mods.insert(slug.to_string(), desc);
+    }
+    for slug in ["drifter", "forge", "haze", "nano"] {
         let skin = build_hero_skin_vpk_bytes(slug, "cached");
         let sha = sha256_hex(&skin);
         let cache = engine.cached_blob_path(&sha);
@@ -1332,7 +1334,7 @@ async fn slow_audio_layers_cannot_starve_cached_skins_in_the_same_room() {
         seen_match_ids: Mutex::new(Vec::new()),
         peers: vec![PeerStateWire {
             device_id: "publisher".into(),
-            roster_heroes: vec![],
+            roster_heroes: audio_only.map(String::from).to_vec(),
             confirmed_hero: None,
             mods,
         }],
@@ -1360,8 +1362,14 @@ async fn slow_audio_layers_cannot_starve_cached_skins_in_the_same_room() {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let peers = engine.snapshot().match_state.peers;
-                if peers.len() == 4 && peers.iter().all(|p| p.status == "Loaded"
-                    && !p.missed_window && (!with_audio || p.audio_status.as_deref() == Some("Loaded")))
+                if peers.len() == 7 && peers.iter().all(|p| {
+                    if p.has_visuals {
+                        p.status == "Loaded" && !p.missed_window
+                            && (!with_audio || p.audio_status.as_deref() == Some("Loaded"))
+                    } else {
+                        !with_audio || p.status == "Loaded"
+                    }
+                })
                 {
                     break;
                 }
@@ -1956,6 +1964,19 @@ fn off_pick_audio_survives_confirmation_and_preserves_local_skin() {
     assert_eq!(queue.len(), 10);
     assert_eq!(queue[0].0, "forge");
     assert!(engine.apply_downloaded_peer_mod("nano", &sha, &vpk).unwrap());
+    // A peer supplying only audio must not pin the local skin across a change
+    // of the fallback preference, even while our own pick is still unknown.
+    for vanilla in [true, false] {
+        engine.handle_ui_command(UiCommand::UpdateSettings {
+            patch: SettingsPatch {
+                vanilla_when_peer_unmodded: Some(vanilla),
+                ..Default::default()
+            },
+        }).unwrap();
+        let state = engine.bank.active_hero_state("nano").unwrap();
+        assert_eq!(state.files.keys().any(|k| k.ends_with(".vmdl_c")), !vanilla);
+        assert!(state.files.keys().any(|k| k.ends_with(".vsnd_c")));
+    }
     publisher.confirmed_hero = Some("atlas".into());
     engine.handle_ui_command(UiCommand::ReportRoster {
         local_hero_slug: Some("nano".into()),
@@ -1976,15 +1997,14 @@ fn off_pick_audio_survives_confirmation_and_preserves_local_skin() {
     let expected = VrfResource::parse(&raw).unwrap().trailing_data;
     use glamour_vfs::winfsp_fs::{WinFspFsState, WinFspNode};
     let fs = WinFspFsState::new(Arc::clone(&engine.bank));
-    let idx = engine.bank.chunks.iter().position(|c| c.slug == "nano").unwrap();
-    let node = WinFspNode::Chunk(idx);
     for generation in 0..4 {
         let path = format!("sounds/glamour/nano/r{generation}/{stem}_c");
         let header = read_bank_slot_bytes(&engine, "nano", &path, 4);
         let file_size = u32::from_le_bytes(header.try_into().unwrap()) as usize;
         let bytes = read_bank_slot_bytes(&engine, "nano", &path, file_size + expected.len());
         assert_eq!(VrfResource::parse(&bytes).unwrap().trailing_data, expected);
-        let slot = engine.bank.chunks[idx].slots.iter().find(|s| s.path == path).unwrap();
+        let (idx, slot) = engine.bank.locate_slot("nano", &path).unwrap();
+        let node = WinFspNode::Chunk(idx);
         let mut windows = vec![0; bytes.len()];
         let payload = &mut windows[slot.preload_len as usize..];
         assert_eq!(fs.read_node(node, slot.offset, payload).unwrap(), payload.len());
@@ -2517,13 +2537,60 @@ async fn decoupled_gamebanana_skin_and_custom_audio_layer_e2e() {
 }
 
 #[tokio::test]
+async fn blocked_skin_does_not_suppress_independent_audio_or_prevent_a_later_retry() {
+    let base = unique_temp_dir("independent_publish");
+    std::fs::create_dir_all(base.join("library")).unwrap();
+    let skin = build_hero_skin_vpk_bytes("nano", "skin");
+    let (audio, _) = build_hero_audio_vpk_bytes("nano", 3100);
+    std::fs::write(base.join("library/skin.vpk"), &skin).unwrap();
+    std::fs::write(base.join("library/sfx.vpk"), &audio).unwrap();
+    let skin_sha = sha256_hex(&skin);
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let sound_lookups = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::clone(&sound_lookups);
+    let app = Router::new().route("/v1/resolve-hash", post(move |axum::Json(body): axum::Json<Value>| {
+        let hash = body["sha256"].as_str().unwrap();
+        let blocked = hash == skin_sha && lookups.fetch_add(1, Ordering::SeqCst) == 0;
+        if hash != skin_sha {
+            requests.fetch_add(1, Ordering::SeqCst);
+        }
+        async move {
+            axum::Json(serde_json::json!({
+                "found": true,
+                "entry": { "source": "r2", "blocked": blocked, "nsfw": false, "verifiedSfw": false }
+            }))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let engine = init_engine(&base, build_synthetic_stock_vpk(&base), Some(GlamourSettings {
+        server_url: format!("http://{}", listener.local_addr().unwrap()),
+        ..Default::default()
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = SyncClient::new(Arc::clone(&engine));
+    client.sync_hero_loadout("nano").await;
+    let (_, first) = engine.shareable_local_mods();
+    let sound = first.get("nano").expect("independent sound pack must remain available");
+    assert!(!sound.has_visuals && sound.has_audio);
+    assert_eq!(sound.slice_sha256, sha256_hex(&audio));
+    client.sync_hero_loadout("nano").await;
+    let (_, second) = engine.shareable_local_mods();
+    assert_eq!(second["nano"].slice_sha256, sha256_hex(&skin));
+    assert_eq!(second["nano"].audio_layer.as_ref().unwrap().slice_sha256, sha256_hex(&audio));
+    assert_eq!(sound_lookups.load(Ordering::SeqCst), 1, "the working layer must be reused");
+    server.abort();
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[tokio::test]
 async fn decoupled_publishing_keeps_gamebanana_skin_and_uploads_audio_layer() {
     let base = unique_temp_dir("decoupled_publish");
     let stock = build_synthetic_stock_vpk(&base);
     let library = base.join("library");
     std::fs::create_dir_all(&library).unwrap();
 
-    let skin_vpk = build_hero_skin_vpk_bytes("nano", "gb_skin_pub");
+    let mut skin_vpk = build_hero_skin_vpk_bytes("nano", "gb_skin_pub");
+    skin_vpk.extend_from_slice(&[0; 8]); // Distinguish the original file from an exported slice.
     let skin_raw_sha = sha256_hex(&skin_vpk);
     let (audio_vpk, _) = build_hero_audio_vpk_bytes("nano", 3400);
     std::fs::write(library.join("01_gb_skin.vpk"), &skin_vpk).unwrap();
@@ -2538,13 +2605,18 @@ async fn decoupled_publishing_keeps_gamebanana_skin_and_uploads_audio_layer() {
         Arc::new(Mutex::new(Vec::new()));
     let slice_sha_for_srv = audio_slice_sha.clone();
     let uploaded_for_srv = Arc::clone(&uploaded_headers);
+    let first_lookup = Arc::new(AtomicUsize::new(0));
 
     let app = Router::new()
         .route(
             "/v1/resolve-hash",
             post(move |axum::Json(body): axum::Json<Value>| {
                 let slice_sha = slice_sha_for_srv.clone();
+                let first = first_lookup.fetch_add(1, Ordering::SeqCst) == 0;
                 async move {
+                    if first {
+                        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
                     let sha = body
                         .get("sha256")
                         .and_then(|v| v.as_str())
@@ -2561,9 +2633,9 @@ async fn decoupled_publishing_keeps_gamebanana_skin_and_uploads_audio_layer() {
                                 "verifiedSfw": true,
                                 "blocked": false
                             }
-                        }))
+                        })).into_response()
                     } else {
-                        axum::Json(serde_json::json!({ "found": false }))
+                        axum::Json(serde_json::json!({ "found": false })).into_response()
                     }
                 }
             }),
@@ -2659,6 +2731,297 @@ async fn decoupled_publishing_keeps_gamebanana_skin_and_uploads_audio_layer() {
     srv.abort();
     engine.clear_crash_sentinel();
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn local_pick_releases_the_model_while_combined_peer_audio_is_downloading() {
+    let base = unique_temp_dir("local_pick_during_download");
+    std::fs::create_dir_all(base.join("library")).unwrap();
+    std::fs::write(base.join("library/nano.vpk"), build_hero_skin_vpk_bytes("nano", "local")).unwrap();
+    let engine = init_engine(&base, build_synthetic_stock_vpk(&base), Some(GlamourSettings {
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
+        ..Default::default()
+    }));
+    let remote = build_hero_combined_vpk_bytes("nano", "other", 3100);
+    let sha = sha256_hex(&remote);
+    let mut desc = make_descriptor("nano", sha.clone(), "r2", "Both", remote.len() as u64, false, false);
+    desc.has_audio = true;
+    let room = [PeerStateWire {
+        device_id: "publisher".into(),
+        roster_heroes: vec![],
+        confirmed_hero: Some("forge".into()),
+        mods: BTreeMap::from([("nano".into(), desc)]),
+    }];
+    let report = |slug: &str| engine.handle_ui_command(UiCommand::ReportRoster {
+        local_hero_slug: Some(slug.into()),
+        players: vec![],
+    }).unwrap();
+    engine.on_match_found("switch".into());
+    report("atlas");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    assert_eq!(engine.process_room_state(&room, deadline).len(), 1);
+    assert!(engine.bank.is_hero_syncing("nano"));
+    report("nano");
+    assert!(!engine.bank.is_hero_syncing("nano"), "the pending peer now supplies only audio");
+    assert!(engine.process_room_state(&room, deadline).is_empty());
+    assert!(engine.apply_downloaded_peer_mod("nano", &sha, &remote).unwrap());
+    let (_, files) = engine.bank.active_hero_files("nano").unwrap();
+    let root = "models/heroes_staging/nano/nano.vmdl_c";
+    assert!(files[root].windows(5).any(|p| p == b"local"));
+    assert!(files.keys().any(|p| p.ends_with(".vsnd_c")));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+fn split_nano_peer() -> (PeerStateWire, Vec<u8>, Vec<u8>) {
+    let skin = build_hero_skin_vpk_bytes("nano", "remote");
+    let (audio, _) = build_hero_audio_vpk_bytes("nano", 3100);
+    let mut desc = make_descriptor("nano", sha256_hex(&skin), "r2", "Skin", skin.len() as u64, false, false);
+    desc.has_audio = true;
+    desc.audio_layer = Some(AudioLayerDescriptor {
+        slice_sha256: sha256_hex(&audio),
+        source: "r2".into(),
+        gb_mod_id: None,
+        gb_file_id: None,
+        download_url: None,
+        display_name: "Voice".into(),
+        byte_size: audio.len() as u64,
+        nsfw: false,
+        verified_sfw: false,
+        report_count: None,
+    });
+    let peer = PeerStateWire {
+        device_id: "publisher".into(),
+        roster_heroes: vec![],
+        confirmed_hero: Some("nano".into()),
+        mods: BTreeMap::from([("nano".into(), desc)]),
+    };
+    (peer, skin, audio)
+}
+
+#[tokio::test]
+async fn transient_slice_failures_retry_without_losing_either_layer() {
+    let base = unique_temp_dir("retry_layers");
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let server_url = format!("http://{}", listener.local_addr().unwrap());
+    let engine = init_engine(&base, build_synthetic_stock_vpk(&base), Some(GlamourSettings {
+        server_url: server_url.clone(),
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
+        ..Default::default()
+    }));
+    let (peer, skin, audio) = split_nano_peer();
+    let calls = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let counter = Arc::clone(&calls);
+    let app = Router::new().route("/v1/slices/{hash}", get(move |AxumPath(hash): AxumPath<String>| {
+        let is_skin = hash == sha256_hex(&skin);
+        let bytes = if is_skin { skin.clone() } else { audio.clone() };
+        let first = counter[usize::from(!is_skin)].fetch_add(1, Ordering::Relaxed) == 0;
+        async move {
+            if first && is_skin {
+                return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            if first {
+                let interrupted = futures_util::stream::once(async move { Ok(bytes[..32].to_vec()) })
+                    .chain(futures_util::stream::once(async {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+                    }));
+                return axum::body::Body::from_stream(interrupted).into_response();
+            }
+            bytes.into_response()
+        }
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = SyncClient::new(Arc::clone(&engine));
+    let room = [peer];
+    engine.on_match_found("transient".into());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    assert_eq!(engine.process_room_state(&room, deadline).len(), 1);
+    client.fetch_and_apply_peer_mod_result(&server_url, "nano", &room[0].mods["nano"]).await.unwrap();
+    assert_eq!(calls.each_ref().map(|n| n.load(Ordering::Relaxed)), [2, 2]);
+    let (_, files) = engine.bank.active_hero_files("nano").unwrap();
+    assert!(files.keys().any(|p| p.ends_with(".vmdl_c")));
+    assert!(files.keys().any(|p| p.ends_with(".vsnd_c")));
+    assert!(engine.process_room_state(&room, deadline).is_empty());
+    server.abort();
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn repeated_room_updates_do_not_rotate_audio_for_a_cached_local_skin() {
+    let base = unique_temp_dir("stable_cached_skin");
+    std::fs::create_dir_all(base.join("library")).unwrap();
+    std::fs::write(base.join("library/nano.vpk"), build_hero_combined_vpk_bytes("nano", "local", 2200)).unwrap();
+    let engine = init_engine(&base, build_synthetic_stock_vpk(&base), Some(GlamourSettings {
+        allow_stranger_custom_skins: true,
+        ..Default::default()
+    }));
+    let (mut peer, skin, _) = split_nano_peer();
+    peer.confirmed_hero = None;
+    let desc = peer.mods.get_mut("nano").unwrap();
+    desc.audio_layer = None;
+    desc.has_audio = false;
+    let room = [peer];
+    engine.on_match_found("cached_skin".into());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    assert_eq!(engine.process_room_state(&room, deadline).len(), 1);
+    assert!(engine.apply_downloaded_peer_mod("nano", &sha256_hex(&skin), &skin).unwrap());
+    let before = engine.snapshot();
+    assert_eq!(before.match_state.peers[0].status, "Prefer Local");
+    assert!(engine.process_room_state(&room, deadline).is_empty());
+    assert_eq!(engine.snapshot().sound_gen, before.sound_gen);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn split_peer_reports_only_the_layers_eligible_for_the_current_pick() {
+    let base = unique_temp_dir("split_late_pick");
+    std::fs::create_dir_all(base.join("library")).unwrap();
+    std::fs::write(base.join("library/nano.vpk"), build_hero_skin_vpk_bytes("nano", "local")).unwrap();
+    let engine = init_engine(&base, build_synthetic_stock_vpk(&base), Some(GlamourSettings {
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
+        ..Default::default()
+    }));
+    let (mut peer, skin, audio) = split_nano_peer();
+    peer.confirmed_hero = None;
+    let room = [peer];
+    let report = |slug: &str| engine.handle_ui_command(UiCommand::ReportRoster {
+        local_hero_slug: Some(slug.into()),
+        players: vec![],
+    }).unwrap();
+    engine.on_match_found("split_pick".into());
+    engine.on_map_loading("start");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    assert_eq!(engine.process_room_state(&room, deadline).len(), 1);
+    assert!(engine.apply_downloaded_peer_mod("nano", &sha256_hex(&skin), &skin).unwrap());
+    let root = "models/heroes_staging/nano/nano.vmdl_c";
+    let bytes = read_bank_slot_bytes(&engine, "nano", root, 128);
+    assert!(!bytes.is_empty());
+    let wait = &engine.snapshot().match_state.peers[0];
+    assert_eq!(wait.status, "Prefer Local");
+    assert_eq!(wait.audio_status.as_deref(), Some("Downloading"));
+    report("atlas");
+    assert!(engine.snapshot().match_state.peers[0].missed_window);
+    assert!(engine.apply_downloaded_peer_audio_layer("nano", &sha256_hex(&audio), &audio).unwrap());
+    report("nano");
+    assert!(engine.process_room_state(&room, deadline).is_empty());
+    let current = &engine.snapshot().match_state.peers[0];
+    assert_eq!(current.audio_status.as_deref(), Some("Loaded"));
+    assert!(!current.missed_window, "the peer now supplies only audio");
+    assert_eq!(current.status, "Loaded");
+    let (_, files) = engine.bank.active_hero_files("nano").unwrap();
+    assert!(files[root].windows(5).any(|p| p == b"local"));
+    assert!(files.keys().any(|p| p.ends_with(".vsnd_c")));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn blocked_audio_is_visible_without_quarantining_the_working_skin() {
+    let base = unique_temp_dir("blocked_audio");
+    let (peer, skin, audio) = split_nano_peer();
+    let skin_hash = sha256_hex(&skin);
+    let audio_hash = sha256_hex(&audio);
+    let mut settings = GlamourSettings {
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
+        ..Default::default()
+    };
+    settings.quarantined_hashes.insert(audio_hash.clone());
+    let engine = init_engine(&base, build_synthetic_stock_vpk(&base), Some(settings));
+    engine.on_match_found("blocked_audio".into());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let room = [peer];
+    assert_eq!(engine.process_room_state(&room, deadline).len(), 1);
+    assert!(engine.apply_downloaded_peer_mod("nano", &skin_hash, &skin).unwrap());
+    let card = &engine.snapshot().match_state.peers[0];
+    assert_eq!(card.status, "Loaded");
+    assert_eq!(card.audio_status.as_deref(), Some("Blocked: Crash Quarantine"));
+    let sentinel = base.join("cache/active_peers.json");
+    let mounted = || serde_json::from_slice::<Vec<String>>(&std::fs::read(&sentinel).unwrap()).unwrap();
+    assert_eq!(mounted(), std::slice::from_ref(&skin_hash));
+    let action = engine.handle_ui_command(UiCommand::UnquarantineHash {
+        hash: Some(audio_hash.clone()),
+    }).unwrap();
+    assert!(matches!(action, UiCommandEffect::FetchTrustedPeers(_)));
+    assert!(engine.apply_downloaded_peer_audio_layer("nano", &audio_hash, &audio).unwrap());
+    assert!(mounted().contains(&audio_hash));
+    engine.handle_ui_command(UiCommand::SetPeerOverride {
+        peer_id: "publisher".into(),
+        hidden: None,
+        muted: Some(true),
+        trusted: None,
+    }).unwrap();
+    assert_eq!(mounted(), [skin_hash]);
+    // A local cache problem must not permanently block a valid remote layer.
+    std::fs::write(engine.cached_blob_path(&audio_hash), build_hero_audio_vpk_bytes("nano", 1000).0).unwrap();
+    engine.handle_ui_command(UiCommand::SetPeerOverride {
+        peer_id: "publisher".into(),
+        hidden: None,
+        muted: Some(false),
+        trusted: None,
+    }).unwrap();
+    let state = engine.bank.active_hero_state("nano").unwrap();
+    assert!(state.files.keys().any(|k| k.ends_with(".vmdl_c")));
+    assert!(!state.files.keys().any(|k| k.ends_with(".vsnd_c")));
+    assert_eq!(engine.process_room_state(&room, deadline).len(), 1);
+    let plan = engine.peer_fetch_plan(engine.match_epoch(), Some("publisher"), "nano", &room[0].mods["nano"]);
+    assert!(plan.need_audio_layer && !plan.need_primary);
+    assert!(engine.process_room_state(&room, deadline).is_empty());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn queued_peer_layers_resume_after_muting_or_disabling_before_download() {
+    let base = unique_temp_dir("resume_layers");
+    let engine = init_engine(&base, build_synthetic_stock_vpk(&base), Some(GlamourSettings {
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
+        ..Default::default()
+    }));
+    let (peer, skin, audio) = split_nano_peer();
+    let room = [peer];
+    let desc = &room[0].mods["nano"];
+    let mute = |muted| UiCommand::SetPeerOverride {
+        peer_id: "publisher".into(),
+        hidden: None,
+        trusted: None,
+        muted: Some(muted),
+    };
+    let toggle = |enabled| UiCommand::UpdateSettings {
+        patch: SettingsPatch { enabled: Some(enabled), ..Default::default() },
+    };
+    for (pause, resume, load_skin_first) in [
+        (mute(true), mute(false), true),
+        (toggle(false), toggle(true), false),
+    ] {
+        engine.on_match_found("resume".into());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        assert_eq!(engine.process_room_state(&room, deadline).len(), 1);
+        if load_skin_first {
+            assert!(engine.apply_downloaded_peer_mod("nano", &desc.slice_sha256, &skin).unwrap());
+        }
+        engine.handle_ui_command(pause).unwrap();
+        let plan = || engine.peer_fetch_plan(engine.match_epoch(), Some("publisher"), "nano", desc);
+        assert!(!plan().need_audio_layer);
+        // The worker checks the plan after the primary completes and skips paused layers.
+        let effects = engine.handle_ui_command(resume).unwrap().into_vec();
+        assert!(effects.iter().any(|e| matches!(e, UiCommandEffect::FetchTrustedPeers(v) if v.len() == 1)),
+            "resuming must queue skipped layers exactly once: {effects:?}");
+        assert!(engine.process_room_state(&room, deadline).is_empty());
+        assert!(plan().need_audio_layer);
+        assert_eq!(plan().need_primary, !load_skin_first);
+        if !load_skin_first {
+            assert!(engine.apply_downloaded_peer_mod("nano", &desc.slice_sha256, &skin).unwrap());
+        }
+        assert!(engine.apply_downloaded_peer_audio_layer("nano", &sha256_hex(&audio), &audio).unwrap());
+        let (_, files) = engine.bank.active_hero_files("nano").unwrap();
+        assert!(files.keys().any(|p| p.ends_with(".vmdl_c")));
+        assert!(files.keys().any(|p| p.ends_with(".vsnd_c")));
+        engine.on_match_ended();
+    }
+    let _ = std::fs::remove_dir_all(base);
 }
 
 #[test]
@@ -2951,6 +3314,9 @@ async fn round2_agent_hide_audio_vanilla_local_muted_unquarantine_and_server_url
             .unwrap_or(false),
         "atlas should be vanilla before local hero confirmation under vanilla_when_peer_unmodded"
     );
+    let atlas_root = "models/heroes_staging/atlas/atlas.vmdl_c";
+    engine.bank.release_match_handshake();
+    let before_pick = read_bank_slot_bytes(&engine, "atlas", atlas_root, 512);
     let _ = engine
         .handle_ui_command(UiCommand::ReportRoster {
             local_hero_slug: Some("atlas".into()),
@@ -2970,6 +3336,12 @@ async fn round2_agent_hide_audio_vanilla_local_muted_unquarantine_and_server_url
             .unwrap_or(false),
         "confirming local_hero_slug=atlas via ReportRoster must restore local atlas skin"
     );
+    let atlas = engine.bank.active_hero_state("atlas").unwrap();
+    assert!(engine.snapshot().match_state.pending_skin_reload);
+    let local_root = &atlas.files[atlas_root];
+    let after_pick = read_bank_slot_bytes(&engine, "atlas", atlas_root, local_root.len());
+    assert_ne!(&before_pick[..512.min(local_root.len())], &after_pick[..512.min(local_root.len())]);
+    assert_eq!(after_pick.as_slice(), local_root.as_slice(), "a new root read must use our own pick");
 
     // 2b. Mount peer skin + decoupled audio on nano, then hide peer -> sound_gen rotates & audio unmounts!
     let desc_with_audio = HeroModDescriptor {
@@ -3168,18 +3540,26 @@ async fn round2_agent_hide_audio_vanilla_local_muted_unquarantine_and_server_url
             },
         })
         .unwrap();
-    let mut gb_mods = BTreeMap::new();
-    gb_mods.insert("nano".into(), desc_with_audio);
-    let _ = engine.process_room_state(
-        &[PeerStateWire {
-            device_id: "peer_gb_404".into(),
-            roster_heroes: vec!["nano".into()],
-            confirmed_hero: Some("nano".into()),
-            mods: gb_mods,
-        }],
-        Instant::now() + Duration::from_secs(3),
-    );
+    let mut gb_desc = desc_with_audio;
+    let layer = gb_desc.audio_layer.as_mut().unwrap();
+    layer.source = "gamebanana".into();
+    layer.gb_file_id = Some(8902);
+    layer.download_url = Some("https://files.gamebanana.com/mods/nano_sound.vpk".into());
+    let gb_room = [PeerStateWire {
+        device_id: "peer_gb_404".into(),
+        roster_heroes: vec!["nano".into()],
+        confirmed_hero: Some("nano".into()),
+        mods: BTreeMap::from([("nano".into(), gb_desc)]),
+    }];
+    let deadline = Instant::now() + Duration::from_secs(3);
+    engine.process_room_state(&gb_room, deadline);
     engine.downgrade_peer_descriptor_to_r2(epoch, Some("peer_gb_404"), &skin_sha, "nano");
+    engine.downgrade_peer_audio_layer_to_r2(epoch, Some("peer_gb_404"), &skin_sha, "nano", &audio_sha);
+    // Repeating the original room message must not grant GameBanana trust
+    // to either layer after falling back to a custom upload.
+    engine.process_room_state(&gb_room, deadline);
+    let plan = engine.peer_fetch_plan(epoch, Some("peer_gb_404"), "nano", &gb_room[0].mods["nano"]);
+    assert!(plan.need_primary && !plan.need_audio_layer);
     assert_eq!(
         engine
             .snapshot()
@@ -3199,7 +3579,184 @@ async fn round2_agent_hide_audio_vanilla_local_muted_unquarantine_and_server_url
         engine.is_r2_fully_allowed_for_descriptor(Some("peer_gb_404"), true, false),
         "skin-only R2 fallback from untrusted stranger must be allowed when stranger custom skins are enabled"
     );
+    engine.on_match_ended();
+    engine.on_match_found("round2_match_2".into());
+    engine.process_room_state(&gb_room, deadline);
+    assert_eq!(engine.snapshot().match_state.peers[0].source, "gamebanana");
 
     engine.clear_crash_sentinel();
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn mixed_archives_select_and_export_only_their_working_slots() {
+    use glamour_agent::library::LocalModLibrary;
+    use glamour_safety::validator::SafetyPolicy;
+    use glamour_vrf::hero_catalog::HeroCatalog;
+    use glamour_vrf::sound_switch::HeroSoundSlotPlan;
+
+    let base = unique_temp_dir("mixed_slots");
+    let stock = build_synthetic_stock_vpk(&base);
+    let catalog = HeroCatalog::from_stock_vpk(&stock).unwrap();
+    let plan = HeroSoundSlotPlan::build_lazy_for_catalog(
+        &stock, &catalog, "nano", "soundevents/hero/nano.vsndevts_c", 4,
+    ).unwrap();
+    let plans = BTreeMap::from([("nano".into(), plan)]);
+    let addons = base.join("addons");
+    let library = base.join("library");
+    let cache = base.join("cache");
+    std::fs::create_dir_all(&addons).unwrap();
+    std::fs::create_dir_all(&library).unwrap();
+    let model = "models/heroes_staging/nano/nano.vmdl_c";
+    let sound = "sounds/abilities/nano/cast.vsnd_c";
+    let skin = make_model_bytes("nano", "custom");
+    let audio = make_pcm16_vsnd_bytes(1600);
+    let mixed = build_vpk_bytes(&[(model, &skin), (sound, &audio)]);
+    let skin_only = build_vpk_bytes(&[(model, &skin)]);
+    let audio_only = build_vpk_bytes(&[(sound, &audio)]);
+
+    // These stale paths match the hero's directory, but no current root references them.
+    std::fs::write(addons.join("pak01_dir.vpk"), build_vpk_bytes(&[
+        ("models/heroes_staging/nano/retired.vtex_c", b"old"),
+        ("sounds/abilities/nano/retired.vsnd_c", b"old"),
+    ])).unwrap();
+    std::fs::write(addons.join("pak02_dir.vpk"), build_vpk_bytes(&[
+        (model, b"broken"), (sound, &audio),
+    ])).unwrap();
+    std::fs::write(addons.join("猫猫.VPK"), build_vpk_bytes(&[
+        (model, &skin), (sound, b"broken"),
+        ("models/heroes_staging/nano/notes.txt", b"local only"),
+    ])).unwrap();
+    std::fs::write(library.join("full.vpk"), &mixed).unwrap();
+    let long_name = format!("sounds/abilities/nano/{}.vsnd_c", "x".repeat(260));
+    std::fs::write(library.join("long_path.vpk"), build_vpk_bytes(&[
+        (model, &skin), (sound, &audio), (&long_name, &audio),
+    ])).unwrap();
+    let custom = "sounds/custom_pack/voice.vsnd_c";
+    let mut script = VrfResource::parse(&make_soundevent_bytes("nano")).unwrap();
+    let mut events = Kv3Document::parse(&script.blocks[0].data).unwrap();
+    events.root.get_mut("Hero_nano.Cast").unwrap()
+        .set_field("vsnd_files", Kv3Node::string(custom)).unwrap();
+    script.blocks[0].data = events.serialize(false).unwrap();
+    std::fs::write(library.join("redirect.vpk"), build_vpk_bytes(&[
+        ("soundevents/hero/nano.vsndevts_c", &script.serialize().unwrap()),
+        (custom, &audio), ("sounds/ui/unrelated.vsnd_c", b"UI"),
+    ])).unwrap();
+    for name in ["pak02_000.vpk", "pack.disabled.vpk", "backup.vpk.disabled", ".hidden.vpk"] {
+        std::fs::write(addons.join(name), &mixed).unwrap();
+    }
+    let scan = |policy: &SafetyPolicy| {
+        LocalModLibrary::scan_with_cache(
+            &stock, &catalog, &plans, &addons, &library, policy, Some(&cache),
+        ).unwrap()
+    };
+    for hits in [0, 6] {
+        let (lib, stats) = scan(&SafetyPolicy::default());
+        assert_eq!(stats.total_vpks, 6);
+        assert_eq!(stats.cache_hits, hits);
+        let mods = &lib.by_hero["nano"];
+        assert_eq!(mods.len(), 6);
+        assert!(mods[0].corrupt);
+        assert!(lib.export_hero_slice_vpk(&mods[0]).is_err());
+        assert!(mods[0].safety_notes.iter().any(|n| n.contains("No skin assets")));
+        assert!(mods[0].safety_notes.iter().any(|n| n.contains("No audio cues")));
+        let (voice, visual, full) = (&mods[1], &mods[2], &mods[3]);
+        assert_eq!(lib.selected_slot_id("nano", None, |m| m.has_visuals), Some(visual.id.clone()));
+        assert_eq!(lib.selected_slot_id("nano", None, |m| m.has_audio), Some(voice.id.clone()));
+        assert!(voice.has_both_layers() && visual.has_both_layers());
+        assert!(voice.has_audio && !voice.has_visuals && voice.audio_safety_ok);
+        assert!(visual.has_visuals && !visual.has_audio && visual.skin_safety_ok);
+        assert!(visual.summary.other_files.is_empty());
+        assert!(!voice.is_local_only() && !visual.is_local_only());
+        assert_eq!(visual.slice_byte_size, skin_only.len() as u64);
+        assert_eq!(voice.slice_byte_size, audio_only.len() as u64);
+        assert_eq!(lib.export_hero_slice_vpk(visual).unwrap().0, skin_only);
+        assert_eq!(lib.export_hero_slice_vpk(voice).unwrap().0, audio_only);
+        assert_eq!(lib.export_combined_hero_slice_vpk(Some(visual), Some(voice)).unwrap().0, mixed);
+        assert_eq!(full.skin_byte_size(), skin_only.len() as u64);
+        assert_eq!(full.audio_byte_size(), audio_only.len() as u64);
+        assert_eq!(full.slice_byte_size, mixed.len() as u64);
+        let long = &mods[4];
+        assert!(long.skin_safety_ok && !long.audio_safety_ok && !long.corrupt);
+        assert!(long.safety_notes.iter().any(|n| n.contains("unsafe path")));
+        let redirected = &mods[5];
+        assert!(redirected.has_audio && redirected.audio_safety_ok && !redirected.corrupt);
+        let bytes = lib.export_hero_slice_vpk(redirected).unwrap().0;
+        let peer = VpkArchive::open_untrusted_inline_from_bytes(bytes, 1024 * 1024).unwrap();
+        assert!(peer.contains(custom));
+        assert!(!peer.contains("sounds/ui/unrelated.vsnd_c"));
+        let (files, count) = plans["nano"].materialize_mod_overrides(0, &peer).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(files.values().next(), Some(&audio));
+    }
+
+    // Include the directory bytes in each limit. Crossing the cap for the
+    // combined VPK alone still leaves both separately transmitted slots usable.
+    let mut policy = SafetyPolicy {
+        max_bundle_bytes: audio_only.len(),
+        ..SafetyPolicy::default()
+    };
+    let full = scan(&policy).0.by_hero["nano"][3].clone();
+    assert!(full.skin_safety_ok && full.audio_safety_ok && !full.is_local_only());
+    policy.max_bundle_bytes -= 1;
+    let full = scan(&policy).0.by_hero["nano"][3].clone();
+    assert!(full.skin_safety_ok && !full.audio_safety_ok && !full.is_local_only());
+    assert!(full.has_audio && full.has_visuals && !full.corrupt);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn skin_slices_keep_nested_mesh_textures_without_unrelated_references() {
+    use glamour_safety::classifier::classify_vpk;
+    use glamour_vrf::hero_catalog::HeroCatalog;
+    use glamour_vrf::remap::remap_hero_mod;
+
+    fn references(paths: &[&str]) -> Vec<u8> {
+        let entries = paths.iter().map(|&path| RerEntry {
+            resource_id: resource_id_hash(path),
+            path: path.into(),
+            flags: 0,
+        }).collect::<Vec<_>>();
+        VrfResource {
+            header_version: RESOURCE_HEADER_VERSION,
+            resource_version: 1,
+            blocks: vec![VrfBlock {
+                tag: *b"RERL",
+                data: serialize_rerl(&entries).unwrap(),
+            }],
+            trailing_data: Vec::new(),
+        }.serialize().unwrap()
+    }
+
+    let base = unique_temp_dir("nested_skin");
+    let stock = build_synthetic_stock_vpk(&base);
+    let catalog = HeroCatalog::from_stock_vpk(&stock).unwrap();
+    let roots = &catalog.heroes["nano"].roots;
+    let model = references(&["custom/outer.vmesh", "custom/unrelated.vsnd"]);
+    let outer = references(&["custom/inner.vmesh"]);
+    let inner = references(&["custom/paint.vmat"]);
+    let material = references(&["custom/color.vtex"]);
+    let files: [(&str, &[u8]); 6] = [
+        (roots.model_vmdl_c.as_deref().unwrap(), &model),
+        ("custom/outer.vmesh_c", &outer),
+        ("custom/inner.vmesh_c", &inner),
+        ("custom/paint.vmat_c", &material),
+        ("custom/color.vtex_c", b"color"),
+        ("custom/unrelated.vsnd_c", b"sound"),
+    ];
+    let original = VpkArchive::from_bytes(build_vpk_bytes(&files)).unwrap();
+    let cls = classify_vpk(&catalog, &original).unwrap();
+    let hero = &cls.heroes["nano"];
+    assert_eq!(hero.texture_files, ["custom/color.vtex_c"]);
+    assert!(hero.sound_files.is_empty());
+    let selected: Vec<_> = files.iter().copied().filter(|(p, _)| {
+        hero.model_files.iter().chain(&hero.material_files).chain(&hero.texture_files)
+            .any(|path| path == p)
+    }).collect();
+    let received = VpkArchive::from_bytes(build_vpk_bytes(&selected)).unwrap();
+    let local = remap_hero_mod(&stock, &original, roots, 0).unwrap();
+    let peer = remap_hero_mod(&stock, &received, roots, 0).unwrap();
+    assert_eq!(local.textures_slotted, 1);
+    assert_eq!(peer.files, local.files);
+    std::fs::remove_dir_all(base).unwrap();
 }

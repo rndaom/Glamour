@@ -83,14 +83,6 @@ fn verify_chunk_readback(
     expect_visuals: bool,
     expect_audio: bool,
 ) -> (usize, usize, usize, usize, usize) {
-    let (chunk_idx, chunk) = receiver
-        .bank
-        .chunks
-        .iter()
-        .enumerate()
-        .find(|(_, c)| c.slug == hero_slug)
-        .unwrap_or_else(|| panic!("missing virtual VPK chunk for hero '{hero_slug}'"));
-
     let mut visual_count = 0usize;
     let mut audio_count = 0usize;
     let mut sfx_pcm16 = 0usize;
@@ -171,10 +163,7 @@ fn verify_chunk_readback(
     }
 
     for (slot_path, expected_bytes) in targets {
-        let slot = chunk
-            .slots
-            .iter()
-            .find(|s| &s.path == slot_path)
+        let (chunk_idx, slot) = receiver.bank.locate_slot(hero_slug, slot_path)
             .unwrap_or_else(|| {
                 panic!("active file '{slot_path}' not found in chunk layout for '{hero_slug}'")
             });

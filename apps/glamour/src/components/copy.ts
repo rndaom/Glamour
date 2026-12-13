@@ -2,6 +2,7 @@ import type {
   HealthCheckItem,
   LivePeerEntry,
   LiveRuntimeStatus,
+  ModSlot,
   ModSlotCard,
   RuntimeState,
 } from '../lib/ipc';
@@ -112,6 +113,11 @@ export function peerStatusText(peer: LivePeerEntry, hiddenByYou: boolean): strin
   if (hiddenByYou) return 'Hidden by you';
   switch (peer.status) {
     case 'Loaded':
+      if (!peer.muted && peer.audioStatus === 'Blocked: Crash Quarantine') return 'Audio quarantined';
+      if (!peer.muted && peer.audioStatus === 'Downloading') return 'Downloading audio';
+      if (!peer.muted && peer.audioStatus === 'Verifying') return 'Checking audio';
+      if (!peer.muted && peer.audioStatus && peer.audioStatus !== 'Loaded') return 'Audio unavailable';
+      if (peer.audioPendingApproval) return 'Skin synced';
       return 'Synced';
     case 'Downloading':
       return 'On the way';
@@ -120,7 +126,7 @@ export function peerStatusText(peer: LivePeerEntry, hiddenByYou: boolean): strin
     case 'Waiting':
       return 'Waiting';
     case 'Vanilla fallback':
-      return 'No mod';
+      return peer.missedWindow ? 'Skin needs reload' : 'No mod';
     case 'Static Mode (Needs WinFsp)':
       return 'Needs WinFsp (static mode)';
     case 'Prefer Local':
@@ -153,10 +159,18 @@ export function peerStatusText(peer: LivePeerEntry, hiddenByYou: boolean): strin
 }
 
 /** Why a mod stays on this computer, said the way a player would understand it. */
-export function localOnlyReason(mod: ModSlotCard): string | null {
-  if (mod.corrupt) return 'This file looks damaged. Download it again to share it.';
-  if (!mod.localOnly && mod.safetyOk) return null;
+export function localOnlyReason(mod: ModSlotCard, slot: ModSlot): string | null {
   const raw = (mod.safetyReason ?? '').toLowerCase();
+  if (mod.corrupt) {
+    if (raw.includes('no skin assets') || raw.includes('no audio cues')) {
+      return 'This mod no longer matches the hero’s files. Check for an updated version.';
+    }
+    return 'Glamour could not load this file. Check for a compatible version.';
+  }
+  if (!mod.localOnly && (slot === 'skin' ? mod.skinSafetyOk : mod.audioSafetyOk)) return null;
+  if (raw.includes('sync cap') || raw.includes('too many entries')) {
+    return 'This mod exceeds the sharing limit. It still works locally.';
+  }
   if (raw.includes('bound') || raw.includes('silhouette') || raw.includes('size')) {
     return 'Only you see this. It makes the hero bigger than the original, which could hide them in a fight.';
   }
@@ -166,7 +180,7 @@ export function localOnlyReason(mod: ModSlotCard): string | null {
   if (raw.includes('particle') || raw.includes('effect') || raw.includes('opacity')) {
     return 'Only you see this. It changes effects other players rely on to read the fight.';
   }
-  return 'Only you see this. It did not pass the checks for sharing with other players.';
+  return 'This mod works locally but did not pass the checks for sharing.';
 }
 
 interface CheckCopy {
@@ -180,7 +194,7 @@ const CHECK_COPY: Readonly<Record<string, CheckCopy>> = {
   mount_backend: { name: 'Mod loading', ok: 'Live loading support is installed.' },
   vfs_mount: { name: 'Mod loading', ok: 'Ready to load mods while you play.' },
   panorama_ui: { name: 'In-game menu', ok: 'Installed.' },
-  local_mods: { name: 'Your mods', ok: 'Checked and safe to share.' },
+  local_mods: { name: 'Your mods', ok: 'Library checked.' },
   cache_storage: { name: 'Mod cache', ok: 'Writable with plenty of room.' },
   steam_install: { name: 'Steam', ok: 'Found.' },
   steam_launch_options: { name: 'Steam launch option', ok: 'Glamour starts with Deadlock.' },
@@ -195,7 +209,6 @@ const FIX_COPY: Readonly<Record<string, string>> = {
   setup_steam: 'Glamour is not added to Deadlock in Steam yet.',
   install_winfsp: 'Windows needs WinFsp (free, signed filesystem driver) to show other players\u2019 mods live in Deadlock.',
   repair_gameinfo: 'A crash left Glamour in Deadlock\u2019s mod list. Fix puts the original back.',
-  clear_quarantine: 'A player\u2019s mod was blocked earlier. Fix gives it another chance.',
   sync_bundle: 'Glamour\u2019s game files are older than the app. Update brings them in line.',
 };
 
@@ -203,7 +216,7 @@ export const FIX_LABEL: Readonly<Record<string, string>> = {
   setup_steam: 'Add to Steam',
   install_winfsp: 'Install WinFsp',
   repair_gameinfo: 'Fix',
-  clear_quarantine: 'Fix',
+  clear_quarantine: 'Unblock all',
   sync_bundle: 'Update',
 };
 
@@ -244,9 +257,6 @@ export function checkSentence(check: HealthCheckItem): string {
     return check.summary;
   }
   if (check.fixAction && FIX_COPY[check.fixAction]) {
-    if (check.fixAction === 'clear_quarantine' && !lowerSummary.includes('quarantin')) {
-      return check.hint ?? check.summary;
-    }
     if (check.fixAction === 'setup_steam' && lowerSummary.includes('no steam')) {
       return check.hint ?? check.summary;
     }
