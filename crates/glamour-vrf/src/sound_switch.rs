@@ -264,9 +264,9 @@ pub struct MaterializedSoundOverrides {
 pub struct HeroSoundSlotPlan {
     pub slug: String,
     pub soundevents_path_c: String,
-    /// Number of rotating SFX slot generations (`1..=NUM_SFX_ROTATING_GENS`) baked into `compiled_soundevents`.
+    /// Number of backing slot generations. Voice events read the active generation through r0.
     pub num_gens: u8,
-    /// Multi-generation `.vsndevts_c` loaded once at startup (`vsnd_convar_enable = true`, `vsnd_files_r0..rN`).
+    /// Compiled sound events loaded once at startup.
     pub compiled_soundevents: Vec<u8>,
     /// `stock_vsnd_logical` (e.g. `sounds/abilities/abrams/foo.vsnd`) -> slot stem (`sfx_sm_000.vsnd`).
     pub stock_to_slot_stem: BTreeMap<String, String>,
@@ -507,6 +507,12 @@ impl HeroSoundSlotPlan {
                 let mut tracks: [Option<Kv3Node>; TRACK_SUFFIXES.len()] = Default::default();
                 for (name, field) in fields {
                     let track = match name.as_str() {
+                        // A second path for every voice line overflows the 131,072-symbol
+                        // startup table. The VFS resolves stable r0 slots to the active VO layer.
+                        key if is_voice && is_cue_field(key) => {
+                            remap_field(field, 0);
+                            continue;
+                        }
                         key if key == primary => 1,
                         "vsnd_files_low_ammo" | "track_2.track_vsnd_files" => 2,
                         "vsnd_files_tail" | "track_3.track_vsnd_files" => 3,
@@ -1120,11 +1126,11 @@ mod tests {
             ("sounds/music/forbidden.vsnd_c", b"music"),
             (&format!("{cast}_c"), b"cast mod"),
         ]);
+        let path = line.get("vsnd_files").unwrap().as_str().unwrap();
+        assert_eq!(path, format!("sounds/glamour/atlas/r0/{stem}"));
         for g in 0..4 {
-            let key = format!("vsnd_files_r{g}");
-            let path = line.get(&key).unwrap().as_str().unwrap();
-            assert_eq!(path, format!("sounds/glamour/atlas/r{}/{stem}", g % 2));
-            let slot = format!("{path}_c");
+            assert!(line.get(&format!("vsnd_files_r{g}")).is_none());
+            let slot = format!("sounds/glamour/atlas/r{}/{stem}_c", g % 2);
             assert_eq!(fallbacks[&slot], format!("{second}_c"));
             let (old, _) = plan.materialize_mod_overrides(g, &initial).unwrap();
             assert!(!old.contains_key(&slot));

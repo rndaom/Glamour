@@ -14,9 +14,12 @@ use glamour_vrf::vpk::{
     VPK_INLINE_ARCHIVE, VpkArchive, VpkDirSpec, build_vpk_v2_dir_with_external_preload, crc32,
     normalize_path,
 };
-use glamour_vrf::vrf::align_vrf_file_size_256;
+use glamour_vrf::vrf::{align_vrf_file_size_256, is_vrf_v12};
 
 use crate::{Error, Result};
+
+/// Separate from all hero slots and never a peer loadout target.
+pub const LOCAL_AUDIO: &str = "@local-audio";
 
 const CHUNK_ALIGN: u64 = 4096;
 const VANILLA_CACHE_MAX_ENTRIES: usize = 512;
@@ -79,6 +82,8 @@ pub struct HeroActiveState {
     pub sfx_gen: u8,
     pub vo_gen: u8,
     pub files: HashMap<String, Arc<Vec<u8>>>,
+    // Original-path clips stay lazy, including stock masks over disabled addons.
+    local_audio: HashMap<String, Arc<VpkArchive>>,
 }
 
 impl HeroActiveState {
@@ -111,6 +116,7 @@ impl HeroActiveState {
             sfx_gen: 0,
             vo_gen: 0,
             files: HashMap::new(),
+            local_audio: HashMap::new(),
         }
     }
 
@@ -131,6 +137,7 @@ impl HeroActiveState {
             sfx_gen,
             vo_gen,
             files: map,
+            local_audio: HashMap::new(),
         }
     }
 
@@ -152,6 +159,7 @@ impl HeroActiveState {
             sfx_gen,
             vo_gen,
             files: map,
+            local_audio: HashMap::new(),
         }
     }
 
@@ -173,6 +181,7 @@ impl HeroActiveState {
             sfx_gen,
             vo_gen,
             files,
+            local_audio: HashMap::new(),
         }
     }
 }
@@ -438,6 +447,34 @@ impl VirtualVpkBank {
         verbose_reads: bool,
         vrf_preload_guard: bool,
     ) -> Result<Self> {
+        Self::build_layout(
+            stock,
+            heroes,
+            static_inline_files,
+            extra_vanilla_fallbacks,
+            num_generations,
+            verbose_reads,
+            vrf_preload_guard,
+            &BTreeMap::new(),
+        )
+    }
+
+    /// Additional local slots shadow original VSND paths above addons. They
+    /// share the chunk size limits and streaming logic of rotating hero slots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_layout(
+        stock: Arc<VpkArchive>,
+        heroes: &[HeroRootPaths],
+        static_inline_files: &BTreeMap<String, Vec<u8>>,
+        extra_vanilla_fallbacks: &HashMap<String, HashMap<String, String>>,
+        num_generations: u8,
+        verbose_reads: bool,
+        vrf_preload_guard: bool,
+        local_sound_slots: &BTreeMap<String, u32>,
+    ) -> Result<Self> {
+        if vrf_preload_guard && !local_sound_slots.is_empty() {
+            return Err(Error::Layout("original audio requires zero preload".into()));
+        }
         let mut dir_specs = Vec::new();
         let mut inline_data = Vec::new();
         let mut static_inline_norm: HashSet<String> =
@@ -487,7 +524,14 @@ impl VirtualVpkBank {
         let mut active_map = HashMap::with_capacity(heroes.len());
         let mut vo_soundevents_by_hero: HashMap<String, String> = HashMap::new();
 
-        for (idx, hero) in heroes.iter().enumerate() {
+        let local = HeroRootPaths {
+            slug: LOCAL_AUDIO.into(),
+            model_vmdl_c: None,
+            hero_soundevents_c: None,
+            vo_soundevents_c: None,
+        };
+        let local = (!local_sound_slots.is_empty()).then_some(&local);
+        for (idx, hero) in heroes.iter().chain(local).enumerate() {
             let norm_slug = normalize_slug(&hero.slug);
             if norm_slug.is_empty() {
                 return Err(Error::Layout("hero slug cannot be empty".into()));
@@ -498,8 +542,14 @@ impl VirtualVpkBank {
                 )));
             }
 
-            let mut chunk_idx = idx;
-            let mut indices = vec![idx];
+            let mut chunk_idx = if idx == heroes.len() {
+                let next = chunks.len();
+                chunks.push(HeroChunkLayout::new(norm_slug.clone(), next + 1)?);
+                next
+            } else {
+                idx
+            };
+            let mut indices = vec![chunk_idx];
             let mut vanilla_stock_paths = norm_extra_fallbacks
                 .remove(&norm_slug)
                 .unwrap_or_default();
@@ -545,6 +595,20 @@ impl VirtualVpkBank {
                     chunk.total_size += aligned_len;
                     Ok(())
                 };
+
+            if norm_slug == LOCAL_AUDIO {
+                for (path, &length) in local_sound_slots {
+                    if !path.starts_with("sounds/") || !path.ends_with(".vsnd_c")
+                        || !stock.entries.contains_key(path) || static_inline_norm.contains(path)
+                    {
+                        return Err(Error::Layout(format!("invalid local sound slot '{path}'")));
+                    }
+                    push_slot(path.clone(), length, Some(path.clone()))?;
+                }
+                chunks_by_hero.insert(norm_slug.clone(), indices);
+                active_map.insert(norm_slug, Arc::new(HeroActiveState::vanilla()));
+                continue;
+            }
 
             if let Some(model_path) = &hero.model_vmdl_c {
                 let norm = normalize_path(model_path);
@@ -1056,7 +1120,8 @@ impl VirtualVpkBank {
     }
 
     pub(crate) fn primary_chunks(&self) -> &[HeroChunkLayout] {
-        &self.chunks[..self.chunks_by_hero.len()]
+        let count = self.chunks_by_hero.len() - usize::from(self.chunks_by_hero.contains_key(LOCAL_AUDIO));
+        &self.chunks[..count]
     }
 
     pub(crate) fn hero_chunks(&self, slug: &str) -> impl Iterator<Item = (usize, &HeroChunkLayout)> {
@@ -1098,6 +1163,48 @@ impl VirtualVpkBank {
             )));
         }
         Ok(aligned)
+    }
+
+    /// Publish the whole local selection at once. Only original stock sound paths
+    /// are in this layout, so no archive supplied here can replace scripts or visuals.
+    pub fn set_local_audio(&self, mut sources: HashMap<String, Arc<VpkArchive>>) {
+        sources.retain(|path, archive| {
+            let Some((_, slot)) = self.locate_slot(LOCAL_AUDIO, path) else {
+                return false;
+            };
+            let fits = archive.entries.get(path).is_some_and(|entry| {
+                let size = entry.preload.len() + entry.entry_length as usize;
+                size > 0 && size <= slot.logical_capacity()
+            });
+            if !fits {
+                // A larger clip found on rescan needs a new directory on restart.
+                // Keep masking the addon in direct mounts in the meantime.
+                *archive = Arc::clone(&self.stock);
+            }
+            true
+        });
+        let state = HeroActiveState {
+            label: "local audio".into(),
+            local_audio: sources,
+            ..HeroActiveState::vanilla()
+        };
+        let mut guard = write_or_recover(&self.active);
+        guard.insert(LOCAL_AUDIO.into(), Arc::new(state));
+        self.bump_state_version();
+    }
+
+    pub(crate) fn materialize_local_audio(&self, files: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
+        let Some(state) = read_or_recover(&self.active).get(LOCAL_AUDIO).cloned() else {
+            return Ok(());
+        };
+        for (path, archive) in &state.local_audio {
+            let bytes = match archive.read_entry(path) {
+                Ok(bytes) if is_vrf_v12(&bytes) => bytes,
+                _ => self.stock.read_entry(path)?,
+            };
+            files.insert(path.clone(), bytes);
+        }
+        Ok(())
     }
 
     pub fn set_hero_state(&self, slug: &str, mut state: HeroActiveState) -> Result<()> {
@@ -1412,6 +1519,14 @@ impl VirtualVpkBank {
         state: &HeroActiveState,
         slot_path: &str,
     ) -> Option<Arc<Vec<u8>>> {
+        if chunk.slug == LOCAL_AUDIO
+            && let Some(source) = state.local_audio.get(slot_path)
+            && !Arc::ptr_eq(source, &self.stock)
+            && let Ok(bytes) = source.read_entry(slot_path)
+            && is_vrf_v12(&bytes)
+        {
+            return Some(Arc::new(bytes));
+        }
         let stock_path = chunk.vanilla_stock_paths.get(slot_path);
         if let Some(bytes) = state.slot_payload(slot_path, stock_path.is_some()) {
             return Some(bytes);

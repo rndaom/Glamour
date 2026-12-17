@@ -237,8 +237,8 @@ impl GlamourEngine {
     /// 2. Patches `soundstack_citadel_8track_parameters.vsndstck_c` and builds lazy multi-gen
     ///    `soundevents/hero/*.vsndevts_c` for every hero.
     /// 3. Embeds any compiled Panorama UI files (`static_ui_files`) inline in `pak01_dir.vpk`.
-    /// 4. Builds `VirtualVpkBank` with zero eager `.vmdl_c`/`.vsnd_c` RAM bloat.
-    /// 5. Scans `addons/` + `library/` and activates initial solo loadouts.
+    /// 4. Scans `addons/` + `library/` to size original-path sound slots.
+    /// 5. Builds `VirtualVpkBank` and activates initial solo loadouts.
     #[allow(clippy::too_many_arguments)]
     pub fn initialize(
         identity: DeviceIdentity,
@@ -313,15 +313,6 @@ impl GlamourEngine {
             hero_roots.push(info.roots.clone());
         }
 
-        let bank = Arc::new(VirtualVpkBank::build_with_options(
-            Arc::clone(&stock),
-            &hero_roots,
-            &static_inline_files,
-            &extra_vanilla_fallbacks,
-            NUM_ROTATING_GENS,
-            verbose_reads,
-        )?);
-
         std::fs::create_dir_all(&cache_dir)?;
         let (library, scan_stats) = LocalModLibrary::scan_with_cache(
             &stock,
@@ -332,6 +323,17 @@ impl GlamourEngine {
             &policy,
             Some(&cache_dir),
         )?;
+        let bank = Arc::new(VirtualVpkBank::build_layout(
+            Arc::clone(&stock),
+            &hero_roots,
+            &static_inline_files,
+            &extra_vanilla_fallbacks,
+            NUM_ROTATING_GENS,
+            verbose_reads,
+            false,
+            &library.local_sound_slots(&stock),
+        )?);
+
         let shareable_heroes = library
             .by_hero
             .values()

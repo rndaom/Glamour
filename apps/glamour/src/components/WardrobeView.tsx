@@ -348,8 +348,11 @@ function PackList({
         const parts: string[] = [];
         if (p.visualHeroCount > 0) parts.push(`skins for ${plural(p.visualHeroCount, 'hero', 'heroes')}`);
         if (p.audioHeroCount > 0) parts.push(`audio for ${plural(p.audioHeroCount, 'hero', 'heroes')}`);
+        if (p.globalAudioActive !== undefined) {
+          parts.push(p.globalAudioActive ? 'global sounds on' : 'global sounds off');
+        }
         const what = parts.join(', ');
-        const on = p.activeHeroCount > 0;
+        const on = p.activeHeroCount > 0 || p.globalAudioActive === true;
         const state = on
           ? p.activeHeroCount === p.heroCount
             ? 'On for every hero in it.'

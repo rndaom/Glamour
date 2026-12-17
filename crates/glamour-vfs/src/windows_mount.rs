@@ -438,6 +438,7 @@ pub fn materialize_compact_fallback(
     let target_dir = target_dir.as_ref();
     let inline_static = extract_inline_entries_from_vpk_bytes(&bank.dir_vpk_bytes)?;
     let mut active_mod_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    bank.materialize_local_audio(&mut active_mod_files)?;
     let mut heroes_with_active_sfx: HashSet<String> = HashSet::new();
     let mut heroes_with_active_vo: HashSet<String> = HashSet::new();
     let mut active_heroes = 0usize;

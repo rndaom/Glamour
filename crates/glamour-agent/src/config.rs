@@ -51,6 +51,8 @@ pub struct GlamourSettings {
     /// Solo live switcher Audio/SFX (ability/weapon/VO) override: heroSlug -> mod id (`None` = vanilla).
     #[serde(default)]
     pub local_selected_audio: BTreeMap<String, Option<String>>,
+    /// Original-path global sounds: absent inherits legacy hero choices, "vanilla" masks packs.
+    pub local_audio_pack: Option<String>,
     #[serde(default)]
     pub hidden_peers: BTreeSet<String>,
     #[serde(default)]
@@ -84,6 +86,7 @@ impl Default for GlamourSettings {
             local_selected_mod: BTreeMap::new(),
             local_selected_skin: BTreeMap::new(),
             local_selected_audio: BTreeMap::new(),
+            local_audio_pack: None,
             hidden_peers: BTreeSet::new(),
             muted_peers: BTreeSet::new(),
             trusted_peers: BTreeSet::new(),
@@ -431,6 +434,8 @@ pub struct UiGlobalPackEntry {
     pub active_hero_count: usize,
     pub active_skin_count: usize,
     pub active_audio_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_audio_active: Option<bool>,
     pub has_visuals: bool,
     pub has_audio: bool,
     pub safety_ok: bool,

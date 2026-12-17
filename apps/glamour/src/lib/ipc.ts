@@ -261,6 +261,7 @@ export interface GlobalPackCard {
   activeHeroCount: number;
   activeSkinCount: number;
   activeAudioCount: number;
+  globalAudioActive?: boolean;
   hasVisuals: boolean;
   hasAudio: boolean;
   safetyOk: boolean;

@@ -400,6 +400,10 @@ fn make_pcm16_vsnd_bytes(amplitude: i16) -> Vec<u8> {
 
 /// Builds a self-contained synthetic stock `pak01_dir.vpk` with all 12 test heroes.
 fn build_synthetic_stock_vpk(dir: &Path) -> Arc<VpkArchive> {
+    build_synthetic_stock_with_sounds(dir, &[])
+}
+
+fn build_synthetic_stock_with_sounds(dir: &Path, sounds: &[&str]) -> Arc<VpkArchive> {
     let mut owned_entries: Vec<(String, Vec<u8>)> = Vec::new();
     owned_entries.push((
         "scripts/heroes.vdata_c".into(),
@@ -411,6 +415,9 @@ fn build_synthetic_stock_vpk(dir: &Path) -> Arc<VpkArchive> {
     ));
 
     let stock_sound = make_pcm16_vsnd_bytes(800);
+    for path in sounds {
+        owned_entries.push((path.to_string(), stock_sound.clone()));
+    }
     for slug in TEST_HEROES {
         owned_entries.push((
             format!("models/heroes_staging/{slug}/{slug}.vmdl_c"),
@@ -1044,6 +1051,89 @@ fn live_mid_match_settings_toggles_reevaluate_peers_and_local_fallbacks() {
 
     engine.clear_crash_sentinel();
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn original_sound_paths_rescan_mask_addons_and_never_enter_peer_slices() {
+    use glamour_vfs::layout::LOCAL_AUDIO;
+    use glamour_vfs::windows_mount::materialize_compact_fallback;
+
+    let base = unique_temp_dir("local_sounds");
+    let music = "sounds/music/intro.vsnd_c";
+    let ui = "sounds/ui/click.vsnd_c";
+    let world = "sounds/world/bell.vsnd_c";
+    let hero = "sounds/abilities/atlas/cast.vsnd_c";
+    let extra = "sounds/abilities/atlas/unmapped.vsnd_c";
+    let vanilla = make_pcm16_vsnd_bytes(800);
+    let stock = build_synthetic_stock_with_sounds(&base, &[music, ui, world, extra]);
+    let engine = init_engine(&base, stock.clone(), None);
+    let first = base.join("addons/pak01_dir.vpk");
+    let second = base.join("library/second.vpk");
+    let dedicated = make_pcm16_vsnd_bytes(3000);
+    let a = make_pcm16_vsnd_bytes(1600);
+    let b = make_pcm16_vsnd_bytes(2400);
+    let pack = |sound: &[u8]| {
+        let mut paths: Vec<_> = TEST_HEROES.iter()
+            .map(|slug| format!("sounds/abilities/{slug}/cast.vsnd_c"))
+            .collect();
+        paths.extend([music, ui, world, extra].map(String::from));
+        build_vpk_bytes(&paths.iter().map(|p| (p.as_str(), sound)).collect::<Vec<_>>())
+    };
+    std::fs::write(&first, pack(&a)).unwrap();
+    std::fs::write(&second, pack(&b)).unwrap();
+    std::fs::write(base.join("addons/pak02_dir.vpk"), build_vpk_bytes(&[(ui, &dedicated)])).unwrap();
+    std::fs::write(base.join("library/atlas.vpk"), build_vpk_bytes(&[(hero, &dedicated)])).unwrap();
+    engine.rescan_local_library().unwrap();
+    let lib = engine.local_library_snapshot();
+    let id = |path: &Path| lib.universal_packs.iter().find(|p| p.source_vpk_path == path)
+        .unwrap().pack_id.as_str();
+    let check = |engine: &GlamourEngine, path: &str, expected: &[u8]| {
+        assert!(read_bank_slot_bytes(engine, LOCAL_AUDIO, path, expected.len()) == expected, "{path}");
+    };
+    check(&engine, music, &a);
+    engine.select_global_pack(id(&second), true, Some("audio")).unwrap();
+    engine.select_global_pack(id(&first), false, None).unwrap();
+    engine.select_global_pack(id(&first), true, Some("skin")).unwrap();
+    for path in [world, music, extra] {
+        check(&engine, path, &b);
+    }
+    check(&engine, ui, &dedicated);
+    check(&engine, hero, &dedicated);
+    let nano = lib.find_mod("nano", &lib.find_universal_pack(id(&second)).unwrap().hero_mods["nano"]).unwrap();
+    let (bytes, _) = lib.export_hero_slice_vpk(nano).unwrap();
+    let peer = VpkArchive::open_untrusted_inline_from_bytes(bytes, 1024 * 1024).unwrap();
+    assert_eq!(peer.entries.len(), 1);
+    assert!(peer.contains("sounds/abilities/nano/cast.vsnd_c"));
+
+    // A hero-only choice must not change the global pack. Vanilla is explicit.
+    engine.select_local_mod_slot("atlas", None, Some("audio")).unwrap();
+    check(&engine, hero, &vanilla);
+    check(&engine, extra, &vanilla);
+    check(&engine, world, &b);
+    for enabled in [false, true] {
+        engine.handle_ui_command(UiCommand::UpdateSettings {
+            patch: SettingsPatch { enabled: Some(enabled), ..Default::default() },
+        }).unwrap();
+        check(&engine, music, if enabled { &b } else { &vanilla });
+    }
+    let hidden = second.with_extension("disabled");
+    std::fs::rename(&second, &hidden).unwrap();
+    engine.rescan_local_library().unwrap();
+    check(&engine, music, &vanilla);
+    check(&engine, "sounds/abilities/nano/cast.vsnd_c", &vanilla);
+    std::fs::rename(hidden, &second).unwrap();
+    engine.rescan_local_library().unwrap();
+    check(&engine, music, &b);
+    engine.select_global_pack(id(&second), false, Some("audio")).unwrap();
+    drop(engine);
+    let engine = init_engine(&base, stock, None);
+    check(&engine, world, &vanilla);
+    check(&engine, ui, &dedicated);
+    let report = materialize_compact_fallback(&engine.bank, base.join("direct")).unwrap();
+    let direct = VpkArchive::open(report.dir_vpk_path).unwrap();
+    assert!(direct.read_entry(music).unwrap() == vanilla);
+    assert!(direct.read_entry(ui).unwrap() == dedicated);
+    std::fs::remove_dir_all(base).unwrap();
 }
 
 #[test]

@@ -115,9 +115,10 @@ impl GlamourEngine {
                 .map(|slug| (slug.clone(), resolve_selected_audio_id(&st, slug)))
                 .collect();
 
+            let mut audio_changed = st.library.selected_audio_pack(&st.settings).map(|p| &p.pack_id)
+                != new_library.selected_audio_pack(&st.settings).map(|p| &p.pack_id);
             st.library = new_library;
 
-            let mut audio_changed = false;
             for slug in self.catalog.heroes.keys() {
                 let next_skin = resolve_selected_skin_id(&st, slug);
                 if prev_skins.get(slug) != Some(&next_skin) {
@@ -323,6 +324,11 @@ impl GlamourEngine {
             let mut any_audio_changed = false;
             let mut eligible_count = 0usize;
             let mut skipped_corrupt = 0usize;
+            let next_pack = if want_audio {
+                st.library.audio_pack_after_toggle(&st.settings, &pack, enabled)
+            } else {
+                None
+            };
 
             for (hero_slug, mod_id) in &pack.hero_mods {
                 let Some(local_mod) = st.library.find_mod(hero_slug, mod_id).cloned() else {
@@ -407,14 +413,18 @@ impl GlamourEngine {
                 ));
             }
 
+            if let Some(id) = next_pack {
+                any_audio_changed |= st.settings.local_audio_pack.as_ref() != Some(&id);
+                st.settings.local_audio_pack = Some(id);
+            }
             if any_skin_changed {
                 st.pending_skin_reload = true;
             }
             if any_audio_changed {
                 advance_sound_gen(&mut st);
             }
-            if !changed_heroes.is_empty() {
-                let _ = self.save_settings_preserving_disk_names(&mut st);
+            if !changed_heroes.is_empty() || want_audio {
+                self.save_settings_preserving_disk_names(&mut st)?;
             }
             (
                 skin_affected,
@@ -430,6 +440,7 @@ impl GlamourEngine {
             self.bank.refresh_model_on_next_read(hero_slug);
         }
         if any_audio_changed {
+            self.reapply_local_audio();
             self.bank.reset_audio_read_tracker();
             for slug in self.catalog.heroes.keys() {
                 if !skin_set.contains(slug.as_str()) {
@@ -557,6 +568,7 @@ impl GlamourEngine {
         // When global `sound_gen` rotates (0..3), also populate `new_sound_gen` audio slots for
         // all other heroes without re-remapping any 3D models.
         if bumped_sound {
+            self.reapply_local_audio();
             self.bank.reset_audio_read_tracker();
             for other in self.catalog.heroes.keys() {
                 if other.as_str() != hero_slug {
@@ -568,7 +580,14 @@ impl GlamourEngine {
         Ok(())
     }
 
+    pub(super) fn reapply_local_audio(&self) {
+        let st = self.state.read().unwrap();
+        self.bank.set_local_audio(st.library.local_audio_sources(&st.settings, &self.stock));
+        self.notify_bank_mutated();
+    }
+
     pub(super) fn reapply_all_local_loadouts(&self) {
+        self.reapply_local_audio();
         let (sound_gen, slugs): (u8, Vec<String>) = {
             let st = self.state.read().unwrap();
             (st.sound_gen, self.catalog.heroes.keys().cloned().collect())
@@ -645,6 +664,32 @@ impl GlamourEngine {
             }
         }
         audio_files
+    }
+
+    fn extract_local_audio_files(
+        &self,
+        slug: &str,
+        info: &HeroInfo,
+        vpk: &VpkArchive,
+        sound_gen: u8,
+    ) -> BTreeMap<String, Vec<u8>> {
+        let mut files = self.extract_hero_audio_files(slug, info, vpk, sound_gen);
+        let base = {
+            let st = self.state.read().unwrap();
+            resolve_selected_audio_id(&st, slug)
+                .and_then(|id| st.library.find_mod(slug, &id))
+                .filter(|m| m.pack_hero_count == 1)
+                .and_then(|m| st.library.fallback_audio_pack(st.library.selected_audio_pack(&st.settings), m))
+                .cloned()
+        };
+        if let (Some(plan), Some(base)) = (self.sound_plans.get(slug), base)
+            && let Ok((defaults, _)) = plan.materialize_mod_overrides(sound_gen, &base)
+        {
+            for (path, bytes) in defaults {
+                files.entry(path).or_insert(bytes);
+            }
+        }
+        files
     }
 
     /// Re-materializes ONLY audio overrides (ability SFX + VO) for `hero_slug` into `sound_gen`,
@@ -743,7 +788,7 @@ impl GlamourEngine {
                                 let local_files = local_audio_vpk
                                     .as_deref()
                                     .map(|vpk| {
-                                        self.extract_hero_audio_files(
+                                        self.extract_local_audio_files(
                                             hero_slug, hero_info, vpk, sound_gen,
                                         )
                                     })
@@ -766,7 +811,7 @@ impl GlamourEngine {
         } else {
             let local_files = local_audio_vpk
                 .as_deref()
-                .map(|vpk| self.extract_hero_audio_files(hero_slug, hero_info, vpk, sound_gen))
+                .map(|vpk| self.extract_local_audio_files(hero_slug, hero_info, vpk, sound_gen))
                 .unwrap_or_default();
             (local_files, local_label)
         };
@@ -1010,15 +1055,15 @@ impl GlamourEngine {
         let mounted_skin = peer_skin && !files.is_empty();
         let mut mounted_audio = None;
         if let Some(vpk) = audio_vpk {
-            let raw_audio = self.extract_hero_audio_files(hero_slug, hero_info, vpk, sound_gen);
             if let Some(path) = peer_audio {
+                let raw_audio = self.extract_hero_audio_files(hero_slug, hero_info, vpk, sound_gen);
                 let clean = self.disarm_peer_audio_map(raw_audio)?;
                 if !clean.is_empty() {
                     mounted_audio = Some(path.to_owned());
                 }
                 files.extend(clean);
             } else {
-                files.extend(raw_audio);
+                files.extend(self.extract_local_audio_files(hero_slug, hero_info, vpk, sound_gen));
             }
         }
         let mounted = mounted_skin || mounted_audio.is_some();
@@ -1073,10 +1118,5 @@ pub(super) fn resolve_selected_skin_id(st: &MutableState, slug: &str) -> Option<
 }
 
 pub(super) fn resolve_selected_audio_id(st: &MutableState, slug: &str) -> Option<String> {
-    st.library.selected_slot_id(
-        slug,
-        st.settings.local_selected_audio.get(slug)
-            .or_else(|| st.settings.local_selected_mod.get(slug)),
-        |m| m.has_audio,
-    )
+    st.library.selected_audio_id(&st.settings, slug)
 }

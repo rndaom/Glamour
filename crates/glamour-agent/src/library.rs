@@ -18,14 +18,14 @@ use glamour_safety::classifier::{HeroSliceSummary, classify_vpk, hex_sha256};
 use glamour_safety::validator::{
     SafetyPolicy, ViolationKind, sanitize_display_text, validate_hero_files,
 };
-use glamour_vrf::hero_catalog::HeroCatalog;
-use glamour_vrf::remap::{HeroRootPaths, remap_hero_mod};
+use glamour_vrf::hero_catalog::{HeroCatalog, is_shared_global_asset};
+use glamour_vrf::remap::{HeroRootPaths, SLOT_SFX_SM_SIZE, remap_hero_mod};
 use glamour_vrf::sound_switch::HeroSoundSlotPlan;
 use glamour_vrf::vpk::{
     MAX_UNTRUSTED_VPK_BYTES, VPK_INLINE_ARCHIVE, VpkArchive, VpkDirSpec, build_vpk_v2_dir, crc32,
 };
 
-use crate::config::UiInstalledMod;
+use crate::config::{GlamourSettings, UiInstalledMod};
 use crate::identity::short_prefix;
 use crate::{Error, Result};
 
@@ -121,6 +121,7 @@ pub struct LocalUniversalPack {
     pub hero_mods: BTreeMap<String, String>,
     pub visual_hero_count: usize,
     pub audio_hero_count: usize,
+    pub has_global_audio: bool,
     pub has_visuals: bool,
     pub has_audio: bool,
     pub safety_ok: bool,
@@ -144,6 +145,20 @@ pub struct LocalModLibrary {
     pub universal_packs: Vec<LocalUniversalPack>,
     /// Cached opened VPK archives by path so live hot-swapping doesn't re-parse directory trees.
     pub archives: BTreeMap<PathBuf, Arc<VpkArchive>>,
+    local_sounds: HashMap<String, LocalSound>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LocalSound {
+    owners: Vec<String>,
+    dedicated_addon: Option<Arc<VpkArchive>>,
+    in_addons: bool,
+    max_size: u32,
+}
+
+fn is_original_sound(path: &str) -> bool {
+    path.starts_with("sounds/") && path.ends_with(".vsnd_c")
+        && (!path.starts_with("sounds/vo/") || is_shared_global_asset(path))
 }
 
 struct MissWorkSlot {
@@ -417,7 +432,7 @@ impl LocalModLibrary {
             });
 
             if let Some(entry) = hit_entry {
-                let vpk = if entry.heroes.is_empty() {
+                let vpk = if entry.heroes.is_empty() && source_kind != "addons" {
                     None
                 } else {
                     match probe.into_archive() {
@@ -576,7 +591,7 @@ impl LocalModLibrary {
                                 cache_dirty = true;
                             }
 
-                            let vpk = if entry.heroes.is_empty() {
+                            let vpk = if entry.heroes.is_empty() && source_kind != "addons" {
                                 None
                             } else {
                                 Some(slot.vpk)
@@ -619,12 +634,37 @@ impl LocalModLibrary {
             let Some(entry) = cand.entry else {
                 continue;
             };
-            if entry.heroes.is_empty() {
-                continue;
-            }
             let Some(vpk) = cand.vpk else {
                 continue;
             };
+            // Keep this index outside hero summaries, hashes and peer exports. Even
+            // addon-only music/UI mods with no hero slices must retain their priority.
+            let mut has_global_audio = false;
+            for (path, clip) in &vpk.entries {
+                if !is_original_sound(path) || !stock.entries.contains_key(path) {
+                    continue;
+                }
+                let sound = lib.local_sounds.entry(path.clone()).or_insert_with(|| LocalSound {
+                    owners: catalog.owners_of(path),
+                    ..LocalSound::default()
+                });
+                let size = clip.entry_length.saturating_add(clip.preload.len() as u32);
+                if size as usize <= glamour_vrf::vpk::MAX_SINGLE_ENTRY_BYTES {
+                    sound.max_size = sound.max_size.max(size);
+                }
+                has_global_audio |= sound.owners.is_empty();
+                if cand.source_kind == "addons" {
+                    sound.in_addons = true;
+                    if sound.owners.is_empty() && (entry.heroes.len() < 2
+                        || !entry.heroes.iter().any(|h| h.has_audio && !h.corrupt))
+                    {
+                        sound.dedicated_addon.get_or_insert_with(|| Arc::clone(&vpk));
+                    }
+                }
+            }
+            if entry.heroes.is_empty() {
+                continue;
+            }
 
             let vpk_sha_lower = entry.vpk_sha256.to_ascii_lowercase();
             let manager_title = mod_mgr
@@ -756,6 +796,7 @@ impl LocalModLibrary {
                     hero_mods,
                     visual_hero_count,
                     audio_hero_count,
+                    has_global_audio: pack_has_audio && has_global_audio,
                     has_visuals: pack_has_visuals,
                     has_audio: pack_has_audio,
                     safety_ok: unsafe_hero_count == 0,
@@ -826,6 +867,121 @@ impl LocalModLibrary {
             .filter(|m| !m.corrupt && supports(m))
             .min_by_key(|m| m.pack_hero_count > 1)
             .map(|m| m.id.clone())
+    }
+
+    pub fn selected_audio_id(&self, settings: &GlamourSettings, slug: &str) -> Option<String> {
+        let saved = settings.local_selected_audio.get(slug)
+            .or_else(|| settings.local_selected_mod.get(slug));
+        // A missing selected pack must not silently activate its disabled competitor.
+        if let Some(pack_id) = &settings.local_audio_pack
+            && saved.is_none_or(|id| id.as_ref().is_some_and(|id| self.find_mod(slug, id).is_none()))
+        {
+            return self.by_hero.get(slug)?.iter()
+                .filter(|m| !m.corrupt && m.has_audio && (m.pack_hero_count == 1 || m.pack_id == *pack_id))
+                .min_by_key(|m| m.pack_hero_count > 1)
+                .map(|m| m.id.clone());
+        }
+        self.selected_slot_id(slug, saved, |m| m.has_audio)
+    }
+
+    pub fn selected_audio_pack(&self, settings: &GlamourSettings) -> Option<&LocalUniversalPack> {
+        if let Some(id) = &settings.local_audio_pack {
+            return self.find_universal_pack(id).filter(|p| p.has_global_audio);
+        }
+        // Older settings only saved hero slots. Follow the most-used pack even
+        // when another addon loads first or a dedicated mod owns some heroes.
+        self.universal_packs.iter().filter(|p| p.has_global_audio)
+            .filter_map(|pack| {
+                let count = pack.hero_mods.iter().filter(|(slug, id)| {
+                    self.selected_audio_id(settings, slug).as_ref() == Some(id)
+                }).count();
+                (count > 0).then_some((count, pack))
+            })
+            .max_by_key(|(count, _)| *count)
+            .map(|(_, pack)| pack)
+    }
+
+    /// Compute this before updating hero choices so legacy selection is still resolvable.
+    pub fn audio_pack_after_toggle(
+        &self,
+        settings: &GlamourSettings,
+        pack: &LocalUniversalPack,
+        enabled: bool,
+    ) -> Option<String> {
+        if !pack.has_global_audio {
+            return None;
+        }
+        if enabled {
+            Some(pack.pack_id.clone())
+        } else if self.selected_audio_pack(settings).is_some_and(|p| p.pack_id == pack.pack_id) {
+            Some("vanilla".into())
+        } else {
+            None
+        }
+    }
+
+    /// The VPK directory is immutable after mounting. Reserve stock SFX paths
+    /// up front so a later rescan can add a pack without rebuilding the mount.
+    pub(crate) fn local_sound_slots(&self, stock: &VpkArchive) -> BTreeMap<String, u32> {
+        stock.entries.iter().filter(|(path, _)| is_original_sound(path))
+            .map(|(path, entry)| {
+                let stock_len = entry.entry_length.saturating_add(entry.preload.len() as u32);
+                let mod_len = self.local_sounds.get(path).map_or(0, |s| s.max_size);
+                (path.clone(), stock_len.max(mod_len).max(SLOT_SFX_SM_SIZE))
+            }).collect()
+    }
+
+    /// A dedicated hero selection overrides just its own clips in a full pack.
+    pub(crate) fn fallback_audio_pack(
+        &self,
+        pack: Option<&LocalUniversalPack>,
+        selected: &LocalHeroMod,
+    ) -> Option<&Arc<VpkArchive>> {
+        if selected.pack_hero_count != 1 {
+            return None;
+        }
+        let pack = pack?;
+        let id = pack.hero_mods.get(&selected.hero_slug)?;
+        let layer = self.find_mod(&selected.hero_slug, id)?;
+        if layer.corrupt || !layer.has_audio {
+            return None;
+        }
+        self.archives.get(&layer.source_vpk_path)
+    }
+
+    pub(crate) fn local_audio_sources(
+        &self,
+        settings: &GlamourSettings,
+        stock: &Arc<VpkArchive>,
+    ) -> HashMap<String, Arc<VpkArchive>> {
+        let pack = self.selected_audio_pack(settings);
+        let global = pack.and_then(|p| self.archives.get(&p.source_vpk_path));
+        let heroes: HashMap<_, _> = self.by_hero.keys().filter_map(|slug| {
+            let id = self.selected_audio_id(settings, slug)?;
+            let selected = self.find_mod(slug, &id)?;
+            let primary = self.archives.get(&selected.source_vpk_path)?;
+            Some((slug, (primary, self.fallback_audio_pack(pack, selected))))
+        }).collect();
+        let mut sources = HashMap::new();
+        for (path, sound) in &self.local_sounds {
+            let selected = if !settings.enabled {
+                None
+            } else if sound.owners.is_empty() {
+                global.filter(|vpk| vpk.entries.contains_key(path))
+            } else {
+                sound.owners.iter().filter_map(|slug| heroes.get(slug).copied())
+                    .flat_map(|(primary, base)| std::iter::once(primary).chain(base))
+                    .find(|vpk| vpk.entries.contains_key(path))
+            };
+            // A missing override must still mask a lower-priority addon, including
+            // in a compact direct mount where omitted paths fall through to addons.
+            if let Some(source) = sound.dedicated_addon.as_ref().or(selected)
+                .or_else(|| sound.in_addons.then_some(stock))
+            {
+                sources.insert(path.clone(), Arc::clone(source));
+            }
+        }
+        sources
     }
 
     pub fn find_universal_pack(&self, pack_id: &str) -> Option<&LocalUniversalPack> {

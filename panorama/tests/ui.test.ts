@@ -434,7 +434,7 @@ describe('GlamourEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
   it('supports Global universal packs view with 1-click Enable All / Disable All / partial toggles and in-place updates', () => {
     const { env, ui, htmlPanel } = setupUiEnv();
 
-    const makeGlobalSnap = (edActive: number, clothActive: number) => ({
+    const makeGlobalSnap = (edActive: number, clothActive: number, globalAudioActive?: boolean) => ({
       type: 'state_snapshot',
       connected: true,
       soundGen: 0,
@@ -491,6 +491,7 @@ describe('GlamourEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
           activeHeroCount: edActive,
           activeSkinCount: 0,
           activeAudioCount: edActive,
+          globalAudioActive,
           hasVisuals: false,
           hasAudio: true,
           safetyOk: true,
@@ -563,6 +564,10 @@ describe('GlamourEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     const edStatus = env.escapeMenu.FindChildTraverse('GlamourGlobalStatus_pack:ed44') as MockPanel;
     expect(edStatus.text).toBe('43/44 ON');
     expect(edOnBtn.style.visibility).toBe('visible');
+    expect(edOffBtn.style.visibility).toBe('visible');
+
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:5:${JSON.stringify(makeGlobalSnap(0, 38, true))}`);
+    expect(edStatus.text).toBe('GLOBAL AUDIO ON');
     expect(edOffBtn.style.visibility).toBe('visible');
   });
 

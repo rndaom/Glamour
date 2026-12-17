@@ -629,6 +629,16 @@ mod tests {
         // 3. Every active hero with a stock soundevent must map 100% of its unique existing `.vsnd_c`
         //    hero-owned cues in both SFX and VO scripts.
         let mut seen_se = BTreeSet::new();
+        let mut startup_cues = BTreeSet::new();
+        let mut patched_banks = BTreeSet::new();
+        let mut collect_cues = |bank: &VrfResource| {
+            for cue in bank.kv3_strings_in(b"DATA").unwrap() {
+                let logical = cue.trim_end_matches("_c");
+                if logical.ends_with(".vsnd") {
+                    startup_cues.insert(logical.to_ascii_lowercase());
+                }
+            }
+        };
         let mut covered_heroes = 0usize;
         for (slug, info) in &catalog.heroes {
             let direct_se = format!("soundevents/hero/{slug}.vsndevts_c");
@@ -649,7 +659,8 @@ mod tests {
             );
             let plan = HeroSoundSlotPlan::build_lazy_for_catalog(&stock, &catalog, slug, se_path, 4)
                 .unwrap();
-            let check_cues = |path: &str, slots: &HeroSoundSlotPlan| {
+            let mut check_cues = |path: &str, slots: &HeroSoundSlotPlan| {
+                patched_banks.insert(path.to_string());
                 let raw = stock.read_entry(path).unwrap();
                 let vrf = VrfResource::parse(&raw).unwrap();
                 let data_blk = vrf.blocks.iter().find(|b| &b.tag == b"DATA").unwrap();
@@ -674,6 +685,7 @@ mod tests {
                     "'{path}' must cover every owned cue and leave other heroes' cues alone"
                 );
                 let patched = VrfResource::parse(&slots.compiled_soundevents).unwrap();
+                collect_cues(&patched);
                 for cue in patched.kv3_strings_in(b"DATA").unwrap() {
                     assert!(!stock_cues.contains(&cue), "'{path}' still uses '{cue}' directly");
                 }
@@ -683,6 +695,15 @@ mod tests {
                 check_cues(voice_path, plan.voice.as_deref().expect("missing voice plan"));
             }
         }
+        for path in stock.entries.keys() {
+            if path.ends_with(".vsndevts_c") && !patched_banks.contains(path) {
+                collect_cues(&VrfResource::parse(&stock.read_entry(path).unwrap()).unwrap());
+            }
+        }
+        assert!(
+            startup_cues.len() < 131_072,
+            "{} distinct sound paths exceed Deadlock's startup symbol budget", startup_cues.len()
+        );
         assert!(
             covered_heroes >= 44,
             "expected >=44 heroes with verified HeroSoundSlotPlan, got {covered_heroes}"

@@ -22,6 +22,10 @@ import {
   setFlag,
 } from './ui_shared';
 
+function packIsActive(pack: GlobalPackState): boolean {
+  return pack.activeHeroCount > 0 || pack.globalAudioActive === true;
+}
+
 export class SoloTabView {
   private heroFilter: SoloHeroFilter = 'modded';
   private heroFilterUserChosen = false;
@@ -125,7 +129,7 @@ export class SoloTabView {
   ): boolean {
     if ((mod.packHeroCount ?? 1) >= 2 && mod.packId) {
       const pack = state.globalPacks.find((p) => p.packId === mod.packId);
-      if (pack) return pack.activeHeroCount > 0;
+      if (pack) return packIsActive(pack);
     }
     return hero.activeSkinModId === mod.id || hero.activeAudioModId === mod.id;
   }
@@ -456,7 +460,7 @@ export class SoloTabView {
   }
 
   private formatGlobalBannerText(packs: readonly GlobalPackState[]): string {
-    const activePacks = packs.filter((p) => p.activeHeroCount > 0).length;
+    const activePacks = packs.filter(packIsActive).length;
     const noun = packs.length === 1 ? 'universal pack' : 'universal packs';
     return activePacks > 0
       ? `${packs.length} ${noun} (${activePacks} active) — toggle all heroes in 1 click`
@@ -469,8 +473,8 @@ export class SoloTabView {
     moddedCount: number,
   ): void {
     const packs = state.globalPacks.slice().sort((a, b) => {
-      const aActive = a.activeHeroCount > 0 ? 1 : 0;
-      const bActive = b.activeHeroCount > 0 ? 1 : 0;
+      const aActive = packIsActive(a) ? 1 : 0;
+      const bActive = packIsActive(b) ? 1 : 0;
       if (aActive !== bActive) return bActive - aActive;
       if (b.heroCount !== a.heroCount) return b.heroCount - a.heroCount;
       return compareAscii(a.name, b.name);
@@ -523,7 +527,7 @@ export class SoloTabView {
   }
 
   private isGlobalPackAllOn(pack: GlobalPackState): boolean {
-    if (pack.heroCount <= 0) return false;
+    if (pack.heroCount <= 0 || pack.globalAudioActive === false) return false;
     if (pack.hasVisuals && pack.hasAudio) {
       const visualTotal = pack.visualHeroCount ?? pack.heroCount;
       const audioTotal = pack.audioHeroCount ?? pack.heroCount;
@@ -533,7 +537,7 @@ export class SoloTabView {
   }
 
   private isGlobalPackPartial(pack: GlobalPackState): boolean {
-    return pack.activeHeroCount > 0 && !this.isGlobalPackAllOn(pack);
+    return packIsActive(pack) && !this.isGlobalPackAllOn(pack);
   }
 
   private buildGlobalPackCard(parent: PanoramaPanel, pack: GlobalPackState): void {
@@ -674,7 +678,7 @@ export class SoloTabView {
         );
       });
 
-      const audioOn = pack.activeAudioCount > 0;
+      const audioOn = pack.activeAudioCount > 0 || pack.globalAudioActive === true;
       const audioBtn = this.ctx.make(
         'Button',
         slotRow,
@@ -688,7 +692,7 @@ export class SoloTabView {
         const latestState = this.ctx.bridge.getState();
         const cur = latestState.globalPacks.find((p) => p.packId === pack.packId) ?? pack;
         const directMode = latestState.mountMode === 'direct';
-        const turnOn = cur.activeAudioCount === 0;
+        const turnOn = cur.activeAudioCount === 0 && !cur.globalAudioActive;
         this.ctx.sendOrWarn(
           { cmd: 'select_global_pack', packId: pack.packId, enabled: turnOn, slot: 'audio' },
           turnOn
@@ -704,7 +708,8 @@ export class SoloTabView {
   }
 
   private globalPackStatusText(pack: GlobalPackState): string {
-    if (pack.activeHeroCount <= 0) return 'OFF';
+    if (pack.activeHeroCount <= 0) return pack.globalAudioActive ? 'GLOBAL AUDIO ON' : 'OFF';
+    if (pack.globalAudioActive === false) return 'GLOBAL AUDIO OFF';
     if (this.isGlobalPackAllOn(pack)) return 'ALL ON';
     if (pack.hasVisuals && pack.hasAudio && pack.activeHeroCount >= pack.heroCount) {
       return 'PARTIAL';
@@ -713,7 +718,7 @@ export class SoloTabView {
   }
 
   private globalPackStatusClass(pack: GlobalPackState): string {
-    if (pack.activeHeroCount <= 0) return 'GlamourTag';
+    if (!packIsActive(pack)) return 'GlamourTag';
     if (this.isGlobalPackAllOn(pack)) return 'GlamourTag GlamourTagGood';
     return 'GlamourTag GlamourTagWarn';
   }
@@ -770,7 +775,7 @@ export class SoloTabView {
         if (isPanelValid(skinLbl)) {
           skinLbl.text = skinOn ? `Visuals: ${pack.activeSkinCount}/${visualTotal}` : 'Visuals: Off';
         }
-        const audioOn = pack.activeAudioCount > 0;
+        const audioOn = pack.activeAudioCount > 0 || pack.globalAudioActive === true;
         setFlag(body.FindChildTraverse(`GlamourGlobalAudio_${pack.packId}`), 'GlamourOn', audioOn);
         const audioLbl = body.FindChildTraverse(`GlamourGlobalAudioLbl_${pack.packId}`);
         if (isPanelValid(audioLbl)) {

@@ -162,6 +162,7 @@ impl GlamourEngine {
             .map(|(&id, slug)| (id, slug.clone()))
             .collect();
 
+        let selected_pack = st.library.selected_audio_pack(&st.settings);
         let global_packs: Vec<UiGlobalPackEntry> = st
             .library
             .universal_packs
@@ -194,6 +195,9 @@ impl GlamourEngine {
                     active_hero_count,
                     active_skin_count,
                     active_audio_count,
+                    global_audio_active: pack.has_global_audio.then(||
+                        selected_pack.is_some_and(|p| p.pack_id == pack.pack_id)
+                    ),
                     has_visuals: pack.has_visuals,
                     has_audio: pack.has_audio,
                     safety_ok: pack.safety_ok,
@@ -583,6 +587,9 @@ impl GlamourEngine {
             )
         };
 
+        if enabled_changed {
+            self.reapply_local_audio();
+        }
         if cache_cap_decreased {
             self.enforce_cache_cap();
         }

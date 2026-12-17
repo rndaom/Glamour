@@ -115,6 +115,7 @@ export interface GlobalPackState {
   activeHeroCount: number;
   activeSkinCount: number;
   activeAudioCount: number;
+  globalAudioActive?: boolean;
   hasVisuals: boolean;
   hasAudio: boolean;
   safetyOk: boolean;
@@ -443,6 +444,7 @@ function normalizeGlobalPack(raw: unknown): GlobalPackState | null {
     nsfw: Boolean(raw.nsfw),
     sourceKind: typeof raw.sourceKind === 'string' && raw.sourceKind.trim() ? raw.sourceKind.trim() : 'addons',
   };
+  if (typeof raw.globalAudioActive === 'boolean') pack.globalAudioActive = raw.globalAudioActive;
   if (rawVisualCount !== undefined && rawVisualCount !== null) {
     pack.visualHeroCount = clampInt(rawVisualCount, 0, heroCount, heroCount);
   }

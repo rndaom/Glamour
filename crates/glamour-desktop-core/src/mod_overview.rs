@@ -116,6 +116,8 @@ pub struct GlobalPackCard {
     pub active_hero_count: usize,
     pub active_skin_count: usize,
     pub active_audio_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_audio_active: Option<bool>,
     pub has_visuals: bool,
     pub has_audio: bool,
     pub safety_ok: bool,
@@ -307,6 +309,7 @@ pub fn get_wardrobe_overview_with_cache(
         })
     });
 
+    let selected_pack = library.selected_audio_pack(&settings);
     let global_packs: Vec<GlobalPackCard> = library
         .universal_packs
         .iter()
@@ -340,6 +343,9 @@ pub fn get_wardrobe_overview_with_cache(
                 active_hero_count,
                 active_skin_count,
                 active_audio_count,
+                global_audio_active: pack.has_global_audio.then(||
+                    selected_pack.is_some_and(|p| p.pack_id == pack.pack_id)
+                ),
                 has_visuals: pack.has_visuals,
                 has_audio: pack.has_audio,
                 safety_ok: pack.safety_ok,
@@ -422,12 +428,7 @@ fn resolve_offline_selected_audio_id(
     library: &LocalModLibrary,
     slug: &str,
 ) -> Option<String> {
-    library.selected_slot_id(
-        slug,
-        settings.local_selected_audio.get(slug)
-            .or_else(|| settings.local_selected_mod.get(slug)),
-        |m| m.has_audio,
-    )
+    library.selected_audio_id(settings, slug)
 }
 
 /// Validates a `.vpk` file (extension + `0x55AA1234` magic + readable header) and copies it
@@ -861,6 +862,11 @@ pub async fn select_global_pack(
                 let is_broad_pack = pack.hero_mods.len() >= 10;
                 let want_skin = norm_slot != "audio" && pack.has_visuals;
                 let want_audio = norm_slot != "skin" && pack.has_audio;
+                let next_pack = if want_audio {
+                    library.audio_pack_after_toggle(&settings, pack, enabled)
+                } else {
+                    None
+                };
                 for (slug, mod_id) in &pack.hero_mods {
                     let Some(m) = library.find_mod(slug, mod_id) else {
                         continue;
@@ -908,6 +914,9 @@ pub async fn select_global_pack(
                             settings.local_selected_audio.insert(slug.clone(), None);
                         }
                     }
+                }
+                if let Some(id) = next_pack {
+                    settings.local_audio_pack = Some(id);
                 }
                 settings.save(&settings_path)?;
             }
