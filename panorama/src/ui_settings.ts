@@ -10,10 +10,12 @@ import {
 } from './protocol';
 import {
   UiHostContext,
+  buildAudioRestartNote,
   formatCacheLabel,
   formatWaitLabel,
   isPanelValid,
   setFlag,
+  updateAudioRestartNote,
 } from './ui_shared';
 
 export class SettingsTabView {
@@ -87,6 +89,7 @@ export class SettingsTabView {
       getValue: () => this.ctx.bridge.getState().settings.allowStrangerCustomAudio,
       onToggle: (next) => this.ctx.patchSettings({ allowStrangerCustomAudio: next }),
     });
+    buildAudioRestartNote(this.ctx, body, 'GlamourSettingsAudioRestart', state);
 
     const matchHdr = this.ctx.make('Label', body, 'GlamourMatchPrefHeader', 'GlamourSectionTitle');
     matchHdr.text = 'Match Behavior';
@@ -126,6 +129,7 @@ export class SettingsTabView {
 
   private patchSettingsTabInPlace(body: PanoramaPanel, state: StateSnapshot): void {
     const s = state.settings;
+    updateAudioRestartNote(body.FindChildTraverse('GlamourSettingsAudioRestart'), state);
     setFlag(body.FindChildTraverse('GlamourSet_enabled'), 'GlamourOn', s.enabled);
     setFlag(body.FindChildTraverse('GlamourSet_hideNsfw'), 'GlamourOn', s.hideNsfw);
     setFlag(body.FindChildTraverse('GlamourSet_streamerSfwOnly'), 'GlamourOn', s.streamerSfwOnly);

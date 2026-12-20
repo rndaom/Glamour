@@ -1811,6 +1811,36 @@ fn read_settings_readonly(config_dir: &Path) -> LoadedSettingsReadonly {
     }
 }
 
+const CRASH_RULE: &str = "A mod is blocked after two consecutive crash sessions in which it was loaded. The block expires after 7 days or when you select Allow again in Settings.";
+
+fn describe_sentinel(path: &Path, active: bool, warnings: &mut Vec<String>) -> String {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Sentinel {
+        Crash {
+            #[serde(rename = "id")]
+            _id: String,
+            #[serde(rename = "timestamp")]
+            _timestamp: u64,
+            read_hashes: std::collections::BTreeSet<String>,
+        },
+        Mounted(Vec<String>),
+    }
+    match std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()) {
+        Some(Sentinel::Crash { read_hashes, .. }) => {
+            let count = read_hashes.len();
+            warnings.push(format!("Crash record contains {count} peer slice(s). {CRASH_RULE}"));
+            format!("crash recorded ({count} peer slices read)")
+        }
+        Some(Sentinel::Mounted(list)) if active => format!("active ({} peer slices mounted)", list.len()),
+        Some(Sentinel::Mounted(_)) => "legacy mount list ignored".into(),
+        None => {
+            warnings.push("unreadable crash sentinel active_peers.json present".into());
+            "dirty (unreadable)".into()
+        }
+    }
+}
+
 fn check_local_mods(
     citadel_dir: &Path,
     opts: &DoctorOptions,
@@ -1846,30 +1876,8 @@ fn check_local_mods(
 
     let sentinel_path = opts.cache_dir.join("active_peers.json");
     let sentinel_state = if sentinel_path.exists() {
-        let count = std::fs::read_to_string(&sentinel_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-            .map(|v| v.len());
-        if !live_beacon_active && !is_glamour_agent_running_for(citadel_dir) {
-            match count {
-                Some(n) if n > 0 => {
-                    warnings.push(format!(
-                        "crash sentinel active ({n} peer slice(s) will be auto-quarantined on next launch)"
-                    ));
-                    format!("dirty ({n} pending quarantine)")
-                }
-                Some(_) => {
-                    warnings.push("empty crash sentinel file left from prior session".into());
-                    "dirty (empty)".into()
-                }
-                None => {
-                    warnings.push("unreadable crash sentinel active_peers.json present".into());
-                    "dirty (unreadable)".into()
-                }
-            }
-        } else {
-            format!("active ({} peer slice(s) mounted)", count.unwrap_or(0))
-        }
+        let active = live_beacon_active || is_glamour_agent_running_for(citadel_dir);
+        describe_sentinel(&sentinel_path, active, &mut warnings)
     } else {
         "clean".into()
     };
@@ -1881,7 +1889,7 @@ fn check_local_mods(
         let noun = if quarantine_count == 1 { "file" } else { "files" };
         warnings.push(format!("{quarantine_count} peer {noun} in crash quarantine"));
         hints.push(format!(
-            "Glamour blocked {quarantine_count} peer {noun} after an unclean exit. Review Blocked mods in Settings before retrying."
+            "Glamour blocked {quarantine_count} peer {noun} after repeated crashes. {CRASH_RULE}"
         ));
     }
 
@@ -3092,6 +3100,24 @@ fn is_glamour_agent_running_for(citadel_dir: &Path) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn doctor_distinguishes_crash_records_from_mount_lists() {
+        let dir = unique_tmp_dir("sentinel");
+        let path = dir.join("active_peers.json");
+        let mut warnings = Vec::new();
+        let hash = "a".repeat(64);
+        let record = serde_json::json!({"id":"session", "timestamp":123, "read_hashes":[hash]});
+        std::fs::write(&path, record.to_string()).unwrap();
+        assert!(describe_sentinel(&path, false, &mut warnings).contains("1 peer"));
+        assert!(warnings[0].contains("two consecutive"));
+        warnings.clear();
+        std::fs::write(&path, serde_json::json!([hash]).to_string()).unwrap();
+        assert!(describe_sentinel(&path, false, &mut warnings).contains("ignored"));
+        assert!(describe_sentinel(&path, true, &mut warnings).contains("mounted"));
+        assert!(warnings.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn unique_tmp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "glamour_doctor_{tag}_{}_{}",
@@ -3123,7 +3149,7 @@ mod tests {
         let (check, _) = check_local_mods(&opts.citadel_dir, &opts, None, &loaded, false);
         assert_eq!(check.status, DoctorStatus::Warn);
         let hint = check.hint.unwrap();
-        assert!(hint.contains("1 peer file after an unclean exit"));
+        assert!(hint.contains("1 peer file after repeated crashes"));
         #[cfg(unix)]
         assert!(hint.contains("skin.vpk"));
         assert_eq!(read_settings_readonly(&opts.config_dir).settings.quarantined_hashes.len(), 1);

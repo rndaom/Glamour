@@ -57,6 +57,52 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+#[cfg(unix)]
+#[test]
+fn linux_launcher_accepts_only_normal_and_stop_codes() {
+    let script = include_str!("../../../launcher/glamour-launch.sh");
+    let start = script.find("game_exit_clean() {").unwrap();
+    let (function, _) = script[start..].split_once("\n}").unwrap();
+    let test = format!("{function}\n}}\nfor i in {{0..255}}; do game_exit_clean \"$i\"; echo; done");
+    let output = std::process::Command::new("bash").args(["-c", &test]).output().unwrap();
+    assert!(output.status.success());
+    let flags = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(flags.lines().count(), 256);
+    for (code, flag) in flags.lines().enumerate() {
+        let clean = matches!(code, 0 | 130 | 137 | 143);
+        assert_eq!(flag, clean.to_string(), "exit {code}");
+    }
+}
+
+#[test]
+fn windows_launcher_checks_signed_game_exit_codes() {
+    let script = include_str!("../../../launcher/glamour-launch.ps1").replace("\r\n", "\n");
+    let start = script.find("function Test-GameExitClean(").unwrap();
+    let (function, _) = script[start..].split_once("\n}").unwrap();
+    assert!(script.contains(r#"$cleanFlag = if (Test-GameExitClean $ExitCode) { "true" } else { "false" }"#));
+    let codes = function.split_once("return @(").unwrap().1
+        .trim_end().strip_suffix(") -contains $Code").unwrap()
+        .split(',').map(|code| code.trim().parse::<i32>().unwrap()).collect::<Vec<_>>();
+    assert_eq!(codes, [0, 130, 137, 143]);
+    let mut test = format!("{function}\n}}\n");
+    for code in (0_u32..=255).chain([
+        0x7fffffff, 0x80000000, 0x80000003, 0xc0000005, 0xc0000409,
+        0xc00000fd, 0xc0000374, 0xc000013a, 0xffffffff,
+    ]) {
+        let signed = code as i32;
+        let clean = matches!(signed, 0 | 130 | 137 | 143);
+        assert_eq!(codes.contains(&signed), clean, "exit {signed}");
+        test.push_str(&format!("if ((Test-GameExitClean ({signed})) -ne ${clean}) {{ exit 1 }}\n"));
+    }
+    let shell = if cfg!(windows) { "powershell.exe" } else { "pwsh" };
+    match std::process::Command::new(shell).args(["-NoProfile", "-Command", &test]).status() {
+        Err(err) if cfg!(unix) && err.kind() == std::io::ErrorKind::NotFound => {
+            assert!(function.contains("([int]$Code)"));
+        }
+        result => assert!(result.unwrap().success()),
+    }
+}
+
 fn sample_localconfig(deadlock_block: &str) -> String {
     format!(
         "\"UserLocalConfigStore\"\n\
@@ -732,10 +778,13 @@ async fn runtime_status_polls_live_bridge_and_forwards_commands() {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let expected_token = "tok_live_test_9876";
+    let hash = "a".repeat(64);
+    let blocked = serde_json::json!({"settings":{"quarantinedHashes":[hash]}});
 
     let server_task = tokio::spawn(async move {
-        // Handle 2 requests: GET /api/state, then POST /api/cmd
-        for expected_req in ["GET /api/state", "POST /api/cmd"] {
+        for (step, expected_req) in [
+            "GET /api/state", "POST /api/cmd", "GET /api/state", "POST /api/cmd", "GET /api/state",
+        ].into_iter().enumerate() {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = vec![0u8; 4096];
             let n = sock.read(&mut buf).await.unwrap();
@@ -746,10 +795,16 @@ async fn runtime_status_polls_live_bridge_and_forwards_commands() {
                     .contains(&format!("x-glamour-token: {expected_token}")),
                 "missing X-Glamour-Token header: {req}"
             );
-            let body = if expected_req.starts_with("GET") {
-                r#"{"connected":true,"matchState":{"inMatch":true,"currentMap":"street_test"}}"#
-            } else {
-                r#"{"ok":true}"#
+            if step == 3 {
+                let command = serde_json::from_str::<serde_json::Value>(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(command["cmd"], "unquarantine_hash");
+                assert_eq!(command["hash"], blocked["settings"]["quarantinedHashes"][0]);
+            }
+            let body = match step {
+                0 => r#"{"connected":true,"matchState":{"inMatch":true,"currentMap":"street_test"}}"#.to_owned(),
+                2 => blocked.to_string(),
+                4 => r#"{"settings":{"quarantinedHashes":[]}}"#.to_owned(),
+                _ => r#"{"ok":true}"#.to_owned(),
             };
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -795,6 +850,11 @@ async fn runtime_status_polls_live_bridge_and_forwards_commands() {
     .unwrap();
     assert!(forwarded);
 
+    let allow = serde_json::to_value(glamour_desktop_core::UiCommand::UnquarantineHash {
+        hash: Some(hash),
+    }).unwrap();
+    assert!(forward_live_command_at(&beacon_path, &allow).await.unwrap());
+    assert!(!forward_live_command_at(&beacon_path, &allow).await.unwrap());
     server_task.await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -882,11 +942,26 @@ async fn wardrobe_settings_slots_sharing_quarantine_and_cache_roundtrip() {
     let mut raw_settings = GlamourSettings::load_or_default(&settings_path);
     raw_settings.quarantined_hashes.insert("deadbeef".into());
     raw_settings.quarantined_hashes.insert("cafebabe".into());
+    let now = glamour_agent::identity::unix_now_secs();
+    raw_settings.quarantine_times.insert("deadbeef".into(), now);
+    raw_settings.quarantine_times.insert("cafebabe".into(), now);
+    raw_settings.quarantined_hashes.insert("expired".into());
+    raw_settings.quarantine_times.insert("expired".into(), now - 7 * 86400);
+    raw_settings.crash_strikes.insert("other".into());
     raw_settings.save(&settings_path).unwrap();
 
+    let shown = get_wardrobe_overview_with_cache(None, &config_dir, &cache_dir).unwrap();
+    assert_eq!(shown.stats.quarantined_count, 2);
+    assert!(!unquarantine_hash(&config_dir, "other").unwrap());
     assert!(unquarantine_hash(&config_dir, "DEADBEEF").unwrap());
     assert!(!unquarantine_hash(&config_dir, "DEADBEEF").unwrap());
+    let after = GlamourSettings::load_or_default(&settings_path);
+    assert_eq!(after.quarantine_times.len(), 1);
+    assert_eq!(after.quarantine_times.get("cafebabe"), Some(&now));
+    assert!(after.crash_strikes.contains("other"));
     assert_eq!(clear_all_quarantined(&config_dir).unwrap(), 1);
+    let cleared = GlamourSettings::load_or_default(&settings_path);
+    assert!(cleared.quarantine_times.is_empty() && cleared.crash_strikes.is_empty());
 
     // Overview without Deadlock falls back cleanly to built-in hero roster.
     let overview = get_wardrobe_overview_with_cache(None, &config_dir, &cache_dir).unwrap();

@@ -106,6 +106,15 @@ describe('protocol defaults and settings normalization', () => {
 });
 
 describe('protocol snapshot parsing and command serialization', () => {
+  it('only accepts an explicit audio restart flag in live snapshots', () => {
+    expect(normalizeStateSnapshot({ audioRestartPending: true }).audioRestartPending).toBe(true);
+    expect(normalizeStateSnapshot({ audioRestartPending: false }).audioRestartPending).toBe(false);
+    expect(normalizeStateSnapshot({}).audioRestartPending).toBe(false);
+    expect(normalizeStateSnapshot({ audioRestartPending: 'false' }).audioRestartPending).toBe(false);
+    expect(normalizeStateSnapshot({ data: { audio_restart_pending: true } }).audioRestartPending).toBe(true);
+    expect(createOfflineSnapshot().audioRestartPending).toBe(false);
+  });
+
   it('parses both wrapped { type, data } WS snapshots and flat HTTP snapshots', () => {
     const wrapped = JSON.stringify({
       type: 'state_snapshot',

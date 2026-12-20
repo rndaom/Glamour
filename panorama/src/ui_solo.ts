@@ -10,9 +10,11 @@ import type {
   ModSlot,
   StateSnapshot,
 } from './protocol';
+import { audioRestartNote } from './sync_status';
 import {
   SoloHeroFilter,
   UiHostContext,
+  buildAudioRestartNote,
   compareAscii,
   formatLocalOnlyBadgeText,
   formatLocalOnlyExplanation,
@@ -20,6 +22,7 @@ import {
   isHeroModdedForSolo,
   isPanelValid,
   setFlag,
+  updateAudioRestartNote,
 } from './ui_shared';
 
 function packIsActive(pack: GlobalPackState): boolean {
@@ -85,10 +88,14 @@ export class SoloTabView {
     if (state.localHeroes.length === 0) {
       this.selectedHeroSlug = null;
       const emptyKey = `empty:${offline ? 'off' : 'on'}`;
-      if (this.soloRenderKey === emptyKey) return;
+      if (this.soloRenderKey === emptyKey) {
+        updateAudioRestartNote(body.FindChildTraverse('GlamourSoloAudioRestart'), state);
+        return;
+      }
       this.soloRenderKey = emptyKey;
       this.soloGridItemsKey = '';
       body.RemoveAndDeleteChildren?.();
+      buildAudioRestartNote(this.ctx, body, 'GlamourSoloAudioRestart', state);
       const box = this.ctx.make('Panel', body, 'GlamourSoloEmpty', 'GlamourEmptyCard');
       const title = this.ctx.make('Label', box, '', 'GlamourEmptyTitle');
       title.text = offline ? 'Waiting for Glamour' : 'No hero mods found yet';
@@ -141,6 +148,7 @@ export class SoloTabView {
     moddedCount: number,
   ): void {
     const bar = this.ctx.make('Panel', body, 'GlamourSoloFilterBar', 'GlamourFilterBar');
+    buildAudioRestartNote(this.ctx, body, 'GlamourSoloAudioRestart', state);
     const pills = this.ctx.make('Panel', bar, 'GlamourFilterPills', 'GlamourFilterPills');
 
     const globalCount = state.globalPacks.length;
@@ -620,7 +628,7 @@ export class SoloTabView {
         cur.hasAudio && !cur.hasVisuals
           ? directMode
             ? `${cur.name} enabled across ${cur.heroCount} heroes (restart Deadlock to apply)`
-            : `${cur.name} enabled live across ${cur.heroCount} heroes!`
+            : `${cur.name} enabled across ${cur.heroCount} heroes`
           : overrideCustom
             ? `${cur.name} applied to all ${cur.heroCount} heroes`
             : cur.heroCount >= 10
@@ -645,10 +653,8 @@ export class SoloTabView {
       const directMode = latestState.mountMode === 'direct';
       this.ctx.sendOrWarn(
         { cmd: 'select_global_pack', packId: pack.packId, enabled: false },
-        cur.hasAudio && !cur.hasVisuals
-          ? directMode
-            ? `${cur.name} disabled across all heroes (restart Deadlock to apply)`
-            : `${cur.name} disabled live across all heroes`
+        cur.hasAudio && !cur.hasVisuals && directMode
+          ? `${cur.name} disabled across all heroes (restart Deadlock to apply)`
           : `${cur.name} disabled across all heroes`,
       );
     });
@@ -698,10 +704,10 @@ export class SoloTabView {
           turnOn
             ? directMode
               ? `${cur.name} audio enabled (restart Deadlock to apply)`
-              : `${cur.name} audio enabled live!`
+              : `${cur.name} audio enabled`
             : directMode
               ? `${cur.name} audio disabled (restart Deadlock to apply)`
-              : `${cur.name} audio disabled live`,
+              : `${cur.name} audio disabled`,
         );
       });
     }
@@ -740,6 +746,7 @@ export class SoloTabView {
     setFlag(body.FindChildTraverse('GlamourFilterBtn_global'), 'GlamourSelected', true);
     setFlag(body.FindChildTraverse('GlamourFilterBtn_modded'), 'GlamourSelected', false);
     setFlag(body.FindChildTraverse('GlamourFilterBtn_all'), 'GlamourSelected', false);
+    updateAudioRestartNote(body.FindChildTraverse('GlamourSoloAudioRestart'), state);
     this.patchSkinReloadBanner(body, state);
 
     for (const pack of packs) {
@@ -830,7 +837,7 @@ export class SoloTabView {
       `GlamourTileBadge_${hero.slug}`,
       this.tileBadgeClass(hasSkin, hasAudio, hero.installedMods.length),
     );
-    badge.text = this.tileBadgeText(hasSkin, hasAudio, hero.installedMods.length);
+    badge.text = this.tileBadgeText(hasSkin, hasAudio, hero.installedMods.length, this.heroShared(state, hero));
     badge.hittest = false;
     badge.style.visibility = badge.text ? 'visible' : 'collapse';
 
@@ -892,6 +899,7 @@ export class SoloTabView {
     setFlag(body.FindChildTraverse('GlamourFilterBtn_global'), 'GlamourSelected', filter === 'global');
     setFlag(body.FindChildTraverse('GlamourFilterBtn_modded'), 'GlamourSelected', filter === 'modded');
     setFlag(body.FindChildTraverse('GlamourFilterBtn_all'), 'GlamourSelected', filter === 'all');
+    updateAudioRestartNote(body.FindChildTraverse('GlamourSoloAudioRestart'), state);
     this.patchSkinReloadBanner(body, state);
     if (filter === 'all') {
       this.patchAllSearchBar(body);
@@ -916,7 +924,7 @@ export class SoloTabView {
 
       const badge = gridHost.FindChildTraverse(`GlamourTileBadge_${hero.slug}`);
       if (isPanelValid(badge)) {
-        const text = this.tileBadgeText(hasSkin, hasAudio, hero.installedMods.length);
+        const text = this.tileBadgeText(hasSkin, hasAudio, hero.installedMods.length, this.heroShared(state, hero));
         badge.text = text;
         badge.style.visibility = text ? 'visible' : 'collapse';
         setFlag(badge, 'GlamourTileBadgeActive', hasSkin || hasAudio);
@@ -952,6 +960,8 @@ export class SoloTabView {
   }
 
   private formatAudioHintText(state: StateSnapshot): string {
+    const note = audioRestartNote(state.connected && state.audioRestartPending);
+    if (note) return note;
     if (state.mountMode === 'direct') {
       return 'Direct-file mode: audio changes apply after restarting Deadlock.';
     }
@@ -1212,7 +1222,7 @@ export class SoloTabView {
             : 'Default skin — applies on next map load'
           : directMode
             ? 'Default sounds — restart Deadlock to apply'
-            : 'Default sounds restored live!',
+            : 'Default sounds selected',
       );
     });
 
@@ -1332,7 +1342,7 @@ export class SoloTabView {
               : `${mod.name} queued — applies on next map load`
             : directMode
               ? `${mod.name} queued — restart Deadlock to apply`
-              : `${mod.name} active live!`;
+              : `${mod.name} selected`;
         this.ctx.sendOrWarn({ cmd: 'select_local_mod', heroSlug: hero.slug, modId: mod.id, slot }, okNotice);
       });
     }
@@ -1458,7 +1468,14 @@ export class SoloTabView {
     }
   }
 
-  private tileBadgeText(hasSkin: boolean, hasAudio: boolean, installedCount: number): string {
+  private heroShared(state: StateSnapshot, hero: LocalHeroState): boolean {
+    return hero.slug in state.settings.perHeroShare
+      ? state.settings.perHeroShare[hero.slug]
+      : hero.shareEnabled;
+  }
+
+  private tileBadgeText(hasSkin: boolean, hasAudio: boolean, installedCount: number, shared: boolean): string {
+    if ((hasSkin || hasAudio) && !shared) return 'NOT SHARED';
     if (hasSkin && hasAudio) return 'BOTH';
     if (hasSkin) return 'SKIN';
     if (hasAudio) return 'SFX';

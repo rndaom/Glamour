@@ -71,6 +71,7 @@ export interface LivePeerEntry {
   reportCount?: number;
   audioPendingApproval?: boolean;
   audioStatus?: string | null;
+  audioLayerHash?: string | null;
   audioLayerName?: string | null;
   audioLayerBytes?: number | null;
 }
@@ -88,6 +89,7 @@ export interface LiveRuntimeStatus {
   agentPid: number | null;
   agentVersion: string | null;
   mountMode: string | null;
+  audioRestartPending?: boolean;
   bridgePort: number | null;
   steamConfigured: boolean;
   deadlockFound: boolean;
@@ -596,7 +598,10 @@ export async function clearPeerCache(): Promise<ClearPeerCacheResult> {
   return invoke<ClearPeerCacheResult>('clear_peer_cache');
 }
 
-export async function unquarantineHash(hash: string): Promise<GlamourSettings> {
+export async function unquarantineHash(hash: string, blocked: readonly string[]): Promise<GlamourSettings> {
+  if (!/^[a-f0-9]{64}$/.test(hash) || !blocked.includes(hash)) {
+    throw new Error('This mod is not blocked.');
+  }
   if (!isTauriRuntime()) {
     return (await loadMockStore()).unquarantineHash(hash);
   }

@@ -7,6 +7,8 @@ import type { SoundGenDispatcher } from './convar';
 import type { PanoramaDollar, PanoramaPanel, PanoramaScheduleHandle } from './panorama';
 import type { StateSnapshot, GlamourSettings } from './protocol';
 import type { GlamourBridge } from './glamour_bridge';
+import { displayHeroName } from './heroes';
+import { uploadFailure } from './sync_status';
 import { MatchTabView } from './ui_match';
 import { SettingsTabView } from './ui_settings';
 import {
@@ -465,6 +467,16 @@ export class GlamourEscapeUi {
     this.statusText = drawer.FindChildTraverse('GlamourStatusText');
     this.genLabel = drawer.FindChildTraverse('GlamourGenLabel');
     this.directMountBanner = null;
+    if (isPanelValid(this.statusFoot)) {
+      const retry = this.make('Button', this.statusFoot, 'GlamourRetrySync', 'GlamourRescanBtn');
+      const label = this.make('Label', retry, '', 'GlamourRescanLabel');
+      label.text = 'Retry sync';
+      label.hittest = false;
+      retry.SetPanelEvent('onactivate', () => {
+        if (retry.style.visibility !== 'visible') return;
+        this.sendOrWarn({ cmd: 'rescan_library' }, 'Retrying upload...');
+      });
+    }
 
     // Stop clicks on drawer blank space from hitting backdrop.
     drawer.SetPanelEvent('onactivate', () => {});
@@ -561,10 +573,16 @@ export class GlamourEscapeUi {
     const state = this.bridge.getState();
     const syncProgress = state.syncProgress;
     const isSyncing = Boolean(!offline && syncProgress && syncProgress.active && syncProgress.total > 0);
+    const failure = !offline && !this.transientNotice && !syncProgress?.active && state.settings.enabled
+      ? uploadFailure(syncProgress?.label, (slug) => displayHeroName(slug, state.localHeroes))
+      : null;
+    const retry = this.drawer.FindChildTraverse('GlamourRetrySync');
+    if (isPanelValid(retry)) retry.style.visibility = failure?.retry ? 'visible' : 'collapse';
 
     setFlag(this.drawer, 'GlamourOffline', offline);
     setFlag(this.statusFoot, 'GlamourFootOffline', offline);
     setFlag(this.statusFoot, 'GlamourFootSyncing', isSyncing);
+    setFlag(this.statusFoot, 'GlamourFootFailed', Boolean(failure));
 
     if (isPanelValid(this.directMountBanner)) {
       this.directMountBanner.style.visibility =
@@ -578,12 +596,16 @@ export class GlamourEscapeUi {
     }
 
     if (isPanelValid(this.statusText)) {
+      this.statusText.hittest = Boolean(failure);
+      if (failure) this.bindTooltip(this.statusText, failure.details);
       if (this.transientNotice) {
         this.statusText.text = this.transientNotice;
       } else if (offline) {
         this.statusText.text = 'Not Running';
       } else if (isSyncing && syncProgress) {
         this.statusText.text = formatSyncProgressText(syncProgress);
+      } else if (failure) {
+        this.statusText.text = failure.summary;
       } else if (!state.settings.enabled) {
         this.statusText.text = 'Ready · Sync Paused';
       } else {
@@ -592,7 +614,7 @@ export class GlamourEscapeUi {
     }
 
     if (isPanelValid(this.genLabel)) {
-      if (offline) {
+      if (offline || failure) {
         this.genLabel.text = '';
       } else if (state.matchState.inMatch && state.matchState.peers.length > 0) {
         const syncedPeerIds = new Set(

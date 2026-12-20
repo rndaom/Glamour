@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use glamour_safety::validator::{sanitize_display_text, validate_hero_files};
 use glamour_vfs::layout::{HeroActiveState, VirtualVpkBank};
-use glamour_vrf::remap::{HeroRootPaths, NUM_MODEL_ROTATING_GENS, NUM_VO_ROTATING_GENS, remap_hero_mod};
+use glamour_vrf::remap::{HeroRootPaths, NUM_VO_ROTATING_GENS, remap_hero_mod};
 use glamour_vrf::vpk::{MAX_UNTRUSTED_VPK_BYTES, VpkArchive};
 
 use crate::Result;
@@ -19,11 +19,18 @@ use crate::config::{
 use crate::identity::{sha256_hex, short_prefix};
 
 use super::{
-    ActivePeerRecord, GlamourEngine, MutableState, NUM_ROTATING_GENS, advance_sound_gen,
+    ActivePeerRecord, GlamourEngine, MutableState,
     normalize_hero_slug,
 };
 
 pub(super) const STATIC_MODE_NEEDS_WINFSP: &str = "Static Mode (Needs WinFsp)";
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct CrashRecord {
+    pub id: String,
+    pub timestamp: u64,
+    pub read_hashes: BTreeSet<String>,
+}
+
 static PEER_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// RAII guard guaranteeing an armed `HeroSyncGate` is always released using its exact token
@@ -345,6 +352,7 @@ fn is_terminal_or_inflight_peer_status(status: &str) -> bool {
     matches!(
         status,
         "Loaded"
+            | "Loaded (partial)"
             | "Downloading"
             | "Verifying"
             | "Vanilla fallback"
@@ -443,13 +451,6 @@ impl GlamourEngine {
                 }
             }
             let _ = self.save_settings_preserving_disk_names(&mut st);
-
-            let mut bumped = if muted.is_some() {
-                advance_sound_gen(&mut st);
-                true
-            } else {
-                false
-            };
 
             // Trust or visibility changes can move a contested hero to another publisher.
             let mut replaced = Vec::new();
@@ -586,9 +587,9 @@ impl GlamourEngine {
             }
             affected_heroes.sort_unstable();
             affected_heroes.dedup();
-            if !bumped && need_cached_audio_rotation {
-                advance_sound_gen(&mut st);
-                bumped = true;
+            let bumped = muted.is_some() || need_cached_audio_rotation;
+            if bumped {
+                self.advance_sound_gen(&mut st);
             }
             eprintln!(
                 "[glamour-peer] override peer={} hidden={hidden:?} muted={muted:?} trusted={trusted:?} affected={} queued={}",
@@ -723,7 +724,7 @@ impl GlamourEngine {
                         .is_some_and(|state| state.files.keys().any(|k| k.starts_with("sounds/")))
                 });
             let rotated = if local_hero_needs_audio_rotation || stale_had_mounted_audio {
-                advance_sound_gen(&mut st);
+                self.advance_sound_gen(&mut st);
                 true
             } else {
                 false
@@ -775,16 +776,7 @@ impl GlamourEngine {
             let keep_skins = !st.in_match && st.peers_by_hero.is_empty()
                 && (!st.settings.vanilla_when_peer_unmodded || st.mount_mode.as_deref() == Some("direct"));
             st.match_epoch = st.match_epoch.wrapping_add(1);
-            // Bump `model_gen` for any previously mounted peer heroes so back-to-back matches
-            // never reuse a stale slot generation or leak Match 1 peer 3D skins into Match 2.
-            let prev_peer_heroes: Vec<String> = st.peers_by_hero.iter()
-                .filter(|(_, rec)| rec.mounted_in_bank && rec.verified && rec.visuals_allowed)
-                .map(|(slug, _)| slug.clone())
-                .collect();
-            for slug in prev_peer_heroes {
-                let g = st.model_gen.entry(slug).or_insert(0);
-                *g = (*g + 1) % NUM_MODEL_ROTATING_GENS;
-            }
+            st.blocked_layers.clear();
             st.in_match = true;
             st.in_hideout_during_match = false;
             st.is_local_server = false;
@@ -796,9 +788,6 @@ impl GlamourEngine {
             st.peer_confirmed_heroes.clear();
             st.last_room_peers.clear();
             st.r2_fallbacks.clear();
-            // Rotate sound generation once per match so every hero starts on fresh uncached audio
-            // slots (except Windows direct-materialized mode, which remains pinned to r0).
-            advance_sound_gen(&mut st);
             let can_hs = st.settings.enabled && st.mount_mode.as_deref() != Some("direct");
             (st.settings.max_download_wait_ms, st.match_epoch, can_hs, keep_skins.then_some(st.sound_gen))
         };
@@ -939,27 +928,6 @@ impl GlamourEngine {
         {
             let mut st = self.state.write().unwrap();
             st.match_epoch = st.match_epoch.wrapping_add(1);
-            // Rotate `model_gen` for heroes that actually mounted peer visuals, and rotate
-            // `sound_gen` when any peer mounted audio, so returning to Hideout never reuses
-            // cached peer skins or peer audio slots from the match that just ended.
-            let mut had_mounted_peer_audio = false;
-            let prev_peer_heroes: Vec<(String, bool)> = st
-                .peers_by_hero
-                .iter()
-                .filter(|(_, rec)| rec.mounted_in_bank)
-                .map(|(slug, rec)| (slug.clone(), rec.verified && rec.visuals_allowed))
-                .collect();
-            for (slug, visuals) in prev_peer_heroes {
-                if self.bank.active_hero_state(&slug)
-                    .is_some_and(|state| state.files.keys().any(|k| k.starts_with("sounds/")))
-                {
-                    had_mounted_peer_audio = true;
-                }
-                if visuals {
-                    let g = st.model_gen.entry(slug).or_insert(0);
-                    *g = (*g + 1) % NUM_MODEL_ROTATING_GENS;
-                }
-            }
             st.in_match = false;
             st.in_hideout_during_match = false;
             st.is_local_server = st.last_server_was_local;
@@ -972,9 +940,6 @@ impl GlamourEngine {
             st.last_room_peers.clear();
             st.r2_fallbacks.clear();
             st.peers_by_hero.clear();
-            if had_mounted_peer_audio {
-                advance_sound_gen(&mut st);
-            }
         }
         self.update_crash_sentinel();
         self.reapply_all_local_loadouts();
@@ -993,9 +958,46 @@ impl GlamourEngine {
     /// active set on a crash and never let a late write undo a clean shutdown.
     pub fn finish_crash_sentinel(&self, clean: bool) {
         let mut closed = self.sentinel_closed.lock().unwrap();
+        if *closed {
+            return;
+        }
         *closed = true;
-        if clean {
-            let _ = std::fs::remove_file(self.cache_dir.join("active_peers.json"));
+        let path = self.cache_dir.join("active_peers.json");
+        let mut st = self.state.write().unwrap();
+        if clean || !st.in_match || st.in_hideout_during_match {
+            let _ = std::fs::remove_file(path);
+            if !st.settings.crash_strikes.is_empty() {
+                st.settings.crash_strikes.clear();
+                if let Err(e) = self.save_settings_preserving_disk_names(&mut st) {
+                    eprintln!("[glamour-sentinel] strike reset failed {e}");
+                }
+            }
+            return;
+        }
+        let mut read_hashes = BTreeSet::new();
+        for peer in st.peers_by_hero.values().filter(|p| p.mounted_in_bank) {
+            let Some(active) = self.bank.active_hero_state(&peer.hero_slug) else { continue };
+            if peer.visuals_allowed && active.visual_used.load(Ordering::Relaxed) {
+                read_hashes.insert(peer.descriptor.slice_sha256.clone());
+            }
+            if peer.mounted_audio_path.is_some() && active.audio_used.load(Ordering::Relaxed) {
+                let hash = peer.descriptor.audio_layer.as_ref()
+                    .filter(|_| peer.audio_verified && peer.mounted_audio_path == peer.cached_audio_vpk_path)
+                    .map_or(&peer.descriptor.slice_sha256, |a| &a.slice_sha256);
+                read_hashes.insert(hash.clone());
+            }
+        }
+        drop(st);
+        let record = CrashRecord {
+            id: crate::identity::random_session_token(),
+            timestamp: crate::identity::unix_now_secs(),
+            read_hashes,
+        };
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        if let Err(e) = std::fs::write(&tmp, serde_json::to_vec(&record).unwrap())
+            .and_then(|_| std::fs::rename(&tmp, path))
+        {
+            eprintln!("[glamour-sentinel] crash record failed {e}");
         }
     }
 
@@ -1135,7 +1137,7 @@ impl GlamourEngine {
                         .is_some_and(|state| state.files.keys().any(|k| k.starts_with("sounds/")))
                 });
             let rotated = if stale_had_mounted_audio {
-                advance_sound_gen(&mut st);
+                self.advance_sound_gen(&mut st);
                 true
             } else {
                 false
@@ -1213,6 +1215,35 @@ impl GlamourEngine {
             }
         }
         let room_peers = st.last_room_peers.clone();
+
+        if st.settings.refresh_quarantine(crate::identity::unix_now_secs())
+            && let Err(e) = self.save_settings_preserving_disk_names(st)
+        {
+            eprintln!("[glamour-sentinel] expiry save failed {e}");
+        }
+        let mut blocked = HashSet::new();
+        for peer in &room_peers {
+            if peer.device_id == self.identity.device_id {
+                continue;
+            }
+            for (slug, desc) in &peer.mods {
+                let policy = peer_layer_trust_policy(st, slug, &peer.device_id, desc);
+                if let Some(reason) = policy.overall_blocked_reason {
+                    blocked.insert((slug.clone(), desc.slice_sha256.clone(), reason.to_owned()));
+                }
+                if let Some(layer) = &desc.audio_layer
+                    && is_hash_quarantined(&st.settings, &layer.slice_sha256)
+                {
+                    blocked.insert((slug.clone(), layer.slice_sha256.clone(), "Blocked: Crash Quarantine".into()));
+                }
+            }
+        }
+        if st.blocked_layers != blocked {
+            for (slug, hash, reason) in &blocked {
+                eprintln!("[glamour-peer] blocked hero={slug} sha={} reason={reason}", short_prefix(hash, 8));
+            }
+            st.blocked_layers = blocked;
+        }
 
         // Pick one publisher per hero before touching the bank. A confirmation gives
         // priority only on that hero. Room ordering must never change the winner.
@@ -1404,8 +1435,6 @@ impl GlamourEngine {
                         self.bank.complete_hero_sync(slug);
                     }
                     if visuals_changed && existing.verified {
-                        let g = st.model_gen.entry(slug.clone()).or_insert(0);
-                        *g = (*g + 1) % NUM_MODEL_ROTATING_GENS;
                         reapply_stale.push(slug.clone());
                     } else if visuals_changed && policy.visuals_allowed && !is_direct
                         && !self.bank.was_hero_visual_read(slug)
@@ -1571,6 +1600,18 @@ impl GlamourEngine {
         to_fetch
     }
 
+    fn peer_sound_reader(&self, path: &Path, verified: &[u8]) -> Option<glamour_vfs::layout::PeerSoundReader> {
+        let file = File::open(path).ok()?;
+        let index = VpkArchive::inline_index(path, verified).ok()?;
+        let handles = std::sync::Mutex::new(BTreeMap::from([(glamour_vrf::vpk::VPK_INLINE_ARCHIVE, file)]));
+        let duration = self.policy.max_loop_audio_duration_secs.max(self.policy.max_audio_duration_secs);
+        Some(std::sync::Arc::new(move |key, slot| {
+            let raw = index.read_entry_cached(key, &mut *handles.lock().ok()?).ok()?;
+            let limit = glamour_vrf::sound_switch::max_sound_slot_payload_bytes(slot);
+            glamour_safety::audio_cdr::disarm_vsnd_bytes(&raw, limit, duration).ok()
+        }))
+    }
+
     pub fn cached_blob_path(&self, sha256: &str) -> PathBuf {
         self.cache_dir.join("blobs").join(format!("{sha256}.vpk"))
     }
@@ -1591,7 +1632,7 @@ impl GlamourEngine {
         expected_sha256: &str,
         raw_vpk_bytes: &[u8],
     ) -> Result<bool> {
-        self.apply_downloaded_peer_mod_inner(None, None, None, hero_slug, expected_sha256, raw_vpk_bytes)
+        self.apply_downloaded_peer_mod_inner(None, None, None, hero_slug, expected_sha256, raw_vpk_bytes, false)
     }
 
     /// Epoch- and peer-guarded version used by `SyncClient` so Match 1 downloads finishing in
@@ -1612,6 +1653,7 @@ impl GlamourEngine {
             hero_slug,
             expected_vpk_sha256,
             raw_vpk_bytes,
+            false,
         )
     }
 
@@ -1650,6 +1692,7 @@ impl GlamourEngine {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_downloaded_peer_mod_inner(
         &self,
         req_epoch: Option<u64>,
@@ -1658,6 +1701,7 @@ impl GlamourEngine {
         hero_slug: &str,
         expected_sha256: &str,
         raw_vpk_bytes: &[u8],
+        cached: bool,
     ) -> Result<bool> {
         // Early staleness guard BEFORE arming HeroSyncGateGuard so a stale Match 1 worker
         // cannot accidentally release Match 2's active sync gate.
@@ -1672,7 +1716,7 @@ impl GlamourEngine {
 
         let mut gate_guard = HeroSyncGateGuard::new(&self.bank, hero_slug, sync_token);
 
-        let actual = sha256_hex(raw_vpk_bytes);
+        let actual = if cached { expected_sha256.to_owned() } else { sha256_hex(raw_vpk_bytes) };
         if actual != expected_sha256 {
             eprintln!(
                 "[glamour-peer] blocked hero={hero_slug} reason=hash_mismatch expected={} actual={}",
@@ -1692,32 +1736,6 @@ impl GlamourEngine {
             return Ok(false);
         }
 
-        // Parse strictly from in-memory bytes BEFORE touching `cache_dir/blobs/` (AGT-C1).
-        let peer_vpk = match VpkArchive::open_untrusted_inline_from_bytes(
-            raw_vpk_bytes.to_vec(),
-            MAX_UNTRUSTED_VPK_BYTES,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!(
-                    "[glamour-peer] blocked hero={hero_slug} sha={} reason=corrupt_vpk err={e}",
-                    short_prefix(expected_sha256, 8)
-                );
-                let _ = std::fs::remove_file(self.cached_blob_path(expected_sha256));
-                self.mark_peer_status_guarded(
-                    req_epoch,
-                    peer_id,
-                    descriptor_sha256,
-                    hero_slug,
-                    "Blocked: Corrupt VPK",
-                    false,
-                );
-                let _ = gate_guard.complete();
-                self.broadcast_snapshot();
-                return Ok(false);
-            }
-        };
-
         let Some(hero_info) = self.catalog.get(hero_slug) else {
             return Ok(false);
         };
@@ -1729,200 +1747,80 @@ impl GlamourEngine {
                 gate_guard.disarm();
                 return Ok(false);
             }
-            let cur_mg = *st.model_gen.get(hero_slug).unwrap_or(&0);
-            (st.sound_gen, (cur_mg + 1) % NUM_MODEL_ROTATING_GENS)
+            (st.sound_gen, self.model_target(&st, hero_slug, expected_sha256))
         };
 
-        // Always validate BOTH visuals AND audio present in the peer VPK (even if currently
-        // muted/hidden) before caching to disk or marking `verified = true`, so unmuting or
-        // unhiding later can never mount unvalidated or un-disarmed assets (AGT-C1).
-        let mut check_files = BTreeMap::new();
-        let mut stock_sound_lookup = BTreeMap::new();
-        let mut remap_error: Option<String> = None;
-
-        let visual_roots = self.visual_only_roots_for(hero_info);
-        let visual_bundle = match remap_hero_mod(&self.stock, &peer_vpk, &visual_roots, next_model_gen) {
-            Ok(b) => {
-                check_files.extend(b.files.clone());
-                Some(b)
-            }
-            Err(e) => {
-                eprintln!("[glamour-peer] visual remap error for {hero_slug}: {e}");
-                remap_error = Some(format!("visual remap failed: {e}"));
-                None
-            }
-        };
+        let visual_available = next_model_gen.is_some();
+        let next_model_gen = next_model_gen.unwrap_or_default();
+        let blob_path = self.cached_blob_path(expected_sha256);
         let vo_roots = self.vo_audio_roots_for(hero_info);
-        let vo_bundle = if vo_roots.vo_soundevents_c.is_some()
-            || vo_roots.hero_soundevents_c.is_some()
-        {
-            match remap_hero_mod(&self.stock, &peer_vpk, &vo_roots, sound_gen) {
-                Ok(b) => {
-                    check_files.extend(b.files.clone());
-                    Some(b)
-                }
-                Err(e) => {
-                    eprintln!("[glamour-peer] VO remap error for {hero_slug}: {e}");
-                    if remap_error.is_none() {
-                        remap_error = Some(format!("VO remap failed: {e}"));
-                    }
-                    None
-                }
+        let mut early = None;
+        let mut early_read_flag = None;
+        let result = self.prepare_layers(hero_slug, expected_sha256, raw_vpk_bytes, sound_gen, next_model_gen, cached, |files| {
+            if !visual_available || files.is_empty() {
+                return Ok(());
             }
-        } else {
-            None
-        };
-        let audio_overrides = if let Some(plan) = self.sound_plans.get(hero_slug) {
-            match plan.materialize_mod_overrides(sound_gen, &peer_vpk) {
-                Ok((files, _)) => {
-                    stock_sound_lookup = plan.stock_sound_lookup(sound_gen, &files);
-                    check_files.extend(files.clone());
-                    Some(files)
-                }
-                Err(e) => {
-                    eprintln!("[glamour-peer] SFX remap error for {hero_slug}: {e}");
-                    if remap_error.is_none() {
-                        remap_error = Some(format!("SFX remap failed: {e}"));
-                    }
-                    None
-                }
+            let mut st = self.state.write().unwrap();
+            if !Self::matches_epoch_and_peer(&st, req_epoch, peer_id, descriptor_sha256, hero_slug)
+                || !st.settings.enabled || !st.in_match
+            {
+                return Ok(());
             }
-        } else {
-            None
-        };
-
-        if remap_error.is_some() || check_files.is_empty() {
-            let _ = std::fs::remove_file(self.cached_blob_path(expected_sha256));
-            self.mark_peer_status_guarded(
-                req_epoch,
-                peer_id,
-                descriptor_sha256,
-                hero_slug,
-                "Blocked: Corrupt VPK",
-                false,
-            );
-            let _ = gate_guard.complete();
-            self.broadcast_snapshot();
-            return Ok(false);
-        }
-
-        let stock_model = hero_info
-            .roots
-            .model_vmdl_c
-            .as_deref()
-            .and_then(|p| self.stock.read_entry(p).ok());
-        let report = validate_hero_files(
-            &self.policy,
-            &check_files,
-            stock_model.as_deref(),
-            Some(&self.stock),
-            Some(&stock_sound_lookup),
-        );
-
-        if !report.passed {
-            eprintln!(
-                "[glamour-peer] blocked hero={hero_slug} sha={} reason=safety violations={:?}",
-                short_prefix(expected_sha256, 8),
-                report.violations
-            );
-            let _ = std::fs::remove_file(self.cached_blob_path(expected_sha256));
-            self.mark_peer_status_guarded(
-                req_epoch,
-                peer_id,
-                descriptor_sha256,
-                hero_slug,
-                "Blocked: Safety",
-                false,
-            );
-            let _ = gate_guard.complete();
-            self.broadcast_snapshot();
-            return Ok(false);
-        }
-
-        // Run Audio CDR (re-encoding untrusted MP3 bitstreams to clean canonical PCM16 and
-        // stripping extraneous VRF blocks/ID3v2) on EVERY peer `.vsnd_c` (SFX + VO) BEFORE
-        // persisting to `blobs/` or exposing ANY bytes to Deadlock!
-        let mut raw_audio_files = BTreeMap::new();
-        let mut vo_fallbacks = BTreeMap::new();
-        if let Some(b) = vo_bundle {
-            vo_fallbacks.extend(b.slot_stock_fallbacks);
-            raw_audio_files.extend(b.files);
-        }
-        if let Some(a) = audio_overrides {
-            raw_audio_files.extend(a);
-        }
-        let mut prepared_sound_gen = sound_gen;
-        let mut prepared_audio = match self.disarm_peer_audio_map(raw_audio_files) {
-            Ok(clean) => clean,
-            Err(_) => {
-                let _ = std::fs::remove_file(self.cached_blob_path(expected_sha256));
-                self.mark_peer_status_guarded(
-                    req_epoch,
-                    peer_id,
-                    descriptor_sha256,
-                    hero_slug,
-                    "Blocked: Safety",
-                    false,
-                );
+            let Some(peer) = st.peers_by_hero.get(hero_slug) else { return Ok(()) };
+            let policy = peer_layer_trust_policy(&st, hero_slug, &peer.peer_id, &peer.descriptor);
+            if !policy.visuals_allowed || policy.overall_blocked_reason.is_some()
+                || is_hash_quarantined(&st.settings, expected_sha256)
+                || is_hash_quarantined(&st.settings, &peer.descriptor.slice_sha256)
+            {
+                return Ok(());
+            }
+            let already_read = self.bank.was_hero_visual_read(hero_slug);
+            let label = format!("peer:{}@r{}", short_prefix(expected_sha256, 8), st.sound_gen);
+            let mut next = HeroActiveState::from_files(label, st.sound_gen, files.clone());
+            if let Some(active) = self.bank.active_hero_state(hero_slug)
+                && active.generation == st.sound_gen
+            {
+                next.files.extend(active.files.into_iter().filter(|(k,_)| k.starts_with("sounds/") || k.ends_with(".vsndevts_c")));
+                next.sfx_gen = active.sfx_gen;
+                next.vo_gen = active.vo_gen;
+            }
+            let read_flag = next.visual_used.clone();
+            self.bank.set_hero_state(hero_slug, next).map_err(|_| "Blocked: Corrupt VPK")?;
+            early_read_flag = Some(read_flag);
+            st.model_history.insert((hero_slug.into(), next_model_gen), expected_sha256.into());
+            st.model_gen.insert(hero_slug.to_string(), next_model_gen);
+            gate_guard.disarm();
+            let missed_gate = self.bank.current_sync_token(hero_slug)
+                .and_then(|token| self.bank.complete_hero_sync_if_token(hero_slug, token)).unwrap_or(false);
+            let direct = st.mount_mode.as_deref() == Some("direct");
+            let missed = !direct && (missed_gate || already_read);
+            early = Some(missed);
+            if let Some(p) = st.peers_by_hero.get_mut(hero_slug) {
+                p.mounted_in_bank = true;
+                p.missed_window = missed;
+                p.status = if direct { STATIC_MODE_NEEDS_WINFSP } else if missed { "Vanilla fallback" } else { "Loaded" }.into();
+            }
+            drop(st);
+            self.notify_bank_mutated();
+            Ok(())
+        });
+        let (prepared, mut vo_fallbacks, peer_vpk) = match result {
+            Ok(data) => data,
+            Err(reason) => {
+                let _ = std::fs::remove_file(&blob_path);
+                if early.is_some() {
+                    eprintln!("[glamour-peer] hero={hero_slug} audio skipped {reason}");
+                    self.keep_early_visuals(req_epoch, peer_id, descriptor_sha256, hero_slug, reason);
+                    return Ok(true);
+                }
+                self.mark_peer_status_guarded(req_epoch, peer_id, descriptor_sha256, hero_slug, reason, false);
                 let _ = gate_guard.complete();
                 self.broadcast_snapshot();
                 return Ok(false);
             }
         };
-
-        // Persist verified VPK into `blobs/` ONLY AFTER both safety validation and Audio CDR pass!
-        let blob_path = self.cached_blob_path(expected_sha256);
-        if let Some(parent) = blob_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let existing_blob_valid = blob_path.is_file()
-            && std::fs::read(&blob_path)
-                .ok()
-                .is_some_and(|existing| sha256_hex(&existing) == expected_sha256);
-        if !existing_blob_valid {
-            let seq = PEER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp = blob_path.with_file_name(format!(
-                "{expected_sha256}.vpk.tmp.{}.{seq}",
-                std::process::id()
-            ));
-            let write_res = (|| -> std::io::Result<()> {
-                let mut f = File::create(&tmp)?;
-                f.write_all(raw_vpk_bytes)?;
-                f.sync_all()?;
-                Ok(())
-            })();
-            if let Err(e) = write_res {
-                let _ = std::fs::remove_file(&tmp);
-                self.mark_peer_status_guarded(
-                    req_epoch,
-                    peer_id,
-                    descriptor_sha256,
-                    hero_slug,
-                    "Vanilla fallback",
-                    false,
-                );
-                self.broadcast_snapshot();
-                return Err(e.into());
-            }
-            if let Err(e) = std::fs::rename(&tmp, &blob_path) {
-                let _ = std::fs::remove_file(&tmp);
-                self.mark_peer_status_guarded(
-                    req_epoch,
-                    peer_id,
-                    descriptor_sha256,
-                    hero_slug,
-                    "Vanilla fallback",
-                    false,
-                );
-                self.broadcast_snapshot();
-                return Err(e.into());
-            }
-        } else {
-            self.touch_cached_blob(&blob_path);
-        }
-        self.enforce_cache_cap_protecting(Some(&blob_path));
-
-        let visual_files = visual_bundle.map(|b| b.files).unwrap_or_default();
+        let Prepared { partial, visuals: visual_files, audio: mut prepared_audio } = prepared;
+        let mut prepared_sound_gen = sound_gen;
 
         // Atomically verify epoch, peer identity, policy, AND `sound_gen`, then mount into
         // `VirtualVpkBank`, release the matching sync gate, and update `peers_by_hero` under a
@@ -2009,22 +1907,14 @@ impl GlamourEngine {
                 let is_hidden = is_peer_hidden(&st.settings, &peer_rec.peer_id);
                 let is_direct = st.mount_mode.as_deref() == Some("direct");
                 let use_decoupled_audio = peer_rec.descriptor.audio_layer.is_some();
-                let allow_vis = policy.visuals_allowed && !visual_files.is_empty();
+                let wants_visual = policy.visuals_allowed && !visual_files.is_empty();
+                let allow_vis = visual_available && wants_visual;
+                let visual_deferred = wants_visual && !visual_available;
                 let allow_aud =
                     !use_decoupled_audio && policy.audio_allowed && !prepared_audio.is_empty();
-                let after_map_load = st.in_match
-                    && !st.in_hideout_during_match
-                    && st.current_map.as_deref().is_some_and(|m| m != "dl_hideout");
-                let wants_late_audio_rotation = allow_aud
-                    && !is_direct
-                    && (after_map_load
-                        || self.bank.was_hero_audio_read(hero_slug)
-                        || self.bank.was_hero_visual_read(hero_slug));
-                let target_mount_sg = if wants_late_audio_rotation {
-                    (st.sound_gen + 1) % NUM_ROTATING_GENS
-                } else {
-                    st.sound_gen
-                };
+                let mut wanted = self.audio_selection(&st);
+                wanted.insert(hero_slug.into(), expected_sha256.into());
+                let target_mount_sg = if allow_aud { self.sound_target(&st, &wanted) } else { st.sound_gen };
 
                 if allow_aud && prepared_sound_gen != target_mount_sg
                     && vo_fallbacks.is_empty()
@@ -2061,6 +1951,8 @@ impl GlamourEngine {
                             "Hidden".into()
                         } else if policy.cache_only_skin {
                             "Prefer Local".into()
+                        } else if visual_deferred {
+                            "Vanilla fallback".into()
                         } else {
                             "Loaded".into()
                         };
@@ -2070,15 +1962,17 @@ impl GlamourEngine {
                     self.broadcast_snapshot();
                     return Ok(true);
                 } else {
-                    let rotated_to_sg = if wants_late_audio_rotation {
-                        let next_sg = advance_sound_gen(&mut st);
-                        Some(next_sg)
-                    } else {
-                        None
-                    };
+                    let rotated_to_sg = (target_mount_sg != st.sound_gen).then_some(target_mount_sg);
+                    if allow_aud {
+                        self.record_sound(&mut st, target_mount_sg, wanted);
+                        if let Some(reader) = self.peer_sound_reader(&blob_path, raw_vpk_bytes) {
+                            self.bank.register_peer_audio_source(hero_slug, reader);
+                        }
+                    }
                     let mount_sound_gen = st.sound_gen;
                     debug_assert!(!allow_aud || prepared_sound_gen == mount_sound_gen);
                     if allow_vis {
+                        st.model_history.insert((hero_slug.into(), next_model_gen), expected_sha256.into());
                         st.model_gen.insert(hero_slug.to_string(), next_model_gen);
                     }
                     if allow_aud && !vo_fallbacks.is_empty() {
@@ -2086,7 +1980,7 @@ impl GlamourEngine {
                             .register_vanilla_fallbacks(hero_slug, &vo_fallbacks);
                     }
                     let mut final_files = BTreeMap::new();
-                    if allow_vis {
+                    if allow_vis && (early.is_none() || !allow_aud) {
                         final_files.extend(visual_files);
                     }
                     if allow_aud {
@@ -2111,8 +2005,12 @@ impl GlamourEngine {
                     // that immediately serves the newly mounted modded bytes cannot set
                     // `was_hero_visual_read(hero_slug) = true` and falsely mark the peer missed.
                     let already_read = allow_vis && self.bank.was_hero_visual_read(hero_slug);
-                    let mounted = if allow_vis {
+                    let mounted = if allow_vis && (early.is_none() || !allow_aud) {
                         let mut next = HeroActiveState::from_files(label, mount_sound_gen, final_files);
+                        // Reads served between the two stages still count for this peer.
+                        if let Some(flag) = &early_read_flag {
+                            next.visual_used = flag.clone();
+                        }
                         if preserve_audio
                             && rotated_to_sg.is_none()
                             && let Some(active) = self.bank.active_hero_state(hero_slug)
@@ -2143,13 +2041,15 @@ impl GlamourEngine {
                     }
 
                     let gate_missed = gate_guard.complete();
-                    let missed = !is_direct && allow_vis && (gate_missed || already_read);
+                    let missed = early.unwrap_or(!is_direct && allow_vis && (gate_missed || already_read));
                     let final_status = if is_hidden {
                         "Hidden"
                     } else if is_direct {
                         STATIC_MODE_NEEDS_WINFSP
                     } else if missed {
                         "Vanilla fallback"
+                    } else if partial || visual_deferred {
+                        "Loaded (partial)"
                     } else {
                         "Loaded"
                     };
@@ -2195,14 +2095,28 @@ impl GlamourEngine {
 
             if let Some(target_sg) = need_audio_regen {
                 attempts += 1;
+                let Some(source) = peer_vpk.as_ref() else {
+                    if early.is_some() {
+                        self.keep_early_visuals(req_epoch, peer_id, descriptor_sha256, hero_slug, "Vanilla fallback");
+                        return Ok(true);
+                    }
+                    self.mark_peer_status_guarded(req_epoch, peer_id, descriptor_sha256, hero_slug, "Vanilla fallback", false);
+                    let _ = gate_guard.complete();
+                    self.broadcast_snapshot();
+                    return Ok(false);
+                };
                 match self.rebuild_legacy_peer_audio(
-                    hero_slug, &peer_vpk, &vo_roots, target_sg, &mut vo_fallbacks,
+                    hero_slug, source, &vo_roots, target_sg, &mut vo_fallbacks,
                 ) {
                     Ok(clean) => {
                         prepared_audio = clean;
                         prepared_sound_gen = target_sg;
                     }
                     Err(e) => {
+                        if early.is_some() {
+                            self.keep_early_visuals(req_epoch, peer_id, descriptor_sha256, hero_slug, "Blocked: Safety");
+                            return Err(e);
+                        }
                         self.mark_peer_status_guarded(
                             req_epoch,
                             peer_id,
@@ -2218,6 +2132,32 @@ impl GlamourEngine {
                 }
             }
         }
+    }
+
+    /// The audio stage failed after the visual stage mounted. The visuals stay in the bank,
+    /// so the record keeps counting as mounted for generation rotation and crash attribution.
+    fn keep_early_visuals(
+        &self,
+        req_epoch: Option<u64>,
+        peer_id: Option<&str>,
+        descriptor_sha256: Option<&str>,
+        hero_slug: &str,
+        reason: &str,
+    ) {
+        let mut st = self.state.write().unwrap();
+        if Self::matches_epoch_and_peer(&st, req_epoch, peer_id, descriptor_sha256, hero_slug)
+            && let Some(p) = st.peers_by_hero.get_mut(hero_slug)
+        {
+            p.verified = true;
+            p.mounted_in_bank = true;
+            p.audio_status = Some(reason.into());
+            if p.status == "Loaded" {
+                p.status = "Loaded (partial)".into();
+            }
+        }
+        drop(st);
+        self.update_crash_sentinel();
+        self.broadcast_snapshot();
     }
 
     fn matches_audio_layer(
@@ -2524,20 +2464,9 @@ impl GlamourEngine {
                 }
 
                 let is_direct = st.mount_mode.as_deref() == Some("direct");
-                let after_map_load = st.in_match
-                    && !st.in_hideout_during_match
-                    && st.current_map.as_deref().is_some_and(|m| m != "dl_hideout");
-                let wants_rotation = !is_direct
-                    && (after_map_load
-                        || self.bank.was_hero_audio_read(hero_slug)
-                        || self.bank.was_hero_visual_read(hero_slug)
-                        || peer_rec.mounted_in_bank
-                        || peer_rec.verified);
-                let target_mount_sg = if wants_rotation {
-                    (st.sound_gen + 1) % NUM_ROTATING_GENS
-                } else {
-                    st.sound_gen
-                };
+                let mut wanted = self.audio_selection(&st);
+                wanted.insert(hero_slug.into(), expected_audio_sha256.into());
+                let target_mount_sg = self.sound_target(&st, &wanted);
 
                 if prepared_sound_gen != target_mount_sg
                     && vo_fallbacks.is_empty()
@@ -2559,11 +2488,11 @@ impl GlamourEngine {
                         return Ok(false);
                     }
                 } else {
-                    let rotated_to_sg = if wants_rotation {
-                        Some(advance_sound_gen(&mut st))
-                    } else {
-                        None
-                    };
+                    let rotated_to_sg = (target_mount_sg != st.sound_gen).then_some(target_mount_sg);
+                    self.record_sound(&mut st, target_mount_sg, wanted);
+                    if let Some(reader) = self.peer_sound_reader(&blob_path, raw_vpk_bytes) {
+                        self.bank.register_peer_audio_source(hero_slug, reader);
+                    }
                     let mount_sound_gen = st.sound_gen;
                     debug_assert!(prepared_sound_gen == mount_sound_gen);
                     if !vo_fallbacks.is_empty() {
@@ -2843,104 +2772,27 @@ impl GlamourEngine {
         expected_sha256: &str,
         raw_vpk_bytes: &[u8],
     ) -> Result<bool> {
-        let actual = sha256_hex(raw_vpk_bytes);
-        if actual != expected_sha256 {
+        if sha256_hex(raw_vpk_bytes) != expected_sha256 {
             return Ok(false);
         }
-        let Ok(peer_vpk) = VpkArchive::open_untrusted_inline_from_bytes(
-            raw_vpk_bytes.to_vec(),
-            MAX_UNTRUSTED_VPK_BYTES,
-        ) else {
-            return Ok(false);
+        self.prepare_unmounted(hero_slug, expected_sha256, raw_vpk_bytes, false)
+    }
+
+    pub(crate) fn warm_cached_peer(&self, slug: &str, sha: &str) {
+        if let Some(bytes) = self.read_verified_blob(sha) {
+            let _ = self.prepare_unmounted(slug, sha, &bytes, true);
+        }
+    }
+
+    fn prepare_unmounted(&self, hero_slug: &str, expected_sha256: &str, raw_vpk_bytes: &[u8], cached: bool) -> Result<bool> {
+        let (sg, mg) = {
+            let st = self.state.read().unwrap();
+            (st.sound_gen, self.model_target(&st, hero_slug, expected_sha256).unwrap_or_default())
         };
-        let Some(hero_info) = self.catalog.get(hero_slug) else {
-            return Ok(false);
-        };
-
-        let mut check_files = BTreeMap::new();
-        let mut stock_sound_lookup = BTreeMap::new();
-        let mut raw_audio_files = BTreeMap::new();
-
-        let visual_roots = self.visual_only_roots_for(hero_info);
-        match remap_hero_mod(&self.stock, &peer_vpk, &visual_roots, 0) {
-            Ok(b) => check_files.extend(b.files),
-            Err(_) => return Ok(false),
-        }
-        let vo_roots = self.vo_audio_roots_for(hero_info);
-        if vo_roots.vo_soundevents_c.is_some() || vo_roots.hero_soundevents_c.is_some() {
-            match remap_hero_mod(&self.stock, &peer_vpk, &vo_roots, 0) {
-                Ok(b) => {
-                    check_files.extend(b.files.clone());
-                    raw_audio_files.extend(b.files);
-                }
-                Err(_) => return Ok(false),
-            }
-        }
-        if let Some(plan) = self.sound_plans.get(hero_slug) {
-            match plan.materialize_mod_overrides(0, &peer_vpk) {
-                Ok((files, _)) => {
-                    stock_sound_lookup = plan.stock_sound_lookup(0, &files);
-                    check_files.extend(files.clone());
-                    raw_audio_files.extend(files);
-                }
-                Err(_) => return Ok(false),
-            }
-        }
-        if check_files.is_empty() {
+        if let Err(reason) = self.prepare_layers(hero_slug, expected_sha256, raw_vpk_bytes, sg, mg, cached, |_| Ok(())) {
+            eprintln!("[glamour-prefetch] hero={hero_slug} {reason}");
             return Ok(false);
         }
-
-        let stock_model = hero_info
-            .roots
-            .model_vmdl_c
-            .as_deref()
-            .and_then(|p| self.stock.read_entry(p).ok());
-        let report = validate_hero_files(
-            &self.policy,
-            &check_files,
-            stock_model.as_deref(),
-            Some(&self.stock),
-            Some(&stock_sound_lookup),
-        );
-        if !report.passed {
-            return Ok(false);
-        }
-        if !raw_audio_files.is_empty() && self.disarm_peer_audio_map(raw_audio_files).is_err() {
-            return Ok(false);
-        }
-
-        let blob_path = self.cached_blob_path(expected_sha256);
-        if let Some(parent) = blob_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let existing_valid = blob_path.is_file()
-            && std::fs::read(&blob_path)
-                .ok()
-                .is_some_and(|existing| sha256_hex(&existing) == expected_sha256);
-        if !existing_valid {
-            let seq = PEER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp = blob_path.with_file_name(format!(
-                "{expected_sha256}.vpk.tmp.{}.{seq}",
-                std::process::id()
-            ));
-            let write_res = (|| -> std::io::Result<()> {
-                let mut f = File::create(&tmp)?;
-                f.write_all(raw_vpk_bytes)?;
-                f.sync_all()?;
-                Ok(())
-            })();
-            if let Err(e) = write_res {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e.into());
-            }
-            if let Err(e) = std::fs::rename(&tmp, &blob_path) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e.into());
-            }
-        } else {
-            self.touch_cached_blob(&blob_path);
-        }
-        self.enforce_cache_cap_protecting(Some(&blob_path));
         eprintln!(
             "[glamour-prefetch] cached verified unconfirmed blob hero={hero_slug} sha={} ({} bytes, not mounted)",
             short_prefix(expected_sha256, 8),
@@ -3005,7 +2857,7 @@ impl GlamourEngine {
                 let name = e.file_name();
                 let name_str = name.to_str()?;
                 // Skip in-flight temporary files so concurrent writes are never deleted.
-                if name_str.contains(".tmp") || !name_str.ends_with(".vpk") {
+                if name_str.contains(".tmp") || !(name_str.ends_with(".vpk") || name_str.ends_with(".prepared")) {
                     return None;
                 }
                 let meta = e.metadata().ok()?;
@@ -3058,5 +2910,314 @@ impl GlamourEngine {
                 }
             }
         }
+    }
+}
+
+type PeerFiles = BTreeMap<String, Vec<u8>>;
+const PEER_PIPELINE: u32 = glamour_vrf::remap::BANK_LAYOUT_VERSION;
+const PREPARED_LIMIT: usize = 512 * 1024 * 1024;
+
+#[derive(Clone, Default)]
+struct Prepared {
+    partial: bool,
+    visuals: PeerFiles,
+    audio: PeerFiles,
+}
+
+impl Prepared {
+    fn size(&self) -> usize {
+        self.visuals.values().chain(self.audio.values()).map(Vec::len).sum()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PreparedCache {
+    entries: std::collections::VecDeque<(String, std::sync::Arc<Prepared>)>,
+    verified: HashMap<PathBuf, (SystemTime, u64)>,
+    scope: Option<String>,
+    writer: Option<std::sync::mpsc::SyncSender<(String, std::sync::Arc<Prepared>, PathBuf)>>,
+}
+
+impl GlamourEngine {
+    /// Identifies everything a prepared entry depends on besides the peer blob: the build
+    /// that validated it, the safety policy and the indexed stock game files.
+    fn prepared_scope(&self) -> String {
+        use sha2::Digest;
+        let mut cache = self.prepared.lock().unwrap();
+        if let Some(scope) = &cache.scope {
+            return scope.clone();
+        }
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(env!("CARGO_PKG_VERSION"));
+        hasher.update(format!("{:?}", self.policy));
+        for (path, entry) in &self.stock.entries {
+            hasher.update(path);
+            hasher.update([0]);
+            hasher.update(entry.crc32.to_le_bytes());
+            hasher.update(entry.entry_length.to_le_bytes());
+            hasher.update(entry.archive_index.to_le_bytes());
+            hasher.update(entry.entry_offset.to_le_bytes());
+        }
+        let scope = crate::identity::to_hex(&hasher.finalize()[..8]);
+        cache.scope = Some(scope.clone());
+        scope
+    }
+
+    fn remember_prepared(&self, key: &str, data: std::sync::Arc<Prepared>) {
+        if data.size() > PREPARED_LIMIT {
+            return;
+        }
+        let mut cache = self.prepared.lock().unwrap();
+        cache.entries.retain(|(k, _)| k != key);
+        cache.entries.push_back((key.into(), data));
+        while cache.entries.len() > 16
+            || cache.entries.iter().map(|(_, p)| p.size()).sum::<usize>() > PREPARED_LIMIT
+        {
+            cache.entries.pop_front();
+        }
+    }
+
+    fn read_prepared(&self, key: &str) -> Option<Prepared> {
+        let hit = self.prepared.lock().unwrap().entries.iter()
+            .find(|(k, _)| k == key).map(|(_, p)| p.clone());
+        if let Some(p) = hit {
+            return Some((*p).clone());
+        }
+        let path = self.cache_dir.join("blobs").join(key);
+        if std::fs::metadata(&path).ok()?.len() > (PREPARED_LIMIT + 4 * 1024 * 1024) as u64 {
+            return None;
+        }
+        let raw = std::fs::read(&path).ok()?;
+        let (sig, body) = raw.split_at_checked(128)?;
+        if !crate::identity::DeviceIdentity::verify_signature(
+            &self.identity.pub_key_hex, 0, key, &sha256_hex(body), std::str::from_utf8(sig).ok()?,
+        ) {
+            return None;
+        }
+        let end = body.iter().position(|&b| b == b'\n')?;
+        let index: Vec<(bool, String, usize)> = serde_json::from_slice(&body[..end]).ok()?;
+        let mut bytes = &body[end + 1..];
+        let mut data = Prepared::default();
+        for (audio, path, size) in index {
+            let (file, tail) = bytes.split_at_checked(size)?;
+            bytes = tail;
+            let files = if audio { &mut data.audio } else { &mut data.visuals };
+            files.insert(path, file.to_vec());
+        }
+        if !bytes.is_empty() {
+            return None;
+        }
+        self.touch_cached_blob(&path);
+        self.remember_prepared(key, std::sync::Arc::new(data.clone()));
+        Some(data)
+    }
+
+    /// Removes prepared temp files left behind by a process that died mid-write.
+    fn sweep_prepared_temp_files(&self) {
+        let Ok(dir) = std::fs::read_dir(self.cache_dir.join("blobs")) else { return };
+        let own = std::process::id().to_string();
+        for entry in dir.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let mut parts = name.rsplitn(4, '.');
+            let (Some(seq), Some(pid), Some("tmp"), Some(stem)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if stem.starts_with('v') && seq.parse::<u64>().is_ok() && pid.parse::<u32>().is_ok() && pid != own {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    pub(super) fn start_prepared_writer(self: &std::sync::Arc<Self>) {
+        self.sweep_prepared_temp_files();
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        self.prepared.lock().unwrap().writer = Some(tx);
+        let weak = std::sync::Arc::downgrade(self);
+        std::thread::spawn(move || {
+            for (key, data, blob) in rx {
+                let Some(engine) = weak.upgrade() else { break };
+                if !blob.exists() {
+                    continue;
+                }
+                if let Err(e) = engine.save_prepared(&key, &data) {
+                    eprintln!("[glamour-peer] prepared cache write failed {e}");
+                }
+                engine.enforce_cache_cap_protecting(Some(&blob));
+            }
+        });
+    }
+
+    fn save_prepared(&self, key: &str, data: &Prepared) -> std::io::Result<()> {
+        if data.size() > PREPARED_LIMIT {
+            return Ok(());
+        }
+        let path = self.cache_dir.join("blobs").join(key);
+        let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), PEER_TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let index: Vec<_> = data.visuals.iter().map(|(p,b)| (false,p,b.len()))
+            .chain(data.audio.iter().map(|(p,b)| (true,p,b.len()))).collect();
+        let mut body = Vec::with_capacity(data.size() + 256 * 1024);
+        serde_json::to_writer(&mut body, &index)?;
+        body.push(b'\n');
+        for file in data.visuals.values().chain(data.audio.values()) {
+            body.extend_from_slice(file);
+        }
+        let (_, sig) = self.identity.sign_request_at(0, key, &sha256_hex(&body));
+        let result = (|| {
+            let mut f = File::create_new(&tmp)?;
+            f.write_all(sig.as_bytes())?;
+            f.write_all(&body)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
+        result
+    }
+
+    pub(crate) fn read_verified_blob(&self, sha: &str) -> Option<Vec<u8>> {
+        let path = self.cached_blob_path(sha);
+        let mut file = File::open(&path).ok()?;
+        let meta = file.metadata().ok()?;
+        if meta.len() > MAX_UNTRUSTED_VPK_BYTES as u64 {
+            return None;
+        }
+        let stamp = (meta.modified().ok()?, meta.len());
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        std::io::Read::read_to_end(&mut file, &mut bytes).ok()?;
+        if self.prepared.lock().unwrap().verified.get(&path) != Some(&stamp)
+            && sha256_hex(&bytes) != sha
+        {
+            return None;
+        }
+        if file.metadata().ok()?.modified().ok()? != stamp.0 || bytes.len() as u64 != stamp.1 {
+            return None;
+        }
+        let mut cache = self.prepared.lock().unwrap();
+        if cache.verified.len() >= 256 {
+            cache.verified.clear();
+        }
+        cache.verified.insert(path, stamp);
+        Some(bytes)
+    }
+}
+
+type PreparedLayers = (Prepared, BTreeMap<String, String>, Option<VpkArchive>);
+
+impl GlamourEngine {
+    pub(crate) fn apply_cached_peer(&self, epoch: u64, peer: Option<&str>, descriptor: &str, slug: &str, sha: &str) -> Option<Result<bool>> {
+        let bytes = self.read_verified_blob(sha)?;
+        Some(self.apply_downloaded_peer_mod_inner(Some(epoch), peer, Some(descriptor), slug, sha, &bytes, true))
+    }
+
+    fn persist_peer(&self, expected_sha256: &str, raw_vpk_bytes: &[u8]) -> Result<()> {
+        let blob_path = self.cached_blob_path(expected_sha256);
+        if let Some(parent) = blob_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let existing_valid = self.read_verified_blob(expected_sha256).is_some();
+        if !existing_valid {
+            let seq = PEER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = blob_path.with_file_name(format!(
+                "{expected_sha256}.vpk.tmp.{}.{seq}",
+                std::process::id()
+            ));
+            let write_res = (|| -> std::io::Result<()> {
+                let mut f = File::create(&tmp)?;
+                f.write_all(raw_vpk_bytes)?;
+                f.sync_all()?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+            if let Err(e) = std::fs::rename(&tmp, &blob_path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+        } else {
+            self.touch_cached_blob(&blob_path);
+        }
+        self.enforce_cache_cap_protecting(Some(&blob_path));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_layers(
+        &self, slug: &str, sha: &str, bytes: &[u8], sg: u8, mg: u8, cached: bool,
+        mount: impl FnOnce(&PeerFiles) -> std::result::Result<(), &'static str>,
+    ) -> std::result::Result<PreparedLayers, &'static str> {
+        const CORRUPT: &str = "Blocked: Corrupt VPK";
+        const UNSAFE: &str = "Blocked: Safety";
+        let hero = self.catalog.get(slug).ok_or(CORRUPT)?;
+        let key = format!("v{PEER_PIPELINE}-{}-{sha}-{}-{mg}.prepared", self.prepared_scope(), hero.slug);
+        if let Some(mut data) = self.read_prepared(&key) {
+            mount(&data.visuals)?;
+            retarget_static_audio(slug, sg, &mut data.audio);
+            if !cached {
+                self.persist_peer(sha, bytes).map_err(|_| "Vanilla fallback")?;
+            }
+            return Ok((data, BTreeMap::new(), None));
+        }
+        let corrupt = |stage: &str, error: &dyn std::fmt::Display| {
+            eprintln!("[glamour-peer] hero={slug} {stage} failed: {error}");
+            CORRUPT
+        };
+        let vpk = VpkArchive::open_untrusted_inline_from_slice(bytes, MAX_UNTRUSTED_VPK_BYTES)
+            .map_err(|e| corrupt("parse", &e))?;
+        let bundle = glamour_vrf::remap::remap_with_catalog(&self.stock, &vpk, &self.visual_only_roots_for(hero), mg, Some(&self.catalog))
+            .map_err(|e| corrupt("visual remap", &e))?;
+        let partial = !bundle.dropped_visuals.is_empty();
+        if partial {
+            eprintln!("[glamour-peer] hero={slug} visual slots exceeded {:?}", bundle.dropped_visuals);
+        }
+        let visuals = bundle.files;
+        let stock = hero.roots.model_vmdl_c.as_deref().and_then(|p| self.stock.read_entry(p).ok());
+        let report = validate_hero_files(&self.policy, &visuals, stock.as_deref(), Some(&self.stock), None);
+        if !report.passed {
+            eprintln!("[glamour-peer] hero={slug} visual violations={:?}", report.violations);
+            return Err(UNSAFE);
+        }
+        mount(&visuals)?;
+        let vo = remap_hero_mod(&self.stock, &vpk, &self.vo_audio_roots_for(hero), sg)
+            .map_err(|e| corrupt("voice remap", &e))?;
+        let mut audio = vo.files;
+        let mut lookup = BTreeMap::new();
+        if let Some(plan) = self.sound_plans.get(slug) {
+            let (files, _) = plan.materialize_mod_overrides(sg, &vpk).map_err(|e| corrupt("sound remap", &e))?;
+            lookup = plan.stock_sound_lookup(sg, &files);
+            audio.extend(files);
+        }
+        if audio.is_empty() && visuals.is_empty() {
+            return Err(CORRUPT);
+        }
+        if audio.values().map(Vec::len).sum::<usize>() > self.policy.max_bundle_bytes.saturating_sub(report.total_bytes) {
+            return Err(UNSAFE);
+        }
+        let report = validate_hero_files(&self.policy, &audio, None, Some(&self.stock), Some(&lookup));
+        if !report.passed {
+            eprintln!("[glamour-peer] hero={slug} audio violations={:?}", report.violations);
+            return Err(UNSAFE);
+        }
+        let audio = self.disarm_peer_audio_map(audio).map_err(|_| UNSAFE)?;
+        if !cached {
+            self.persist_peer(sha, bytes).map_err(|_| "Vanilla fallback")?;
+        }
+        let data = Prepared { partial, visuals, audio };
+        if !partial && vo.slot_stock_fallbacks.is_empty() && data.audio.keys().all(|p| p.ends_with(".vsnd_c")) {
+            let prepared = std::sync::Arc::new(data.clone());
+            self.remember_prepared(&key, prepared.clone());
+            if let Some(writer) = &self.prepared.lock().unwrap().writer
+                && writer.try_send((key, prepared, self.cached_blob_path(sha))).is_err()
+            {
+                eprintln!("[glamour-peer] hero={slug} prepared disk queue full");
+            }
+        }
+        Ok((data, vo.slot_stock_fallbacks, Some(vpk)))
     }
 }

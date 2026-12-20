@@ -573,12 +573,35 @@ enum HeroSyncOutcome {
     Blocked,
     SkippedTooBig,
     Cancelled,
+    RateLimited,
     Failed,
+}
+
+impl HeroSyncOutcome {
+    fn with_audio_fallback(self, fallback: Self) -> Self {
+        match fallback {
+            Self::Published | Self::Cancelled => fallback,
+            _ => self,
+        }
+    }
+}
+
+// A cache miss can also mean a transient read error. Confirm a bad digest before eviction.
+fn evict_if_corrupt(path: &std::path::Path, sha: &str) {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else { return };
+    let mut digest = Sha256::new();
+    if std::io::copy(&mut file.take(MAX_UNTRUSTED_VPK_BYTES as u64 + 1), &mut digest).is_ok()
+        && to_hex(&digest.finalize()) != sha
+    {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 enum UploadAttemptOutcome {
     Uploaded(Option<ModIndexEntry>),
     Cancelled,
+    RateLimited,
     Failed,
 }
 
@@ -587,7 +610,20 @@ enum AudioLayerPublishOutcome {
     Blocked,
     SkippedTooBig,
     Cancelled,
+    RateLimited,
     Failed,
+}
+
+impl HeroSyncOutcome {
+    fn failure_message(self) -> Option<&'static str> {
+        match self {
+            Self::RateLimited => Some("Upload rate limited. Retry later."),
+            Self::SkippedTooBig => Some("Layer exceeds 160 MiB."),
+            Self::Blocked => Some("Blocked by the server."),
+            Self::Failed => Some("Upload failed. Retry sync."),
+            _ => None,
+        }
+    }
 }
 
 struct InFlightHeroUpload {
@@ -1265,6 +1301,7 @@ impl SyncClient {
         let cancelled_cnt = Arc::new(AtomicUsize::new(0));
         let skipped_cnt = Arc::new(AtomicUsize::new(0));
         let failed_cnt = Arc::new(AtomicUsize::new(0));
+        let errors = Arc::new(Mutex::new(Vec::new()));
         self.engine.set_sync_progress(Some(UiSyncProgress {
             active: true,
             completed: 0,
@@ -1299,6 +1336,7 @@ impl SyncClient {
             let cancelled_arc = Arc::clone(&cancelled_cnt);
             let skipped_arc = Arc::clone(&skipped_cnt);
             let failed_arc = Arc::clone(&failed_cnt);
+            let errors = errors.clone();
             let batch_rx_clone = batch_cancel_rx.clone();
             let display_label = loadout.display_name();
             handles.push(tokio::spawn(async move {
@@ -1310,6 +1348,9 @@ impl SyncClient {
                         .sync_single_hero_loadout(&base, &lib_arc, &slug, &loadout, None)
                         .await
                 };
+                if let Some(reason) = outcome.failure_message() {
+                    errors.lock().unwrap().push(format!("{slug} — {reason}"));
+                }
                 match outcome {
                     HeroSyncOutcome::Published => {
                         published_arc.fetch_add(1, Ordering::SeqCst);
@@ -1323,7 +1364,7 @@ impl SyncClient {
                     HeroSyncOutcome::Blocked | HeroSyncOutcome::SkippedTooBig => {
                         skipped_arc.fetch_add(1, Ordering::SeqCst);
                     }
-                    HeroSyncOutcome::Failed => {
+                    HeroSyncOutcome::Failed | HeroSyncOutcome::RateLimited => {
                         failed_arc.fetch_add(1, Ordering::SeqCst);
                     }
                 }
@@ -1353,6 +1394,12 @@ impl SyncClient {
         let skip_cnt = skipped_cnt.load(Ordering::SeqCst);
         let fail_cnt = failed_cnt.load(Ordering::SeqCst);
         let superseded = self.batch_sync_gen.load(Ordering::Acquire) != my_gen;
+        if !superseded && !errors.lock().unwrap().is_empty() {
+            self.engine.set_sync_progress(Some(UiSyncProgress {
+                active: false, completed: pub_cnt, total,
+                label: Some(format!("Sync failed for {}", errors.lock().unwrap().join(", "))),
+            }));
+        }
         let mut details = Vec::new();
         if fail_cnt > 0 {
             details.push(format!("{fail_cnt} failed"));
@@ -1419,7 +1466,7 @@ impl SyncClient {
                 label: Some(format!("Syncing {}...", loadout.display_name())),
             }));
         }
-        let _ = self
+        let outcome = self
             .sync_single_hero_loadout(
                 &base_url,
                 &lib,
@@ -1428,6 +1475,15 @@ impl SyncClient {
                 report_single.then_some(my_single_gen),
             )
             .await;
+        drop(_progress_guard);
+        if report_single && self.single_sync_gen.load(Ordering::Acquire) == my_single_gen
+            && let Some(reason) = outcome.failure_message()
+        {
+            self.engine.set_sync_progress(Some(UiSyncProgress {
+                active: false, completed: 0, total: 1,
+                label: Some(format!("Sync failed for {hero_slug} — {reason}")),
+            }));
+        }
     }
 
     async fn sync_single_hero_loadout(
@@ -1481,10 +1537,11 @@ impl SyncClient {
                 if split_audio.is_some() && outcome != HeroSyncOutcome::Cancelled {
                     let mut audio_only = loadout.clone();
                     audio_only.skin = None;
-                    return self.publish_primary(
+                    let fallback = self.publish_primary(
                         base_url, lib, slug, &audio_only, slice_key, report_part_progress_gen,
                         cancel_rx, None,
                     ).await;
+                    return outcome.with_audio_fallback(fallback);
                 }
                 return outcome;
             }
@@ -1510,6 +1567,7 @@ impl SyncClient {
             AudioLayerPublishOutcome::Blocked => HeroSyncOutcome::Blocked,
             AudioLayerPublishOutcome::SkippedTooBig => HeroSyncOutcome::SkippedTooBig,
             AudioLayerPublishOutcome::Cancelled => HeroSyncOutcome::Cancelled,
+            AudioLayerPublishOutcome::RateLimited => HeroSyncOutcome::RateLimited,
             AudioLayerPublishOutcome::Failed => HeroSyncOutcome::Failed,
         }
     }
@@ -1886,6 +1944,7 @@ impl SyncClient {
                 );
                 HeroSyncOutcome::Cancelled
             }
+            UploadAttemptOutcome::RateLimited => HeroSyncOutcome::RateLimited,
             UploadAttemptOutcome::Failed => HeroSyncOutcome::Failed,
         }
     }
@@ -2154,6 +2213,7 @@ impl SyncClient {
                 AudioLayerPublishOutcome::Published(layer)
             }
             UploadAttemptOutcome::Cancelled => AudioLayerPublishOutcome::Cancelled,
+            UploadAttemptOutcome::RateLimited => AudioLayerPublishOutcome::RateLimited,
             UploadAttemptOutcome::Failed => AudioLayerPublishOutcome::Failed,
         }
     }
@@ -2268,7 +2328,7 @@ impl SyncClient {
             .await
         {
             UploadAttemptOutcome::Uploaded(entry) => Some(entry),
-            UploadAttemptOutcome::Cancelled | UploadAttemptOutcome::Failed => None,
+            UploadAttemptOutcome::Cancelled | UploadAttemptOutcome::Failed | UploadAttemptOutcome::RateLimited => None,
         }
     }
 
@@ -2347,6 +2407,9 @@ impl SyncClient {
                         "[glamour-sync] upload_slice({hero_slug}, {}) failed HTTP {status}: {body}",
                         short_prefix(sha256, 12)
                     );
+                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                        return UploadAttemptOutcome::RateLimited;
+                    }
                     return UploadAttemptOutcome::Failed;
                 }
                 Err(e) if attempt + 1 < UPLOAD_MAX_ATTEMPTS => {
@@ -2503,6 +2566,9 @@ impl SyncClient {
                         "[glamour-sync] multipart init({hero_slug}, {}) failed HTTP {status}: {body}",
                         short_prefix(sha256, 12)
                     );
+                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                        return UploadAttemptOutcome::RateLimited;
+                    }
                     return UploadAttemptOutcome::Failed;
                 }
                 Err(e) if attempt + 1 < UPLOAD_MAX_ATTEMPTS => {
@@ -2662,6 +2728,9 @@ impl SyncClient {
                             &encoded_upload_id,
                         )
                         .await;
+                        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                            return UploadAttemptOutcome::RateLimited;
+                        }
                         return UploadAttemptOutcome::Failed;
                     }
                     Err(e) if part_attempt + 1 < UPLOAD_MAX_ATTEMPTS => {
@@ -2814,6 +2883,9 @@ impl SyncClient {
                     );
                     self.abort_multipart_upload(base_clean, sha256, &upload_id, &encoded_upload_id)
                         .await;
+                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                        return UploadAttemptOutcome::RateLimited;
+                    }
                     return UploadAttemptOutcome::Failed;
                 }
                 Err(e) if comp_attempt + 1 < UPLOAD_MAX_ATTEMPTS => {
@@ -3277,6 +3349,7 @@ impl SyncClient {
                                                     &peers,
                                                     deadline,
                                                 );
+                                            self.warm_room_blobs(match_epoch, &peers);
                                             if !needed.is_empty() {
                                                 let client = self.clone();
                                                 let base = base_url.clone();
@@ -3389,7 +3462,7 @@ impl SyncClient {
             .server_url
             .trim_end_matches('/')
             .to_string();
-        self.download_bounded(raw_url, &base_url, MAX_DIRECT_SLICE_BYTES)
+        self.download_bounded(raw_url, &base_url, MAX_DIRECT_SLICE_BYTES, None)
             .await
             .map(|(buf, _sha)| buf)
             .map_err(|e| e.to_legacy_string())
@@ -3400,6 +3473,7 @@ impl SyncClient {
         raw_url: &str,
         configured_server_url: &str,
         max_bytes: usize,
+        expected_wire_sha: Option<&str>,
     ) -> Result<(Vec<u8>, String), DownloadFailure> {
         let validated_url = validate_download_url_with_mirrors(
             raw_url,
@@ -3414,6 +3488,12 @@ impl SyncClient {
         loop {
             let can_retry = attempt + 1 < FETCH_MAX_ATTEMPTS;
             let delay = match self.transfer_http.get(validated_url.clone()).send().await {
+                Ok(resp) if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT => {
+                    if !can_retry {
+                        return Err(DownloadFailure::HttpStatus(206));
+                    }
+                    retry_backoff_duration(attempt, None)
+                }
                 Ok(resp) if !resp.status().is_success() => {
                     if !can_retry || !is_retryable_http_status(resp.status()) {
                         return Err(DownloadFailure::HttpStatus(resp.status().as_u16()));
@@ -3421,6 +3501,9 @@ impl SyncClient {
                     retry_backoff_duration(attempt, Some(resp.headers()))
                 }
                 Ok(resp) => match Self::read_download_body(resp, max_bytes).await {
+                    Ok((_, sha)) if can_retry && expected_wire_sha.is_some_and(|expected| expected != sha) => {
+                        retry_backoff_duration(attempt, None)
+                    }
                     Err(DownloadFailure::Transport(_)) if can_retry => retry_backoff_duration(attempt, None),
                     result => return result,
                 },
@@ -3545,84 +3628,82 @@ impl SyncClient {
         expected_sha: &str,
         hero_slug: &str,
     ) -> Option<Result<PeerFetchOutcome, PeerDownloadError>> {
-        // 1. Direct blob cache (`cache_dir/blobs/<expected_sha>.vpk`), verified against SHA-256 + VPK magic.
-        let cached = self.engine.cached_blob_path(expected_sha);
-        if cached.exists() {
-            match tokio::fs::read(&cached).await {
-                Ok(bytes)
-                    if bytes.len() <= MAX_DIRECT_SLICE_BYTES
-                        && detect_payload_format(&bytes) == PayloadFormat::Vpk
-                        && sha256_hex(&bytes) == expected_sha =>
-                {
-                    self.engine.touch_cached_blob(&cached);
-                    return Some(
-                        match self
-                            .apply_peer_mod_blocking(
-                                req_epoch,
-                                peer_id.map(str::to_string),
-                                expected_sha.to_string(),
-                                hero_slug.to_string(),
-                                expected_sha.to_string(),
-                                bytes,
-                            )
-                            .await
-                        {
-                            Ok(true) => Ok(PeerFetchOutcome {
-                                source: PeerFetchSource::LocalCache,
-                                applied_sha256: expected_sha.to_string(),
-                                archive_entry: None,
-                            }),
-                            _ => Err(PeerDownloadError::EngineRejected),
-                        },
-                    );
+        let client = self.clone();
+        let peer = peer_id.map(str::to_owned);
+        let descriptor = expected_sha.to_owned();
+        let slug = hero_slug.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let apply = |sha: &str, source| {
+                let path = client.engine.cached_blob_path(sha);
+                if !path.is_file() {
+                    return None;
                 }
-                _ => {
-                    // Self-heal corrupted or truncated disk cache entry before downloading fresh bytes.
-                    let _ = tokio::fs::remove_file(&cached).await;
-                }
+                let Some(result) = client.engine.apply_cached_peer(
+                    req_epoch, peer.as_deref(), &descriptor, &slug, sha,
+                ) else {
+                    evict_if_corrupt(&path, sha);
+                    return None;
+                };
+                Some(match result {
+                    Ok(true) => Ok(PeerFetchOutcome {
+                        source, applied_sha256: sha.to_owned(), archive_entry: None,
+                    }),
+                    _ => Err(PeerDownloadError::EngineRejected),
+                })
+            };
+            if let Some(outcome) = apply(&descriptor, PeerFetchSource::LocalCache) {
+                return Some(outcome);
             }
-        }
-
-        // 2. Derived slice cache for previously extracted GameBanana ZIP / multi-hero VPKs.
-        if let Some(pointer_path) = self.derived_slice_pointer_path(expected_sha, hero_slug)
-            && pointer_path.exists()
-        {
-            if let Ok(raw_ptr) = tokio::fs::read_to_string(&pointer_path).await
-                && let Some(derived_sha) = normalize_sha256(&raw_ptr)
-            {
-                let derived_blob = self.engine.cached_blob_path(&derived_sha);
-                if let Ok(bytes) = tokio::fs::read(&derived_blob).await
-                    && bytes.len() <= MAX_DIRECT_SLICE_BYTES
-                    && detect_payload_format(&bytes) == PayloadFormat::Vpk
-                    && sha256_hex(&bytes) == derived_sha
-                {
-                    self.engine.touch_cached_blob(&derived_blob);
-                    return Some(
-                        match self
-                            .apply_peer_mod_blocking(
-                                req_epoch,
-                                peer_id.map(str::to_string),
-                                expected_sha.to_string(),
-                                hero_slug.to_string(),
-                                derived_sha.clone(),
-                                bytes,
-                            )
-                            .await
-                        {
-                            Ok(true) => Ok(PeerFetchOutcome {
-                                source: PeerFetchSource::LocalDerivedCache,
-                                applied_sha256: derived_sha,
-                                archive_entry: None,
-                            }),
-                            _ => Err(PeerDownloadError::EngineRejected),
-                        },
-                    );
-                }
+            let pointer = client.derived_slice_pointer_path(&descriptor, &slug)?;
+            let raw = std::fs::read_to_string(&pointer).ok()?;
+            let Some(sha) = normalize_sha256(&raw) else {
+                let _ = std::fs::remove_file(pointer);
+                return None;
+            };
+            let result = apply(&sha, PeerFetchSource::LocalDerivedCache);
+            if result.is_none() && matches!(client.engine.cached_blob_path(&sha).try_exists(), Ok(false)) {
+                let _ = std::fs::remove_file(pointer);
             }
-            let _ = tokio::fs::remove_file(&pointer_path).await;
-        }
+            result
+        }).await.unwrap_or(Some(Err(PeerDownloadError::EngineRejected)))
+    }
 
-        None
+    fn warm_room_blobs(&self, epoch: u64, peers: &[PeerStateWire]) -> Option<tokio::task::JoinHandle<usize>> {
+        let client = self.clone();
+        let candidates: Vec<_> = peers.iter()
+            .filter(|p| p.confirmed_hero.is_none() && p.device_id != self.engine.identity.device_id)
+            .flat_map(|p| p.mods.iter())
+            .filter_map(|(slug, d)| Some((slug.clone(), normalize_sha256(&d.slice_sha256)?)))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        Some(tokio::task::spawn_blocking(move || {
+            let mut attempted = 0;
+            for (slug, hash) in candidates {
+                if client.engine.match_epoch() != epoch {
+                    break;
+                }
+                let sha = if client.engine.cached_blob_path(&hash).is_file() {
+                    hash
+                } else if let Some(derived) = client.derived_slice_pointer_path(&hash, &slug)
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .and_then(|raw| normalize_sha256(&raw))
+                {
+                    derived
+                } else {
+                    continue;
+                };
+                let key = format!("warm-{slug}-{sha}");
+                if !client.prefetch_inflight.lock().unwrap().insert(key.clone()) {
+                    continue;
+                }
+                let _guard = PrefetchKeyGuard { set: client.prefetch_inflight.clone(), key };
+                client.engine.warm_cached_peer(&slug, &sha);
+                attempted += 1;
+            }
+            attempted
+        }))
     }
 
     /// Roster and trust changes use the same priority queue as room updates.
@@ -3861,7 +3942,7 @@ impl SyncClient {
                 .await
         } else {
             let from_gb = match self
-                .download_bounded(&primary_url, base_clean, MAX_GB_ARCHIVE_BYTES)
+                .download_bounded(&primary_url, base_clean, MAX_GB_ARCHIVE_BYTES, None)
                 .await
             {
                 Ok((raw_bytes, _)) => {
@@ -3930,7 +4011,7 @@ impl SyncClient {
         expected_sha: &str,
     ) -> Option<(Vec<u8>, String)> {
         let (wire_bytes, wire_sha) = self
-            .download_bounded(url, base_clean, MAX_DIRECT_SLICE_BYTES)
+            .download_bounded(url, base_clean, MAX_DIRECT_SLICE_BYTES, Some(expected_sha))
             .await
             .ok()?;
         if wire_sha != expected_sha {
@@ -4190,7 +4271,7 @@ impl SyncClient {
 
         // Primary source is GameBanana (direct `.vpk` or `.zip` archive).
         let primary_failure = match self
-            .download_bounded(&primary_url, base_clean, MAX_GB_ARCHIVE_BYTES)
+            .download_bounded(&primary_url, base_clean, MAX_GB_ARCHIVE_BYTES, None)
             .await
         {
             Ok((raw_bytes, _raw_sha)) => {
@@ -4310,7 +4391,7 @@ impl SyncClient {
                 "[glamour-sync] GameBanana download failed for {hero_slug} ({primary_failure:?}); trying R2 fallback {r2_url}"
             );
             match self
-                .download_bounded(&r2_url, base_clean, MAX_DIRECT_SLICE_BYTES)
+                .download_bounded(&r2_url, base_clean, MAX_DIRECT_SLICE_BYTES, Some(&expected_sha))
                 .await
             {
                 Ok((r2_bytes, r2_sha)) => {
@@ -4402,7 +4483,7 @@ impl SyncClient {
         source: PeerFetchSource,
     ) -> Result<PeerFetchOutcome, PeerDownloadError> {
         let (buf, actual_sha) = match self
-            .download_bounded(url, base_clean, MAX_DIRECT_SLICE_BYTES)
+            .download_bounded(url, base_clean, MAX_DIRECT_SLICE_BYTES, Some(expected_sha))
             .await
         {
             Ok(b) => b,
@@ -4643,9 +4724,11 @@ impl SyncClient {
                         },
                     );
                 }
-                _ => {
+                Ok(_) => {
                     let _ = tokio::fs::remove_file(&cached).await;
                 }
+                Err(_) => {}
+
             }
         }
 
@@ -4835,7 +4918,7 @@ impl SyncClient {
         }
 
         let primary_failure = match self
-            .download_bounded(&primary_url, base_clean, MAX_GB_ARCHIVE_BYTES)
+            .download_bounded(&primary_url, base_clean, MAX_GB_ARCHIVE_BYTES, None)
             .await
         {
             Ok((raw_bytes, _)) => {
@@ -4950,7 +5033,7 @@ impl SyncClient {
                 .is_r2_allowed_for_descriptor(peer_id, false, true)
         {
             match self
-                .download_bounded(&r2_url, base_clean, MAX_DIRECT_SLICE_BYTES)
+                .download_bounded(&r2_url, base_clean, MAX_DIRECT_SLICE_BYTES, Some(&expected_audio_sha))
                 .await
             {
                 Ok((r2_bytes, r2_sha)) => {
@@ -5064,7 +5147,7 @@ impl SyncClient {
         source: PeerFetchSource,
     ) -> Result<PeerFetchOutcome, PeerDownloadError> {
         let (wire_bytes, wire_sha_actual) = match self
-            .download_bounded(url, base_clean, MAX_DIRECT_SLICE_BYTES)
+            .download_bounded(url, base_clean, MAX_DIRECT_SLICE_BYTES, Some(expected_audio_sha))
             .await
         {
             Ok(pair) => pair,
@@ -5268,6 +5351,121 @@ mod upload_tests {
 
     use crate::config::GlamourSettings;
     use crate::identity::DeviceIdentity;
+
+    #[test]
+    fn audio_only_success_overrides_skin_failure() {
+        use HeroSyncOutcome::*;
+        assert_eq!(SkippedTooBig.with_audio_fallback(Published), Published);
+        assert_eq!(Blocked.with_audio_fallback(Cancelled), Cancelled);
+        assert_eq!(SkippedTooBig.with_audio_fallback(Failed), SkippedTooBig);
+    }
+
+    #[test]
+    fn cache_miss_only_evicts_proven_corruption() {
+        let path = std::env::temp_dir().join(crate::identity::random_session_token());
+        let sha = sha256_hex(b"valid");
+        std::fs::write(&path, b"valid").unwrap();
+        evict_if_corrupt(&path, &sha);
+        assert!(path.exists());
+        std::fs::write(&path, b"bad").unwrap();
+        evict_if_corrupt(&path, &sha);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn retries_partial_and_wrong_digest_with_fresh_body() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let app = Router::new().route("/v1/slices/{sha}", axum::routing::get(move || {
+            let attempt = counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match attempt {
+                    0 => (axum::http::StatusCode::PARTIAL_CONTENT, "complete"),
+                    1 => (axum::http::StatusCode::OK, "wrong"),
+                    _ => (axum::http::StatusCode::OK, "complete"),
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (engine, dir) = minimal_test_engine(&url);
+        let sha = sha256_hex(b"complete");
+        let result = SyncClient::new(engine)
+            .download_bounded(&format!("{url}/v1/slices/{sha}"), &url, 100, Some(&sha))
+            .await.unwrap();
+        assert_eq!(result, (b"complete".to_vec(), sha));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn warm_room_blobs_only_attempts_cached_unconfirmed_remote_mods() {
+        let (engine, dir) = minimal_test_engine("http://127.0.0.1");
+        let client = SyncClient::new(engine.clone());
+        let epoch = engine.match_epoch();
+        let bytes = build_vpk_v2_dir(&[], &[]).unwrap();
+        let sha = sha256_hex(&bytes);
+        let desc = HeroModDescriptor {
+            hero_slug: "drifter".into(), slice_sha256: sha.clone(),
+            source: "r2".into(), download_url: None, display_name: "test".into(),
+            byte_size: bytes.len() as u64, has_visuals: true, has_audio: false,
+            verified_sfw: true, nsfw: false, gb_mod_id: None, gb_file_id: None,
+            audio_layer: None, report_count: None,
+        };
+        let mut peers = [PeerStateWire {
+            device_id: DeviceIdentity::generate().device_id, confirmed_hero: None,
+            roster_heroes: vec!["drifter".into()], mods: BTreeMap::from([("drifter".into(), desc)]),
+        }];
+        assert_eq!(client.warm_room_blobs(epoch, &peers).unwrap().await.unwrap(), 0);
+        let path = engine.cached_blob_path(&sha);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+        assert_eq!(client.warm_room_blobs(epoch + 1, &peers).unwrap().await.unwrap(), 0);
+        assert_eq!(client.warm_room_blobs(epoch, &peers).unwrap().await.unwrap(), 1);
+        assert!(client.prefetch_inflight.lock().unwrap().is_empty());
+        assert!(engine.bank.active_hero_state("drifter").is_none());
+        peers[0].confirmed_hero = Some("drifter".into());
+        assert!(client.warm_room_blobs(epoch, &peers).is_none());
+        peers[0].confirmed_hero = None;
+        peers[0].device_id = engine.identity.device_id.clone();
+        assert!(client.warm_room_blobs(epoch, &peers).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn upload_retries_after_rate_limit() {
+        use axum::http::StatusCode;
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let times = attempts.clone();
+        let app = Router::new().route("/v1/slices/{sha}", put(move |body: Bytes| {
+            assert_eq!(&body[..], b"slice");
+            let mut times = times.lock().unwrap();
+            times.push(Instant::now());
+            let first = times.len() == 1;
+            async move {
+                if first {
+                    (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "1")], "")
+                } else {
+                    (StatusCode::OK, [("content-type", "application/json")], "{}")
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (engine, dir) = minimal_test_engine(&url);
+        let result = SyncClient::new(engine).upload_slice_with_meta(
+            &url, &sha256_hex(b"slice"), b"slice", "drifter", "test", true, false,
+        ).await;
+        assert!(result.is_some());
+        let times = attempts.lock().unwrap();
+        assert_eq!(times.len(), 2);
+        assert!(times[1] - times[0] >= Duration::from_secs(1));
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn retry_after_covers_the_worker_rate_limit_window() {

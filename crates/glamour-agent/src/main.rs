@@ -190,15 +190,11 @@ impl Drop for GameInfoGuard {
 #[cfg(not(target_os = "linux"))]
 struct WindowsMountGuard {
     session: Arc<std::sync::Mutex<glamour_vfs::windows_mount::WindowsMountSession>>,
-    refresh_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 #[cfg(not(target_os = "linux"))]
 impl Drop for WindowsMountGuard {
     fn drop(&mut self) {
-        if let Some(task) = self.refresh_task.take() {
-            task.abort();
-        }
         if let Ok(mut guard) = self.session.lock() {
             guard.teardown();
         }
@@ -738,8 +734,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let settings_path = cli.config_dir.join("settings.json");
         let mut settings = GlamourSettings::load_or_default(&settings_path);
         let cleared = settings.quarantined_hashes.len();
-        if cleared > 0 {
-            settings.quarantined_hashes.clear();
+        if cleared > 0 || !settings.crash_strikes.is_empty() {
+            settings.clear_quarantine();
             settings.save(&settings_path)?;
         }
         let sentinel_path = default_cache_dir().join("active_peers.json");
@@ -886,10 +882,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Arc::clone(&engine.bank),
             &cli.citadel_dir,
         )?;
-        let is_direct = matches!(
-            session.mode(),
-            glamour_vfs::windows_mount::WindowsMountMode::DirectMaterialized
-        );
         let mount_mode_str = match session.mode() {
             glamour_vfs::windows_mount::WindowsMountMode::WinFsp => {
                 engine.set_mount_mode("winfsp");
@@ -917,37 +909,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "direct"
             }
         };
+        // A static mount has no read notifications. Keep its initial VPK until teardown.
         let shared = Arc::new(std::sync::Mutex::new(session));
-        let refresh_task = if is_direct {
-            let mut bank_rx = engine.subscribe_bank_mutated();
-            let shared_ref = Arc::clone(&shared);
-            Some(tokio::spawn(async move {
-                while let Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) =
-                    bank_rx.recv().await
-                {
-                    // Debounce rapid burst mutations (e.g., applying a multi-hero pack).
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                    while bank_rx.try_recv().is_ok() {}
-                    let sess = Arc::clone(&shared_ref);
-                    let res = tokio::task::spawn_blocking(move || {
-                        let mut guard = sess.lock().ok()?;
-                        Some(guard.refresh_materialized())
-                    })
-                    .await;
-                    if let Ok(Some(Err(e))) = res {
-                        eprintln!(
-                            "[glamour-agent] direct-file refresh skipped (file may be locked by Deadlock): {e}"
-                        );
-                    }
-                }
-            }))
-        } else {
-            None
-        };
         (
             Some(WindowsMountGuard {
                 session: shared,
-                refresh_task,
             }),
             mount_mode_str,
         )
@@ -1120,7 +1086,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     cancel_active_match(&mut active_match_cancel, &mut active_match_task).await;
     if !clean {
         eprintln!(
-            "[glamour-agent] unclean game exit reported (?clean=false); preserving crash sentinel for next-launch quarantine"
+            "[glamour-agent] unclean game exit reported (?clean=false); saving in-match read history"
         );
     }
     Ok(())

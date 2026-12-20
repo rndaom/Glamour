@@ -12,7 +12,7 @@ use crate::identity::short_prefix;
 use crate::{Error, Result};
 
 use super::loadout::{resolve_selected_audio_id, resolve_selected_skin_id};
-use super::{GlamourEngine, UiCommandEffect, advance_sound_gen};
+use super::{GlamourEngine, UiCommandEffect};
 
 impl GlamourEngine {
     pub fn snapshot(&self) -> BridgeStateSnapshot {
@@ -86,6 +86,7 @@ impl GlamourEngine {
                         }) => Some("Blocked: Crash Quarantine".into()),
                         _ => p.audio_status.clone(),
                     },
+                    audio_layer_hash: p.descriptor.audio_layer.as_ref().map(|al| al.slice_sha256.clone()),
                     audio_layer_name: p
                         .descriptor
                         .audio_layer
@@ -149,6 +150,7 @@ impl GlamourEngine {
                     report_count: 0,
                     audio_pending_approval: false,
                     audio_status: None,
+                    audio_layer_hash: None,
                     audio_layer_name: None,
                     audio_layer_bytes: None,
                 });
@@ -226,6 +228,8 @@ impl GlamourEngine {
             device_id: self.identity.device_id.clone(),
             sound_gen: st.sound_gen,
             mount_mode: st.mount_mode.clone(),
+            audio_restart_pending: self.bank.audio_restart_pending(st.sound_gen)
+                || st.direct_audio.as_ref().is_some_and(|ids| *ids != self.audio_selection(&st)),
             sync_progress: st.sync_progress.clone(),
             settings: settings_snap,
             local_heroes,
@@ -364,6 +368,8 @@ impl GlamourEngine {
                     let changed = match hash {
                         Some(raw) => {
                             let norm = raw.trim().to_ascii_lowercase();
+                            st.settings.quarantine_times.remove(&norm);
+                            st.settings.crash_strikes.remove(&norm);
                             let before = st.settings.quarantined_hashes.len();
                             st.settings
                                 .quarantined_hashes
@@ -372,7 +378,7 @@ impl GlamourEngine {
                         }
                         None => {
                             let had = !st.settings.quarantined_hashes.is_empty();
-                            st.settings.quarantined_hashes.clear();
+                            st.settings.clear_quarantine();
                             had
                         }
                     };
@@ -394,7 +400,7 @@ impl GlamourEngine {
                     let rotated = if !reapply_stale.is_empty()
                         && st.mount_mode.as_deref() != Some("direct")
                     {
-                        advance_sound_gen(&mut st);
+                        self.advance_sound_gen(&mut st);
                         true
                     } else {
                         false
@@ -529,7 +535,7 @@ impl GlamourEngine {
             let mut bump_all_audio = false;
 
             if enabled_changed {
-                advance_sound_gen(&mut st);
+                self.advance_sound_gen(&mut st);
                 if !enabled_now {
                     self.bank.clear_all_sync_gates();
                     // Pending jobs stop at the next policy check. Re-enable must
@@ -571,7 +577,7 @@ impl GlamourEngine {
                     touched.extend(st.library.by_hero.keys().cloned());
                 }
                 if !touched.is_empty() {
-                    advance_sound_gen(&mut st);
+                    self.advance_sound_gen(&mut st);
                     bump_all_audio = true;
                     reapply_full.extend(touched);
                 }

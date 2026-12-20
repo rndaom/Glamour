@@ -6,6 +6,8 @@ import type {
   ModSlotCard,
   RuntimeState,
 } from '../lib/ipc';
+import { audioRestartNote, modProblem, uploadFailure } from '../../../../panorama/src/sync_status.ts';
+export { blockedPeerHash, isCrashBlocked } from '../../../../panorama/src/sync_status.ts';
 
 /** Plain-English translations of runtime facts. Nothing here may leak paths, ids or enums. */
 
@@ -17,6 +19,10 @@ export const LIVE_STATES: ReadonlySet<RuntimeState> = new Set([
 
 export function isLive(status: LiveRuntimeStatus | null): boolean {
   return Boolean(status && LIVE_STATES.has(status.state));
+}
+
+export function liveAudioRestartNote(status: LiveRuntimeStatus | null): string | null {
+  return audioRestartNote(isLive(status) && status?.audioRestartPending);
 }
 
 export function heroNameFromSlug(slug: string): string {
@@ -113,49 +119,54 @@ export function peerStatusText(peer: LivePeerEntry, hiddenByYou: boolean): strin
   if (hiddenByYou) return 'Hidden by you';
   switch (peer.status) {
     case 'Loaded':
-      if (!peer.muted && peer.audioStatus === 'Blocked: Crash Quarantine') return 'Audio quarantined';
-      if (!peer.muted && peer.audioStatus === 'Downloading') return 'Downloading audio';
-      if (!peer.muted && peer.audioStatus === 'Verifying') return 'Checking audio';
-      if (!peer.muted && peer.audioStatus && peer.audioStatus !== 'Loaded') return 'Audio unavailable';
-      if (peer.audioPendingApproval) return 'Skin synced';
+      if (peer.audioPendingApproval || peer.audioStatus && peer.audioStatus !== 'Loaded') return 'Skin synced';
       return 'Synced';
+    case 'Loaded (partial)':
+      return 'Partly loaded';
     case 'Downloading':
-      return 'On the way';
+      return 'Downloading';
     case 'Verifying':
       return 'Checking';
     case 'Waiting':
-      return 'Waiting';
+      return 'Picking hero';
+    case 'No mod':
+      return 'No mod';
     case 'Vanilla fallback':
-      return peer.missedWindow ? 'Skin needs reload' : 'No mod';
-    case 'Static Mode (Needs WinFsp)':
-      return 'Needs WinFsp (static mode)';
+      return peer.missedWindow ? 'Ready next match' : 'Using default';
     case 'Prefer Local':
       return 'Using yours';
     case 'Blocked: NSFW':
       return 'Hidden, marked adult';
     case 'Blocked: Streamer SFW':
       return 'Hidden, streamer mode';
-    case 'Blocked: Safety':
-      return 'Hidden, failed a safety check';
-    case 'Blocked: Crash Quarantine':
-      return 'Hidden, quarantined';
-    case 'Blocked: Corrupt VPK':
-      return 'Hidden, damaged mod';
-    case 'Blocked: Hash Mismatch':
-      return 'Hidden, failed verification';
-    case 'Blocked: Oversized':
-      return 'Hidden, too large';
-    case 'Blocked: Unsafe URL':
-      return 'Hidden, untrusted source';
-    case 'Blocked: Unsafe Archive':
-      return 'Hidden, unsafe archive';
     case 'Blocked: Unverified Upload':
       return customModLabel(peer);
     case 'Hidden':
       return 'Hidden by you';
     default:
-      return peer.status;
+      return modProblem(peer.status) ?? 'Unavailable';
   }
+}
+
+export function audioStatusText(peer: LivePeerEntry): string | null {
+  if (!peer.audioStatus || peer.audioStatus === peer.status || peer.audioPendingApproval) return null;
+  if (peer.muted && peer.audioStatus !== 'Blocked: Crash Quarantine') return null;
+  return peerStatusText({
+    ...peer, status: peer.audioStatus, audioStatus: null, missedWindow: false, hasVisuals: false, hasAudio: true,
+  }, false);
+}
+
+export function uploadStatus(
+  progress: LiveRuntimeStatus['syncProgress'],
+  heroName: (slug: string) => string,
+) {
+  if (!progress) return null;
+  if (!progress.active) return uploadFailure(progress.label, heroName);
+  const label = progress.label?.trim();
+  const text = label && /^(syncing|synced|uploading|retrying)\b/i.test(label)
+    ? label
+    : `Syncing ${progress.completed}/${progress.total}`;
+  return { summary: text, details: text, retry: false };
 }
 
 /** Why a mod stays on this computer, said the way a player would understand it. */
@@ -168,7 +179,7 @@ export function localOnlyReason(mod: ModSlotCard, slot: ModSlot): string | null 
     return 'Glamour could not load this file. Check for a compatible version.';
   }
   if (!mod.localOnly && (slot === 'skin' ? mod.skinSafetyOk : mod.audioSafetyOk)) return null;
-  if (raw.includes('sync cap') || raw.includes('too many entries')) {
+  if (raw.includes('sync cap') || raw.includes('too many entries') || raw.includes('bundle size')) {
     return 'This mod exceeds the sharing limit. It still works locally.';
   }
   if (raw.includes('bound') || raw.includes('silhouette') || raw.includes('size')) {
@@ -239,6 +250,9 @@ export function checkName(check: HealthCheckItem): string {
 }
 
 export function checkSentence(check: HealthCheckItem): string {
+  if (check.fixAction === 'clear_quarantine') {
+    return 'Mods used during two crashes are blocked for seven days. Review them in Settings.';
+  }
   if (check.status === 'pass') {
     return CHECK_COPY[check.id]?.ok ?? check.summary;
   }

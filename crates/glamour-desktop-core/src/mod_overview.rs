@@ -14,6 +14,7 @@ use glamour_agent::config::{
     GlamourSettings, SettingsPatch, UiCommand, default_cache_dir, is_valid_server_url,
 };
 use glamour_agent::engine::NUM_ROTATING_GENS;
+use glamour_agent::identity::unix_now_secs;
 use glamour_agent::library::{LocalHeroMod, LocalModLibrary};
 use glamour_safety::validator::SafetyPolicy;
 use glamour_vrf::hero_catalog::HeroCatalog;
@@ -194,7 +195,8 @@ pub fn get_wardrobe_overview_with_cache(
     config_dir: &Path,
     cache_dir: &Path,
 ) -> Result<WardrobeOverview> {
-    let settings = GlamourSettings::load_or_default(&config_dir.join("settings.json"));
+    let mut settings = GlamourSettings::load_or_default(&config_dir.join("settings.json"));
+    settings.refresh_quarantine(unix_now_secs());
     let library_dir = config_dir.join("library");
 
     let mut stock_opt: Option<VpkArchive> = None;
@@ -1064,12 +1066,11 @@ pub fn unquarantine_hash(config_dir: &Path, hash: &str) -> Result<bool> {
     let norm = hash.trim().to_ascii_lowercase();
     let settings_path = config_dir.join("settings.json");
     let mut settings = GlamourSettings::load_or_default(&settings_path);
-    let before = settings.quarantined_hashes.len();
-    settings
-        .quarantined_hashes
-        .retain(|h| !h.eq_ignore_ascii_case(&norm));
-    let removed = settings.quarantined_hashes.len() < before;
+    settings.refresh_quarantine(unix_now_secs());
+    let removed = settings.quarantined_hashes.remove(&norm);
     if removed {
+        settings.quarantine_times.remove(&norm);
+        settings.crash_strikes.remove(&norm);
         settings.save(&settings_path)?;
     }
     Ok(removed)
@@ -1081,7 +1082,7 @@ pub fn clear_all_quarantined(config_dir: &Path) -> Result<usize> {
     let mut settings = GlamourSettings::load_or_default(&settings_path);
     let count = settings.quarantined_hashes.len();
     if count > 0 {
-        settings.quarantined_hashes.clear();
+        settings.clear_quarantine();
         settings.save(&settings_path)?;
     }
     Ok(count)

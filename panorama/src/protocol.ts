@@ -25,6 +25,7 @@ export type ModSlot = 'skin' | 'audio' | 'both';
 
 export type PeerModStatus =
   | 'Loaded'
+  | 'Loaded (partial)'
   | 'Downloading'
   | 'Verifying'
   | 'No mod'
@@ -46,6 +47,7 @@ export type PeerModStatus =
 
 const VALID_PEER_STATUSES: ReadonlySet<string> = new Set<PeerModStatus>([
   'Loaded',
+  'Loaded (partial)',
   'Downloading',
   'Verifying',
   'No mod',
@@ -85,6 +87,7 @@ export interface GlamourSettings {
   perHeroShare: Record<string, boolean>;
   perHeroPreferLocal: Record<string, boolean>;
   trustedPeerNames?: Record<string, string>;
+  quarantinedHashes?: string[];
 }
 
 export interface InstalledModInfo {
@@ -157,6 +160,7 @@ export interface MatchPeerState {
   reportCount?: number;
   audioPendingApproval?: boolean;
   audioStatus?: string | null;
+  audioLayerHash?: string | null;
   audioLayerName?: string | null;
   audioLayerBytes?: number | null;
 }
@@ -184,6 +188,7 @@ export interface StateSnapshot {
   deviceId?: string;
   soundGen: number;
   mountMode?: string | null;
+  audioRestartPending: boolean;
   syncProgress?: SyncProgressState | null;
   settings: GlamourSettings;
   localHeroes: LocalHeroState[];
@@ -210,6 +215,7 @@ export type AgentCommand =
       overrideCustom?: boolean;
     }
   | { cmd: 'set_peer_override'; peerId: string; hidden?: boolean; muted?: boolean; trusted?: boolean }
+  | { cmd: 'unquarantine_hash'; hash: string }
   | { cmd: 'flag_mod'; sliceSha256: string; reason: FlagReason; gbModId?: number }
   | { cmd: 'update_settings'; patch: Partial<GlamourSettings> }
   | { cmd: 'report_roster'; localHeroSlug: string | null; players: RosterPlayerReport[] }
@@ -350,6 +356,12 @@ export function normalizeSettings(raw: unknown): GlamourSettings {
     perHeroPreferLocal,
   };
 
+  const blocked = src.quarantinedHashes ?? src.quarantined_hashes;
+  if (Array.isArray(blocked)) {
+    out.quarantinedHashes = blocked
+      .filter((h): h is string => typeof h === 'string' && /^[a-f0-9]{64}$/i.test(h))
+      .map((h) => h.toLowerCase());
+  }
   const rawTrustedNames = src.trustedPeerNames ?? src.trusted_peer_names;
   if (isRecord(rawTrustedNames)) {
     const trustedPeerNames: Record<string, string> = {};
@@ -540,6 +552,7 @@ function normalizeMatchPeer(raw: unknown): MatchPeerState | null {
   const rawReportCount = raw.reportCount ?? raw.report_count;
   const rawAudioPending = raw.audioPendingApproval ?? raw.audio_pending_approval;
   const rawAudioStatus = raw.audioStatus ?? raw.audio_status;
+  const rawAudioLayerHash = raw.audioLayerHash ?? raw.audio_layer_hash;
   const rawAudioLayerName = raw.audioLayerName ?? raw.audio_layer_name;
   const rawAudioLayerBytes = raw.audioLayerBytes ?? raw.audio_layer_bytes;
 
@@ -570,6 +583,7 @@ function normalizeMatchPeer(raw: unknown): MatchPeerState | null {
         : 0,
     audioPendingApproval: typeof rawAudioPending === 'boolean' ? rawAudioPending : false,
     audioStatus: typeof rawAudioStatus === 'string' ? rawAudioStatus : null,
+    audioLayerHash: typeof rawAudioLayerHash === 'string' ? rawAudioLayerHash : null,
     audioLayerName:
       typeof rawAudioLayerName === 'string' && rawAudioLayerName.trim()
         ? rawAudioLayerName.trim()
@@ -609,6 +623,7 @@ export function createOfflineSnapshot(settings?: Partial<GlamourSettings>): Stat
     type: 'state_snapshot',
     connected: false,
     soundGen: 0,
+    audioRestartPending: false,
     settings: normalizeSettings(settings),
     localHeroes: [],
     globalPacks: [],
@@ -672,6 +687,7 @@ export function normalizeStateSnapshot(raw: unknown): StateSnapshot {
     connected: typeof src.connected === 'boolean' ? src.connected : true,
     soundGen: clampInt(src.soundGen, SOUND_GEN_MIN, 999999, 0),
     mountMode: typeof rawMountMode === 'string' && rawMountMode.trim() ? rawMountMode.trim() : null,
+    audioRestartPending: (src.audioRestartPending ?? src.audio_restart_pending) === true,
     syncProgress: normalizeSyncProgress(rawSyncProgress),
     settings,
     localHeroes,
@@ -841,6 +857,11 @@ export function validateCommand(cmd: AgentCommand): AgentCommand {
       if (typeof cmd.muted === 'boolean') out.muted = cmd.muted;
       if (typeof cmd.trusted === 'boolean') out.trusted = cmd.trusted;
       return out;
+    }
+    case 'unquarantine_hash': {
+      const hash = cmd.hash.trim().toLowerCase();
+      if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error('Invalid mod hash');
+      return { cmd: 'unquarantine_hash', hash };
     }
     case 'flag_mod': {
       const sliceSha256 = String(cmd.sliceSha256 || '').trim().toLowerCase();

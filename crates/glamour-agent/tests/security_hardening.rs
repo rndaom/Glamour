@@ -334,7 +334,11 @@ async fn blocks_off_allowlist_redirects_and_crash_sentinel_quarantines_hashes() 
     let crashed_sha = "b".repeat(64);
     std::fs::write(
         base.join("cache/active_peers.json"),
-        serde_json::to_string(&vec![crashed_sha.clone()]).unwrap(),
+        serde_json::json!({
+            "id": "second-session",
+            "timestamp": glamour_agent::identity::unix_now_secs(),
+            "read_hashes": [crashed_sha.clone()],
+        }).to_string(),
     )
     .unwrap();
 
@@ -345,6 +349,7 @@ async fn blocks_off_allowlist_redirects_and_crash_sentinel_quarantines_hashes() 
         allow_stranger_custom_audio: true,
         ..Default::default()
     };
+    cfg.crash_strikes.insert(crashed_sha.clone());
     cfg.save(&base.join("settings.json")).unwrap();
 
     let stock = Arc::new(VpkArchive::open(stock_path).unwrap());

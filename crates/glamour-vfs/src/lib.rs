@@ -298,6 +298,71 @@ mod tests {
     }
 
     #[test]
+    fn sound_event_root_waits_for_sync_then_keeps_the_first_result() {
+        use std::time::{Duration, Instant};
+
+        let path = "soundevents/hero/nano.vsndevts_c";
+        let stock = build_synthetic_in_memory_vpk(&[(path, b"stock")]);
+        let hero = HeroRootPaths {
+            slug: "nano".into(),
+            model_vmdl_c: None,
+            hero_soundevents_c: Some(path.into()),
+            vo_soundevents_c: None,
+        };
+        let bank = VirtualVpkBank::build(&stock, &[hero], 1, false).unwrap();
+        let (chunk, slot) = bank.locate_slot("nano", path).unwrap();
+        bank.begin_match_visual_reads();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        bank.begin_match_handshake(deadline);
+        assert!(bank.try_read_chunk_nonblocking(chunk, slot.offset, 5).is_none());
+        bank.begin_hero_sync("nano", deadline);
+        bank.release_match_handshake();
+        assert!(bank.try_read_chunk_nonblocking(chunk, slot.offset, 5).is_none());
+        assert!(!bank.has_waiting_visual_read("nano"));
+        let peer = HeroActiveState::from_files("peer", 0, [(path.into(), b"audio".to_vec())].into());
+        bank.set_hero_state("nano", peer).unwrap();
+        assert!(!bank.complete_hero_sync("nano"));
+        assert_eq!(bank.read_chunk(chunk, slot.offset, 5), b"audio");
+        bank.set_hero_state("nano", HeroActiveState::vanilla()).unwrap();
+        assert_eq!(bank.read_chunk(chunk, slot.offset, 5), b"audio");
+
+        bank.begin_match_visual_reads();
+        bank.begin_hero_sync("nano", Instant::now());
+        assert_eq!(bank.read_chunk(chunk, slot.offset, 5), b"audio");
+        assert!(bank.complete_hero_sync("nano"));
+    }
+
+    #[test]
+    fn fresh_hero_state_resets_usage_while_pinned_reads_keep_the_original_flag() {
+        use std::sync::atomic::Ordering;
+
+        let path = "models/heroes/nano/nano.vmdl_c";
+        let stock = build_synthetic_in_memory_vpk(&[(path, b"stock")]);
+        let hero = HeroRootPaths {
+            slug: "nano".into(),
+            model_vmdl_c: Some(path.into()),
+            hero_soundevents_c: None,
+            vo_soundevents_c: None,
+        };
+        let bank = VirtualVpkBank::build(&stock, &[hero], 1, false).unwrap();
+        let (chunk, slot) = bank.locate_slot("nano", path).unwrap();
+        let fresh = || HeroActiveState::from_files("peer", 0, [(path.into(), b"skin".to_vec())].into());
+        bank.begin_match_visual_reads();
+        let early = fresh();
+        let used = Arc::clone(&early.visual_used);
+        bank.set_hero_state("nano", early).unwrap();
+        assert_eq!(bank.read_chunk(chunk, slot.offset, 4), b"skin");
+        assert!(used.swap(false, Ordering::Relaxed));
+
+        // A caller finalizing the same mount must keep the original flag.
+        bank.set_hero_state("nano", fresh()).unwrap();
+        let active = bank.active_hero_state("nano").unwrap();
+        assert_eq!(bank.read_chunk(chunk, slot.offset, 4), b"skin");
+        assert!(used.load(Ordering::Relaxed));
+        assert!(!active.visual_used.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn hero_sync_gate_waits_for_completion_and_falls_back_cleanly_on_timeout() {
         let Some(stock_path) = discover_stock_vpk_path() else {
             return;
@@ -903,7 +968,7 @@ mod tests {
         dir
     }
 
-    fn build_synthetic_in_memory_vpk(files: &[(&str, &[u8])]) -> VpkArchive {
+    pub(super) fn build_synthetic_in_memory_vpk(files: &[(&str, &[u8])]) -> VpkArchive {
         use glamour_vrf::vpk::{VPK_INLINE_ARCHIVE, VpkDirSpec, build_vpk_v2_dir, crc32};
 
         let mut inline = Vec::new();
@@ -2186,7 +2251,7 @@ mod tests {
             ])).unwrap();
             let mut data = vec![0xff; entry.entry_length as usize];
             assert_eq!(fs.read_node(node, entry.entry_offset.into(), &mut data), Ok(data.len()));
-            assert_eq!(&data[..audio.len()], audio);
+            assert_eq!(&data[..audio.len()], b"voice one");
             assert!(data[audio.len()..].iter().all(|&b| b == 0));
             assert_eq!(bank.read_chunk(0, model_slot.offset, modded_model.len()), modded_model);
         }
@@ -2248,16 +2313,16 @@ mod tests {
         bank.register_vanilla_fallbacks("drifter", &BTreeMap::from([(
             next_slot, "sounds/vo/drifter/drifter_other.vsnd_c".into(),
         )]));
-        assert_eq!(bank.read_chunk(0, vo_slot.offset, stock_vo.len()), stock_vo);
+        assert_eq!(bank.read_chunk(0, vo_slot.offset, mod_vo.len()), mod_vo);
 
         // Reverting drifter to vanilla (or swapping to a non-VO SFX mod) must serve the stock
         // vanilla VO bytes instead of all-zero bytes (`Invalid header version: 0 != 12`).
         bank.set_hero_state("drifter", HeroActiveState::vanilla())
             .unwrap();
         assert_eq!(
-            bank.read_chunk(0, vo_slot.offset, stock_vo.len()),
-            stock_vo,
-            "reverted VO slot must lazily serve stock vanilla VO instead of zeros"
+            bank.read_chunk(0, vo_slot.offset, mod_vo.len()),
+            mod_vo,
+            "reverted VO slot must keep its original payload"
         );
         assert_eq!(
             bank.read_slot_exact_bytes(0, vo_slot_path)
@@ -2480,11 +2545,11 @@ mod tests {
         assert_eq!(tail[0], 0x11);
         assert_eq!(tail[..first.len() - head.len()], first[4096..]);
         assert_eq!(&tail[tail.len() - 17..], &[0; 17]);
-        assert_eq!(bank.read_chunk(0, slot.offset, 4096), next[..4096]);
-        assert_eq!(bank.read_chunk(0, slot.offset + 4096, 32), next[4096..4128]);
+        assert_eq!(bank.read_chunk(0, slot.offset, 4096), first[..4096]);
+        assert_eq!(bank.read_chunk(0, slot.offset + 4096, 32), first[4096..4128]);
         bank.set_hero_state("forge", HeroActiveState::vanilla()).unwrap();
         bank.begin_match_visual_reads();
-        assert_eq!(bank.read_chunk(0, slot.offset + 4096, 32), [0; 32]);
+        assert_eq!(bank.read_chunk(0, slot.offset + 4096, 32), first[4096..4128]);
     }
 
     #[test]

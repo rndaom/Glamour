@@ -146,6 +146,8 @@ pub struct LocalModLibrary {
     /// Cached opened VPK archives by path so live hot-swapping doesn't re-parse directory trees.
     pub archives: BTreeMap<PathBuf, Arc<VpkArchive>>,
     local_sounds: HashMap<String, LocalSound>,
+    excluded_peer_sounds: HashMap<String, HashSet<String>>,
+    pub(crate) checked_audio: BTreeMap<PathBuf, Arc<VpkArchive>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -381,7 +383,7 @@ impl LocalModLibrary {
         let total_vpks = candidates.len();
         let (mut cache_opt, mut cache_dirty) = match cache_dir {
             Some(dir) => {
-                let policy_fp = compute_policy_fingerprint(policy);
+                let policy_fp = format!("independent-layers-{}", compute_policy_fingerprint(policy));
                 let catalog_fp = compute_catalog_fingerprint(stock, catalog, sound_plans);
                 let (cache, loaded_valid) = ScanCacheFile::load_or_empty(dir, policy_fp, catalog_fp);
                 (Some(cache), !loaded_valid)
@@ -637,6 +639,20 @@ impl LocalModLibrary {
             let Some(vpk) = cand.vpk else {
                 continue;
             };
+            // Cache a playback view separately so validation never changes upload hashes.
+            let mut checked = vpk.clone();
+            let invalid: Vec<_> = vpk.entries.keys().filter(|p| p.ends_with(".vsnd_c"))
+                .filter(|p| !vpk.read_entry(p).is_ok_and(|raw| {
+                    glamour_safety::audio_cdr::check_vsnd_stream(&raw).is_ok()
+                })).cloned().collect();
+            if !invalid.is_empty() {
+                eprintln!("[glamour-audio] {} inconsistent clips in {}, using stock", invalid.len(), cand.file_name_lower);
+                let view = Arc::make_mut(&mut checked);
+                for path in invalid {
+                    view.entries.remove(&path);
+                }
+            }
+            lib.checked_audio.insert(cand.vpk_path.clone(), checked.clone());
             // Keep this index outside hero summaries, hashes and peer exports. Even
             // addon-only music/UI mods with no hero slices must retain their priority.
             let mut has_global_audio = false;
@@ -658,7 +674,7 @@ impl LocalModLibrary {
                     if sound.owners.is_empty() && (entry.heroes.len() < 2
                         || !entry.heroes.iter().any(|h| h.has_audio && !h.corrupt))
                     {
-                        sound.dedicated_addon.get_or_insert_with(|| Arc::clone(&vpk));
+                        sound.dedicated_addon.get_or_insert_with(|| Arc::clone(&checked));
                     }
                 }
             }
@@ -730,6 +746,24 @@ impl LocalModLibrary {
                     &summary,
                 );
                 let display_name = sanitize_display_text(&raw_display_name, 64);
+
+                // Keep the local listing, hashes and layer limits independent of peer playback.
+                if outcome.has_audio {
+                    let plan = sound_plans.get(&outcome.hero_slug);
+                    let mapped = plan.map(|p| p.exportable_paths(&vpk));
+                    let legacy_voice = plan.is_none_or(|p| p.voice.is_none())
+                        && hero_info.roots.vo_soundevents_c.is_some();
+                    let legacy_sfx = plan.is_none() && hero_info.roots.hero_soundevents_c.is_some();
+                    let excluded: HashSet<_> = summary.sound_files.iter().filter(|path| {
+                        let voice = path.starts_with("sounds/vo/") || path.starts_with("soundevents/vo/");
+                        !(mapped.as_ref().is_some_and(|set| set.contains(*path))
+                            || (legacy_voice && voice)
+                            || (legacy_sfx && !path.starts_with("sounds/player/")))
+                    }).cloned().collect();
+                    if !excluded.is_empty() {
+                        lib.excluded_peer_sounds.insert(id.clone(), excluded);
+                    }
+                }
 
                 pack_entries.push(LocalHeroMod {
                     id,
@@ -946,7 +980,7 @@ impl LocalModLibrary {
         if layer.corrupt || !layer.has_audio {
             return None;
         }
-        self.archives.get(&layer.source_vpk_path)
+        self.checked_audio.get(&layer.source_vpk_path)
     }
 
     pub(crate) fn local_audio_sources(
@@ -955,11 +989,11 @@ impl LocalModLibrary {
         stock: &Arc<VpkArchive>,
     ) -> HashMap<String, Arc<VpkArchive>> {
         let pack = self.selected_audio_pack(settings);
-        let global = pack.and_then(|p| self.archives.get(&p.source_vpk_path));
+        let global = pack.and_then(|p| self.checked_audio.get(&p.source_vpk_path));
         let heroes: HashMap<_, _> = self.by_hero.keys().filter_map(|slug| {
             let id = self.selected_audio_id(settings, slug)?;
             let selected = self.find_mod(slug, &id)?;
-            let primary = self.archives.get(&selected.source_vpk_path)?;
+            let primary = self.checked_audio.get(&selected.source_vpk_path)?;
             Some((slug, (primary, self.fallback_audio_pack(pack, selected))))
         }).collect();
         let mut sources = HashMap::new();
@@ -1019,13 +1053,20 @@ impl LocalModLibrary {
             let vpk = self.archives.get(&skin.source_vpk_path)
                 .ok_or_else(|| Error::InvalidConfig("skin VPK archive not cached".into()))?;
             for path in skin_paths(&skin.summary) {
+                if path.starts_with("materials/particle/") || path.ends_with(".vpcf_c") {
+                    continue;
+                }
                 all_paths.insert(path, vpk);
             }
         }
         if let Some(audio) = audio_mod {
             let vpk = self.archives.get(&audio.source_vpk_path)
                 .ok_or_else(|| Error::InvalidConfig("audio VPK archive not cached".into()))?;
+            let excluded = self.excluded_peer_sounds.get(&audio.id);
             for path in &audio.summary.sound_files {
+                if excluded.is_some_and(|paths| paths.contains(path)) {
+                    continue;
+                }
                 all_paths.insert(path.as_str(), vpk);
             }
         }
@@ -1578,17 +1619,21 @@ fn inspect_layer_layout(vpk: &VpkArchive, paths: &[&str]) -> (u64, Option<String
         let Some(entry) = vpk.get(path) else {
             return (size, Some(format!("missing entry '{path}'")));
         };
+        if entry.entry_length == 0 && entry.preload.is_empty() {
+            return (size, Some(format!("empty entry '{path}'")));
+        }
         size += entry.entry_length as u64 + entry.preload.len() as u64;
         specs.push(VpkDirSpec {
             path: path.into(),
             crc32: 0,
             archive_index: VPK_INLINE_ARCHIVE,
-            entry_offset: 0,
-            entry_length: 0,
+            // The peer parser requires nonempty, nonoverlapping entries.
+            entry_offset: specs.len() as u32,
+            entry_length: 1,
         });
     }
-    let check = build_vpk_v2_dir(&specs, &[]).and_then(|tree| {
-        size += tree.len() as u64;
+    let check = build_vpk_v2_dir(&specs, &vec![0; specs.len()]).and_then(|tree| {
+        size += (tree.len() - specs.len()) as u64;
         VpkArchive::open_untrusted_inline_from_bytes(tree, MAX_UNTRUSTED_VPK_BYTES)
     });
     (size, check.err().map(|e| e.to_string()))
@@ -2309,6 +2354,51 @@ mod tests {
         let a_archives: Vec<&PathBuf> = a.archives.keys().collect();
         let b_archives: Vec<&PathBuf> = b.archives.keys().collect();
         assert_eq!(a_archives, b_archives);
+    }
+
+    #[test]
+    fn layout_probe_preserves_size_and_rejects_empty_entries() {
+        let base = unique_tmp_dir("layout");
+        let path = base.join("test.vpk");
+        write_inline_vpk(&path, &[("hero/a.vmdl_c", b"model"), ("hero/b.vmat_c", b"material")]);
+        let archive = VpkArchive::open(&path).unwrap();
+        assert_eq!(super::inspect_layer_layout(&archive, &["hero/a.vmdl_c", "hero/b.vmat_c"]),
+            (path.metadata().unwrap().len(), None));
+        write_inline_vpk(&path, &[("hero/a.vmdl_c", b"")]);
+        let empty = VpkArchive::open(&path).unwrap();
+        assert!(super::inspect_layer_layout(&empty, &["hero/a.vmdl_c"]).1.is_some());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn skin_export_excludes_particles_and_particle_materials() {
+        let base = unique_tmp_dir("particles");
+        let (stock, catalog) = build_synthetic_stock_and_catalog(&base);
+        let addons = base.join("addons");
+        let library = base.join("library");
+        std::fs::create_dir_all(&addons).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+        let model = "models/heroes_wip/atlas/atlas.vmdl_c";
+        let particle = "particles/atlas/test.vpcf_c";
+        let material = "materials/particle/atlas/test.vmat_c";
+        write_inline_vpk(&addons.join("pak01_dir.vpk"), &[
+            (model, b"model"), (particle, b"effect"), (material, b"material"),
+        ]);
+        let lib = LocalModLibrary::scan(
+            &stock, &catalog, &BTreeMap::new(), &addons, &library, &SafetyPolicy::default(),
+        ).unwrap();
+        // Isolate export filtering from classification and validation of synthetic payloads.
+        let mut skin = lib.by_hero["atlas"][0].clone();
+        skin.has_visuals = true;
+        skin.corrupt = false;
+        skin.summary.particle_files = vec![particle.into()];
+        skin.summary.material_files = vec![material.into()];
+        let (bytes, _) = lib.export_combined_hero_slice_vpk(Some(&skin), None).unwrap();
+        let exported = VpkArchive::from_bytes(bytes).unwrap();
+        assert!(exported.contains(model));
+        assert!(!exported.contains(particle));
+        assert!(!exported.contains(material));
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

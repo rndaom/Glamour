@@ -228,7 +228,26 @@ mod tests {
     use crate::identity::{DeviceIdentity, random_session_token};
     use crate::log_tailer::{MatchLifecycleEvent, parse_console_line};
     use crate::sync_client::SyncClient;
-    use glamour_vrf::{discover_deadlock_citadel_dir, discover_stock_vpk_path, env_test_vpk_path};
+    fn require_fixtures() -> bool {
+        std::env::var("GLAMOUR_REQUIRE_FIXTURES").as_deref() == Ok("1")
+    }
+
+    fn discover_stock_vpk_path() -> Option<std::path::PathBuf> {
+        if require_fixtures() {
+            Some(glamour_vrf::env_test_vpk_path("GLAMOUR_TEST_STOCK_VPK")
+                .expect("missing GLAMOUR_TEST_STOCK_VPK"))
+        } else {
+            glamour_vrf::discover_stock_vpk_path()
+        }
+    }
+
+    fn env_test_vpk_path(var: &str) -> Option<std::path::PathBuf> {
+        let path = glamour_vrf::env_test_vpk_path(var);
+        if path.is_none() {
+            eprintln!("Skipping optional fixture {var}");
+        }
+        path
+    }
 
     #[test]
     fn ed25519_identity_sign_and_verify() {
@@ -1276,11 +1295,10 @@ mod tests {
         use glamour_vrf::remap::{HeroRootPaths, remap_hero_mod};
         use glamour_vrf::sound_switch::HeroSoundSlotPlan;
 
-        let Some(citadel) = discover_deadlock_citadel_dir() else {
+        let Some(stock_path) = discover_stock_vpk_path() else {
             return;
         };
-        let stock_path = citadel.join("pak01_dir.vpk");
-        let addons_dir = citadel.join("addons");
+        let addons_dir = stock_path.parent().unwrap().join("addons");
 
         let stock = Arc::new(VpkArchive::open(&stock_path).unwrap());
         let catalog = HeroCatalog::from_stock_vpk(&stock).unwrap();
@@ -1317,7 +1335,10 @@ mod tests {
 
         // 2. pak03_dir.vpk (Engineer as McGinnis) must pass skin & loop audio safety and never use stale mods.txt title.
         let pak03 = addons_dir.join("pak03_dir.vpk");
-        if pak03.exists() {
+        let has_forge_skin = pak03.exists()
+            && classify_vpk(&catalog, &VpkArchive::open(&pak03).unwrap()).unwrap()
+                .heroes.get("forge").is_some_and(|h| !h.model_files.is_empty());
+        if has_forge_skin {
             let vpk03 = VpkArchive::open(&pak03).unwrap();
             let visual_roots = HeroRootPaths {
                 slug: forge_info.roots.slug.clone(),
@@ -1339,7 +1360,10 @@ mod tests {
 
         // 3. pak04_dir.vpk (Engineer VOICELINES, 524 clips) must remap cleanly into vo_sm_ slots.
         let pak04 = addons_dir.join("pak04_dir.vpk");
-        if pak04.exists() && forge_info.roots.vo_soundevents_c.is_some() {
+        let has_forge_vo = pak04.exists()
+            && classify_vpk(&catalog, &VpkArchive::open(&pak04).unwrap()).unwrap()
+                .heroes.get("forge").is_some_and(|h| h.sound_files.iter().any(|p| p.starts_with("sounds/vo/")));
+        if has_forge_vo && forge_info.roots.vo_soundevents_c.is_some() {
             let vpk04 = VpkArchive::open(&pak04).unwrap();
             let vo_roots = HeroRootPaths {
                 slug: forge_info.roots.slug.clone(),
@@ -1359,7 +1383,7 @@ mod tests {
         }
 
         // 4. Full LocalModLibrary::scan on addons_dir verifies pak03/pak04 naming and safety split.
-        if pak03.exists() && pak04.exists() {
+        if has_forge_skin && has_forge_vo {
             let empty_lib = std::env::temp_dir().join(format!("glamour_scan_empty_{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&empty_lib);
             std::fs::create_dir_all(&empty_lib).unwrap();
@@ -1419,7 +1443,33 @@ mod tests {
         let plan = HeroSoundSlotPlan::build_lazy(&stock, "nano", nano_se_path, 4).unwrap();
         let (first_sound_logical, _) = plan.stock_to_slot_stem.iter().next().unwrap();
         let first_sound_c = format!("{first_sound_logical}_c");
-        let sound_bytes = stock.read_entry(&first_sound_c).unwrap();
+        // Use a known-valid cue independent of stock codec and loop metadata.
+        use glamour_vrf::kv3_ast::{Kv3Document, Kv3Node, Kv3Value};
+        use glamour_vrf::vrf::{RESOURCE_HEADER_VERSION, VrfBlock, VrfResource};
+        let uint = |value| Kv3Node { flag: 0, value: Kv3Value::UInt32(value) };
+        let ctrl = Kv3Document {
+            format_guid: [0; 16],
+            comp_method: 0,
+            root: Kv3Node::object(vec![
+                ("_class".into(), Kv3Node::string("CVoiceContainerDefault")),
+                ("m_vSound".into(), Kv3Node::object(vec![
+                    ("m_nFormat".into(), Kv3Node::string("PCM16")),
+                    ("m_nBits".into(), uint(16)),
+                    ("m_nRate".into(), uint(22050)),
+                    ("m_nChannels".into(), uint(1)),
+                    ("m_nLoopStart".into(), Kv3Node { flag: 0, value: Kv3Value::Int32(-1) }),
+                    ("m_flDuration".into(), Kv3Node::double(0.1)),
+                    ("m_nSampleCount".into(), uint(2205)),
+                    ("m_nStreamingSize".into(), uint(4410)),
+                ])),
+            ]),
+        }.serialize(false).unwrap();
+        let sound_bytes = VrfResource {
+            header_version: RESOURCE_HEADER_VERSION,
+            resource_version: 1,
+            blocks: vec![VrfBlock { tag: *b"CTRL", data: ctrl }],
+            trailing_data: vec![0; 4410],
+        }.serialize().unwrap();
 
         // pak01_dir.vpk: embedded addoninfo.txt = "Real Mod Name" + both skin AND audio for Calico (`nano`).
         let addoninfo = b"\"AddonInfo\"\n{\n    addontitle \"Real Mod Name\"\n}\n".to_vec();
@@ -1528,6 +1578,16 @@ mod tests {
                 .any(|k| k.ends_with(".vmdl_c") || k.ends_with(".vmat_c") || k.ends_with(".vtex_c")),
             "audio-only export of dual mod must exclude visuals"
         );
+
+        // The two slots of one mod have independent transfer limits.
+        assert!(skin_only_bytes.len() > audio_only_bytes.len());
+        let capped = LocalModLibrary::scan(
+            &stock, &catalog, &sound_plans, &addons, &library,
+            &SafetyPolicy { max_bundle_bytes: audio_only_bytes.len(), ..Default::default() },
+        ).unwrap();
+        let dual = capped.by_hero["nano"].iter().find(|m| m.id == m1.id).unwrap();
+        assert!(!dual.skin_safety_ok && dual.audio_safety_ok, "{:?}", dual.safety_notes);
+        assert!(dual.safety_notes.iter().any(|note| note.contains("OversizedBundle: Skin")));
 
         // Verify >MAX_UNTRUSTED_VPK_BYTES (160 MiB) slice is local-only: selectable locally (`!corrupt`),
         // excluded from online shareables.

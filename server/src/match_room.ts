@@ -611,7 +611,8 @@ export class MatchRoom implements DurableObject {
 
     const enrichedList = await Promise.all(
       parsedMods.map((descriptor) =>
-        enrichHeroModDescriptor(this.env.MOD_INDEX, descriptor, this.env.MOD_SLICES),
+        // Omit an unverifiable mod without losing the rest of the roster.
+        enrichHeroModDescriptor(this.env.MOD_INDEX, descriptor, this.env.MOD_SLICES).catch(() => null),
       ),
     );
     const enrichedMods: Record<string, HeroModDescriptor> = {};

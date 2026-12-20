@@ -398,8 +398,9 @@ mod tests {
 
         fn synth_pcm_vsnd(duration_secs: f32, loop_start: i32) -> Vec<u8> {
             // Quiet valid PCM16 payload (~-24 dBFS, well below -2.5 dBFS ear-rape cap).
-            let mut tail = Vec::with_capacity(2048);
-            for i in 0..1024 {
+            let frames = (duration_secs * 44100.).round() as u32;
+            let mut tail = Vec::with_capacity(frames as usize * 2);
+            for i in 0..frames {
                 let sample: i16 = if i % 2 == 0 { 2000 } else { -2000 };
                 tail.extend_from_slice(&sample.to_le_bytes());
             }
@@ -433,6 +434,7 @@ mod tests {
                         value: Kv3Value::Float(duration_secs),
                     },
                 ),
+                ("m_nSampleCount".into(), Kv3Node { flag: 0, value: Kv3Value::UInt32(frames) }),
                 (
                     "m_nStreamingSize".into(),
                     Kv3Node {
@@ -590,6 +592,189 @@ mod tests {
         }
         .serialize(false)
         .unwrap()
+    }
+
+    fn synth_vpk(files: &[(&str, &[u8])]) -> VpkArchive {
+        use glamour_vrf::vpk::{VPK_INLINE_ARCHIVE, VpkDirSpec, build_vpk_v2_dir, crc32};
+
+        let mut inline = Vec::new();
+        let mut specs = Vec::new();
+        for &(path, bytes) in files {
+            specs.push(VpkDirSpec {
+                path: path.into(),
+                crc32: crc32(bytes),
+                archive_index: VPK_INLINE_ARCHIVE,
+                entry_offset: inline.len() as u32,
+                entry_length: bytes.len() as u32,
+            });
+            inline.extend_from_slice(bytes);
+        }
+        VpkArchive::from_bytes(build_vpk_v2_dir(&specs, &inline).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn classified_dependencies_respect_hero_folders() {
+        use glamour_vrf::hash::resource_id_hash;
+        use glamour_vrf::vrf::{RerEntry, VrfBlock, serialize_rerl};
+
+        let data = |root| synth_vrf(vec![VrfBlock { tag: *b"DATA", data: synth_kv3(root) }], vec![]);
+        let model = "models/heroes/rem/rem.vmdl_c";
+        let event = "soundevents/hero/familiar.vsndevts_c";
+        let heroes = data(Kv3Node::object(vec![
+            ("hero_familiar".into(), Kv3Node::object(vec![
+                ("m_HeroID".into(), Kv3Node { flag: 0, value: Kv3Value::Int32(1) }),
+                ("m_strModelName".into(), Kv3Node::string(model)),
+            ])),
+            ("hero_atlas".into(), Kv3Node::object(vec![
+                ("m_HeroID".into(), Kv3Node { flag: 0, value: Kv3Value::Int32(2) }),
+            ])),
+        ]));
+        let stock = synth_vpk(&[("scripts/heroes.vdata_c", &heroes), (model, &[0]), (event, &[0]),
+            ("soundevents/hero/atlas.vsndevts_c", &[0])]);
+        let catalog = HeroCatalog::from_stock_vpk(&stock).unwrap();
+        let materials = [
+            "models/abilities/ATLAS/a.vmat_c", r"models\weapons\Atlas\b.vmat_c",
+            "models/abilities/shared/a.vmat_c", "models/weapons/remnant/b.vmat_c",
+            "models/abilities/rem/../atlas/a.vmat_c", "models/weapons/rem//a.vmat_c",
+            "models/items/a.vmat_c", "models/troopers/a.vmat_c", "maps/a.vmat_c",
+            "panorama/hud/a.vmat_c", "models/heroes/atlas/a.vmat_c",
+            "models/glamour/atlas/r0/mat_00.vmat_c", "materials/models/heroes/atlas/a.vmat_c",
+        ];
+        let sounds = [
+            "sounds/music/a.vsnd_c", "sounds/UI/a.vsnd_c", "sounds/vo/atlas/a.vsnd_c",
+            "sounds/weapons/shared/b.vsnd_c", "sounds/abilities/rem/./a.vsnd_c",
+            "sounds/glamour/atlas/r0/vo_sm_000.vsnd_c",
+        ];
+        let refs = materials.iter().map(|p| RerEntry {
+            resource_id: resource_id_hash(p), path: p.to_string(), flags: 0,
+        }).collect::<Vec<_>>();
+        let root = synth_vrf(vec![VrfBlock {
+            tag: *b"RERL", data: serialize_rerl(&refs).unwrap(),
+        }], vec![]);
+        let events = data(Kv3Node::object(vec![("vsnd_files".into(),
+            Kv3Node::array(sounds.into_iter().map(Kv3Node::string).collect()))]));
+        let mut pack = synth_vpk(&[(model, &root), (event, &events)]);
+        for path in materials.into_iter().chain(sounds).chain([
+            "Models/Abilities/Rem/helper.vmdl_c", "models/weapons/familiar/key.vmdl_c",
+            "models/weapons/familiar/../atlas/key.vmdl_c", "models/abilities/rem//x.vmdl_c",
+            "models/abilities/rem_2/x.vmdl_c", r"models\weapons\ATLAS\x.vmdl_c",
+        ]) {
+            // The writer refuses traversal, so exercise the classifier on parsed keys directly.
+            let path = glamour_vrf::vpk::normalize_path(path);
+            let mut entry = stock.entries[model].clone();
+            entry.path = path.clone();
+            pack.entries.insert(path, entry);
+        }
+        let cls = classify_vpk(&catalog, &pack).unwrap();
+        let hero = &cls.heroes["familiar"];
+        assert_eq!(hero.model_files, [
+            "models/abilities/rem/helper.vmdl_c", model, "models/weapons/familiar/key.vmdl_c",
+        ]);
+        assert!(hero.material_files.is_empty());
+        assert_eq!(hero.sound_files, [event]);
+        assert_eq!(cls.heroes["atlas"].file_count(), 5);
+    }
+
+    #[test]
+    fn accessory_model_stock_and_visibility_limits() {
+        use glamour_vrf::hash::resource_id_hash;
+        use glamour_vrf::vrf::{RerEntry, VrfBlock, serialize_rerl};
+
+        let number = |n| Kv3Node { flag: 0, value: Kv3Value::UInt32(n) };
+        let model = |width, height, vertices, mask, bones, offset, buffers| {
+            let point = |xy, z| Kv3Node::array(vec![
+                Kv3Node::double(xy), Kv3Node::double(xy), Kv3Node::double(z),
+            ]);
+            let scene = Kv3Node::object(vec![
+                ("m_vMinBounds".into(), point(0., offset)),
+                ("m_vMaxBounds".into(), point(width, offset + height)),
+                ("m_drawCalls".into(), Kv3Node::array(vec![Kv3Node::object(vec![
+                    ("m_nVertexCount".into(), number(vertices)),
+                    ("m_nIndexCount".into(), number(150)),
+                ])])),
+            ]);
+            let mut blocks = vec![
+                VrfBlock { tag: *b"MDAT", data: synth_kv3(Kv3Node::object(vec![
+                    ("m_sceneObjects".into(), Kv3Node::array(vec![scene])),
+                ])) },
+                VrfBlock { tag: *b"DATA", data: synth_kv3(Kv3Node::object(vec![
+                    ("m_nDefaultMeshGroupMask".into(), number(mask)),
+                    ("m_modelSkeleton".into(), Kv3Node::object(vec![
+                        ("m_boneScaleParent".into(), Kv3Node::array(vec![Kv3Node::double(1.); bones])),
+                    ])),
+                ])) },
+            ];
+            if buffers {
+                blocks.push(VrfBlock { tag: *b"MVTX", data: vec![1; 64] });
+                blocks.push(VrfBlock { tag: *b"MIDX", data: vec![1; 64] });
+            }
+            synth_vrf(blocks, vec![])
+        };
+        let valid = model(10., 10., 100, 1, 1, 0., true);
+        let body = model(70., 70., 100, 1, 1, 0., true);
+        let policy = SafetyPolicy::default();
+        let mut excessive = VrfResource::parse(&valid).unwrap();
+        let refs = (0..=policy.max_model_drawcalls).map(|i| {
+            let path = format!("models/custom/{i}.vmat");
+            RerEntry { resource_id: resource_id_hash(&path), path, flags: 0 }
+        }).collect::<Vec<_>>();
+        excessive.blocks.push(VrfBlock { tag: *b"RERL", data: serialize_rerl(&refs).unwrap() });
+        for path in ["Models/Abilities/rem/a.vmdl_c", "MODELS/WEAPONS/rem/a.vmdl_c"] {
+            let stock = synth_vpk(&[(path, &valid)]);
+            let check = |bytes, stock| validate_hero_files(
+                &policy, &BTreeMap::from([(path.into(), bytes)]), Some(&body), stock, None,
+            );
+            let good = check(valid.clone(), Some(&stock));
+            assert!(good.passed, "{:?}", good.violations);
+            assert!(!check(valid.clone(), None).passed);
+            let other = synth_vpk(&[("models/other.vmdl_c", &body)]);
+            assert!(!check(valid.clone(), Some(&other)).passed);
+            let mut padded = VrfResource::parse(&model(10., 1., 100, 1, 1, 0., true)).unwrap();
+            let mut mdat = Kv3Document::parse(&padded.blocks[0].data).unwrap();
+            let scenes = mdat.root.get_mut("m_sceneObjects").unwrap().as_array_mut().unwrap();
+            let mut empty = scenes[0].clone();
+            empty.set_field("m_vMaxBounds", Kv3Node::array(vec![Kv3Node::double(10.); 3])).unwrap();
+            empty.set_field("m_drawCalls", Kv3Node::array(vec![])).unwrap();
+            scenes.push(empty);
+            padded.blocks[0].data = mdat.serialize(false).unwrap();
+            use ViolationKind::*;
+            for (bytes, expected) in [
+                (padded.serialize().unwrap(), ModelTooSmall),
+                (model(10., 1., 100, 1, 1, 0., true), ModelTooSmall),
+                (model(0., 10., 100, 1, 1, 0., true), ModelTooSmall),
+                (model(10., 70., 100, 1, 1, 0., true), ModelTooLarge),
+                (model(10., 10., 100, 1, 1, 1000., true), ModelInvalidBuffer),
+                (model(10., 10., 100, 0, 1, 0., true), ModelEmptyMesh),
+                (model(10., 10., 100, 1, 1, 0., false), ModelEmptyMesh),
+                (model(10., 10., 1, 1, 1, 0., true), ModelEmptyMesh),
+                (model(10., 10., 2_500_001, 1, 1, 0., true), ModelTooComplex),
+                (model(10., 10., 100, 1, 4097, 0., true), ModelTooComplex),
+                (excessive.serialize().unwrap(), ModelTooComplex),
+                (vec![0; glamour_vrf::remap::ACCESSORY_MODEL_SIZE as usize], OversizedBundle),
+            ] {
+                let report = check(bytes, Some(&stock));
+                assert!(report.violations.iter().any(|v| v.kind == expected),
+                    "{path}: expected {expected:?}, got {:?}", report.violations);
+            }
+        }
+    }
+
+    #[test]
+    fn real_rem_accessories_pass_validation() {
+        let (Some(stock), Some(pack)) = (
+            env_test_vpk_path("GLAMOUR_TEST_STOCK_VPK"), env_test_vpk_path("GLAMOUR_TEST_FULL_MOD"),
+        ) else { return };
+        let stock = VpkArchive::open(stock).unwrap();
+        let pack = VpkArchive::open(pack).unwrap();
+        let catalog = HeroCatalog::from_stock_vpk(&stock).unwrap();
+        let mut roots = catalog.get("familiar").unwrap().roots.clone();
+        roots.hero_soundevents_c = None;
+        roots.vo_soundevents_c = None;
+        let body = stock.read_entry(roots.model_vmdl_c.as_ref().unwrap()).unwrap();
+        let bundle = glamour_vrf::remap::remap_with_catalog(&stock, &pack, &roots, 0, Some(&catalog)).unwrap();
+        assert!(bundle.files.keys().any(|p| p.starts_with("models/abilities/") && p.ends_with(".vmdl_c")));
+        let report = validate_hero_files(&SafetyPolicy::default(), &bundle.files, Some(&body), Some(&stock), None);
+        assert!(report.passed, "{:?}", report.violations);
     }
 
     fn synth_mat(

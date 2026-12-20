@@ -196,6 +196,10 @@ $AgentProc = $null
 $AgentOwnedMount = $false
 $ExitCode = 0
 
+function Test-GameExitClean([int]$Code) {
+    return @(0, 130, 137, 143) -contains $Code
+}
+
 function Write-LauncherLog([string]$Message) {
     try {
         $stamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
@@ -310,7 +314,7 @@ try {
     }
 } finally {
     if ($AgentProc -and -not $AgentProc.HasExited) {
-        $cleanFlag = if ($ExitCode -eq 0) { "true" } else { "false" }
+        $cleanFlag = if (Test-GameExitClean $ExitCode) { "true" } else { "false" }
         if ((Test-Path -LiteralPath $ReadyFile) -and ((Get-Item -LiteralPath $ReadyFile).Length -gt 0)) {
             try {
                 $readyInfo = Get-Content -Raw -LiteralPath $ReadyFile | ConvertFrom-Json

@@ -7,10 +7,12 @@ import type {
   InstalledModInfo,
   LocalHeroState,
   MatchPeerState,
+  StateSnapshot,
   SyncProgressState,
   GlamourSettings,
 } from './protocol';
 import type { GlamourBridge } from './glamour_bridge';
+import { audioRestartNote, modProblem } from './sync_status';
 
 export const ONLINE_SYNC_CAP_BYTES = 160 * 1024 * 1024;
 
@@ -49,6 +51,24 @@ export interface UiHostContext {
 
 export function isPanelValid(p: PanoramaPanel | null | undefined): p is PanoramaPanel {
   return !!(p && (!p.IsValid || p.IsValid()));
+}
+
+export function buildAudioRestartNote(
+  ctx: UiHostContext,
+  body: PanoramaPanel,
+  id: string,
+  state: StateSnapshot,
+): void {
+  const note = ctx.make('Label', body, id, 'GlamourGridHint');
+  note.hittest = false;
+  updateAudioRestartNote(note, state);
+}
+
+export function updateAudioRestartNote(panel: PanoramaPanel | null, state: StateSnapshot): void {
+  if (!isPanelValid(panel)) return;
+  const note = audioRestartNote(state.connected && state.audioRestartPending);
+  panel.text = note ?? '';
+  panel.style.visibility = note ? 'visible' : 'collapse';
 }
 
 export function setFlag(p: PanoramaPanel | null | undefined, cls: string, on: boolean): void {
@@ -231,11 +251,13 @@ export function formatPendingAudioLabel(
 
 export function friendlyPeerStatus(
   status: string,
-  peer?: Pick<MatchPeerState, 'hasVisuals' | 'hasAudio' | 'muted'>,
+  peer?: Pick<MatchPeerState, 'hasVisuals' | 'hasAudio' | 'muted' | 'missedWindow'>,
 ): string {
   switch (status) {
     case 'Loaded':
       return peer?.muted && peer.hasAudio && !peer.hasVisuals ? 'Muted' : 'Active';
+    case 'Loaded (partial)':
+      return 'Partly loaded';
     case 'Downloading':
       return 'Downloading...';
     case 'Verifying':
@@ -243,37 +265,21 @@ export function friendlyPeerStatus(
     case 'No mod':
       return 'No Mod';
     case 'Waiting':
-      return 'Waiting';
+      return 'Picking hero';
     case 'Prefer Local':
       return 'Using Your Mod';
     case 'Vanilla fallback':
-      return 'Default Look';
-    case 'Static Mode (Needs WinFsp)':
-      return 'Needs WinFsp';
+      return peer?.missedWindow ? 'Ready next match' : 'Using default';
     case 'Blocked: Unverified Upload':
       return customModBadgeLabel(peer);
     case 'Blocked: NSFW':
       return 'Hidden (NSFW)';
     case 'Blocked: Streamer SFW':
       return 'Blocked (Streamer SFW)';
-    case 'Blocked: Safety':
-      return 'Blocked (Unsafe)';
-    case 'Blocked: Crash Quarantine':
-      return 'Quarantined';
-    case 'Blocked: Unsafe URL':
-      return 'Blocked (URL)';
-    case 'Blocked: Oversized':
-      return 'Too Large';
-    case 'Blocked: Corrupt VPK':
-      return 'Corrupt Mod';
-    case 'Blocked: Hash Mismatch':
-      return 'Hash Mismatch';
-    case 'Blocked: Unsafe Archive':
-      return 'Unsafe Archive';
     case 'Hidden':
       return 'Hidden by You';
     default:
-      return status;
+      return modProblem(status) ?? 'Unavailable';
   }
 }
 
@@ -395,7 +401,7 @@ export function formatSyncProgressText(progress: SyncProgressState): string {
   const base = `Syncing ${progress.completed}/${progress.total}`;
   const label = progress.label?.trim() ?? '';
   if (!label) return base;
-  if (/^(?:syncing|synced|uploading)\b/i.test(label)) {
+  if (/^(?:syncing|synced|uploading|retrying)\b/i.test(label)) {
     return label;
   }
   return `${base} · ${label}`;

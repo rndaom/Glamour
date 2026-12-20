@@ -7,6 +7,8 @@
 
 use std::io::Cursor;
 
+use crate::validator::kv3_as_i64;
+
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_MP3, Decoder, DecoderOptions};
 use symphonia::core::errors::Error as SymphError;
@@ -310,6 +312,129 @@ fn mpeg_frame_length(hdr: &[u8]) -> Option<usize> {
     (len >= 4).then_some(len)
 }
 
+fn kv3_usize(n: &Kv3Node) -> Option<usize> {
+        match n.value {
+            Kv3Value::UInt8(v) => Some(v as usize),
+            Kv3Value::Int8(v) if v >= 0 => Some(v as usize),
+            Kv3Value::UInt16(v) => Some(v as usize),
+            Kv3Value::Int16(v) if v >= 0 => Some(v as usize),
+            Kv3Value::UInt32(v) => usize::try_from(v).ok(),
+            Kv3Value::Int32(v) if v >= 0 => usize::try_from(v).ok(),
+            Kv3Value::UInt64(v) => usize::try_from(v).ok(),
+            Kv3Value::Int64(v) if v >= 0 => usize::try_from(v).ok(),
+            _ => None,
+        }
+}
+
+/// Validate every frame, including those a decoder may skip during resynchronization.
+fn mp3_samples(stream: &[u8], rate: usize, channels: usize) -> Result<usize, String> {
+    count_mp3_samples(stream, rate, channels, 20_000)
+}
+
+fn count_mp3_samples(
+    mut stream: &[u8],
+    rate: usize,
+    channels: usize,
+    frame_limit: usize,
+) -> Result<usize, String> {
+    let mut samples = 0;
+    let mut frames = 0;
+    while !stream.is_empty() {
+        frames += 1;
+        if frames > frame_limit {
+            return Err("MP3 frame count exceeds safety cap".into());
+        }
+        let length = mpeg_frame_length(stream).ok_or("invalid MP3 frame header")?;
+        let version = (stream[1] >> 3) & 3;
+        let index = ((stream[2] >> 2) & 3) as usize;
+        let actual_rate = [44100usize, 48000, 32000][index] >> (3 - version).min(2);
+        let actual_channels = if stream[3] >> 6 == 3 { 1 } else { 2 };
+        if (stream[1] >> 1) & 3 != 1 || rate != actual_rate || channels != actual_channels {
+            return Err(format!("MP3 frame at sample {samples} has {actual_rate} Hz, {actual_channels} channels"));
+        }
+        stream = stream.get(length..).ok_or("truncated MP3 frame")?;
+        samples += if version == 3 { 1152 } else { 576 };
+    }
+    Ok(samples)
+}
+
+// Stock reaches 28,276 frames. Header scans allocate no PCM, unlike decoding.
+const MAX_STREAM_FRAMES: usize = 32_768;
+
+fn has_no_streams(node: &Kv3Node) -> bool {
+    match &node.value {
+        Kv3Value::Object(fields) => fields.iter().all(|(key, value)| {
+            if key == "m_nStreamingSize" {
+                kv3_usize(value) == Some(0)
+            } else {
+                has_no_streams(value)
+            }
+        }),
+        Kv3Value::Array(items) => items.iter().all(has_no_streams),
+        _ => true,
+    }
+}
+
+pub fn check_vsnd_stream(raw: &[u8]) -> Result<(), String> {
+    let resource = VrfResource::parse(raw).map_err(|e| e.to_string())?;
+    let mut controls = resource.blocks.iter().filter(|b| &b.tag == b"CTRL");
+    let ctrl = controls.next().ok_or("missing CTRL")?;
+    let doc = Kv3Document::parse(&ctrl.data).map_err(|e| e.to_string())?;
+    if controls.next().is_some() || doc.has_duplicate_keys() {
+        return Err("ambiguous or unsupported sound container".into());
+    }
+    let sound = doc.root.get("m_vSound").ok_or("missing m_vSound")?;
+    match doc.root.get("_class").and_then(Kv3Node::as_str) {
+        Some("CVoiceContainerDefault") => check_sound_fields(sound, &resource.trailing_data),
+        // Stock composites reference other sounds and have no stream of their own.
+        Some("CVoiceContainerParameterBlender" | "CVoiceContainerLoopTrigger"
+            | "CVoiceContainerLoopTriggerWithRandomPanner")
+            if resource.trailing_data.is_empty()
+                && has_no_streams(&doc.root)
+                && ["m_nRate", "m_nChannels", "m_nSampleCount", "m_nStreamingSize"]
+                    .iter().all(|key| sound.get(key).and_then(kv3_usize) == Some(0)) => Ok(()),
+        _ => Err("unsupported sound container or unexpected composite stream".into()),
+    }
+}
+
+pub(crate) fn check_sound_fields(sound: &Kv3Node, stream: &[u8]) -> Result<(), String> {
+    check_stream_fields(sound, stream)?;
+    check_timing(sound)
+}
+
+fn check_stream_fields(sound: &Kv3Node, stream: &[u8]) -> Result<(), String> {
+    let number = |key| sound.get(key).and_then(kv3_usize).ok_or_else(|| format!("missing {key}"));
+    let rate = number("m_nRate")?;
+    let channels = number("m_nChannels")?;
+    let count = number("m_nSampleCount")?;
+    let size = number("m_nStreamingSize")?;
+    if !(8000..=96000).contains(&rate) || !(1..=2).contains(&channels) || count == 0
+        || size == 0 || size > stream.len()
+    {
+        return Err("invalid rate, channels, sample count or stream length".into());
+    }
+    // Bytes past the declared stream are never played and are dropped on rebuild.
+    let stream = &stream[..size];
+    match sound.get("m_nFormat").and_then(Kv3Node::as_str) {
+        Some("PCM16") => {
+            if count.checked_mul(channels * 2) != Some(size)
+                || sound.get("m_nBits").is_some_and(|n| kv3_usize(n) != Some(16))
+            {
+                return Err("PCM16 sample count mismatch".into());
+            }
+        }
+        Some("MP3") => {
+            let samples = count_mp3_samples(stream, rate, channels, MAX_STREAM_FRAMES)?;
+            // Stock omits up to 3,455 samples of encoder delay and padding.
+            if count > samples {
+                return Err(format!("MP3 sample count {count} differs from {samples}"));
+            }
+        }
+        _ => return Err("unsupported sound format".into()),
+    }
+    Ok(())
+}
+
 /// Strictly decodes an untrusted raw MP3 stream in pure Rust (`verify = true`),
 /// enforcing a hard decoded-sample cap so compressed silence bombs cannot OOM.
 pub fn decode_and_verify_mp3(
@@ -441,37 +566,55 @@ pub fn decode_and_verify_mp3(
     })
 }
 
-fn clamp_loop_start(vs: &mut Kv3Node, sample_count: u32) -> Result<(), String> {
-    let Some(loop_node) = vs.get("m_nLoopStart") else {
-        return Ok(());
+fn check_timing(sound: &Kv3Node) -> Result<(), String> {
+    let rate = sound.get("m_nRate").and_then(kv3_usize).ok_or("missing rate")?;
+    let count = sound.get("m_nSampleCount").and_then(kv3_usize).ok_or("missing sample count")?;
+    let duration = match sound.get("m_flDuration").map(|n| &n.value) {
+        Some(Kv3Value::Float(v)) => f64::from(*v),
+        Some(Kv3Value::Double(v)) => *v,
+        _ => return Err("missing or invalid sound duration".into()),
     };
-    let loop_start = match loop_node.value {
-        Kv3Value::Int8(v) => Some(i64::from(v)),
-        Kv3Value::UInt8(v) => Some(i64::from(v)),
-        Kv3Value::Int16(v) => Some(i64::from(v)),
-        Kv3Value::UInt16(v) => Some(i64::from(v)),
-        Kv3Value::Int32(v) => Some(i64::from(v)),
-        Kv3Value::UInt32(v) => Some(i64::from(v)),
-        Kv3Value::Int64(v) => Some(v),
-        Kv3Value::UInt64(v) => i64::try_from(v).ok(),
-        _ => None,
-    };
-    let clamped = match loop_start {
-        Some(v) if v < -1 => Some(-1i32),
-        Some(v) if v >= 0 && sample_count == 0 => Some(-1i32),
-        Some(v) if v >= 0 && (v as u64) >= u64::from(sample_count) => Some(0i32),
-        None => Some(-1i32),
-        _ => None,
-    };
-    if let Some(next_val) = clamped {
-        vs.set_field(
-            "m_nLoopStart",
-            Kv3Node {
-                flag: 0,
-                value: Kv3Value::Int32(next_val),
-            },
-        )
-        .map_err(|e| e.to_string())?;
+    // Source stores duration as a float even when the KV3 node is a double.
+    let tolerance = 1.0 + count as f64 * f64::from(f32::EPSILON);
+    if count == 0 || rate == 0 || !duration.is_finite() || duration <= 0.0
+        || (duration * rate as f64 - count as f64).abs() > tolerance
+    {
+        return Err("duration disagrees with sample count and rate".into());
+    }
+    let position = |key, default| sound.get(key).map_or(Ok(default), |node| {
+        kv3_as_i64(node).ok_or_else(|| format!("invalid {key}"))
+    });
+    let start = position("m_nLoopStart", -1)?;
+    let end = position("m_nLoopEnd", 0)?;
+    // Stock Pocket pulse delay ends its loop at 150,816 for 135,835 samples.
+    // Peer rebuilds reset out-of-range ends in fix_loop_points.
+    if start < -1 || start >= count as i64 || end < 0 || end > i64::from(i32::MAX)
+        || (end != 0 && end <= start)
+    {
+        return Err("invalid sound loop range".into());
+    }
+    Ok(())
+}
+
+fn fix_loop_points(sound: &mut Kv3Node, count: u32, divisor: u32) -> Result<(), String> {
+    let mut start = -1;
+    for key in ["m_nLoopStart", "m_nLoopEnd"] {
+        let Some(value) = sound.get(key) else { continue };
+        let original = kv3_as_i64(value);
+        let scaled = original.unwrap_or(-1).div_euclid(i64::from(divisor));
+        // Loop end is inclusive. Zero means no explicit end.
+        let fixed = if key == "m_nLoopStart" {
+            start = if scaled >= i64::from(count) { 0 } else { scaled.max(-1) };
+            start
+        } else if scaled <= start || scaled < 0 || scaled >= i64::from(count) {
+            0
+        } else {
+            scaled
+        };
+        if original != Some(fixed) {
+            let value = Kv3Value::Int32(i32::try_from(fixed).map_err(|_| "loop point overflow")?);
+            sound.set_field(key, Kv3Node { flag: 0, value }).map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }
@@ -535,19 +678,6 @@ pub fn disarm_vsnd_bytes(
         .and_then(Kv3Node::as_str)
         .unwrap_or("")
         .to_string();
-    let kv3_usize = |n: &Kv3Node| -> Option<usize> {
-        match n.value {
-            Kv3Value::UInt8(v) => Some(v as usize),
-            Kv3Value::Int8(v) if v >= 0 => Some(v as usize),
-            Kv3Value::UInt16(v) => Some(v as usize),
-            Kv3Value::Int16(v) if v >= 0 => Some(v as usize),
-            Kv3Value::UInt32(v) => usize::try_from(v).ok(),
-            Kv3Value::Int32(v) if v >= 0 => usize::try_from(v).ok(),
-            Kv3Value::UInt64(v) => usize::try_from(v).ok(),
-            Kv3Value::Int64(v) if v >= 0 => usize::try_from(v).ok(),
-            _ => None,
-        }
-    };
     let declared_streaming_size = doc
         .root
         .get("m_vSound")
@@ -636,7 +766,7 @@ pub fn disarm_vsnd_bytes(
                 },
             )
             .map_err(|e| e.to_string())?;
-            clamp_loop_start(vs, sample_count_u32)?;
+            fix_loop_points(vs, sample_count_u32, 1)?;
         }
         let rebuilt_ctrl = doc
             .serialize(true)
@@ -666,10 +796,19 @@ pub fn disarm_vsnd_bytes(
             ));
         }
         let effective_tail = &vrf.trailing_data[..declared_streaming_size];
-        let decoded = decode_and_verify_mp3(effective_tail, max_duration_secs)?;
+        let stripped_head = strip_leading_id3v2(effective_tail)?;
+        let candidate_clean = trim_trailing_mp3_junk(stripped_head);
+        if stripped_head.get(candidate_clean.len()) == Some(&0xff) {
+            return Err("truncated MP3 frame".into());
+        }
+        let decoded = decode_and_verify_mp3(candidate_clean, max_duration_secs)?;
+        if decoded.duration_secs > max_duration_secs {
+            return Err("decoded MP3 exceeds duration limit".into());
+        }
+        mp3_samples(candidate_clean, decoded.sample_rate as usize, decoded.channels as usize)?;
 
-        let try_build_pcm = |mut pcm_bytes: Vec<u8>, ch: u32| -> Result<Vec<u8>, String> {
-            normalize_and_limit_pcm16(&mut pcm_bytes, decoded.sample_rate, ch);
+        let try_build_pcm = |mut pcm_bytes: Vec<u8>, ch: u32, rate: u32| -> Result<Vec<u8>, String> {
+            normalize_and_limit_pcm16(&mut pcm_bytes, rate, ch);
             let mut candidate_doc = doc.clone();
             let sample_count = u32::try_from(pcm_bytes.len() / (2 * ch as usize))
                 .map_err(|_| "PCM16 sample_count exceeds u32".to_string())?;
@@ -698,7 +837,7 @@ pub fn disarm_vsnd_bytes(
                     "m_nRate",
                     Kv3Node {
                         flag: 0,
-                        value: Kv3Value::UInt32(decoded.sample_rate),
+                        value: Kv3Value::UInt32(rate),
                     },
                 )
                 .map_err(|e| e.to_string())?;
@@ -722,11 +861,11 @@ pub fn disarm_vsnd_bytes(
                     "m_flDuration",
                     Kv3Node {
                         flag: 0,
-                        value: Kv3Value::Float(decoded.duration_secs as f32),
+                        value: Kv3Value::Float(sample_count as f32 / rate as f32),
                     },
                 )
                 .map_err(|e| e.to_string())?;
-                clamp_loop_start(vs, sample_count)?;
+                fix_loop_points(vs, sample_count, decoded.sample_rate / rate)?;
             }
             let rebuilt_ctrl = candidate_doc
                 .serialize(true)
@@ -739,42 +878,52 @@ pub fn disarm_vsnd_bytes(
 
         // 1. Try native channels PCM16 if raw payload can plausibly fit within `max_slot_bytes`.
         if decoded.pcm16_le.len() < max_slot_bytes {
-            let serialized = try_build_pcm(decoded.pcm16_le.clone(), decoded.channels)?;
+            let serialized = try_build_pcm(decoded.pcm16_le.clone(), decoded.channels, decoded.sample_rate)?;
             if serialized.len() <= max_slot_bytes {
                 return Ok(serialized);
             }
         }
 
-        // 2. If stereo exceeded `max_slot_bytes`, try mono downmix PCM16.
-        if decoded.channels == 2 && (decoded.pcm16_le.len() / 2) < max_slot_bytes {
+        let mut mono = if decoded.channels == 2 {
             let mut mono = Vec::with_capacity(decoded.pcm16_le.len() / 2);
-            let (frames, _) = decoded.pcm16_le.as_chunks::<4>();
-            for frame in frames {
+            for frame in decoded.pcm16_le.as_chunks::<4>().0 {
                 let l = i16::from_le_bytes([frame[0], frame[1]]) as i32;
                 let r = i16::from_le_bytes([frame[2], frame[3]]) as i32;
-                let avg = ((l + r) / 2) as i16;
-                mono.extend_from_slice(&avg.to_le_bytes());
+                mono.extend_from_slice(&(((l + r) / 2) as i16).to_le_bytes());
             }
-            let serialized = try_build_pcm(mono, 1u32)?;
-            if serialized.len() <= max_slot_bytes {
-                return Ok(serialized);
+            mono
+        } else {
+            decoded.pcm16_le.clone()
+        };
+        let mut rate = decoded.sample_rate;
+        loop {
+            if mono.len() < max_slot_bytes {
+                let serialized = try_build_pcm(mono.clone(), 1, rate)?;
+                if serialized.len() <= max_slot_bytes {
+                    return Ok(serialized);
+                }
             }
+            if rate < 16000 || rate % 2 != 0 {
+                break;
+            }
+            // Low-pass adjacent samples before reducing the rate by two.
+            let frames = mono.len() / 4;
+            for i in 0..frames {
+                let a = i16::from_le_bytes([mono[4*i], mono[4*i+1]]) as i32;
+                let b = i16::from_le_bytes([mono[4*i+2], mono[4*i+3]]) as i32;
+                mono[2*i..2*i+2].copy_from_slice(&(((a+b)/2) as i16).to_le_bytes());
+            }
+            mono.truncate(frames * 2);
+            rate /= 2;
         }
-
-        // 3. Sanitized MP3 fallback: strip ID3v2 header + trailing ID3v1/APEv2/junk, verify
-        //    the trimmed bitstream still decodes cleanly (fail closed if trimming fails),
-        //    rewrite all audio header fields from the verified decode, and enforce `max_slot_bytes`.
-        let stripped_head = strip_leading_id3v2(effective_tail)?;
-        let candidate_clean = trim_trailing_mp3_junk(stripped_head);
-        if candidate_clean.is_empty() {
-            return Err("sanitized MP3 stream empty after trimming trailing metadata".into());
-        }
-        let clean_decoded = decode_and_verify_mp3(candidate_clean, max_duration_secs)?;
-        let clean_vec = candidate_clean.to_vec();
-        let clean_u32 = u32::try_from(clean_vec.len())
+        // Only retain compressed frames when the original stream fields agree.
+        // Timing and loop fields are rewritten from the decode below.
+        let sound = doc.root.get("m_vSound").ok_or("missing m_vSound")?;
+        check_stream_fields(sound, effective_tail)?;
+        let clean_u32 = u32::try_from(candidate_clean.len())
             .map_err(|_| "sanitized MP3 exceeds u32".to_string())?;
         let clean_sample_count = u32::try_from(
-            clean_decoded.pcm16_le.len() / (2 * clean_decoded.channels.max(1) as usize),
+            decoded.pcm16_le.len() / (2 * decoded.channels.max(1) as usize),
         )
         .map_err(|_| "sanitized MP3 sample_count exceeds u32".to_string())?;
         if let Some(vs) = doc.root.get_mut("m_vSound") {
@@ -782,7 +931,7 @@ pub fn disarm_vsnd_bytes(
                 "m_nChannels",
                 Kv3Node {
                     flag: 0,
-                    value: Kv3Value::UInt32(clean_decoded.channels),
+                    value: Kv3Value::UInt32(decoded.channels),
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -790,7 +939,7 @@ pub fn disarm_vsnd_bytes(
                 "m_nRate",
                 Kv3Node {
                     flag: 0,
-                    value: Kv3Value::UInt32(clean_decoded.sample_rate),
+                    value: Kv3Value::UInt32(decoded.sample_rate),
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -806,7 +955,7 @@ pub fn disarm_vsnd_bytes(
                 "m_flDuration",
                 Kv3Node {
                     flag: 0,
-                    value: Kv3Value::Float(clean_decoded.duration_secs as f32),
+                    value: Kv3Value::Float(decoded.duration_secs as f32),
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -818,13 +967,13 @@ pub fn disarm_vsnd_bytes(
                 },
             )
             .map_err(|e| e.to_string())?;
-            clamp_loop_start(vs, clean_sample_count)?;
+            fix_loop_points(vs, clean_sample_count, 1)?;
         }
         let rebuilt_ctrl = doc
             .serialize(true)
             .map_err(|e| format!("failed to serialize disarmed MP3 CTRL KV3: {e}"))?;
         vrf.blocks[ctrl_idx].data = rebuilt_ctrl;
-        vrf.trailing_data = clean_vec;
+        vrf.trailing_data = candidate_clean.to_vec();
         let out = vrf.serialize().map_err(|e| e.to_string())?;
         if out.len() > max_slot_bytes {
             return Err(format!(
@@ -832,6 +981,7 @@ pub fn disarm_vsnd_bytes(
                 out.len()
             ));
         }
+        check_vsnd_stream(&out)?;
         return Ok(out);
     }
 
@@ -1017,6 +1167,287 @@ mod tests {
         }
         .serialize()
         .unwrap()
+    }
+
+    fn sound_fields(bytes: &[u8]) -> Kv3Node {
+        let resource = VrfResource::parse(bytes).unwrap();
+        Kv3Document::parse(&resource.blocks[0].data).unwrap().root.get("m_vSound").unwrap().clone()
+    }
+
+    fn with_fields(bytes: &[u8], fields: &[(&str, Kv3Value)]) -> Vec<u8> {
+        let mut resource = VrfResource::parse(bytes).unwrap();
+        let mut doc = Kv3Document::parse(&resource.blocks[0].data).unwrap();
+        let sound = doc.root.get_mut("m_vSound").unwrap();
+        for &(key, ref value) in fields {
+            sound.set_field(key, Kv3Node { flag: 0, value: value.clone() }).unwrap();
+        }
+        resource.blocks[0].data = doc.serialize(true).unwrap();
+        resource.serialize().unwrap()
+    }
+
+    // Layer III silence with empty side information and no encoder delay.
+    fn silence_mp3(rate: u32, channels: u32) -> Vec<u8> {
+        let (version, bitrate_rate, samples) = match rate {
+            22050 => (0xf3, 0x80, 576),
+            44100 => (0xfb, 0x90, 1152),
+            48000 => (0xfb, 0x94, 1152),
+            _ => unreachable!(),
+        };
+        let mut frame = vec![0xff, version, bitrate_rate, if channels == 1 { 0xc0 } else { 0 }];
+        frame.resize(mpeg_frame_length(&frame).unwrap(), 0);
+        let data = frame.repeat(12);
+        let count = 12 * samples;
+        build_vsnd_c("MP3", rate, channels, count, count as f32 / rate as f32, data.len() as u32, data)
+    }
+
+    #[test]
+    fn stream_matrix_matches_serial_and_two_workers() {
+        let mut cases = Vec::new();
+        for rate in [22050, 44100, 48000] {
+            for channels in [1, 2] {
+                let size = channels * 2000;
+                for raw in [
+                    silence_mp3(rate, channels),
+                    build_vsnd_c("PCM16", rate, channels, 1000, 1000. / rate as f32, size, vec![0; size as usize]),
+                ] {
+                    check_vsnd_stream(&raw).unwrap();
+                    let clean = disarm_vsnd_bytes(&raw, 65536, 1.).unwrap();
+                    check_vsnd_stream(&clean).unwrap();
+                    let sound = sound_fields(&clean);
+                    assert_eq!(sound.get("m_nFormat").and_then(Kv3Node::as_str), Some("PCM16"));
+                    assert_eq!(sound.get("m_nRate").and_then(kv3_usize), Some(rate as usize));
+                    assert_eq!(sound.get("m_nChannels").and_then(kv3_usize), Some(channels as usize));
+                    let mut short = raw.clone();
+                    short.pop();
+                    assert!(disarm_vsnd_bytes(&short, 65536, 1.).is_err());
+                    cases.extend([raw, short]);
+                }
+            }
+        }
+        let validate = |batch: &[Vec<u8>]| batch.iter().map(|raw| {
+            let files = std::collections::BTreeMap::from([("sounds/glamour/a/r0/sfx_sm_000.vsnd_c".into(), raw.clone())]);
+            let report = crate::validator::validate_hero_files(&Default::default(), &files, None, None, None);
+            (report.passed, report.violations.into_iter().map(|v| v.kind).collect::<Vec<_>>(),
+             disarm_vsnd_bytes(raw, 65536, 1.))
+        }).collect::<Vec<_>>();
+        let serial = validate(&cases);
+        assert!(serial.iter().enumerate().all(|(i, result)| result.0 == (i % 2 == 0)));
+        let (first, second) = cases.split_at(cases.len() / 2);
+        let parallel = std::thread::scope(|scope| {
+            let other = scope.spawn(|| validate(second));
+            let mut result = validate(first);
+            result.extend(other.join().unwrap());
+            result
+        });
+        assert!(serial == parallel);
+    }
+
+    #[test]
+    fn invalid_duration_and_loop_end_are_rejected_or_repaired() {
+        let raw = build_vsnd_c("PCM16", 8000, 1, 800, 0.1, 1600, vec![0; 1600]);
+        for (field, value) in [
+            ("m_flDuration", Kv3Value::Double(f64::MAX)),
+            ("m_flDuration", Kv3Value::Float(f32::NAN)),
+            ("m_flDuration", Kv3Value::Float(0.09)),
+            ("m_nLoopStart", Kv3Value::UInt64(u64::MAX)),
+            ("m_nLoopEnd", Kv3Value::UInt32(u32::MAX)),
+            ("m_nLoopEnd", Kv3Value::Int32(-2)),
+            ("m_nSampleCount", Kv3Value::UInt32(1)),
+        ] {
+            let bad = with_fields(&raw, &[(field, value)]);
+            assert!(check_vsnd_stream(&bad).is_err(), "{field}");
+            let files = std::collections::BTreeMap::from([("sounds/glamour/a/r0/sfx_sm_000.vsnd_c".into(), bad.clone())]);
+            let report = crate::validator::validate_hero_files(&Default::default(), &files, None, None, None);
+            assert!(!report.passed, "{field}");
+            let clean = disarm_vsnd_bytes(&bad, 4096, 1.).unwrap();
+            check_vsnd_stream(&clean).unwrap();
+        }
+        let reversed = with_fields(&raw, &[("m_nLoopStart", Kv3Value::Int32(400)),
+            ("m_nLoopEnd", Kv3Value::Int32(100))]);
+        assert!(check_vsnd_stream(&reversed).is_err());
+        check_vsnd_stream(&disarm_vsnd_bytes(&reversed, 4096, 1.).unwrap()).unwrap();
+        for fmt in ["MP3", "PCM16", "ADPCM"] {
+            let empty = build_vsnd_c(fmt, 44100, 1, 0, 0., 0, vec![]);
+            assert!(check_vsnd_stream(&empty).is_err());
+            assert!(disarm_vsnd_bytes(&empty, 4096, 1.).is_err());
+        }
+        let unsupported = with_fields(&raw, &[("m_nFormat", Kv3Value::String("ADPCM".into()))]);
+        assert!(disarm_vsnd_bytes(&unsupported, 4096, 1.).is_err());
+        let mut duplicate = VrfResource::parse(&raw).unwrap();
+        duplicate.blocks.push(duplicate.blocks[0].clone());
+        assert!(check_vsnd_stream(&duplicate.serialize().unwrap()).is_err());
+    }
+
+    #[test]
+    fn downsample_scales_both_loop_points() {
+        let raw = with_fields(&silence_mp3(44100, 2), &[
+            ("m_nLoopStart", Kv3Value::Int32(2200)), ("m_nLoopEnd", Kv3Value::Int32(13000)),
+        ]);
+        let clean = disarm_vsnd_bytes(&raw, 16000, 1.).unwrap();
+        check_vsnd_stream(&clean).unwrap();
+        let sound = sound_fields(&clean);
+        for (key, expected) in [("m_nRate", 22050), ("m_nLoopStart", 1100), ("m_nLoopEnd", 6500)] {
+            assert_eq!(sound.get(key).and_then(kv3_usize), Some(expected));
+        }
+    }
+
+    #[test]
+    fn mp3_checks_complete_frames_and_duration_before_returning_pcm() {
+        let raw = silence_mp3(48000, 1);
+        let mut short = VrfResource::parse(&raw).unwrap();
+        let frame = &short.trailing_data[..mpeg_frame_length(&short.trailing_data).unwrap()];
+        assert!(mp3_samples(&frame.repeat(20_001), 48000, 1).is_err());
+        short.trailing_data.pop();
+        let short = with_fields(&short.serialize().unwrap(), &[
+            ("m_nStreamingSize", Kv3Value::UInt32(short.trailing_data.len() as u32)),
+        ]);
+        assert!(check_vsnd_stream(&short).is_err());
+        assert!(disarm_vsnd_bytes(&short, 65536, 1.).is_err());
+        assert!(disarm_vsnd_bytes(&raw, 65536, 0.1).is_err());
+        for key in ["m_nRate", "m_nChannels", "m_nSampleCount"] {
+            let bad = with_fields(&raw, &[(key, Kv3Value::UInt32(u32::MAX))]);
+            assert!(check_vsnd_stream(&bad).is_err());
+            let clean = disarm_vsnd_bytes(&bad, 65536, 1.).unwrap();
+            check_vsnd_stream(&clean).unwrap();
+        }
+    }
+
+    fn framed_mp3(frames: usize, count: u32) -> Vec<u8> {
+        let mut frame = vec![0xff, 0xfb, 0x90, 0];
+        frame.resize(mpeg_frame_length(&frame).unwrap(), 0);
+        let data = frame.repeat(frames);
+        build_vsnd_c("MP3", 44100, 2, count, count as f32 / 44100., data.len() as u32, data)
+    }
+
+    #[test]
+    fn mp3_padding_allows_stock_delay_but_not_missing_samples() {
+        check_vsnd_stream(&framed_mp3(12, 12 * 1152 - 3455)).unwrap();
+        assert!(check_vsnd_stream(&framed_mp3(12, 12 * 1152 + 1)).is_err());
+    }
+
+    #[test]
+    fn mp3_scan_accepts_stock_music_and_bounds_frame_work() {
+        check_vsnd_stream(&framed_mp3(28_276, 32_570_982)).unwrap();
+        let frames = MAX_STREAM_FRAMES + 1;
+        assert!(check_vsnd_stream(&framed_mp3(frames, frames as u32 * 1152)).is_err());
+    }
+
+    #[test]
+    fn composites_must_have_no_stream() {
+        let raw = build_vsnd_c("PCM16", 0, 0, 0, 0., 0, vec![]);
+        let mut resource = VrfResource::parse(&raw).unwrap();
+        let mut doc = Kv3Document::parse(&resource.blocks[0].data).unwrap();
+        doc.root.set_field("_class", Kv3Node::string("CVoiceContainerLoopTrigger")).unwrap();
+        resource.blocks[0].data = doc.serialize(false).unwrap();
+        let empty = resource.serialize().unwrap();
+        check_vsnd_stream(&empty).unwrap();
+        let missing = with_fields(&empty, &[("m_nStreamingSize", Kv3Value::UInt32(1))]);
+        assert!(check_vsnd_stream(&missing).is_err());
+        resource.trailing_data.push(1);
+        assert!(check_vsnd_stream(&resource.serialize().unwrap()).is_err());
+    }
+
+    #[test]
+    fn oversized_loop_end_passes_playback_and_is_reset_on_rebuild() {
+        let mp3 = with_fields(&framed_mp3(120, 135_835), &[
+            ("m_nLoopStart", Kv3Value::Int32(0)),
+            ("m_nLoopEnd", Kv3Value::Int32(150_816)),
+        ]);
+        let pcm = with_fields(&build_vsnd_c("PCM16", 8000, 1, 800, 0.1, 1600, vec![0; 1600]),
+            &[("m_nLoopEnd", Kv3Value::Int32(800))]);
+        for (raw, cap, format) in [
+            (&pcm, 4096, "PCM16"),
+            (&mp3, 1024 * 1024, "PCM16"),
+            (&mp3, mp3.len() + 256, "MP3"),
+        ] {
+            check_vsnd_stream(raw).unwrap();
+            let clean = disarm_vsnd_bytes(raw, cap, 5.).unwrap();
+            check_vsnd_stream(&clean).unwrap();
+            let sound = sound_fields(&clean);
+            assert_eq!(sound.get("m_nFormat").and_then(Kv3Node::as_str), Some(format));
+            assert_eq!(sound.get("m_nLoopEnd").and_then(kv3_usize), Some(0));
+        }
+    }
+
+    fn mp3_padding(raw: &[u8]) -> Option<i64> {
+        let resource = VrfResource::parse(raw).ok()?;
+        let ctrl = resource.blocks.iter().find(|b| &b.tag == b"CTRL")?;
+        let doc = Kv3Document::parse(&ctrl.data).ok()?;
+        let sound = doc.root.get("m_vSound")?;
+        if sound.get("m_nFormat")?.as_str()? != "MP3" {
+            return None;
+        }
+        let number = |key| sound.get(key).and_then(kv3_usize);
+        let stream = resource.trailing_data.get(..number("m_nStreamingSize")?)?;
+        let samples = count_mp3_samples(stream, number("m_nRate")?, number("m_nChannels")?, MAX_STREAM_FRAMES).ok()?;
+        Some(samples as i64 - number("m_nSampleCount")? as i64)
+    }
+
+    #[test]
+    fn survey_vsnd_streams() {
+        for var in [
+            "GLAMOUR_TEST_STOCK_VPK",
+            "GLAMOUR_TEST_SOUND_PACK",
+            "GLAMOUR_TEST_SOUND_PACK_B",
+            "GLAMOUR_TEST_FULL_MOD",
+        ] {
+            let Some(file) = glamour_vrf::env_test_vpk_path(var) else {
+                eprintln!("Skipping sound survey without {var}");
+                return;
+            };
+            let pack = glamour_vrf::vpk::VpkArchive::open(file).unwrap();
+            let mut errors = std::collections::BTreeMap::<String, Vec<&str>>::new();
+            let mut padding = Vec::new();
+            let mut total = 0;
+            for path in pack.entries.keys().filter(|p| p.ends_with(".vsnd_c")) {
+                total += 1;
+                let raw = pack.read_entry(path).unwrap();
+                if let Some(delta) = mp3_padding(&raw) {
+                    padding.push(delta);
+                }
+                if let Err(mut reason) = check_vsnd_stream(&raw) {
+                    if reason.starts_with("MP3 sample count ") {
+                        reason = "MP3 sample count mismatch".into();
+                    }
+                    errors.entry(reason).or_default().push(path);
+                }
+            }
+            padding.sort_unstable();
+            eprintln!("{var} total={total} MP3={}", padding.len());
+            if !padding.is_empty() {
+                let quantiles = [0, 25, 50, 75, 95, 99, 100].map(|p| padding[(padding.len() - 1) * p / 100]);
+                eprintln!("padding min/p25/p50/p75/p95/p99/max {quantiles:?}");
+            }
+            for (reason, paths) in &errors {
+                eprintln!("{reason} {} {:?}", paths.len(), &paths[..paths.len().min(3)]);
+            }
+            assert!(total > 0);
+            if var == "GLAMOUR_TEST_STOCK_VPK" {
+                assert!(errors.is_empty(), "stock sound validation failed");
+            }
+        }
+    }
+
+    #[test]
+    fn sound_pack_disarm_is_byte_stable() {
+        for var in ["GLAMOUR_TEST_SOUND_PACK", "GLAMOUR_TEST_SOUND_PACK_B"] {
+            let Some(file) = glamour_vrf::env_test_vpk_path(var) else { continue };
+            let pack = glamour_vrf::vpk::VpkArchive::open(file).unwrap();
+            let mut checked = 0;
+            for path in pack.entries.keys().filter(|p| p.ends_with(".vsnd_c")) {
+                let raw = pack.read_entry(path).unwrap();
+                let disarm = |bytes: &[u8]| disarm_vsnd_bytes(bytes, 32 * 1024 * 1024, 600.)
+                    .unwrap_or_else(|e| panic!("{var} {path}: {e}"));
+                check_vsnd_stream(&raw).unwrap_or_else(|e| panic!("{var} {path}: {e}"));
+                let clean = disarm(&raw);
+                check_vsnd_stream(&clean).unwrap_or_else(|e| panic!("{var} {path}: {e}"));
+                assert!(disarm(&raw) == clean, "unstable output for {var} {path}");
+                assert!(disarm(&clean) == clean, "second pass changed {var} {path}");
+                checked += 1;
+            }
+            eprintln!("{var} verified {checked} clips");
+            assert_eq!(checked, 7385);
+        }
     }
 
     #[test]
@@ -1372,7 +1803,13 @@ mod tests {
 
         // 2. Sanitized MP3 fallback path (tight slot cap) must also clamp m_nLoopStart < m_nSampleCount.
         let tight_cap = vsnd_bytes.len() + 256;
-        let disarmed_mp3 = disarm_vsnd_bytes(&vsnd_bytes, tight_cap, 15.0).unwrap();
+        assert!(disarm_vsnd_bytes(&vsnd_bytes, tight_cap, 15.0).is_err());
+        doc.root.get_mut("m_vSound").unwrap().set_field("m_nSampleCount", Kv3Node {
+            flag: 0, value: Kv3Value::UInt32(actual_frames),
+        }).unwrap();
+        vrf.blocks[ctrl_idx].data = doc.serialize(true).unwrap();
+        let corrected = vrf.serialize().unwrap();
+        let disarmed_mp3 = disarm_vsnd_bytes(&corrected, tight_cap, 15.0).unwrap();
         let vrf_mp3 = VrfResource::parse(&disarmed_mp3).unwrap();
         let doc_mp3 = Kv3Document::parse(
             &vrf_mp3.blocks.iter().find(|b| &b.tag == b"CTRL").unwrap().data,
@@ -1384,4 +1821,18 @@ mod tests {
             Some(&Kv3Value::Int32(0))
         );
     }
+    #[test]
+    fn rejects_rate_or_channel_switch_after_first_frame() {
+        let mut stream = decode_hex(QUIET_STEREO_MP3_HEX);
+        let decoded = decode_and_verify_mp3(&stream, 15.0).unwrap();
+        let check = |bytes: &[u8]| mp3_samples(bytes, decoded.sample_rate as usize, decoded.channels as usize);
+        assert!(check(&stream).is_ok());
+        let second = mpeg_frame_length(&stream).unwrap();
+        stream[second + 2] ^= 4;
+        assert!(check(&stream).is_err());
+        stream[second + 2] ^= 4;
+        stream[second + 3] |= 0xc0;
+        assert!(check(&stream).is_err());
+    }
+
 }

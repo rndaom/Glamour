@@ -163,6 +163,7 @@ struct ActivePeerRecord {
 }
 
 struct MutableState {
+    blocked_layers: HashSet<(String, String, String)>,
     settings: GlamourSettings,
     /// Optional runtime-only `--server-url` / `GLAMOUR_SERVER_URL` override kept separate from
     /// `settings.server_url` so persisting UI settings never overwrites `settings.json` on disk.
@@ -175,7 +176,10 @@ struct MutableState {
     /// Monotonic counter incremented on every `advance_sound_gen` so concurrent audio refresh
     /// loops never overwrite a newer generation's audio slots in `VirtualVpkBank`.
     sound_gen_epoch: u64,
-    /// Per-hero model rotating generation counter (`0..3`) so consecutive swaps never hit stale refs.
+    sound_history: [BTreeMap<String, String>; NUM_ROTATING_GENS as usize],
+    direct_audio: Option<BTreeMap<String, String>>,
+    model_history: HashMap<(String, u8), String>,
+    /// Last selected visual generation for each hero.
     model_gen: HashMap<String, u8>,
     /// Monotonic match lifecycle epoch incremented on every match start and match end.
     match_epoch: u64,
@@ -222,6 +226,7 @@ pub struct GlamourEngine {
     pub config_path: PathBuf,
     pub cache_dir: PathBuf,
     state: RwLock<MutableState>,
+    prepared: Mutex<peer_sync::PreparedCache>,
     cache_evict_lock: Mutex<()>,
     // Serialize peer snapshots through rename, including the final shutdown decision.
     sentinel_closed: Mutex<bool>,
@@ -254,31 +259,22 @@ impl GlamourEngine {
         let mut settings = GlamourSettings::load_or_default(&config_path);
         let policy = SafetyPolicy::default();
 
-        // Crash Sentinel recovery: if `active_peers.json` remained from an unclean crash while
-        // peer mods were mounted, automatically quarantine those hashes locally so a crasher
-        // skin/audio slice can never trap the user in a crash loop.
         std::fs::create_dir_all(&cache_dir)?;
         let sentinel_path = cache_dir.join("active_peers.json");
-        if sentinel_path.exists() {
-            if let Ok(raw) = std::fs::read_to_string(&sentinel_path)
-                && let Ok(crashed_hashes) = serde_json::from_str::<Vec<String>>(&raw)
-                && !crashed_hashes.is_empty()
-            {
-                let mut newly_quarantined = 0usize;
-                for h in crashed_hashes {
-                    if settings.quarantined_hashes.insert(h) {
-                        newly_quarantined += 1;
-                    }
-                }
-                if newly_quarantined > 0 {
-                    settings.save(&config_path)?;
-                    eprintln!(
-                        "[glamour-sentinel] auto-quarantined {newly_quarantined} peer slice(s) after unclean exit"
-                    );
-                }
-            }
-            let _ = std::fs::remove_file(&sentinel_path);
+        let now = crate::identity::unix_now_secs();
+        let mut changed = settings.refresh_quarantine(now);
+        // Only an explicit crash shutdown turns a live mount list into a crash record.
+        if let Ok(raw) = std::fs::read(&sentinel_path)
+            && let Ok(crash) = serde_json::from_slice::<peer_sync::CrashRecord>(&raw)
+        {
+            settings.record_crash(crash.id, crash.read_hashes, crash.timestamp.min(now));
+            settings.refresh_quarantine(now);
+            changed = true;
         }
+        if changed {
+            settings.save(&config_path)?;
+        }
+        let _ = std::fs::remove_file(sentinel_path);
 
         // Patch 8track ConVar soundstack once.
         let patched_8track = build_convar_8track_soundstack(&stock)?;
@@ -323,7 +319,7 @@ impl GlamourEngine {
             &policy,
             Some(&cache_dir),
         )?;
-        let bank = Arc::new(VirtualVpkBank::build_layout(
+        let bank = Arc::new(VirtualVpkBank::build_catalog_layout(
             Arc::clone(&stock),
             &hero_roots,
             &static_inline_files,
@@ -332,6 +328,7 @@ impl GlamourEngine {
             verbose_reads,
             false,
             &library.local_sound_slots(&stock),
+            Some(&catalog),
         )?);
 
         let shareable_heroes = library
@@ -373,6 +370,7 @@ impl GlamourEngine {
             config_path,
             cache_dir,
             state: RwLock::new(MutableState {
+                blocked_layers: HashSet::new(),
                 settings,
                 server_url_override: None,
                 library,
@@ -380,6 +378,9 @@ impl GlamourEngine {
                 sync_progress: None,
                 sound_gen: 0,
                 sound_gen_epoch: 0,
+                sound_history: Default::default(),
+                direct_audio: None,
+                model_history: HashMap::new(),
                 model_gen: HashMap::new(),
                 match_epoch: 0,
                 in_match: false,
@@ -398,6 +399,7 @@ impl GlamourEngine {
                 peers_by_hero: BTreeMap::new(),
                 published_local_descriptors: HashMap::new(),
             }),
+            prepared: Mutex::default(),
             cache_evict_lock: Mutex::new(()),
             sentinel_closed: Mutex::new(false),
             ui_tx,
@@ -406,7 +408,13 @@ impl GlamourEngine {
             bank_mutated_tx,
         });
 
+        engine.start_prepared_writer();
+
         // Apply initial solo loadouts to VirtualVpkBank.
+        {
+            let mut st = engine.state.write().unwrap();
+            st.sound_history[0] = engine.audio_selection(&st);
+        }
         engine.reapply_all_local_loadouts();
         Ok(engine)
     }
@@ -497,8 +505,8 @@ impl GlamourEngine {
     pub fn clear_quarantined_hashes(&self) -> Result<usize> {
         let mut st = self.state.write().unwrap();
         let count = st.settings.quarantined_hashes.len();
-        if count > 0 {
-            st.settings.quarantined_hashes.clear();
+        if count > 0 || !st.settings.crash_strikes.is_empty() {
+            st.settings.clear_quarantine();
             self.save_settings_preserving_disk_names(&mut st)?;
         }
         Ok(count)
@@ -683,7 +691,12 @@ impl GlamourEngine {
     }
 
     pub fn set_mount_mode(&self, mode: impl Into<String>) {
-        self.state.write().unwrap().mount_mode = Some(mode.into());
+        let mut st = self.state.write().unwrap();
+        st.mount_mode = Some(mode.into());
+        if st.mount_mode.as_deref() == Some("direct") {
+            st.sound_gen = 0;
+            st.direct_audio = Some(self.audio_selection(&st));
+        }
     }
 
     pub fn local_hero_slug(&self) -> Option<String> {
@@ -739,16 +752,98 @@ fn apply_r2_origins(desc: &mut HeroModDescriptor, hashes: &HashSet<String>) {
     }
 }
 
-fn advance_sound_gen(st: &mut MutableState) -> u8 {
-    st.sound_gen_epoch = st.sound_gen_epoch.wrapping_add(1);
-    // Windows DirectMaterialized fallback writes a static r0-only VPK on disk; rotating away from
-    // r0 would point Deadlock's ConVar sound switcher at non-existent r1..r3 entries.
-    if st.mount_mode.as_deref() == Some("direct") {
-        st.sound_gen = 0;
-    } else {
-        st.sound_gen = (st.sound_gen + 1) % NUM_ROTATING_GENS;
+impl GlamourEngine {
+    fn model_target(&self, st: &MutableState, slug: &str, id: &str) -> Option<u8> {
+        let current = st.model_gen.get(slug).copied().unwrap_or_default();
+        let count = glamour_vrf::remap::NUM_MODEL_ROTATING_GENS;
+        if !st.model_gen.contains_key(slug) && !self.bank.model_generation_read(slug, 0) {
+            return Some(0);
+        }
+        (0..count).find(|&g| st.model_history.get(&(slug.into(), g)).is_some_and(|held| held == id))
+            .or_else(|| (0..count).map(|i| (current + i + 1) % count)
+                .find(|&g| !self.bank.model_generation_read(slug, g)))
     }
-    st.sound_gen
+
+    fn audio_selection(&self, st: &MutableState) -> BTreeMap<String, String> {
+        let mut ids = BTreeMap::new();
+        if !st.settings.enabled {
+            return ids;
+        }
+        if st.mount_mode.as_deref() == Some("direct")
+            && let Some(pack) = st.library.selected_audio_pack(&st.settings)
+        {
+            ids.insert(glamour_vfs::layout::LOCAL_AUDIO.into(), pack.pack_id.clone());
+        }
+        for slug in self.catalog.heroes.keys() {
+            if let Some(peer) = st.peers_by_hero.get(slug)
+                && peer_sync::peer_layer_trust_policy(st, slug, &peer.peer_id, &peer.descriptor).audio_allowed
+            {
+                if let Some(layer) = &peer.descriptor.audio_layer {
+                    if peer.audio_verified {
+                        ids.insert(slug.clone(), layer.slice_sha256.clone());
+                        continue;
+                    }
+                } else if peer.verified && peer.descriptor.has_audio {
+                    ids.insert(slug.clone(), peer.descriptor.slice_sha256.clone());
+                    continue;
+                }
+            }
+            if (!st.in_match || st.mount_mode.as_deref() == Some("direct")
+                || !st.settings.vanilla_when_peer_unmodded || st.local_hero_slug.as_ref() == Some(slug))
+                && let Some(id) = loadout::resolve_selected_audio_id(st, slug)
+                && let Some(m) = st.library.find_mod(slug, &id)
+            {
+                ids.insert(slug.clone(), m.slice_sha256.clone());
+            }
+        }
+        ids
+    }
+
+    fn sound_target(&self, st: &MutableState, wanted: &BTreeMap<String, String>) -> u8 {
+        if st.mount_mode.as_deref() == Some("direct") {
+            return 0;
+        }
+        let cur = st.sound_gen;
+        let current = &st.sound_history[cur as usize];
+        if current == wanted {
+            return cur;
+        }
+        let changed = |slug: &str| current.get(slug) != wanted.get(slug);
+        let order = (1..NUM_ROTATING_GENS).map(|i| (cur + i) % NUM_ROTATING_GENS);
+        for exact in [true, false] {
+            for g in order.clone() {
+                let held = &st.sound_history[g as usize];
+                if self.catalog.heroes.keys().all(|slug| {
+                    held.get(slug) == wanted.get(slug)
+                        || ((!exact || !changed(slug)) && !self.bank.effect_generation_read(slug, g))
+                }) {
+                    return g;
+                }
+            }
+        }
+        cur
+    }
+
+    fn record_sound(&self, st: &mut MutableState, g: u8, mut wanted: BTreeMap<String, String>) {
+        st.sound_gen_epoch = st.sound_gen_epoch.wrapping_add(1);
+        st.sound_gen = g;
+        let held = &mut st.sound_history[g as usize];
+        for slug in self.catalog.heroes.keys() {
+            if self.bank.effect_generation_read(slug, g) {
+                wanted.remove(slug);
+                if let Some(old) = held.get(slug) {
+                    wanted.insert(slug.clone(), old.clone());
+                }
+            }
+        }
+        *held = wanted;
+    }
+
+    fn advance_sound_gen(&self, st: &mut MutableState) {
+        let wanted = self.audio_selection(st);
+        let target = self.sound_target(st, &wanted);
+        self.record_sound(st, target, wanted);
+    }
 }
 
 fn normalize_hero_slug(raw: &str) -> String {

@@ -160,6 +160,7 @@ pub struct RemappedHeroBundle {
     /// already cached `generated_vo_hero_<slug>.vsndevts_c`.
     pub slot_stock_fallbacks: BTreeMap<String, String>,
     pub model_remapped: bool,
+    pub dropped_visuals: Vec<String>,
     pub meshes_slotted: usize,
     pub materials_slotted: usize,
     pub textures_slotted: usize,
@@ -177,10 +178,21 @@ pub fn remap_hero_mod(
     hero: &HeroRootPaths,
     gen_idx: u8,
 ) -> Result<RemappedHeroBundle> {
+    remap_with_catalog(stock, mod_vpk, hero, gen_idx, None)
+}
+
+pub fn remap_with_catalog(
+    stock: &VpkArchive,
+    mod_vpk: &VpkArchive,
+    hero: &HeroRootPaths,
+    gen_idx: u8,
+    catalog: Option<&crate::hero_catalog::HeroCatalog>,
+) -> Result<RemappedHeroBundle> {
     let mut bundle = RemappedHeroBundle {
         files: BTreeMap::new(),
         slot_stock_fallbacks: BTreeMap::new(),
         model_remapped: false,
+        dropped_visuals: Vec::new(),
         meshes_slotted: 0,
         materials_slotted: 0,
         textures_slotted: 0,
@@ -190,6 +202,16 @@ pub fn remap_hero_mod(
 
     if let Some(model_path_c) = &hero.model_vmdl_c {
         remap_hero_model_tree(stock, mod_vpk, &hero.slug, model_path_c, gen_idx, &mut bundle)?;
+    }
+
+    if hero.model_vmdl_c.is_some() && mod_vpk.entries.keys().any(|p| accessory_path(p)) {
+        let owned = if catalog.is_none() {
+            crate::hero_catalog::HeroCatalog::from_stock_vpk(stock).ok()
+        } else {
+            None
+        };
+        let paths = accessory_roots(stock, &hero.slug, catalog.or(owned.as_ref()));
+        remap_accessories(stock, mod_vpk, &hero.slug, &paths, gen_idx, &mut bundle)?;
     }
 
     if let Some(se_path_c) = &hero.hero_soundevents_c {
@@ -768,6 +790,135 @@ fn remap_hero_soundevents(
     Ok(())
 }
 
+pub const BANK_LAYOUT_VERSION: u32 = 2;
+pub const ACCESSORY_MODEL_SIZE: u32 = 8 * 1024 * 1024;
+const ACCESSORY_TEXTURE_COUNT: usize = 32;
+const ACCESSORY_MESH_COUNT: usize = 4;
+
+fn accessory_path(path: &str) -> bool {
+    path.starts_with("models/abilities/") || path.starts_with("models/weapons/")
+}
+
+pub fn accessory_roots(
+    stock: &VpkArchive,
+    slug: &str,
+    catalog: Option<&crate::hero_catalog::HeroCatalog>,
+) -> BTreeMap<String, u32> {
+    let prefixes = catalog.and_then(|c| c.get(slug)).map(|h| h.dir_prefixes.clone())
+        .unwrap_or_else(|| vec![format!("models/abilities/{slug}/"), format!("models/weapons/{slug}/")]);
+    let mut roots = BTreeMap::new();
+    for prefix in prefixes.into_iter().filter(|p| accessory_path(p)) {
+        for (path, entry) in stock.entries.range(prefix.clone()..).take_while(|(p, _)| p.starts_with(&prefix)) {
+            let cap = if path.ends_with(".vmdl_c") {
+                ACCESSORY_MODEL_SIZE
+            } else if path.ends_with(".vmat_c") {
+                SLOT_MAT_SIZE
+            } else {
+                continue;
+            };
+            if catalog.is_some_and(|c| c.owners_of(path) != [slug]) {
+                continue;
+            }
+            let len = entry.entry_length.saturating_add(entry.preload.len() as u32);
+            roots.insert(path.clone(), cap.max(len.saturating_add(VRF_ALIGN_HEADROOM as u32)));
+        }
+    }
+    roots
+}
+
+pub fn accessory_slots(slug: &str, generation: u8) -> Vec<(String, u32)> {
+    let prefix = format!("models/glamour/{slug}/r{generation}/aux");
+    let mut slots = Vec::new();
+    for i in 0..ACCESSORY_TEXTURE_COUNT {
+        slots.push((format!("{prefix}_tex_{i:02}.vtex_c"), SLOT_TEX_LG_SIZE));
+    }
+    for i in 0..ACCESSORY_MESH_COUNT {
+        slots.push((format!("{prefix}_mesh_{i:02}.vmesh_c"), SLOT_MESH_SIZE));
+    }
+    slots
+}
+
+fn remap_accessories(
+    stock: &VpkArchive,
+    peer: &VpkArchive,
+    slug: &str,
+    roots: &BTreeMap<String, u32>,
+    generation: u8,
+    bundle: &mut RemappedHeroBundle,
+) -> Result<()> {
+    let mut slots = accessory_slots(slug, generation % NUM_MODEL_ROTATING_GENS);
+    let mut replacements = HashMap::new();
+    let mut pending = Vec::new();
+    for (path, cap) in roots {
+        let supplied = peer.contains(path);
+        let source = if supplied { peer } else { stock };
+        let bytes = source.read_entry(path)?;
+        if bytes.len() + VRF_ALIGN_HEADROOM > *cap as usize {
+            bundle.dropped_visuals.push(path.clone());
+            continue;
+        }
+        let resource = VrfResource::parse(&bytes)?;
+        let refs = resource.rerl_entries()?;
+        if !supplied && !refs.iter().any(|r| {
+            let p = normalize_path(&r.path);
+            peer.contains(&format!("{}_c", p.trim_end_matches("_c")))
+        }) {
+            continue;
+        }
+        pending.push((path.clone(), *cap, resource, supplied));
+    }
+
+    // Dependencies are private to the hero even when their original path was shared.
+    while let Some((path, cap, mut resource, supplied)) = pending.pop() {
+        let mut rewrite = HashMap::new();
+        for r in resource.rerl_entries()? {
+            let norm = normalize_path(&r.path);
+            let logical = norm.trim_end_matches("_c");
+            let ext = if logical.ends_with(".vtex") { ".vtex_c" }
+                else if logical.ends_with(".vmesh") { ".vmesh_c" }
+                else { continue };
+            if let Some(existing) = replacements.get(logical) {
+                rewrite.insert(logical.to_string(), String::clone(existing));
+                continue;
+            }
+            let file = format!("{logical}_c");
+            let source = if peer.contains(&file) { peer } else { stock };
+            let Some(entry) = source.get(&file) else { continue };
+            let size = entry.entry_length as usize + entry.preload.len() + VRF_ALIGN_HEADROOM;
+            let Some(idx) = slots.iter().position(|(p, len)| p.ends_with(ext) && size <= *len as usize) else {
+                bundle.dropped_visuals.push(file);
+                continue;
+            };
+            let (slot, capacity) = slots.remove(idx);
+            let target = slot.trim_end_matches("_c").to_owned();
+            let bytes = source.read_entry(&file)?;
+            if ext == ".vmesh_c" {
+                pending.push((slot, capacity, VrfResource::parse(&bytes)?, true));
+                bundle.meshes_slotted += 1;
+            } else {
+                bundle.files.insert(slot, bytes);
+                bundle.textures_slotted += 1;
+            }
+            replacements.insert(logical.to_owned(), target.clone());
+            rewrite.insert(logical.to_owned(), target);
+        }
+        if !supplied && rewrite.is_empty() {
+            continue;
+        }
+        if !rewrite.is_empty() {
+            resource.rewrite_resource_paths(&rewrite)?;
+        }
+        let bytes = resource.serialize()?;
+        if bytes.len() + VRF_ALIGN_HEADROOM > cap as usize {
+            bundle.dropped_visuals.push(path);
+            continue;
+        }
+        bundle.files.insert(path, bytes);
+        bundle.model_remapped = true;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -829,6 +980,59 @@ mod tests {
             });
         }
         VpkArchive::from_bytes(build_vpk_v2_dir(&specs, &inline).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn oversized_accessory_stays_stock_even_with_peer_texture() {
+        use crate::vrf::{RerEntry, serialize_rerl};
+        let root = "models/heroes/atlas/atlas.vmdl_c";
+        let mat = "models/weapons/atlas/key.vmat_c";
+        let other = "models/abilities/atlas/key.vmdl_c";
+        let texture = "models/weapons/atlas/key.vtex";
+        let base = mk_se_vrf(&[]);
+        let mut resource = VrfResource::parse(&base).unwrap();
+        resource.blocks.push(VrfBlock {
+            tag: *b"RERL",
+            data: serialize_rerl(&[RerEntry {
+                resource_id: crate::hash::resource_id_hash(texture),
+                path: texture.into(),
+                flags: 0,
+            }]).unwrap(),
+        });
+        let material = resource.serialize().unwrap();
+        let stock = mk_vpk(&[(root, &base), (mat, &material), (other, &base)]);
+        let hero = HeroRootPaths {
+            slug: "atlas".into(),
+            model_vmdl_c: Some(root.into()),
+            hero_soundevents_c: None,
+            vo_soundevents_c: None,
+        };
+        let remap = |bytes: &[u8]| {
+            let peer = mk_vpk(&[(mat, bytes), (other, &base), (&format!("{texture}_c"), &base)]);
+            remap_hero_mod(&stock, &peer, &hero, 0)
+        };
+        let partial = remap(&vec![0; SLOT_MAT_SIZE as usize + 1]).unwrap();
+        assert_eq!(partial.dropped_visuals, [mat]);
+        assert!(!partial.files.contains_key(mat));
+        assert!(partial.files.contains_key(other));
+
+        let full = remap(&material).unwrap();
+        let rewritten = VrfResource::parse(&full.files[mat]).unwrap();
+        let refs = rewritten.rerl_entries().unwrap();
+        assert_eq!(refs.len(), 1);
+        for dependency in refs {
+            let path = format!("{}_c", dependency.path);
+            assert!(accessory_slots("atlas", 0).iter().any(|(slot, _)| slot == &path));
+            assert_eq!(full.files[&path], base);
+        }
+        for len in 0..material.len() {
+            assert!(remap(&material[..len]).is_err());
+        }
+        for offset in [0, 8, 12] {
+            let mut invalid = material.clone();
+            invalid[offset..offset + 4].fill(255);
+            assert!(remap(&invalid).is_err());
+        }
     }
 
     #[test]

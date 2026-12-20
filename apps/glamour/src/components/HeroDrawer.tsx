@@ -14,6 +14,7 @@ import { HeroPortrait, SwitchRow, usePortraitUrl } from './ui';
 
 interface HeroDrawerProps {
   hero: HeroWardrobeEntry | null;
+  audioNote: string | null;
   onClose: () => void;
   onWardrobe: (overview: WardrobeOverview) => void;
 }
@@ -26,7 +27,7 @@ function modCaption(mod: ModSlotCard, slot: ModSlot): string | null {
   return null;
 }
 
-export function HeroDrawer({ hero, onClose, onWardrobe }: HeroDrawerProps) {
+export function HeroDrawer({ hero, audioNote, onClose, onWardrobe }: HeroDrawerProps) {
   const open = hero !== null;
   // Keep the last hero rendered while the sheet slides away.
   const [shown, setShown] = useState<HeroWardrobeEntry | null>(hero);
@@ -125,6 +126,7 @@ export function HeroDrawer({ hero, onClose, onWardrobe }: HeroDrawerProps) {
               />
               <OptionGroup
                 slot="audio"
+                note={open ? audioNote : null}
                 empty={`No audio mods for ${h.displayName} yet.`}
                 mods={h.audios}
                 activeId={h.activeAudioId}
@@ -169,6 +171,7 @@ function DrawerBackdrop({ slug }: { slug: string }) {
 
 function OptionGroup({
   slot,
+  note,
   empty,
   mods,
   activeId,
@@ -176,6 +179,7 @@ function OptionGroup({
   onPick,
 }: {
   slot: ModSlot;
+  note?: string | null;
   empty: string;
   mods: ModSlotCard[];
   activeId: string | null;
@@ -186,6 +190,7 @@ function OptionGroup({
   return (
     <section className="card drawer-card">
       <h3 className="card-title">{title}</h3>
+      {note ? <p className="setting-caption" role="status">{note}</p> : null}
       {mods.length === 0 ? (
         <p className="small faint" style={{ margin: 0 }}>
           {empty}
