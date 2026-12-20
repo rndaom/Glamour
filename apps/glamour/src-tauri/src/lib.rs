@@ -226,6 +226,8 @@ pub struct LiveRuntimeStatus {
     pub agent_pid: Option<u32>,
     pub agent_version: Option<String>,
     pub mount_mode: Option<String>,
+    #[serde(default)]
+    pub audio_restart_pending: bool,
     pub bridge_port: Option<u16>,
     pub steam_configured: bool,
     pub deadlock_found: bool,
@@ -505,6 +507,13 @@ async fn get_app_info() -> Result<AppInfo, String> {
     .map_err(|e| format!("get_app_info task failed: {e}"))
 }
 
+fn audio_restart_pending(snapshot: Option<&serde_json::Value>) -> bool {
+    snapshot
+        .and_then(|v| v.get("audioRestartPending").or_else(|| v.get("audio_restart_pending")))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 #[tauri::command]
 async fn get_live_status() -> Result<LiveRuntimeStatus, String> {
     let (steam_configured, deadlock_found, default_server_url) =
@@ -550,6 +559,7 @@ async fn get_live_status() -> Result<LiveRuntimeStatus, String> {
         agent_pid: core.agent_pid,
         agent_version: core.agent_version,
         mount_mode: core.mount_mode,
+        audio_restart_pending: audio_restart_pending(core.live_snapshot.as_ref()),
         bridge_port: core.bridge_port,
         steam_configured: core.steam_configured,
         deadlock_found: core.deadlock_found,
@@ -1673,7 +1683,18 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{LaunchMode, env_flag_enabled_value, is_valid_external_https_url};
+    use super::{LaunchMode, audio_restart_pending, env_flag_enabled_value, is_valid_external_https_url};
+
+    #[test]
+    fn audio_restart_pending_reads_the_live_snapshot() {
+        use serde_json::json;
+        assert!(audio_restart_pending(Some(&json!({ "audioRestartPending": true }))));
+        assert!(audio_restart_pending(Some(&json!({ "audio_restart_pending": true }))));
+        assert!(!audio_restart_pending(Some(&json!({ "audioRestartPending": false }))));
+        assert!(!audio_restart_pending(Some(&json!({ "audioRestartPending": "false" }))));
+        assert!(!audio_restart_pending(Some(&json!({}))));
+        assert!(!audio_restart_pending(None));
+    }
 
     #[test]
     fn validates_external_https_urls_strictly() {

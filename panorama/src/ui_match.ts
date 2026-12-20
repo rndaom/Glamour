@@ -4,8 +4,10 @@
 import { displayHeroName, portraitImageForHero } from './heroes';
 import type { PanoramaPanel, PanoramaScheduleHandle } from './panorama';
 import type { LocalHeroState, MatchPeerState, StateSnapshot } from './protocol';
+import { blockedPeerHash, isCrashBlocked } from './sync_status';
 import {
   UiHostContext,
+  buildAudioRestartNote,
   formatCustomModActionLabel,
   formatCustomModMeta,
   formatPendingAudioLabel,
@@ -13,6 +15,7 @@ import {
   hideTextTooltip,
   isPanelValid,
   setFlag,
+  updateAudioRestartNote,
 } from './ui_shared';
 
 export function peerCardKey(peerId: string, heroSlug: string): string {
@@ -71,6 +74,8 @@ export class MatchTabView {
     count.text = `${uniquePeerCount} ${uniquePeerCount === 1 ? 'Player' : 'Players'}`;
     count.hittest = false;
 
+    buildAudioRestartNote(this.ctx, body, 'GlamourMatchAudioRestart', state);
+
     const missedCount = new Set(
       ms.peers.filter((p) => this.isReloadableLatePeer(p)).map((p) => p.peerId),
     ).size;
@@ -101,7 +106,7 @@ export class MatchTabView {
       title.hittest = false;
       const desc = this.ctx.make('Label', box, '', 'GlamourEmptyDesc');
       desc.text =
-        'Join a match to see other Glamour players here. You can allow friends, hide skins, or mute sounds live.';
+        'Join a match to see other Glamour players here. You can allow friends, hide skins, or mute sounds.';
       desc.hittest = false;
       return;
     }
@@ -150,14 +155,15 @@ export class MatchTabView {
   private formatPeerModText(peer: MatchPeerState): string {
     if (peer.status === 'Blocked: Crash Quarantine') {
       const mod = peer.sliceSha256 ? `Mod ${peer.sliceSha256.slice(0, 8)}` : 'Mod';
-      return `${mod} blocked after an unclean exit. Review Settings → Blocked mods in the desktop app.`;
+      return `${mod} blocked after two crashes. Blocked mods expire after seven days.`;
     }
     if (peer.audioStatus === 'Blocked: Crash Quarantine') {
-      return `${peer.audioLayerName || 'Audio'} blocked after an unclean exit. Review Settings → Blocked mods in the desktop app.`;
+      return `${peer.audioLayerName || 'Audio'} blocked after two crashes. Blocked mods expire after seven days.`;
     }
-    if (peer.audioLayerName && !peer.audioPendingApproval) {
-      const status = peer.muted ? 'Muted' : peer.audioStatus;
-      const audio = status ? `${peer.audioLayerName} (${status})` : peer.audioLayerName;
+    if ((peer.audioLayerName || peer.audioStatus) && !peer.audioPendingApproval) {
+      const status = peer.muted ? 'Muted' : peer.audioStatus && friendlyPeerStatus(peer.audioStatus);
+      const name = peer.audioLayerName || 'Audio';
+      const audio = status ? `${name} (${status})` : name;
       return peer.modName ? `${peer.modName} + ${audio}` : audio;
     }
     return (
@@ -172,7 +178,7 @@ export class MatchTabView {
 
   private canApproveAudio(peer: MatchPeerState): boolean {
     return Boolean(peer.audioPendingApproval && !peer.hidden && !peer.muted && !peer.trusted
-      && (peer.status === 'Loaded' || peer.missedWindow || peer.audioLayerName));
+      && (peer.status === 'Loaded' || peer.status === 'Loaded (partial)' || peer.missedWindow || peer.audioLayerName));
   }
 
   private peerStatusKind(status: string): 'loaded' | 'blocked' | 'warn' | 'info' | 'neutral' {
@@ -192,6 +198,7 @@ export class MatchTabView {
     if (
       status === 'Blocked: NSFW' ||
       status === 'Blocked: Streamer SFW' ||
+      status === 'Loaded (partial)' ||
       status === 'Static Mode (Needs WinFsp)' ||
       status === 'Downloading' ||
       status === 'Verifying'
@@ -201,7 +208,12 @@ export class MatchTabView {
     return 'neutral';
   }
 
+  private blockedHash(peer: MatchPeerState): string | null {
+    return blockedPeerHash(peer, this.ctx.bridge.getState().settings.quarantinedHashes);
+  }
+
   private trustButtonLabel(peer: MatchPeerState): string {
+    if (isCrashBlocked(peer)) return this.blockedHash(peer) ? 'Allow again' : 'Blocked';
     if (peer.trusted) return 'Allowed';
     if (peer.status === 'Blocked: Unverified Upload') {
       return formatCustomModActionLabel(peer);
@@ -221,6 +233,7 @@ export class MatchTabView {
 
   private patchMatchTabInPlace(body: PanoramaPanel, state: StateSnapshot): void {
     const ms = state.matchState;
+    updateAudioRestartNote(body.FindChildTraverse('GlamourMatchAudioRestart'), state);
     const matchLbl = body.FindChildTraverse('GlamourMatchLabel');
     if (isPanelValid(matchLbl)) {
       matchLbl.text = ms.inMatch
@@ -330,9 +343,9 @@ export class MatchTabView {
 
     const needsTrust = !peer.trusted && peer.status === 'Blocked: Unverified Upload';
     const hint = this.ctx.make('Label', card, `GlamourPeerHint_${cardKey}`, 'GlamourPeerHint');
-    hint.text = formatCustomModMeta(peer);
+    hint.text = peer.status === 'Loaded (partial)' ? 'Some files didn’t fit.' : formatCustomModMeta(peer);
     hint.hittest = false;
-    hint.style.visibility = needsTrust ? 'visible' : 'collapse';
+    hint.style.visibility = needsTrust || peer.status === 'Loaded (partial)' ? 'visible' : 'collapse';
 
     const hasPendingAudio = this.canApproveAudio(peer);
     const audioRow = this.ctx.make('Panel', card, `GlamourAudioRow_${cardKey}`, 'GlamourPeerAudioRow');
@@ -381,12 +394,19 @@ export class MatchTabView {
     const trustLbl = this.ctx.make('Label', trustBtn, `GlamourTrustLbl_${cardKey}`, 'GlamourActionLabel');
     trustLbl.text = this.trustButtonLabel(peer);
     trustLbl.hittest = false;
+    setFlag(trustBtn, 'GlamourDisabled', isCrashBlocked(peer) && !this.blockedHash(peer));
     trustBtn.SetPanelEvent('onactivate', () => {
       hideTextTooltip(this.ctx.api, trustBtn);
-      const cur = this.findLivePeer(peerId, heroSlug);
-      const curTrusted = cur ? cur.trusted : false;
-      const curModName = cur ? cur.modName : null;
-      const isAudioOnly = cur ? !(cur.hasVisuals ?? true) && Boolean(cur.hasAudio) : false;
+      const cur = this.findLivePeer(peerId, heroSlug, true);
+      if (!cur || !isPanelValid(trustBtn)) return;
+      if (isCrashBlocked(cur)) {
+        const hash = this.blockedHash(cur);
+        if (hash) this.ctx.sendOrWarn({ cmd: 'unquarantine_hash', hash }, 'Allowing mod...');
+        return;
+      }
+      const curTrusted = cur.trusted;
+      const curModName = cur.modName;
+      const isAudioOnly = !(cur.hasVisuals ?? true) && Boolean(cur.hasAudio);
       const pendingText = curTrusted
         ? 'Removed from trusted friends'
         : cur?.status === 'Blocked: Unverified Upload'
@@ -399,9 +419,13 @@ export class MatchTabView {
       this.ctx.sendOrWarn({ cmd: 'set_peer_override', peerId, trusted: !curTrusted }, pendingText);
     });
     trustBtn.SetPanelEvent('onmouseover', () => {
-      const cur = this.findLivePeer(peerId, heroSlug);
+      const cur = this.findLivePeer(peerId, heroSlug, true);
       const isAudioOnly = cur ? !(cur.hasVisuals ?? true) && Boolean(cur.hasAudio) : false;
-      const tip = cur?.trusted
+      const tip = cur && isCrashBlocked(cur)
+        ? this.blockedHash(cur)
+          ? 'Allow this mod again without changing player trust.'
+          : 'Review Blocked mods in Settings.'
+        : cur?.trusted
         ? 'Click to stop auto-loading custom mods from this player.'
         : cur?.status === 'Blocked: Unverified Upload'
           ? isAudioOnly
@@ -452,7 +476,7 @@ export class MatchTabView {
       const curMuted = cur ? cur.muted : false;
       this.ctx.sendOrWarn(
         { cmd: 'set_peer_override', peerId, muted: !curMuted },
-        curMuted ? 'Player sounds unmuted live' : 'Player sounds muted live',
+        curMuted ? 'Player sounds unmuted' : 'Player sounds muted',
       );
     });
 
@@ -523,8 +547,8 @@ export class MatchTabView {
     const needsTrust = !peer.trusted && peer.status === 'Blocked: Unverified Upload';
     const hint = body.FindChildTraverse(`GlamourPeerHint_${cardKey}`);
     if (isPanelValid(hint)) {
-      hint.text = formatCustomModMeta(peer);
-      hint.style.visibility = needsTrust ? 'visible' : 'collapse';
+      hint.text = peer.status === 'Loaded (partial)' ? 'Some files didn’t fit.' : formatCustomModMeta(peer);
+      hint.style.visibility = needsTrust || peer.status === 'Loaded (partial)' ? 'visible' : 'collapse';
     }
 
     const hasPendingAudio = this.canApproveAudio(peer);
@@ -538,6 +562,7 @@ export class MatchTabView {
     }
 
     const trustBtn = body.FindChildTraverse(`GlamourTrust_${cardKey}`);
+    setFlag(trustBtn, 'GlamourDisabled', isCrashBlocked(peer) && !this.blockedHash(peer));
     setFlag(trustBtn, 'GlamourActionTrusted', peer.trusted);
     setFlag(trustBtn, 'GlamourActionTrustPrompt', needsTrust);
     const trustLbl = body.FindChildTraverse(`GlamourTrustLbl_${cardKey}`);

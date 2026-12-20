@@ -7,7 +7,7 @@ import { SanctumView, type PlayPhase } from './components/SanctumView';
 import { WardrobeView } from './components/WardrobeView';
 import { HealthView } from './components/HealthView';
 import { SettingsView } from './components/SettingsView';
-import { attentionCount, heroNameFromSlug, isLive, plural } from './components/copy';
+import { attentionCount, heroNameFromSlug, isCrashBlocked, isLive, liveAudioRestartNote, plural } from './components/copy';
 import {
   checkForUpdates,
   getAppInfo,
@@ -124,6 +124,7 @@ export default function App() {
   const stepAsideTimerRef = useRef<number | undefined>(undefined);
   const prevLiveRef = useRef(false);
   const prevLocalHeroRef = useRef<string | null>(null);
+  const prevBlockedRef = useRef('');
   const [settingsAnchor, setSettingsAnchor] = useState<string | null>(null);
   const [documentHidden, setDocumentHidden] = useState(() => document.hidden);
   const [nativeVisible, setNativeVisible] = useState(true);
@@ -279,6 +280,7 @@ export default function App() {
 
   const effective = previewSession ?? status;
   const live = isLive(effective);
+  const audioNote = liveAudioRestartNote(effective);
 
   useEffect(() => {
     if (live) {
@@ -301,17 +303,19 @@ export default function App() {
     }
   }, [launching, live, tauri]);
 
-  // Keep wardrobe synced with in-game changes when live session or hero changes.
+  const blockedMods = effective?.activePeers.filter(isCrashBlocked)
+    .map((p) => `${p.status}:${p.sliceSha256}:${p.audioStatus}:${p.audioLayerHash}`).sort().join(',') ?? '';
   useEffect(() => {
     const heroSlug = effective?.localHeroSlug ?? null;
-    if (prevLiveRef.current !== live || prevLocalHeroRef.current !== heroSlug) {
+    if (prevLiveRef.current !== live || prevLocalHeroRef.current !== heroSlug || prevBlockedRef.current !== blockedMods) {
       prevLiveRef.current = live;
       prevLocalHeroRef.current = heroSlug;
+      prevBlockedRef.current = blockedMods;
       if (booted) {
         void refreshWardrobe(false).catch(() => undefined);
       }
     }
-  }, [booted, live, effective?.localHeroSlug, refreshWardrobe]);
+  }, [booted, live, effective?.localHeroSlug, blockedMods, refreshWardrobe]);
 
   useEffect(() => {
     if (!launching) return;
@@ -456,6 +460,7 @@ export default function App() {
               <SanctumView
                 phase={phase}
                 status={effective}
+                audioNote={audioNote}
                 appVersion={appInfo?.version ?? null}
                 wardrobe={wardrobe}
                 heroName={heroNames}
@@ -470,6 +475,7 @@ export default function App() {
                 onOpenHealth={() => navigate('health')}
                 onOpenUpdates={openUpdates}
                 onOpenSettings={() => navigate('settings')}
+                onRescan={() => refreshWardrobe(true)}
                 onStatusRefresh={refreshAfterSetup}
                 onSettingsChange={applySettings}
               />
@@ -478,6 +484,7 @@ export default function App() {
               <WardrobeView
                 key="mods"
                 wardrobe={wardrobe}
+                audioNote={audioNote}
                 onWardrobe={updateWardrobe}
                 onRescan={() => refreshWardrobe(true)}
                 active={screen === 'mods'}
@@ -499,6 +506,7 @@ export default function App() {
                 key="settings"
                 appInfo={appInfo}
                 wardrobe={wardrobe}
+                audioNote={audioNote}
                 update={update}
                 anchor={settingsAnchor}
                 onUpdate={setUpdate}

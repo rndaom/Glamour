@@ -45,7 +45,7 @@ interface ChunkAssembly {
 }
 
 type OutboundEntry =
-  | { kind: 'cmd'; seq: number; cmdJson: string }
+  | { kind: 'cmd'; seq: number; cmdJson: string; unblockHash?: string }
   | { kind: 'reconnect'; seq: number };
 
 const CONFIG_ATTR = 'GlamourBridgeConfig';
@@ -255,9 +255,11 @@ export class GlamourBridge {
       return false;
     }
 
+    const unblockHash = command.cmd === 'unquarantine_hash' ? command.hash.trim().toLowerCase() : undefined;
+    if (unblockHash && !this.state.settings.quarantinedHashes?.includes(unblockHash)) return false;
     const seq = this.cmdSeq++;
     this.lastCmdSeq = seq;
-    return this.enqueueOutbound({ kind: 'cmd', seq, cmdJson: serialized });
+    return this.enqueueOutbound({ kind: 'cmd', seq, cmdJson: serialized, unblockHash });
   }
 
   getLastCommandSeq(): number {
@@ -467,19 +469,23 @@ export class GlamourBridge {
         this.state = { ...this.state, soundGen: msg.soundGen };
         this.notifySoundGen(msg.soundGen);
       }
-      for (const listener of this.ackListeners) {
-        try {
-          listener({ ok: msg.ok, seq: msg.seq, error: msg.error, soundGen: msg.soundGen });
-        } catch {
-          // isolate listener errors
-        }
-      }
+      this.notifyAck({ ok: msg.ok, seq: msg.seq, error: msg.error, soundGen: msg.soundGen });
       return;
     }
 
     if (msg.type === 'error') {
       this.lastError = msg.message;
       this.notifyStatus();
+    }
+  }
+
+  private notifyAck(ack: { ok: boolean; seq?: number; error?: string; soundGen?: number }): void {
+    for (const listener of this.ackListeners) {
+      try {
+        listener(ack);
+      } catch {
+        // isolate listener errors
+      }
     }
   }
 
@@ -577,6 +583,12 @@ export class GlamourBridge {
       return false;
     }
     const seq = entry.seq;
+    if (entry.kind === 'cmd' && entry.unblockHash &&
+        !this.state.settings.quarantinedHashes?.includes(entry.unblockHash)) {
+      // A newer snapshot cleared the block while the command waited for its turn.
+      this.notifyAck({ seq, ok: false, error: 'This mod is no longer blocked.' });
+      return true;
+    }
     try {
       const url =
         entry.kind === 'reconnect'

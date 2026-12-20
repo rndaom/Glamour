@@ -791,6 +791,17 @@ describe('GlamourEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_atlas')).toBeNull();
     expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_forge')).not.toBeNull();
 
+    // A hero with a mod on and sharing off says so on its tile.
+    const forgeBadge = env.escapeMenu.FindChildTraverse('GlamourTileBadge_forge') as MockPanel;
+    const sharedText = forgeBadge.text;
+    expect(sharedText).not.toBe('NOT SHARED');
+    snap.settings.perHeroShare = { forge: false } as Record<string, boolean>;
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:4:${JSON.stringify(snap)}`);
+    expect(forgeBadge.text).toBe('NOT SHARED');
+    snap.settings.perHeroShare = {};
+    env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:5:${JSON.stringify(snap)}`);
+    expect(forgeBadge.text).toBe(sharedText);
+
     // Open McGinnis detail -> direct mount hint, LOCAL ONLY clickable badge, BLOCKED non-clickable badge.
     ui.selectHeroDetail('forge');
     const skinHint = env.escapeMenu.FindChildTraverse('GlamourSlotHint_skin') as MockPanel;
@@ -1524,6 +1535,171 @@ describe('GlamourEscapeUi CompLock-safe Escape menu and 3-tab drawer', () => {
     expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_nano')).not.toBeNull();
     expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_chrono')).not.toBeNull();
     expect(env.escapeMenu.FindChildTraverse('GlamourHeroTile_wraith')).not.toBeNull();
+  });
+
+  it('allows only the blocked layer and updates the same card without changing trust', () => {
+    const { env, ui, bridge, htmlPanel } = setupUiEnv();
+    const skin = 'a'.repeat(64);
+    const audio = 'b'.repeat(64);
+    const blocked = 'Blocked: Crash Quarantine';
+    const show = (seq: number, status: string, audioStatus: string, hashes: string[], audioHash = audio) => {
+      const peer = {
+        peerId: 'player', heroSlug: 'nano', trusted: true, status, audioStatus,
+        sliceSha256: skin, audioLayerHash: audioHash, audioLayerName: 'Bell',
+      };
+      const snapshot = {
+        type: 'state_snapshot', data: {
+          connected: true, settings: { quarantinedHashes: hashes },
+          matchState: { inMatch: true, peers: [peer] },
+        },
+      };
+      env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:${seq}:${JSON.stringify(snapshot)}`);
+    };
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_READY:1');
+    show(2, blocked, blocked, [skin, audio]);
+    ui.open();
+    ui.selectTab('match');
+    const button = env.escapeMenu.FindChildTraverse('GlamourTrust_player__nano') as MockPanel;
+    const label = env.escapeMenu.FindChildTraverse('GlamourTrustLbl_player__nano') as MockPanel;
+    expect(label.text).toBe('Allow again');
+    button.trigger('onactivate');
+    drainBridgeOutbound(env);
+    expect(lastSentCommand(htmlPanel)).toEqual({ cmd: 'unquarantine_hash', hash: skin });
+    show(3, 'Loaded', blocked, [audio.toUpperCase()]);
+    expect(label.text).toBe('Allow again');
+    button.trigger('onactivate');
+    drainBridgeOutbound(env);
+    expect(lastSentCommand(htmlPanel)).toEqual({ cmd: 'unquarantine_hash', hash: audio });
+    show(4, 'Loaded', 'Loaded', []);
+    expect(env.escapeMenu.FindChildTraverse('GlamourTrust_player__nano')).toBe(button);
+    expect(label.text).toBe('Allowed');
+    expect(bridge.sendCommand({ cmd: 'unquarantine_hash', hash: audio })).toBe(false);
+    const before = htmlPanel.urls.length;
+    show(5, 'Loaded', blocked, [skin]);
+    expect(label.text).toBe('Blocked');
+    button.trigger('onactivate');
+    show(6, 'Loaded', blocked, ['short'], 'short');
+    button.trigger('onactivate');
+    drainBridgeOutbound(env);
+    expect(htmlPanel.urls).toHaveLength(before);
+
+    show(7, 'Loaded', blocked, [audio]);
+    bridge.sendCommand({ cmd: 'request_state' });
+    button.trigger('onactivate');
+    show(8, 'Loaded', 'Loaded', []);
+    drainBridgeOutbound(env);
+    expect(lastSentCommand(htmlPanel)).toEqual({ cmd: 'request_state' });
+  });
+
+  it('explains partial, late and unnamed audio states on the same card', () => {
+    const { env, ui, htmlPanel } = setupUiEnv();
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_READY:1');
+    const show = (seq: number, status: string, audioStatus?: string, missedWindow = false) => {
+      const peer = { peerId: 'player', heroSlug: 'familiar', modName: 'Moon', status, audioStatus, missedWindow };
+      const snapshot = { type: 'state_snapshot', connected: true, matchState: { inMatch: true, peers: [peer] } };
+      env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:${seq}:${JSON.stringify(snapshot)}`);
+    };
+    show(2, 'Loaded (partial)', 'Blocked: Hash Mismatch');
+    ui.open();
+    ui.selectTab('match');
+    const panel = (id: string) => env.escapeMenu.FindChildTraverse(`GlamourPeer${id}_player__familiar`) as MockPanel;
+    const badge = panel('Status');
+    const hint = panel('Hint');
+    expect(badge.text).toBe('Partly loaded');
+    expect(badge.BHasClass('GlamourStatusWarn')).toBe(true);
+    expect(hint.text).toBe('Some files didn’t fit.');
+    expect(hint.style.visibility).toBe('visible');
+    expect(panel('Mod').text).toBe('Moon + Audio (File did not match)');
+    show(3, 'Vanilla fallback', undefined, true);
+    expect(badge.text).toBe('Ready next match');
+    expect(hint.style.visibility).toBe('collapse');
+    show(4, 'Loaded', 'future_status');
+    expect(panel('Mod').text).toBe('Moon + Audio (Unavailable)');
+    show(5, 'Blocked: Oversized');
+    expect(badge.text).toBe('Too large to share');
+    show(6, 'Static Mode (Needs WinFsp)');
+    expect(badge.text).toBe('Needs WinFsp');
+  });
+
+  it('shows upload failures by hero and offers retry only for a failed upload', () => {
+    const { env, ui, htmlPanel } = setupUiEnv();
+    env.emitHtmlTitle(htmlPanel, 'GLAMOUR_READY:1');
+    const show = (seq: number, label: string, active = false) => {
+      const syncProgress = { active, completed: 0, total: 2, label };
+      const snapshot = { type: 'state_snapshot', connected: true, syncProgress };
+      env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:${seq}:${JSON.stringify(snapshot)}`);
+    };
+    show(2, 'Sync failed for familiar — Layer exceeds 160 MiB.');
+    ui.open();
+    const status = env.escapeMenu.FindChildTraverse('GlamourStatusText') as MockPanel;
+    const retry = env.escapeMenu.FindChildTraverse('GlamourRetrySync') as MockPanel;
+    expect(status.text).toBe('Rem · Too large to share');
+    expect(retry.style.visibility).toBe('collapse');
+    show(3, 'Sync failed for familiar — Upload rate limited. Retry later.');
+    expect(status.text).toBe('Rem · Too many uploads. Try later.');
+    expect(retry.style.visibility).toBe('collapse');
+    show(4, 'Sync failed for familiar — Upload failed. Retry sync., nano — Blocked by the server.');
+    expect(status.text).toBe('Rem · Upload failed (+1)');
+    status.trigger('onmouseover');
+    expect(env.dispatched).toContainEqual({
+      eventName: 'CitadelUIShowTextTooltip', args: [status, 'Rem · Upload failed\nCalico · Server blocked upload'],
+    });
+    expect(retry.style.visibility).toBe('visible');
+    retry.trigger('onactivate');
+    drainBridgeOutbound(env);
+    expect(lastSentCommand(htmlPanel)).toEqual({ cmd: 'rescan_library' });
+    expect(status.text).toBe('Retrying upload...');
+    expect(retry.style.visibility).toBe('collapse');
+  });
+
+  it('updates the audio restart note in place for packs, hero audio and match sound controls', () => {
+    const { env, ui, htmlPanel } = setupUiEnv();
+    const note = 'Some sounds will switch after you restart Deadlock.';
+    const send = (seq: number, audioRestartPending?: boolean, empty = false) => {
+      const snapshot = {
+        type: 'state_snapshot',
+        audioRestartPending,
+        localHeroes: empty ? [] : [{ slug: 'familiar', displayName: 'Rem' }],
+        globalPacks: empty ? [] : [{ packId: 'sfx', name: 'Sounds', heroCount: 2, hasAudio: true }],
+        matchState: { inMatch: true, peers: [] },
+      };
+      env.emitHtmlTitle(htmlPanel, `GLAMOUR:1:${seq}:${JSON.stringify(snapshot)}`);
+    };
+    send(1);
+    ui.open();
+    ui.setHeroFilter('global');
+    const packs = env.escapeMenu.FindChildTraverse('GlamourSoloAudioRestart') as MockPanel;
+    const match = env.escapeMenu.FindChildTraverse('GlamourMatchAudioRestart') as MockPanel;
+    const settings = env.escapeMenu.FindChildTraverse('GlamourSettingsAudioRestart') as MockPanel;
+    expect(packs.style.visibility).toBe('collapse');
+    expect(match.style.visibility).toBe('collapse');
+    expect(settings.style.visibility).toBe('collapse');
+    send(2, true);
+    expect(packs.style.visibility).toBe('visible');
+    expect(packs.text).toBe(note);
+    expect(match.style.visibility).toBe('visible');
+    expect(match.text).toBe(note);
+    expect(settings.style.visibility).toBe('visible');
+    expect(settings.text).toBe(note);
+
+    ui.selectHeroDetail('familiar');
+    const hint = env.escapeMenu.FindChildTraverse('GlamourSlotHint_audio') as MockPanel;
+    expect(hint.text).toBe(note);
+    expect(env.escapeMenu.FindChildTraverse('GlamourSoloAudioRestart')).toBeNull();
+    send(3, false);
+    expect(hint.text).not.toBe(note);
+    expect(match.style.visibility).toBe('collapse');
+    send(4, true);
+    expect(hint.text).toBe(note);
+    send(5);
+    expect(hint.text).not.toBe(note);
+    expect(match.style.visibility).toBe('collapse');
+    expect(settings.style.visibility).toBe('collapse');
+    send(6, true, true);
+    const empty = env.escapeMenu.FindChildTraverse('GlamourSoloAudioRestart') as MockPanel;
+    expect(empty.text).toBe(note);
+    send(7, false, true);
+    expect(empty.style.visibility).toBe('collapse');
   });
 
   it('shows live syncProgress in footer and toggles Windows direct-mount banner by mountMode', () => {

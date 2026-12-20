@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use glamour_vrf::hash::resource_id_hash;
 use glamour_vrf::kv3_ast::{Kv3Document, Kv3Node, Kv3Value};
+use glamour_vrf::remap::{ACCESSORY_MODEL_SIZE, SLOT_MAT_SIZE, VRF_ALIGN_HEADROOM};
 use glamour_vrf::vpk::{MAX_UNTRUSTED_VPK_BYTES, VpkArchive, crc32, normalize_path};
 use glamour_vrf::vrf::VrfResource;
 
@@ -202,6 +203,14 @@ impl ModelBounds {
     }
 }
 
+pub(crate) fn is_safe_asset_path(path: &str) -> bool {
+    path.len() <= 260
+        && path.trim() == path
+        && !path.contains(['\\', ':'])
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(|seg| !matches!(seg, "" | "." | ".."))
+}
+
 /// Validates a hero bundle's files against `policy` and optional stock reference baselines.
 pub fn validate_hero_files(
     policy: &SafetyPolicy,
@@ -234,19 +243,7 @@ pub fn validate_hero_files(
     let mut target_hero_slug: Option<String> = None;
     for path in files.keys() {
         let norm = normalize_path(path);
-        let bad_key = path.trim() != path
-            || path.is_empty()
-            || path.len() > 260
-            || path.starts_with('/')
-            || path.ends_with('/')
-            || path.contains('\\')
-            || path.contains('\0')
-            || path.contains(':')
-            || path.chars().any(char::is_control)
-            || norm
-                .split('/')
-                .any(|seg| seg.is_empty() || seg == "." || seg == "..");
-        if bad_key {
+        if !is_safe_asset_path(path) {
             report.push(
                 ViolationKind::UnsafeRerlReference,
                 path,
@@ -283,6 +280,24 @@ pub fn validate_hero_files(
 
     for (path, bytes) in files {
         let path_lower = normalize_path(path);
+        let accessory = path_lower.starts_with("models/abilities/")
+            || path_lower.starts_with("models/weapons/");
+        if accessory && (path_lower.ends_with(".vmdl_c") || path_lower.ends_with(".vmat_c")) {
+            let Some(entry) = stock_vpk.and_then(|vpk| vpk.get(&path_lower)) else {
+                report.push(ViolationKind::UnsafeRerlReference, path, "Missing stock accessory");
+                continue;
+            };
+            let default_slot = if path_lower.ends_with(".vmdl_c") {
+                ACCESSORY_MODEL_SIZE
+            } else {
+                SLOT_MAT_SIZE
+            };
+            let stock_size = entry.entry_length as usize + entry.preload.len();
+            if bytes.len() > stock_size.max(default_slot as usize - VRF_ALIGN_HEADROOM) {
+                report.push(ViolationKind::OversizedBundle, path, "Accessory exceeds slot capacity");
+                continue;
+            }
+        }
         if path_lower.ends_with(".vmdl_c") {
             report.checked_models += 1;
             validate_model(
@@ -290,6 +305,7 @@ pub fn validate_hero_files(
                 path,
                 bytes,
                 stock_bounds,
+                accessory,
                 stock_vpk,
                 target_hero_slug.as_deref(),
                 &normalized_keys,
@@ -434,6 +450,13 @@ fn validate_rerl(
         let lower = normalize_path(path);
         lower.ends_with(".vmdl_c") || lower.ends_with(".vmesh_c")
     };
+    if is_model_or_mesh && entries.iter().filter(|entry| {
+        let norm = normalize_path(&entry.path);
+        norm.ends_with(".vmat") || norm.ends_with(".vmat_c")
+    }).count() > policy.max_model_drawcalls {
+        report.push(ViolationKind::ModelTooComplex, path, "Material references exceed draw call limit");
+        return;
+    }
     for entry in entries {
         let raw = entry.path.as_str();
         let norm = normalize_path(raw);
@@ -1072,6 +1095,7 @@ fn extract_model_metrics_inner(
     let mut total_indices = 0u64;
     let mut total_drawcalls = 0usize;
     let mut found_bounds = false;
+    let mut has_geometry = false;
 
     for blk in &vrf.blocks {
         let is_scene_blk = &blk.tag == b"MDAT" || (include_data_block && &blk.tag == b"DATA");
@@ -1089,6 +1113,12 @@ fn extract_model_metrics_inner(
             continue;
         };
         for scene in scenes {
+            // Empty scenes cannot contribute visible bounds.
+            let draws = scene.get("m_drawCalls").map(|node| &node.value);
+            let drawable = matches!(draws, Some(Kv3Value::Array(calls)) if calls.iter().any(|dc| {
+                dc.get("m_nIndexCount").and_then(kv3_as_u64).unwrap_or(0) >= 3
+                    && dc.get("m_nVertexCount").and_then(kv3_as_u64).unwrap_or(0) >= 3
+            }));
             if let (Some(lo), Some(hi)) = (
                 scene.get("m_vMinBounds").and_then(kv3_as_vec3),
                 scene.get("m_vMaxBounds").and_then(kv3_as_vec3),
@@ -1103,12 +1133,17 @@ fn extract_model_metrics_inner(
                             lo[i], hi[i]
                         ));
                     }
-                    min[i] = min[i].min(lo[i]);
-                    max[i] = max[i].max(hi[i]);
+                    if drawable {
+                        min[i] = min[i].min(lo[i]);
+                        max[i] = max[i].max(hi[i]);
+                    }
                 }
                 found_bounds = true;
+                has_geometry |= drawable;
+            } else if drawable {
+                return Err("missing bounds on drawable scene".into());
             }
-            if let Some(Kv3Value::Array(dcs)) = scene.get("m_drawCalls").map(|n| &n.value) {
+            if let Some(Kv3Value::Array(dcs)) = draws {
                 total_drawcalls = total_drawcalls.saturating_add(dcs.len());
                 for dc in dcs {
                     if let Some(v) = dc.get("m_nVertexCount").and_then(kv3_as_u64) {
@@ -1124,6 +1159,11 @@ fn extract_model_metrics_inner(
 
     if !found_bounds {
         return Err("no m_sceneObjects bounds found".into());
+    }
+    if !has_geometry {
+        min = [0.0; 3];
+        max = [0.0; 3];
+        total_indices = 0;
     }
     for i in 0..3 {
         if min[i] > max[i] || !(max[i] - min[i]).is_finite() {
@@ -1183,7 +1223,7 @@ fn validate_mesh(
         Some(checked_stock_mats),
         report,
     );
-    validate_model_buffers_inner(policy, path, &vrf, true, report);
+    validate_model_buffers_inner(policy, path, &vrf, true, false, report);
 
     // Standalone `.vmesh_c` files store `m_sceneObjects` / `m_drawCalls` / bounds in `DATA`
     // (or `MDAT`), so require a valid scene block and enforce complexity + spatial bounds.
@@ -1277,6 +1317,7 @@ fn validate_model(
     path: &str,
     bytes: &[u8],
     stock_bounds: Option<ModelBounds>,
+    accessory: bool,
     stock_vpk: Option<&VpkArchive>,
     target_hero_slug: Option<&str>,
     bundle_keys: &HashSet<String>,
@@ -1305,7 +1346,7 @@ fn validate_model(
         Some(checked_stock_mats),
         report,
     );
-    validate_model_buffers_inner(policy, path, &vrf, false, report);
+    validate_model_buffers_inner(policy, path, &vrf, false, accessory, report);
     validate_model_data_block(path, &vrf, report);
 
     let metrics = match extract_model_metrics(&vrf) {
@@ -1350,8 +1391,32 @@ fn validate_model(
         );
     }
 
+    let reference = if accessory {
+        stock_vpk.and_then(|vpk| vpk.read_entry(path).ok())
+            .and_then(|raw| extract_model_bounds(&raw).ok())
+    } else {
+        stock_bounds
+    };
+    validate_model_size(policy, path, bounds, reference, accessory, report);
+}
+
+fn validate_model_size(
+    policy: &SafetyPolicy,
+    path: &str,
+    bounds: ModelBounds,
+    stock_bounds: Option<ModelBounds>,
+    require_stock: bool,
+    report: &mut SafetyReport,
+) {
+    if require_stock && stock_bounds.is_none() {
+        report.push(ViolationKind::UnsafeRerlReference, path, "Missing stock model bounds");
+        return;
+    }
     if let Some(stock) = stock_bounds {
-        let stock_h = stock.height().max(1.0);
+        if require_stock && (0..3).any(|i| bounds.max[i] < stock.min[i] || bounds.min[i] > stock.max[i]) {
+            report.push(ViolationKind::ModelInvalidBuffer, path, "Accessory bounds miss stock model");
+        }
+        let stock_h = if require_stock { stock.height() } else { stock.height().max(1.0) };
         let h_ratio = bounds.height() / stock_h;
         if !h_ratio.is_finite() || h_ratio < policy.min_model_height_ratio {
             report.push(
@@ -1379,8 +1444,15 @@ fn validate_model(
             );
         }
 
-        let stock_horiz = stock.horiz_span().max(1.0);
+        let stock_horiz = if require_stock && stock.horiz_span() > 0.0 {
+            stock.horiz_span()
+        } else {
+            stock.horiz_span().max(1.0)
+        };
         let horiz_ratio = bounds.horiz_span() / stock_horiz;
+        if require_stock && bounds.horiz_span() < stock.horiz_span() * 0.15 {
+            report.push(ViolationKind::ModelTooSmall, path, "Accessory horizontal span below 15% of stock");
+        }
         if !horiz_ratio.is_finite() || horiz_ratio > policy.max_model_horiz_ratio {
             report.push(
                 ViolationKind::ModelTooLarge,
@@ -1472,6 +1544,14 @@ fn validate_model_data_block(path: &str, vrf: &VrfResource, report: &mut SafetyR
         }
     }
     if let Some(skel) = doc.root.get("m_modelSkeleton") {
+        // Bound both allocation and the per-bone parent walk.
+        const MAX_BONES: usize = 4096;
+        if skel.as_object().is_some_and(|fields| fields.iter().any(|(_, field)| {
+            matches!(&field.value, Kv3Value::Array(items) if items.len() > MAX_BONES)
+        })) {
+            report.push(ViolationKind::ModelTooComplex, path, "Skeleton exceeds 4096 bones");
+            return;
+        }
         let parents: Vec<i64> = match skel.get("m_nParent").map(|n| &n.value) {
             Some(Kv3Value::Array(arr)) => arr
                 .iter()
@@ -1585,6 +1665,7 @@ fn validate_model_buffers_inner(
     path: &str,
     vrf: &VrfResource,
     include_data_block: bool,
+    require_geometry: bool,
     report: &mut SafetyReport,
 ) {
     const MAX_BUFFER_DESCS: usize = 256;
@@ -1870,6 +1951,11 @@ fn validate_model_buffers_inner(
     let has_vbib = !vb_elem_caps.is_empty() || !ib_elem_caps.is_empty();
     let max_vb_cap = vb_elem_caps.iter().copied().max();
     let max_ib_cap = ib_elem_caps.iter().copied().max();
+    if require_geometry && mvtx_count == 0
+        && (max_vb_cap.unwrap_or(0) < 3 || max_ib_cap.unwrap_or(0) < 3)
+    {
+        report.push(ViolationKind::ModelEmptyMesh, path, "Accessory lacks vertex or index data");
+    }
 
     for blk in &vrf.blocks {
         let is_scene_blk = &blk.tag == b"MDAT" || (include_data_block && &blk.tag == b"DATA");
@@ -3093,7 +3179,7 @@ fn parse_sound_meta_from_vrf(vrf: &VrfResource) -> Result<SoundMeta, String> {
             invalid_numeric_field: None,
         });
     };
-    let mut invalid_numeric_field: Option<String> = None;
+    let mut invalid_numeric_field = crate::audio_cdr::check_sound_fields(vs, &vrf.trailing_data).err();
     let parse_u32 = |field: &str, invalid: &mut Option<String>| -> u32 {
         match vs.get(field) {
             None => 0,
@@ -3628,7 +3714,7 @@ fn kv3_as_f64(node: &Kv3Node) -> Option<f64> {
     }
 }
 
-fn kv3_as_i64(node: &Kv3Node) -> Option<i64> {
+pub(crate) fn kv3_as_i64(node: &Kv3Node) -> Option<i64> {
     match node.value {
         Kv3Value::Int8(v) => Some(v as i64),
         Kv3Value::UInt8(v) => Some(v as i64),
@@ -3653,5 +3739,49 @@ fn kv3_as_u64(node: &Kv3Node) -> Option<u64> {
         Kv3Value::Int64(v) if v >= 0 => Some(v as u64),
         Kv3Value::UInt64(v) => Some(v),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod accessory_bounds_tests {
+    use super::*;
+
+    fn check(height: f32, stock: Option<f32>) -> Option<ViolationKind> {
+        let bounds = |z| ModelBounds {
+            min: [0.0; 3],
+            max: [10.0, 10.0, z],
+            total_vertices: 1000,
+            total_drawcalls: 1,
+        };
+        let mut report = SafetyReport::default();
+        validate_model_size(&SafetyPolicy::default(), "models/abilities/familiar/helper.vmdl_c",
+            bounds(height), stock.map(bounds), true, &mut report);
+        report.violations.into_iter().next().map(|v| v.kind)
+    }
+
+    #[test]
+    fn accepts_matching_stock_size() {
+        assert!(check(10.0, Some(10.0)).is_none());
+    }
+
+    #[test]
+    fn subunit_accessories_use_their_actual_stock_height() {
+        assert!(check(0.2, Some(0.2)).is_none());
+        assert_eq!(check(1.0, Some(0.2)), Some(ViolationKind::ModelTooLarge));
+    }
+
+    #[test]
+    fn rejects_small_model() {
+        assert!(matches!(check(1.0, Some(10.0)), Some(ViolationKind::ModelTooSmall)));
+    }
+
+    #[test]
+    fn rejects_large_model() {
+        assert!(matches!(check(100.0, Some(10.0)), Some(ViolationKind::ModelTooLarge)));
+    }
+
+    #[test]
+    fn rejects_missing_stock() {
+        assert!(matches!(check(10.0, None), Some(ViolationKind::UnsafeRerlReference)));
     }
 }

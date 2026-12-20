@@ -26,6 +26,7 @@ const FILTERS: ReadonlyArray<{ value: Filter; label: string }> = [
 
 interface WardrobeViewProps {
   wardrobe: WardrobeOverview | null;
+  audioNote: string | null;
   onWardrobe: (overview: WardrobeOverview) => void;
   onRescan: () => Promise<WardrobeOverview>;
   active: boolean;
@@ -42,7 +43,7 @@ function prettyFileName(fileName: string): string {
     .trim();
 }
 
-export function WardrobeView({ wardrobe, onWardrobe, onRescan, active }: WardrobeViewProps) {
+export function WardrobeView({ wardrobe, audioNote, onWardrobe, onRescan, active }: WardrobeViewProps) {
   const [filter, setFilter] = useState<Filter>('modded');
   const [query, setQuery] = useState('');
   const [openSlug, setOpenSlug] = useState<string | null>(null);
@@ -244,6 +245,8 @@ export function WardrobeView({ wardrobe, onWardrobe, onRescan, active }: Wardrob
           </p>
         ) : null}
 
+        {audioNote && !openHero ? <p className="setting-caption" role="status">{audioNote}</p> : null}
+
         {!wardrobe ? null : filter === 'global' ? (
           <PackList packs={packs} onWardrobe={onWardrobe} searching={Boolean(q)} />
         ) : heroes.length === 0 ? (
@@ -263,7 +266,7 @@ export function WardrobeView({ wardrobe, onWardrobe, onRescan, active }: Wardrob
         )}
       </div>
 
-      <HeroDrawer hero={openHero} onClose={closeDrawer} onWardrobe={onWardrobe} />
+      <HeroDrawer hero={openHero} audioNote={audioNote} onClose={closeDrawer} onWardrobe={onWardrobe} />
 
       {dragging
         ? createPortal(
@@ -303,6 +306,7 @@ function HeroTile({ hero, onOpen }: { hero: HeroWardrobeEntry; onOpen: () => voi
         <span className="hero-tile-chips">
           {skinOn ? <span className="chip" data-on="">Skin</span> : null}
           {audioOn ? <span className="chip" data-on="">Audio</span> : null}
+          {(skinOn || audioOn) && !hero.shareMine ? <span className="chip-quiet">Not shared</span> : null}
           {!skinOn && !audioOn ? (
             <span className="chip-quiet">{count > 0 ? plural(count, 'mod') : 'No mods'}</span>
           ) : null}

@@ -823,7 +823,7 @@ describe("Health & Ed25519 Device Auth", () => {
 
 describe("MatchRoom Durable Object", () => {
   it("supports 2 to 12 peer joins, fan-out room_state, hero_confirmed, ping/pong, and disconnect cleanup", async () => {
-    const { env, ctx } = createTestEnv();
+    const { env, ctx, r2 } = createTestEnv();
     const matchId = "deadlock-match-42";
     const sockets: MockWebSocket[] = [];
     const keypairs: Awaited<ReturnType<typeof generateDeviceKeypair>>[] = [];
@@ -831,13 +831,26 @@ describe("MatchRoom Durable Object", () => {
     // Join 12 peers (full 6v6 match)
     for (let i = 0; i < 12; i++) {
       const ws = await connectToMatchRoom(env, ctx, matchId);
-      const sliceHash = await sha256Hex(`peer-${i}-slice`);
+      const visual = makeVpkBytes(`peer-${i}-slice`);
+      const audio = makeVpkBytes(`peer-${i}-audio`);
+      const sliceHash = await sha256Hex(visual);
+      const audioHash = await sha256Hex(audio);
+      await r2.put(`slices/${sliceHash}`, visual);
+      await r2.put(`slices/${audioHash}`, audio);
       const mod: HeroModDescriptor = {
         heroSlug: "atlas",
         sliceSha256: sliceHash,
         source: "r2",
         displayName: `Peer ${i} Atlas`,
-        byteSize: 4096,
+        byteSize: visual.byteLength,
+        audioLayer: {
+          sliceSha256: audioHash,
+          source: "r2",
+          displayName: `Peer ${i} Audio`,
+          byteSize: audio.byteLength,
+          nsfw: false,
+          verifiedSfw: false,
+        },
         hasVisuals: true,
         hasAudio: true,
         nsfw: false,
@@ -861,6 +874,11 @@ describe("MatchRoom Durable Object", () => {
       const last = ws.lastMessage() as RoomStateMessage;
       expect(last.type).toBe("room_state");
       expect(last.peers).toHaveLength(12);
+      for (const peer of last.peers) {
+        const i = keypairs.findIndex((kp) => kp.deviceId === peer.deviceId);
+        expect(peer.mods.atlas?.sliceSha256).toBe(await sha256Hex(makeVpkBytes(`peer-${i}-slice`)));
+        expect(peer.mods.atlas?.audioLayer?.sliceSha256).toBe(await sha256Hex(makeVpkBytes(`peer-${i}-audio`)));
+      }
     }
 
     // 13th distinct peer is rejected (room full)
@@ -903,9 +921,49 @@ describe("MatchRoom Durable Object", () => {
     expect(sockets[0]!.closeCode).toBe(4002);
     const afterReconnect = reconnectWs.lastMessage() as RoomStateMessage;
     expect(afterReconnect.peers).toHaveLength(10);
+    expect(afterReconnect.peers.find((p) => p.deviceId === keypairs[0]!.deviceId)?.mods).toEqual({});
     expect(
       afterReconnect.peers.filter((p) => p.deviceId === keypairs[0]!.deviceId),
     ).toHaveLength(1);
+  });
+
+  it("keeps other heroes and the visual primary when storage lookups fail during a mod change", async () => {
+    const { env, ctx, r2 } = createTestEnv();
+    const matchId = "match-storage-error";
+    const observer = await connectToMatchRoom(env, ctx, matchId);
+    await joinPeer(observer, matchId, [], {});
+    const ws = await connectToMatchRoom(env, ctx, matchId);
+    const atlas: HeroModDescriptor = {
+      heroSlug: "atlas", sliceSha256: await sha256Hex("visual"), source: "r2",
+      displayName: "Visual", byteSize: 4096, hasVisuals: true, hasAudio: true,
+      nsfw: false, verifiedSfw: false,
+      audioLayer: {
+        sliceSha256: await sha256Hex("audio"), source: "r2", displayName: "Audio",
+        byteSize: 2048, nsfw: false, verifiedSfw: false,
+      },
+    };
+    const nano = { ...atlas, heroSlug: "nano", sliceSha256: await sha256Hex("nano") };
+    const kp = await joinPeer(ws, matchId, ["atlas", "nano"], { nano });
+    await env.MOD_INDEX.put(`sha256:${nano.sliceSha256}`, JSON.stringify({
+      sha256: nano.sliceSha256, source: "r2", r2Stored: true,
+    }));
+    await env.MOD_INDEX.put(`sha256:${atlas.sliceSha256}`, JSON.stringify({
+      sha256: atlas.sliceSha256, source: "r2", r2Stored: true, hasAudio: false,
+    }));
+    const visualKey = `slices/${atlas.sliceSha256}`;
+    await r2.put(visualKey, "visual");
+    const head = r2.head.bind(r2);
+    r2.head = async (key) => {
+      if (key === visualKey) return head(key);
+      throw new Error("R2 unavailable");
+    };
+    await joinPeer(ws, matchId, ["atlas", "nano"], { atlas, nano }, kp);
+    const state = observer.lastMessage() as RoomStateMessage;
+    const peer = state.peers.find((p) => p.deviceId === kp.deviceId);
+    expect(Object.keys(peer!.mods)).toEqual(["atlas"]);
+    expect(peer?.mods.atlas?.sliceSha256).toBe(atlas.sliceSha256);
+    expect(peer?.mods.atlas?.audioLayer).toBeUndefined();
+    expect(peer?.mods.atlas?.hasAudio).toBe(false);
   });
 
   it("rejects hero_confirmed before join and non-upgrade HTTP requests to match WS route", async () => {
@@ -1208,6 +1266,24 @@ describe("Slice Storage API (/v1/slices/:sha256 & /v1/resolve-hash)", () => {
       ctx,
     );
     expect(syncPut.status).toBe(201);
+
+    // A second device can restore a lost index entry without replacing the object.
+    await env.MOD_INDEX.delete(`sha256:${vpkHash}`);
+    const second = await generateDeviceKeypair();
+    const secondHeaders = await buildSignedAuthHeaders(
+      second.privateKey, second.pubKeyHex, now, AUTH_ACTIONS.PUT_SLICE, vpkHash,
+    );
+    const repair = await callWorker(
+      new Request(`https://glamour.test/v1/slices/${vpkHash}`, {
+        method: "PUT", headers: secondHeaders, body: vpkBytes,
+      }),
+      env,
+      ctx,
+    );
+    expect(repair.status).toBe(200);
+    expect((await repair.json() as UploadSliceResponse).deduplicated).toBe(true);
+    expect(r2.putCount).toBe(2);
+    expect((await getModIndexRecord(env.MOD_INDEX, vpkHash))?.r2Stored).toBe(true);
   });
 
   it("rejects hash mismatch, invalid magic header, unauthenticated upload, and >32 MiB payloads", async () => {
@@ -3379,6 +3455,12 @@ describe("Server Security & Hardening Regression Suite", () => {
       )
     ).json()) as ResolveHashResponse;
     expect(resolveOrphanBefore.found).toBe(false);
+    const orphan: HeroModDescriptor = {
+      heroSlug: "nano", sliceSha256: orphanHash, source: "r2",
+      displayName: "Orphaned Skin", byteSize: orphanBytes.byteLength,
+      hasVisuals: true, hasAudio: false, nsfw: false, verifiedSfw: false,
+    };
+    expect(await enrichHeroModDescriptor(env.MOD_INDEX, orphan, env.MOD_SLICES)).toBeNull();
 
     // Client self-heals by re-uploading the slice; resolve-hash and GET now succeed.
     const putHeaders = await buildSignedAuthHeaders(
@@ -3415,6 +3497,8 @@ describe("Server Security & Hardening Regression Suite", () => {
       )
     ).json()) as ResolveHashResponse;
     expect(resolveOrphanAfter.found).toBe(true);
+    expect((await enrichHeroModDescriptor(env.MOD_INDEX, orphan, env.MOD_SLICES))?.downloadUrl)
+      .toBe(`/v1/slices/${orphanHash}`);
     expect(resolveOrphanAfter.entry?.source).toBe("r2");
 
     const getRes = await callWorker(

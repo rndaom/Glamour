@@ -362,6 +362,8 @@ impl HeroCatalog {
                 }
             }
             for alias in aliases {
+                prefixes.insert(format!("models/abilities/{alias}/"));
+                prefixes.insert(format!("models/weapons/{alias}/"));
                 prefixes.insert(format!("models/heroes/{alias}/"));
                 prefixes.insert(format!("models/heroes_wip/{alias}/"));
                 prefixes.insert(format!("models/heroes_staging/{alias}/"));

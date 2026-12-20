@@ -17,6 +17,7 @@ use glamour_vrf::vpk::{VPK_INLINE_ARCHIVE, VpkArchive, normalize_path};
 use glamour_vrf::vrf::VrfResource;
 
 use crate::Result;
+use crate::validator::is_safe_asset_path;
 
 #[derive(Debug, Clone, Default)]
 pub struct HeroSliceSummary {
@@ -72,7 +73,7 @@ pub fn classify_vpk(catalog: &HeroCatalog, vpk: &VpkArchive) -> Result<VpkClassi
     // Pass 1: Direct ownership lookup (exact stock reverse index + hero folder prefixes).
     for path in vpk.entries.keys() {
         let norm = normalize_path(path);
-        if is_shared_global_asset(&norm) {
+        if !is_safe_asset_path(path) || is_global_path(&norm) {
             global_only_entries += 1;
             continue;
         }
@@ -85,7 +86,14 @@ pub fn classify_vpk(catalog: &HeroCatalog, vpk: &VpkArchive) -> Result<VpkClassi
             continue;
         }
         let owners = catalog.owners_of(&norm);
-        if !owners.is_empty() {
+        if let [slug] = owners.as_slice()
+            && (!is_dedicated_hero_folder_path(&norm)
+                || catalog.get(slug).is_some_and(|hero| {
+                    hero.dir_prefixes.iter().any(|prefix| norm.starts_with(prefix))
+                        || hero.roots.hero_soundevents_c.as_deref() == Some(&norm)
+                        || hero.roots.vo_soundevents_c.as_deref() == Some(&norm)
+                }))
+        {
             per_file_heroes
                 .entry(norm)
                 .or_default()
@@ -104,7 +112,7 @@ pub fn classify_vpk(catalog: &HeroCatalog, vpk: &VpkArchive) -> Result<VpkClassi
         .collect();
 
     for (asset_path, owners) in initial_models_and_mats {
-        propagate_rerl_owners(vpk, &asset_path, &owners, &mut per_file_heroes, 0);
+        propagate_rerl_owners(catalog, vpk, &asset_path, &owners, &mut per_file_heroes, 0);
     }
 
     let initial_soundevents: Vec<(String, BTreeSet<String>)> = per_file_heroes
@@ -114,7 +122,7 @@ pub fn classify_vpk(catalog: &HeroCatalog, vpk: &VpkArchive) -> Result<VpkClassi
         .collect();
 
     for (se_path, owners) in initial_soundevents {
-        propagate_soundevent_owners(vpk, &se_path, &owners, &mut per_file_heroes);
+        propagate_soundevent_owners(catalog, vpk, &se_path, &owners, &mut per_file_heroes);
     }
 
     let mut heroes: BTreeMap<String, HeroSliceSummary> = BTreeMap::new();
@@ -125,10 +133,10 @@ pub fn classify_vpk(catalog: &HeroCatalog, vpk: &VpkArchive) -> Result<VpkClassi
 
     for (path, entry) in &vpk.entries {
         let norm = normalize_path(path);
-        if is_shared_global_asset(&norm) {
+        if !is_safe_asset_path(path) || is_global_path(&norm) {
             continue;
         }
-        let Some(owners) = per_file_heroes.get(&norm) else {
+        let Some(owners) = per_file_heroes.get(&norm).filter(|owners| owners.len() == 1) else {
             unclassified_entries += 1;
             continue;
         };
@@ -238,8 +246,29 @@ pub fn scan_addons_dir(
     Ok(out)
 }
 
+fn is_global_path(norm: &str) -> bool {
+    is_shared_global_asset(norm)
+        || norm.split('/').any(|part| matches!(part,
+            "shared" | "items" | "troopers" | "hud" | "maps" | "music" | "ui"
+        ))
+}
+
+// Dedicated folders and stock dependencies already had their owners resolved in pass 1.
+// A reference may only introduce a custom dependency outside these namespaces.
+fn is_custom_dependency(catalog: &HeroCatalog, norm: &str) -> bool {
+    let namespace = norm.strip_prefix("materials/").filter(|p| p.starts_with("models/")).unwrap_or(norm);
+    is_safe_asset_path(norm)
+        && !is_global_path(norm)
+        && !norm.starts_with("models/glamour/")
+        && !norm.starts_with("sounds/glamour/")
+        && !is_dedicated_hero_folder_path(namespace)
+        && !catalog.asset_owners.contains_key(norm)
+}
+
 fn is_dedicated_hero_folder_path(norm: &str) -> bool {
-    norm.starts_with("models/heroes/")
+    norm.starts_with("models/abilities/")
+        || norm.starts_with("models/weapons/")
+        || norm.starts_with("models/heroes/")
         || norm.starts_with("models/heroes_")
         || norm.starts_with("sounds/abilities/")
         || norm.starts_with("sounds/weapons/")
@@ -266,6 +295,7 @@ fn summary_has_dedicated_hero_path(summary: &HeroSliceSummary) -> bool {
 }
 
 fn propagate_rerl_owners(
+    catalog: &HeroCatalog,
     vpk: &VpkArchive,
     asset_path: &str,
     owners: &BTreeSet<String>,
@@ -296,7 +326,7 @@ fn propagate_rerl_owners(
         } else {
             child_c.ends_with(".vmesh_c") || child_c.ends_with(".vmat_c")
         };
-        if !supported || is_shared_global_asset(&child_c) || !vpk.contains(&child_c) {
+        if !supported || !vpk.contains(&child_c) || !is_custom_dependency(catalog, &child_c) {
             continue;
         }
         let entry = per_file_heroes.entry(child_c.clone()).or_default();
@@ -305,12 +335,13 @@ fn propagate_rerl_owners(
         if entry.len() > before
             && (child_c.ends_with(".vmat_c") || child_c.ends_with(".vmesh_c"))
         {
-            propagate_rerl_owners(vpk, &child_c, owners, per_file_heroes, depth + 1);
+            propagate_rerl_owners(catalog, vpk, &child_c, owners, per_file_heroes, depth + 1);
         }
     }
 }
 
 fn propagate_soundevent_owners(
+    catalog: &HeroCatalog,
     vpk: &VpkArchive,
     se_path: &str,
     owners: &BTreeSet<String>,
@@ -342,7 +373,7 @@ fn propagate_soundevent_owners(
         } else {
             continue;
         };
-        if !vpk.contains(&dep_c) || is_shared_global_asset(&dep_c) {
+        if !vpk.contains(&dep_c) || !is_custom_dependency(catalog, &dep_c) {
             continue;
         }
         per_file_heroes

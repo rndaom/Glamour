@@ -342,6 +342,20 @@ async fn forward_scoped_command(
             return Ok(false);
         }
     }
+    // The settings file may have changed since the player opened the menu.
+    if cmd["cmd"] == "unquarantine_hash" && let Some(hash) = cmd.get("hash") {
+        let Some(hash) = hash.as_str() else { return Ok(false) };
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(false);
+        }
+        let snapshot = fetch_bridge_state(&beacon).await?;
+        let blocked = snapshot["settings"]["quarantinedHashes"].as_array();
+        if !blocked.is_some_and(|list| list.iter().any(|h| {
+            h.as_str().is_some_and(|s| s.eq_ignore_ascii_case(hash))
+        })) {
+            return Ok(false);
+        }
+    }
     let client = bridge_http_client()?;
     let url = format!("http://127.0.0.1:{}/api/cmd", beacon.port);
     let resp = match client

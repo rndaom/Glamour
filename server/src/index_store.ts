@@ -893,6 +893,10 @@ export async function enrichHeroModDescriptor(
         return null;
       }
     } else {
+      // A stale index entry must not advertise a deleted primary slice.
+      if (r2 && !(await r2.head(r2SliceKey(sha256)))) {
+        return null;
+      }
       source = "r2";
       downloadUrl = sliceDownloadRoute(sha256);
       verifiedSfw = false;
@@ -921,7 +925,7 @@ export async function enrichHeroModDescriptor(
 
   const hadInputAudioLayer = descriptor.audioLayer !== undefined;
   const enrichedAudioLayer = descriptor.audioLayer
-    ? await enrichAudioLayerDescriptor(kv, descriptor.audioLayer, r2)
+    ? await enrichAudioLayerDescriptor(kv, descriptor.audioLayer, r2).catch(() => null)
     : null;
   const hasAudio = enrichedAudioLayer
     ? descriptor.hasAudio

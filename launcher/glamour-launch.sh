@@ -142,6 +142,14 @@ AGENT_PID=""
 GAME_EXIT=0
 CLEANUP_DONE=0
 
+game_exit_clean() {
+  # Proton can return only the low byte of a Windows exception code.
+  case "$1" in
+    0|130|137|143) printf true ;;
+    *) printf false ;;
+  esac
+}
+
 cleanup() {
   if [[ "$CLEANUP_DONE" -eq 1 ]]; then
     return
@@ -149,10 +157,8 @@ cleanup() {
   CLEANUP_DONE=1
 
   if [[ -n "$AGENT_PID" ]] && kill -0 "$AGENT_PID" 2>/dev/null; then
-    local clean_flag="false"
-    if [[ "$GAME_EXIT" -eq 0 ]]; then
-      clean_flag="true"
-    fi
+    local clean_flag
+    clean_flag="$(game_exit_clean "$GAME_EXIT")"
 
     local shutdown_sent=0
     if [[ -s "$READY_FILE" ]] && command -v curl >/dev/null 2>&1; then

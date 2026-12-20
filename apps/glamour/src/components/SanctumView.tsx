@@ -13,6 +13,7 @@ import {
   getSteamDiscovery,
   setPeerOverride,
   setupSteamOneClick,
+  unquarantineHash,
   type GlamourSettings,
   type LivePeerEntry,
   type LiveRuntimeStatus,
@@ -22,11 +23,15 @@ import {
   type WardrobeOverview,
 } from '../lib/ipc';
 import {
+  audioStatusText,
+  blockedPeerHash,
   customModActionLabel,
   customModMeta,
+  isCrashBlocked,
   peerStatusText,
   pendingAudioActionLabel,
   plural,
+  uploadStatus,
 } from './copy';
 import { HeroPortrait, useNotice } from './ui';
 
@@ -38,6 +43,7 @@ const MORPH_MS = 360;
 interface SanctumViewProps {
   phase: PlayPhase;
   status: LiveRuntimeStatus | null;
+  audioNote: string | null;
   appVersion?: string | null;
   wardrobe: WardrobeOverview | null;
   heroName: (slug: string) => string;
@@ -52,6 +58,7 @@ interface SanctumViewProps {
   onOpenHealth: () => void;
   onOpenUpdates: () => void;
   onOpenSettings: () => void;
+  onRescan: () => Promise<WardrobeOverview>;
   onStatusRefresh: () => Promise<LiveRuntimeStatus | null>;
   onSettingsChange: (settings: GlamourSettings) => void;
 }
@@ -472,6 +479,7 @@ type PeerTone = 'live' | 'pending' | 'info' | 'muted' | 'attention';
 
 function peerTone(peer: LivePeerEntry, hidden: boolean): PeerTone {
   if (hidden || peer.status === 'Hidden') return 'muted';
+  if (peer.status === 'Loaded (partial)' || peer.missedWindow || peer.audioStatus?.startsWith('Blocked:')) return 'attention';
   if (peer.status === 'Loaded') return 'live';
   if (peer.status === 'Downloading' || peer.status === 'Verifying' || peer.status === 'Waiting') return 'pending';
   if (peer.status === 'Blocked: Unverified Upload') return 'info';
@@ -483,7 +491,22 @@ function LiveBlock(props: SanctumViewProps & { chipRef: RefObject<HTMLDivElement
   const { status, wardrobe, heroName, chipRef } = props;
   const [peersOpen, setPeersOpen] = useState(false);
   const [pendingPeers, setPendingPeers] = useState<Record<string, PeerOverrideRequest>>({});
+  const [retrying, setRetrying] = useState(false);
+  const [notice, showNotice] = useNotice();
   const settings = wardrobe?.settings;
+  const upload = uploadStatus(status?.syncProgress ?? null, heroName);
+  const retryUpload = async () => {
+    if (retrying || !upload?.retry) return;
+    setRetrying(true);
+    try {
+      await props.onRescan();
+      await props.onStatusRefresh();
+    } catch {
+      showNotice('Could not retry the upload.');
+    } finally {
+      setRetrying(false);
+    }
+  };
 
   const slug = status?.localHeroSlug ?? null;
   const title = slug ? heroName(slug) : status?.state === 'in_hideout' ? 'In hideout' : 'Deadlock is open';
@@ -501,7 +524,7 @@ function LiveBlock(props: SanctumViewProps & { chipRef: RefObject<HTMLDivElement
     isDirectMode && isStaleAgent
       ? `Running older agent v${liveAgentVersion} in static local-only mode. Open Health to fix.`
       : isDirectMode
-        ? 'Static mode active \u2014 other players\u2019 mods cannot load. Open Health to fix.'
+        ? 'Only your mods can load. Open Health to install or repair WinFsp.'
         : isStaleAgent
           ? `Running older agent v${liveAgentVersion} (app is v${props.appVersion}). Open Health and restart Deadlock.`
           : null;
@@ -534,14 +557,19 @@ function LiveBlock(props: SanctumViewProps & { chipRef: RefObject<HTMLDivElement
   }
   const shownPeers = peersOpen ? peers : peers.slice(0, PEER_PREVIEW);
 
-  const overridePeer = async (peerId: string, override: PeerOverrideRequest) => {
+  const overridePeer = async (peerId: string, override: PeerOverrideRequest, hash?: string) => {
     setPendingPeers((cur) => ({ ...cur, [peerId]: { ...cur[peerId], ...override } }));
     try {
-      const next = await setPeerOverride(peerId, override);
+      const next = hash
+        ? await unquarantineHash(hash, settings?.quarantinedHashes ?? [])
+        : await setPeerOverride(peerId, override);
       props.onSettingsChange(next);
-      await props.onStatusRefresh();
+      const updated = await props.onStatusRefresh();
+      if (hash && updated?.activePeers.some((p) => blockedPeerHash(p, [hash]))) {
+        showNotice('The mod is still blocked in this match.');
+      }
     } catch {
-      // The row reverts to its live state when the pending entry is cleared.
+      if (hash) showNotice('Could not allow this mod. Try again.');
     } finally {
       setPendingPeers((cur) => {
         const copy = { ...cur };
@@ -596,6 +624,18 @@ function LiveBlock(props: SanctumViewProps & { chipRef: RefObject<HTMLDivElement
                 : 'No mods picked yet.'}
             </p>
           )}
+          {props.audioNote ? <p className="setting-caption" role="status">{props.audioNote}</p> : null}
+          {upload ? (
+            <div className="peer-note" role="status" title={upload.details}>
+              {retrying ? 'Retrying upload…' : upload.summary}
+              {upload.retry && !retrying ? (
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => void retryUpload()}>
+                  Retry sync
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+          {notice ? <p className="notice" role="status">{notice}</p> : null}
           {liveWarningText ? (
             <button
               type="button"
@@ -629,9 +669,10 @@ function LiveBlock(props: SanctumViewProps & { chipRef: RefObject<HTMLDivElement
                 const isMuted = resolvePeerMuted(peer);
                 const isTrusted = resolvePeerTrusted(peer);
                 const isBusy = Boolean(pendingPeers[peer.peerId]);
+                const hash = blockedPeerHash(peer, settings?.quarantinedHashes);
                 return (
                   <PeerRow
-                    key={peer.peerId}
+                    key={`${peer.peerId}:${peer.heroSlug}`}
                     peer={peer}
                     heroName={peer.heroSlug ? heroName(peer.heroSlug) : 'Picking hero'}
                     hidden={isHidden}
@@ -641,6 +682,7 @@ function LiveBlock(props: SanctumViewProps & { chipRef: RefObject<HTMLDivElement
                     onHide={(on) => void overridePeer(peer.peerId, { hidden: on })}
                     onMute={(on) => void overridePeer(peer.peerId, { muted: on })}
                     onAllow={(on) => void overridePeer(peer.peerId, { trusted: on })}
+                    onUnblock={hash ? () => void overridePeer(peer.peerId, {}, hash) : undefined}
                   />
                 );
               })}
@@ -695,6 +737,7 @@ function PeerRow({
   onHide,
   onMute,
   onAllow,
+  onUnblock,
 }: {
   peer: LivePeerEntry;
   heroName: string;
@@ -705,12 +748,14 @@ function PeerRow({
   onHide: (on: boolean) => void;
   onMute: (on: boolean) => void;
   onAllow: (on: boolean) => void;
+  onUnblock?: () => void;
 }) {
   const hasMod = (peer.status !== 'Vanilla fallback' || peer.missedWindow) && peer.modName && peer.modName !== 'Vanilla';
   const tone = peerTone(peer, hidden);
+  const audio = !hidden && audioStatusText(peer);
   const needsTrust = !hidden && !trusted && peer.status === 'Blocked: Unverified Upload';
   const hasPendingAudio = !hidden && !muted && !trusted && peer.audioPendingApproval
-    && (peer.status === 'Loaded' || peer.missedWindow || peer.audioLayerName);
+    && (peer.status === 'Loaded' || peer.status === 'Loaded (partial)' || peer.missedWindow || peer.audioLayerName);
   const allowLabel = trusted
     ? 'Allowed'
     : needsTrust
@@ -725,6 +770,10 @@ function PeerRow({
           {heroName}
           {hasMod ? ` \u00b7 ${peer.modName}` : ''}
         </div>
+        {!hidden && peer.status === 'Loaded (partial)' ? (
+          <div className="peer-reason">Some files didn’t fit.</div>
+        ) : null}
+        {audio ? <div className="peer-reason">Audio · {audio}</div> : null}
         {needsTrust ? (
           <div className="peer-meta">{customModMeta(peer)}</div>
         ) : null}
@@ -765,15 +814,21 @@ function PeerRow({
         >
           {muted ? 'Unmute' : 'Mute'}
         </button>
-        <button
-          type="button"
-          className={needsTrust ? 'btn btn-primary btn-sm' : 'btn btn-ghost btn-sm'}
-          disabled={busy}
-          onClick={() => onAllow(!trusted)}
-          aria-pressed={!needsTrust && trusted}
-        >
-          {allowLabel}
-        </button>
+        {isCrashBlocked(peer) ? (
+          <button type="button" className="btn btn-primary btn-sm" disabled={busy || !onUnblock} onClick={onUnblock}>
+            {onUnblock ? 'Allow again' : 'Blocked'}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className={needsTrust ? 'btn btn-primary btn-sm' : 'btn btn-ghost btn-sm'}
+            disabled={busy}
+            onClick={() => onAllow(!trusted)}
+            aria-pressed={!needsTrust && trusted}
+          >
+            {allowLabel}
+          </button>
+        )}
       </div>
     </li>
   );

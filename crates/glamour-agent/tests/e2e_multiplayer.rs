@@ -48,6 +48,7 @@ use tokio::sync::{broadcast, mpsc};
 #[derive(Default)]
 struct MockSyncState {
     slices: HashMap<String, Vec<u8>>,
+    uploads: HashMap<String, (usize, Vec<u8>)>,
     rooms: HashMap<String, HashMap<String, PeerStateWire>>,
     room_tx: HashMap<String, broadcast::Sender<String>>,
 }
@@ -58,6 +59,9 @@ async fn spawn_mock_sync_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         .route("/v1/resolve-hash", post(mock_resolve_hash))
         .route("/v1/slices/{sha256}", put(mock_put_slice).get(mock_get_slice))
         .route("/v1/match/{match_id}/ws", get(mock_match_ws))
+        .route("/v1/slices/{sha}/multipart/init", post(mock_init))
+        .route("/v1/slices/{sha}/multipart/test/part/{part}", put(mock_part))
+        .route("/v1/slices/{sha}/multipart/test/complete", post(mock_complete))
         .layer(DefaultBodyLimit::max(45 * 1024 * 1024))
         .with_state(state);
 
@@ -117,7 +121,7 @@ async fn mock_put_slice(
     if sha256_hex(&body) != sha256 {
         return StatusCode::BAD_REQUEST;
     }
-    if body.len() < 4 || body[0..4] != [0x34, 0x12, 0xAA, 0x55] {
+    if body.len() > 32 * 1024 * 1024 || !(body.starts_with(&[0x34, 0x12, 0xAA, 0x55]) || glamour_vrf::slice_codec::is_sync_bundle(&body)) {
         return StatusCode::BAD_REQUEST;
     }
     st.write().unwrap().slices.insert(sha256, body.to_vec());
@@ -208,6 +212,7 @@ async fn two_peer_e2e_panorama_vrf_console_log_ws_fuse_hotswap() {
         discover_stock_vpk_path(),
         env_test_vpk_path("GLAMOUR_TEST_SKIN_VPK"),
     ) else {
+        eprintln!("Skipping multiplayer test without stock and GLAMOUR_TEST_SKIN_VPK");
         return;
     };
     if !panorama_dist_dir.exists() {
@@ -464,4 +469,145 @@ async fn two_peer_e2e_panorama_vrf_console_log_ws_fuse_hotswap() {
     drop(held_fd);
     drop(fuse_b);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+async fn mock_init(
+    State(st): State<Arc<RwLock<MockSyncState>>>,
+    AxumPath(sha): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, StatusCode> {
+    let size = body["totalBytes"].as_u64().unwrap_or_default() as usize;
+    if size == 0 || size > 160 * 1024 * 1024 {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    st.write().unwrap().uploads.insert(sha, (size, Vec::with_capacity(size)));
+    Ok(Json(serde_json::json!({"uploadId":"test"})))
+}
+
+async fn mock_part(
+    State(st): State<Arc<RwLock<MockSyncState>>>,
+    AxumPath((sha, part)): AxumPath<(String, usize)>,
+    body: Bytes,
+) -> Result<Json<Value>, StatusCode> {
+    let mut state = st.write().unwrap();
+    let (size, data) = state.uploads.get_mut(&sha).ok_or(StatusCode::NOT_FOUND)?;
+    const PART: usize = 8 * 1024 * 1024;
+    if part != data.len() / PART + 1 || part > 20 || body.len() != PART.min(*size - data.len()) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    data.extend_from_slice(&body);
+    Ok(Json(serde_json::json!({"partNumber":part, "etag":sha256_hex(&body)})))
+}
+
+async fn mock_complete(
+    State(st): State<Arc<RwLock<MockSyncState>>>,
+    AxumPath(sha): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> StatusCode {
+    let mut state = st.write().unwrap();
+    let Some((size, data)) = state.uploads.remove(&sha) else { return StatusCode::NOT_FOUND };
+    if size != data.len() || sha256_hex(&data) != sha
+        || body["parts"].as_array().map(Vec::len) != Some(size.div_ceil(8 * 1024 * 1024))
+    {
+        return StatusCode::BAD_REQUEST;
+    }
+    state.slices.insert(sha, data);
+    StatusCode::CREATED
+}
+
+#[tokio::test]
+async fn full_rem_publishes_resolvable_layers() {
+    let (Some(stock), Some(full)) = (env_test_vpk_path("GLAMOUR_TEST_STOCK_VPK"), env_test_vpk_path("GLAMOUR_TEST_FULL_MOD")) else {
+        assert!(std::env::var("GLAMOUR_REQUIRE_FIXTURES").as_deref() != Ok("1"),
+            "missing GLAMOUR_TEST_STOCK_VPK or GLAMOUR_TEST_FULL_MOD");
+        eprintln!("Skipping Rem publish test without both stock and full mod");
+        return;
+    };
+    let stock = Arc::new(VpkArchive::open(stock).unwrap());
+    let variant = full.parent().unwrap().join("../full_voice/rem_oalgo_dir.vpk");
+    let (addr, server) = spawn_mock_sync_server().await;
+    let url = format!("http://{addr}");
+    for (index, path) in [full, variant.clone(), variant].into_iter().enumerate() {
+        if !path.is_file() {
+            assert!(std::env::var("GLAMOUR_REQUIRE_FIXTURES").as_deref() != Ok("1"),
+                "missing Rem publish variant {}", path.display());
+            eprintln!("Skipping missing variant {}", path.display());
+            continue;
+        }
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-fixtures").join(random_session_token());
+        std::fs::create_dir_all(base.join("addons")).unwrap();
+        std::fs::create_dir_all(base.join("library")).unwrap();
+        let dest = base.join("addons/rem_dir.vpk");
+        if index == 2 {
+            // The real voice variant exports just under the cap. Pad a visual entry
+            // within its bank capacity to exercise the split at the wire boundary.
+            use glamour_vrf::vpk::{VPK_INLINE_ARCHIVE, VpkDirSpec, build_vpk_v2_dir, crc32};
+            let archive = VpkArchive::open(path).unwrap();
+            let mut specs = Vec::new();
+            let mut data = Vec::new();
+            for path in archive.entries.keys() {
+                let mut bytes = archive.read_entry(path).unwrap();
+                if path.ends_with("/familiar_helpinghands_aura_statue.vmdl_c") {
+                    bytes.resize(bytes.len() + 3 * 1024 * 1024, 0);
+                }
+                specs.push(VpkDirSpec {
+                    path: path.clone(), crc32: crc32(&bytes), archive_index: VPK_INLINE_ARCHIVE,
+                    entry_offset: data.len() as u32, entry_length: bytes.len() as u32,
+                });
+                data.extend(bytes);
+            }
+            std::fs::write(dest, build_vpk_v2_dir(&specs, &data).unwrap()).unwrap();
+        } else {
+            std::fs::copy(path, dest).unwrap();
+        }
+        glamour_agent::config::GlamourSettings {
+            server_url: url.clone(),
+            ..Default::default()
+        }.save(&base.join("settings.json")).unwrap();
+        let engine = GlamourEngine::initialize(
+            DeviceIdentity::generate(), stock.clone(), &base.join("addons"), &base.join("library"),
+            base.join("settings.json"), base.join("cache"), BTreeMap::new(), false,
+        ).unwrap();
+        let client = SyncClient::new(engine.clone());
+        let expected = engine.active_shareable_loadouts();
+        assert!(expected.contains_key("familiar"));
+        if index == 0 {
+            for (status, message) in [(StatusCode::FORBIDDEN, "Upload failed"), (StatusCode::TOO_MANY_REQUESTS, "rate limited")] {
+                let app = Router::new().route("/v1/resolve-hash", post(|| async { Json(serde_json::json!({"found": false})) })).fallback(move || async move { status });
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let failed_url = format!("http://{}", listener.local_addr().unwrap());
+                let failed = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                engine.set_server_url_override(failed_url);
+                client.sync_local_loadout_to_registry().await;
+                let progress = engine.snapshot().sync_progress.unwrap();
+                assert!(!progress.active && progress.label.as_deref().unwrap().contains(message));
+                assert!(engine.shareable_local_mods().1.is_empty());
+                failed.abort();
+            }
+            engine.set_server_url_override(url.clone());
+        }
+        client.sync_local_loadout_to_registry().await;
+        let (_, published) = engine.shareable_local_mods();
+        assert_eq!(published.len(), expected.len());
+        assert!(published.contains_key("familiar"));
+        for (slug, desc) in published {
+            eprintln!("variant {index} {slug} primary {} audio {:?}", desc.byte_size, desc.audio_layer.as_ref().map(|a| a.byte_size));
+            if slug == "familiar" {
+                assert!(desc.has_audio && desc.has_visuals);
+                if index == 2 {
+                    assert!(desc.audio_layer.is_some());
+                }
+            }
+            for sha in std::iter::once(desc.slice_sha256).chain(desc.audio_layer.map(|a| a.slice_sha256)) {
+                let resolved: Value = reqwest::Client::new().post(format!("{url}/v1/resolve-hash"))
+                    .json(&serde_json::json!({"sha256":sha})).send().await.unwrap().json().await.unwrap();
+                assert_eq!(resolved["found"], true);
+                let link = format!("{url}{}", resolved["entry"]["downloadUrl"].as_str().unwrap());
+                let wire = client.download_verified_slice(&link).await.unwrap();
+                assert_eq!(sha256_hex(&wire), sha);
+            }
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+    server.abort();
 }

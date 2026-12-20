@@ -8,7 +8,7 @@ use glamour_safety::audio_cdr::disarm_vsnd_bytes;
 use glamour_vfs::layout::HeroActiveState;
 use glamour_vrf::hero_catalog::HeroInfo;
 use glamour_vrf::remap::{
-    HeroRootPaths, NUM_MODEL_ROTATING_GENS, NUM_VO_ROTATING_GENS, remap_hero_mod,
+    HeroRootPaths, NUM_VO_ROTATING_GENS, remap_hero_mod,
 };
 use glamour_vrf::sound_switch::max_sound_slot_payload_bytes;
 use glamour_vrf::vpk::{MAX_UNTRUSTED_VPK_BYTES, VpkArchive};
@@ -18,7 +18,7 @@ use crate::identity::sha256_hex;
 use crate::library::LocalModLibrary;
 use crate::{Error, Result};
 
-use super::{ActiveLocalHeroLoadout, MutableState, GlamourEngine, advance_sound_gen};
+use super::{ActiveLocalHeroLoadout, MutableState, GlamourEngine};
 
 const BROAD_PACK_MIN_HEROES: usize = 10;
 
@@ -51,6 +51,7 @@ struct PeerInput {
 struct LoadoutRevision {
     match_epoch: u64,
     audio_epoch: u64,
+    local_skin: Option<String>,
     model_gen: u8,
     enabled: bool,
     allow_local: bool,
@@ -62,6 +63,7 @@ impl LoadoutRevision {
         Self {
             match_epoch: st.match_epoch,
             audio_epoch: st.sound_gen_epoch,
+            local_skin: resolve_selected_skin_id(st, slug),
             model_gen: st.model_gen.get(slug).copied().unwrap_or_default(),
             enabled: st.settings.enabled,
             allow_local: !st.in_match || st.mount_mode.as_deref() == Some("direct")
@@ -122,8 +124,6 @@ impl GlamourEngine {
             for slug in self.catalog.heroes.keys() {
                 let next_skin = resolve_selected_skin_id(&st, slug);
                 if prev_skins.get(slug) != Some(&next_skin) {
-                    let g = st.model_gen.entry(slug.clone()).or_insert(0);
-                    *g = (*g + 1) % NUM_MODEL_ROTATING_GENS;
                     changed_skins.push(slug);
                 }
                 let next_audio = resolve_selected_audio_id(&st, slug);
@@ -135,7 +135,7 @@ impl GlamourEngine {
                 st.pending_skin_reload = true;
             }
             if audio_changed {
-                advance_sound_gen(&mut st);
+                self.advance_sound_gen(&mut st);
             }
         }
         self.reapply_all_local_loadouts();
@@ -357,8 +357,6 @@ impl GlamourEngine {
                                 .local_selected_skin
                                 .insert(hero_slug.clone(), Some(mod_id.clone()));
                             if cur.as_deref() != Some(mod_id.as_str()) {
-                                let g = st.model_gen.entry(hero_slug.clone()).or_insert(0);
-                                *g = (*g + 1) % NUM_MODEL_ROTATING_GENS;
                                 any_skin_changed = true;
                                 skin_affected.push(hero_slug.clone());
                                 changed_heroes.insert(hero_slug.clone());
@@ -368,8 +366,6 @@ impl GlamourEngine {
                         st.settings
                             .local_selected_skin
                             .insert(hero_slug.clone(), None);
-                        let g = st.model_gen.entry(hero_slug.clone()).or_insert(0);
-                        *g = (*g + 1) % NUM_MODEL_ROTATING_GENS;
                         any_skin_changed = true;
                         skin_affected.push(hero_slug.clone());
                         changed_heroes.insert(hero_slug.clone());
@@ -421,7 +417,7 @@ impl GlamourEngine {
                 st.pending_skin_reload = true;
             }
             if any_audio_changed {
-                advance_sound_gen(&mut st);
+                self.advance_sound_gen(&mut st);
             }
             if !changed_heroes.is_empty() || want_audio {
                 self.save_settings_preserving_disk_names(&mut st)?;
@@ -540,13 +536,8 @@ impl GlamourEngine {
                 st.pending_skin_reload = true;
             }
 
-            if touch_skin {
-                let g = st.model_gen.entry(hero_slug.to_string()).or_insert(0);
-                *g = (*g + 1) % NUM_MODEL_ROTATING_GENS;
-            }
-
             let bumped_sound = if touch_audio {
-                advance_sound_gen(&mut st);
+                self.advance_sound_gen(&mut st);
                 true
             } else {
                 false
@@ -600,6 +591,29 @@ impl GlamourEngine {
     /// Runs deterministic Audio CDR (`disarm_vsnd_bytes`) on every untrusted peer `.vsnd_c`
     /// file (both SFX and VO) prior to mounting in `VirtualVpkBank`.
     pub(super) fn disarm_peer_audio_map(
+        &self,
+        raw_audio_files: BTreeMap<String, Vec<u8>>,
+    ) -> Result<BTreeMap<String, Vec<u8>>> {
+        if raw_audio_files.len() < 256 {
+            return self.disarm_audio_batch(raw_audio_files);
+        }
+        // Large voice packs contain thousands of independent clips. Bound each
+        // mount to one extra worker and publish only after both batches pass.
+        let mut first = raw_audio_files;
+        let midpoint = first.keys().nth(first.len() / 2).unwrap().clone();
+        let second = first.split_off(&midpoint);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| self.disarm_audio_batch(second));
+            let result = self.disarm_audio_batch(first);
+            let remaining = worker.join()
+                .map_err(|_| Error::InvalidConfig("Audio CDR worker failed".into()))??;
+            let mut files = result?;
+            files.extend(remaining);
+            Ok(files)
+        })
+    }
+
+    fn disarm_audio_batch(
         &self,
         raw_audio_files: BTreeMap<String, Vec<u8>>,
     ) -> Result<BTreeMap<String, Vec<u8>>> {
@@ -756,7 +770,7 @@ impl GlamourEngine {
             };
             let a_vpk = audio_mod
                 .as_ref()
-                .and_then(|m| st.library.archives.get(&m.source_vpk_path).cloned());
+                .and_then(|m| st.library.checked_audio.get(&m.source_vpk_path).cloned());
             let l_lbl = ActiveLocalHeroLoadout {
                 skin: skin_mod,
                 audio: audio_mod,
@@ -952,7 +966,7 @@ impl GlamourEngine {
                     .and_then(|m| st.library.archives.get(&m.source_vpk_path).cloned());
                 let a_vpk = audio_mod
                     .as_ref()
-                    .and_then(|m| st.library.archives.get(&m.source_vpk_path).cloned());
+                    .and_then(|m| st.library.checked_audio.get(&m.source_vpk_path).cloned());
                 let l_lbl = ActiveLocalHeroLoadout {
                     skin: skin_mod,
                     audio: audio_mod,
@@ -1045,11 +1059,23 @@ impl GlamourEngine {
             return Ok(ApplyHeroVpkOutcome::Empty);
         };
         let mut files = BTreeMap::new();
+        let mut visual = None;
         if let Some(vpk) = skin_vpk {
-            let visual_roots = self.visual_only_roots_for(hero_info);
-            match remap_hero_mod(&self.stock, vpk, &visual_roots, revision.model_gen) {
-                Ok(bundle) => files.extend(bundle.files),
-                Err(e) => eprintln!("[glamour-engine] visual remap failed for {hero_slug}: {e}"),
+            let st = self.state.read().unwrap();
+            let id = if peer_skin {
+                st.peers_by_hero.get(hero_slug).map(|peer| peer.descriptor.slice_sha256.clone())
+            } else {
+                resolve_selected_skin_id(&st, hero_slug).and_then(|id| st.library.find_mod(hero_slug, &id))
+                    .map(|m| m.slice_sha256.clone())
+            };
+            visual = id.and_then(|id| self.model_target(&st, hero_slug, &id).map(|g| (g, id)));
+            drop(st);
+            if let Some((generation, _)) = visual.as_ref() {
+                let visual_roots = self.visual_only_roots_for(hero_info);
+                match remap_hero_mod(&self.stock, vpk, &visual_roots, *generation) {
+                    Ok(bundle) => files.extend(bundle.files),
+                    Err(e) => eprintln!("[glamour-engine] visual remap failed for {hero_slug}: {e}"),
+                }
             }
         }
         let mounted_skin = peer_skin && !files.is_empty();
@@ -1080,7 +1106,25 @@ impl GlamourEngine {
             if LoadoutRevision::current(&st, hero_slug) != *revision {
                 return Ok(ApplyHeroVpkOutcome::Stale);
             }
+            let mut state = state;
+            if revision.enabled && let Some(peer) = st.peers_by_hero.get(hero_slug)
+                && peer.mounted_in_bank && peer.visuals_allowed && !peer.verified
+                && let Some(early) = self.bank.active_hero_state(hero_slug)
+                && st.model_history.get(&(hero_slug.into(), early.model_gen)) == Some(&peer.descriptor.slice_sha256)
+            {
+                state.files.retain(|p, _| p.starts_with("sounds/") || p.ends_with(".vsndevts_c"));
+                state.files.extend(early.files.into_iter().filter(|(p, _)| !p.starts_with("sounds/") && !p.ends_with(".vsndevts_c")));
+                state.visual_used = early.visual_used;
+                state.model_gen = early.model_gen;
+                self.bank.set_hero_state(hero_slug, state)?;
+                self.notify_bank_mutated();
+                return Ok(ApplyHeroVpkOutcome::Applied);
+            }
             self.bank.set_hero_state(hero_slug, state)?;
+            if let Some((generation, id)) = visual {
+                st.model_history.insert((hero_slug.into(), generation), id);
+                st.model_gen.insert(hero_slug.into(), generation);
+            }
             if let Some(peer) = st.peers_by_hero.get_mut(hero_slug) {
                 peer.mounted_in_bank = mounted;
                 peer.mounted_audio_path = mounted_audio;

@@ -63,9 +63,15 @@ pub struct GlamourSettings {
     /// Optional user-assigned friend nicknames keyed by lowercase 64-char hex device ID.
     #[serde(default)]
     pub trusted_peer_names: BTreeMap<String, String>,
-    /// Slice SHA-256 hashes auto-quarantined by the Crash Sentinel after an unclean Deadlock exit.
+    /// Compatibility list shared with the desktop settings page.
     #[serde(default)]
     pub quarantined_hashes: BTreeSet<String>,
+    pub quarantine_version: u8,
+    pub quarantine_times: BTreeMap<String, u64>,
+    pub crash_strikes: BTreeSet<String>,
+    pub last_crash_id: String,
+    #[serde(flatten, skip_serializing)]
+    pub extra_settings: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for GlamourSettings {
@@ -92,6 +98,11 @@ impl Default for GlamourSettings {
             trusted_peers: BTreeSet::new(),
             trusted_peer_names: BTreeMap::new(),
             quarantined_hashes: BTreeSet::new(),
+            quarantine_version: 1,
+            quarantine_times: BTreeMap::new(),
+            crash_strikes: BTreeSet::new(),
+            last_crash_id: String::new(),
+            extra_settings: BTreeMap::new(),
         }
     }
 }
@@ -121,6 +132,9 @@ impl GlamourSettings {
     pub fn from_json_str(raw: &str) -> std::result::Result<Self, serde_json::Error> {
         let val: serde_json::Value = serde_json::from_str(raw)?;
         let mut parsed: Self = serde_json::from_value(val.clone())?;
+        if val.get("quarantineVersion").is_none() {
+            parsed.quarantine_version = 0;
+        }
         if let Some(obj) = val.as_object()
             && parsed.allow_stranger_uploads
         {
@@ -183,6 +197,45 @@ impl GlamourSettings {
         }
         self.allow_stranger_uploads =
             self.allow_stranger_custom_skins && self.allow_stranger_custom_audio;
+    }
+
+    pub fn refresh_quarantine(&mut self, now: u64) -> bool {
+        if self.quarantine_version == 0 {
+            self.quarantine_version = 1;
+            self.quarantined_hashes.clear();
+            self.quarantine_times.clear();
+            self.crash_strikes.clear();
+            return true;
+        }
+        let mut changed = self.quarantine_times.len() != self.quarantined_hashes.len();
+        let before = self.quarantined_hashes.len();
+        self.quarantined_hashes.retain(|h| {
+            let since = self.quarantine_times.entry(h.clone()).or_insert_with(|| {
+                changed = true;
+                now
+            });
+            now.saturating_sub(*since) < 7 * 86400
+        });
+        self.quarantine_times.retain(|h, _| self.quarantined_hashes.contains(h));
+        changed || before != self.quarantined_hashes.len()
+    }
+
+    pub fn record_crash(&mut self, id: String, hashes: BTreeSet<String>, now: u64) {
+        if id.is_empty() || id == self.last_crash_id {
+            return;
+        }
+        self.last_crash_id = id;
+        for h in hashes.intersection(&self.crash_strikes) {
+            self.quarantined_hashes.insert(h.clone());
+            self.quarantine_times.insert(h.clone(), now);
+        }
+        self.crash_strikes = hashes.difference(&self.quarantined_hashes).cloned().collect();
+    }
+
+    pub fn clear_quarantine(&mut self) {
+        self.quarantined_hashes.clear();
+        self.quarantine_times.clear();
+        self.crash_strikes.clear();
     }
 
     pub fn sanitize_in_place(&mut self) {
@@ -258,7 +311,14 @@ impl GlamourSettings {
         let mut to_save = self.clone();
         to_save.allow_stranger_uploads =
             to_save.allow_stranger_custom_skins && to_save.allow_stranger_custom_audio;
-        let json = serde_json::to_string_pretty(&to_save)?;
+        // Preserve newer settings on disk without exposing them in snapshots.
+        let mut saved = serde_json::to_value(&to_save)?;
+        if let Some(fields) = saved.as_object_mut() {
+            for (key, value) in to_save.extra_settings {
+                fields.entry(key).or_insert(value);
+            }
+        }
+        let json = serde_json::to_string_pretty(&saved)?;
         let seq = SETTINGS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let file_name = path
             .file_name()
@@ -411,6 +471,8 @@ pub struct BridgeStateSnapshot {
     pub sound_gen: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount_mode: Option<String>,
+    #[serde(default)]
+    pub audio_restart_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_progress: Option<UiSyncProgress>,
     pub settings: GlamourSettings,
@@ -545,6 +607,8 @@ pub struct UiPeerEntry {
     pub audio_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_layer_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_layer_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_layer_bytes: Option<u64>,
 }
@@ -899,6 +963,36 @@ mod migration_tests {
     }
 
     #[test]
+    fn migration_preserves_unknown_settings_on_disk_only() {
+        let dir = unique_dir("unknown");
+        let path = dir.join("settings.json");
+        let mut settings = GlamourSettings::from_json_str(
+            r#"{"future":{"items":[1,true]},"quarantinedHashes":["legacy"]}"#,
+        ).unwrap();
+        assert!(settings.refresh_quarantine(100));
+        settings.save(&path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(saved["future"]["items"], serde_json::json!([1, true]));
+        let mut loaded = GlamourSettings::load_or_default(&path);
+        assert!(!loaded.refresh_quarantine(101));
+        assert!(serde_json::to_value(loaded).unwrap().get("future").is_none());
+        std::fs::write(&path, r#"{"enabled":"#).unwrap();
+        assert!(GlamourSettings::load_or_default(&path).enabled);
+        assert!(corrupt_backup_path(&path).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_quarantine_time_requests_save_once() {
+        let mut settings = GlamourSettings::default();
+        settings.quarantined_hashes.insert("entry".into());
+        assert!(settings.refresh_quarantine(100));
+        assert!(!settings.refresh_quarantine(200));
+        assert!(settings.refresh_quarantine(100 + 7 * 86400));
+    }
+
+    #[test]
     fn migrates_legacy_synclock_config_rewriting_default_server_and_preserving_library() {
         let root = unique_dir("default_url");
         let legacy = root.join("synclock");
@@ -1135,5 +1229,40 @@ mod migration_tests {
             s.trusted_peer_names.get(&peer_lower).map(String::as_str),
             Some("Alice")
         );
+    }
+}
+
+#[cfg(test)]
+mod quarantine_tests {
+    use super::*;
+
+    #[test]
+    fn quarantine_migration_strikes_and_expiry() {
+        let mut settings = GlamourSettings::from_json_str(r#"{"quarantinedHashes":["old"]}"#).unwrap();
+        assert!(settings.refresh_quarantine(100));
+        assert!(settings.quarantined_hashes.is_empty());
+        let hashes = BTreeSet::from(["abc".to_string()]);
+        settings.record_crash("first".into(), hashes.clone(), 101);
+        settings.record_crash("first".into(), hashes.clone(), 102);
+        assert!(settings.quarantined_hashes.is_empty());
+        settings.record_crash("second".into(), hashes.clone(), 103);
+        let mut settings = GlamourSettings::from_json_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert!(!settings.refresh_quarantine(102 + 7 * 86400));
+        assert_eq!(settings.quarantined_hashes, hashes);
+        assert!(settings.refresh_quarantine(103 + 7 * 86400));
+        assert!(settings.quarantined_hashes.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_launcher_exit_codes() {
+        let source = include_str!("../../../launcher/glamour-launch.sh");
+        let function = source.split_once("game_exit_clean() {").unwrap().1.split_once("\n}").unwrap().0;
+        for code in [0, 1, 5, 9, 29, 130, 132, 134, 135, 136, 137, 139, 143, 253] {
+            let result = std::process::Command::new("bash")
+                .args(["-c", function, "test", &code.to_string()]).output().unwrap();
+            assert!(result.status.success());
+            assert_eq!(result.stdout, matches!(code, 0 | 130 | 137 | 143).to_string().as_bytes());
+        }
     }
 }

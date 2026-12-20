@@ -1,14 +1,14 @@
 //! Pre-slotted virtual VPK layout, lazy vanilla fallback cache, and bounded map-load sync gates.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use glamour_vrf::remap::{
     HeroRootPaths, NUM_MODEL_ROTATING_GENS, NUM_SFX_ROTATING_GENS, NUM_VO_ROTATING_GENS,
     RemappedHeroBundle, SLOT_ROOT_MODEL_MIN_SIZE, SLOT_ROOT_SE_SIZE, SLOT_ROOT_VO_SE_SIZE,
-    hero_generation_slots,
+    accessory_roots, accessory_slots, hero_generation_slots,
 };
 use glamour_vrf::vpk::{
     VPK_INLINE_ARCHIVE, VpkArchive, VpkDirSpec, build_vpk_v2_dir_with_external_preload, crc32,
@@ -24,6 +24,7 @@ pub const LOCAL_AUDIO: &str = "@local-audio";
 const CHUNK_ALIGN: u64 = 4096;
 const VANILLA_CACHE_MAX_ENTRIES: usize = 512;
 const VANILLA_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+const SOUND_PIN_MAX_BYTES: usize = 128 * 1024 * 1024;
 const MAX_SINGLE_READ_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -76,6 +77,8 @@ impl HeroChunkLayout {
 
 #[derive(Debug, Clone)]
 pub struct HeroActiveState {
+    pub visual_used: Arc<AtomicBool>,
+    pub audio_used: Arc<AtomicBool>,
     pub label: String,
     pub generation: u8,
     pub model_gen: u8,
@@ -116,6 +119,8 @@ impl HeroActiveState {
             sfx_gen: 0,
             vo_gen: 0,
             files: HashMap::new(),
+            visual_used: Arc::default(),
+            audio_used: Arc::default(),
             local_audio: HashMap::new(),
         }
     }
@@ -137,6 +142,8 @@ impl HeroActiveState {
             sfx_gen,
             vo_gen,
             files: map,
+            visual_used: Arc::default(),
+            audio_used: Arc::default(),
             local_audio: HashMap::new(),
         }
     }
@@ -159,6 +166,8 @@ impl HeroActiveState {
             sfx_gen,
             vo_gen,
             files: map,
+            visual_used: Arc::default(),
+            audio_used: Arc::default(),
             local_audio: HashMap::new(),
         }
     }
@@ -181,6 +190,8 @@ impl HeroActiveState {
             sfx_gen,
             vo_gen,
             files,
+            visual_used: Arc::default(),
+            audio_used: Arc::default(),
             local_audio: HashMap::new(),
         }
     }
@@ -320,12 +331,6 @@ impl PayloadLruCache {
         false
     }
 
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
-        self.total_bytes = 0;
-    }
-
     fn compact_order(&mut self) {
         self.order.retain(|(k, s)| {
             self.entries
@@ -345,7 +350,44 @@ struct VisualReads {
     refresh_on_next_root: HashSet<String>,
 }
 
+pub type PeerSoundReader = Arc<dyn Fn(&str, &str) -> Option<Vec<u8>> + Send + Sync>;
+
+struct SoundSource {
+    archive: Arc<VpkArchive>,
+    handles: Mutex<BTreeMap<u16, std::fs::File>>,
+}
+
+impl SoundSource {
+    fn read(&self, path: &str) -> Option<Arc<Vec<u8>>> {
+        self.archive.read_entry_cached(path, &mut lock_or_recover(&self.handles)).ok().map(Arc::new)
+    }
+}
+
+#[derive(Clone)]
+enum SoundRead {
+    Archive(Arc<SoundSource>, String),
+    Rebuilt(PeerSoundReader, String, std::sync::Weak<Vec<u8>>, u32),
+    Stock(String),
+    Bytes(Option<Arc<Vec<u8>>>),
+}
+
+#[derive(Default)]
+struct LaunchSounds {
+    paths: HashMap<String, SoundRead>,
+    pinned_bytes: usize,
+    effects: HashSet<(String, u8)>,
+    owners: HashMap<String, String>,
+}
+
+type SoundReads = Arc<RwLock<LaunchSounds>>;
+
 pub struct VirtualVpkBank {
+    sound_reads: SoundReads,
+    model_reads: RwLock<HashSet<(String, u8)>>,
+    model_files: RwLock<HashMap<String, Arc<Vec<u8>>>>,
+    sound_sources: Mutex<HashMap<usize, std::sync::Weak<SoundSource>>>,
+    stock_handles: Mutex<BTreeMap<u16, std::fs::File>>,
+    peer_sources: RwLock<HashMap<String, PeerSoundReader>>,
     pub dir_vpk_bytes: Arc<Vec<u8>>,
     pub chunks: Vec<HeroChunkLayout>,
     chunks_by_hero: HashMap<String, Vec<usize>>,
@@ -353,7 +395,6 @@ pub struct VirtualVpkBank {
     stock: Arc<VpkArchive>,
     active: RwLock<HashMap<String, Arc<HeroActiveState>>>,
     vanilla_cache: Mutex<PayloadLruCache>,
-    audio_streams: Mutex<PayloadLruCache>,
     sync_gates: Mutex<SyncGateState>,
     sync_cv: Condvar,
     next_sync_token: AtomicU64,
@@ -471,6 +512,23 @@ impl VirtualVpkBank {
         verbose_reads: bool,
         vrf_preload_guard: bool,
         local_sound_slots: &BTreeMap<String, u32>,
+    ) -> Result<Self> {
+        let catalog = glamour_vrf::hero_catalog::HeroCatalog::from_stock_vpk(&stock).ok();
+        Self::build_catalog_layout(stock, heroes, static_inline_files, extra_vanilla_fallbacks,
+            num_generations, verbose_reads, vrf_preload_guard, local_sound_slots, catalog.as_ref())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_catalog_layout(
+        stock: Arc<VpkArchive>,
+        heroes: &[HeroRootPaths],
+        static_inline_files: &BTreeMap<String, Vec<u8>>,
+        extra_vanilla_fallbacks: &HashMap<String, HashMap<String, String>>,
+        num_generations: u8,
+        verbose_reads: bool,
+        vrf_preload_guard: bool,
+        local_sound_slots: &BTreeMap<String, u32>,
+        catalog: Option<&glamour_vrf::hero_catalog::HeroCatalog>,
     ) -> Result<Self> {
         if vrf_preload_guard && !local_sound_slots.is_empty() {
             return Err(Error::Layout("original audio requires zero preload".into()));
@@ -622,6 +680,17 @@ impl VirtualVpkBank {
                     push_slot(norm.clone(), slot_len, Some(norm))?;
                 }
             }
+            let accessories = accessory_roots(&stock, &norm_slug, catalog);
+            if !accessories.is_empty() {
+                for (path, length) in accessories {
+                    push_slot(path.clone(), length, Some(path))?;
+                }
+                for generation in 0..num_generations.min(NUM_MODEL_ROTATING_GENS) {
+                    for (path, length) in accessory_slots(&norm_slug, generation) {
+                        push_slot(path, length, None)?;
+                    }
+                }
+            }
             if let Some(se_path) = &hero.hero_soundevents_c {
                 let norm = normalize_path(se_path);
                 if !static_inline_norm.contains(&norm)
@@ -685,7 +754,12 @@ impl VirtualVpkBank {
                 VANILLA_CACHE_MAX_BYTES,
                 VANILLA_CACHE_MAX_ENTRIES,
             )),
-            audio_streams: Mutex::new(PayloadLruCache::new(64 * 1024 * 1024, 512)),
+            sound_reads: Arc::default(),
+            model_reads: RwLock::default(),
+            model_files: RwLock::default(),
+            sound_sources: Mutex::default(),
+            stock_handles: Mutex::default(),
+            peer_sources: RwLock::default(),
             sync_gates: Mutex::new(SyncGateState::default()),
             sync_cv: Condvar::new(),
             next_sync_token: AtomicU64::new(0),
@@ -782,8 +856,8 @@ impl VirtualVpkBank {
         })
     }
 
-    /// Arms a short bounded match-room handshake barrier on visual hero model reads until
-    /// `deadline` or `release_match_handshake()`. Audio slots and `pak01_dir.vpk` are never
+    /// Arms a short bounded match-room handshake barrier on visual and sound-event roots until
+    /// `deadline` or `release_match_handshake()`. Streaming clips and `pak01_dir.vpk` are never
     /// blocked by this barrier.
     pub fn begin_match_handshake(&self, deadline: Instant) -> u64 {
         let token = self.next_sync_token.fetch_add(1, Ordering::AcqRel) + 1;
@@ -824,14 +898,12 @@ impl VirtualVpkBank {
 
     /// Release the match's model snapshots when returning to the hideout or ending a match.
     pub fn reset_visual_read_tracker(&self) {
-        lock_or_recover(&self.audio_streams).clear();
         *write_or_recover(&self.visual_reads_since_reset) = VisualReads::default();
     }
 
     /// Source 2 reads the root and its dependencies in separate, sometimes concurrent,
     /// requests. Keep the first model's files together until the next map or rejoin.
     pub fn begin_match_visual_reads(&self) {
-        lock_or_recover(&self.audio_streams).clear();
         *write_or_recover(&self.visual_reads_since_reset) = VisualReads {
             in_match: true,
             ..VisualReads::default()
@@ -861,6 +933,7 @@ impl VirtualVpkBank {
         slug: &str,
         state: &HeroActiveState,
         root: bool,
+        material: bool,
     ) -> Option<Arc<HeroActiveState>> {
         {
             let reads = read_or_recover(&self.visual_reads_since_reset);
@@ -870,11 +943,12 @@ impl VirtualVpkBank {
                 return snapshot.clone();
             }
         }
-        if !root {
+        if !root && !material {
             return None;
         }
         let mut reads = write_or_recover(&self.visual_reads_since_reset);
-        let refresh = reads.refresh_on_next_root.remove(slug);
+        // A stock material can start a chain, but only a new model can retire one.
+        let refresh = root && reads.refresh_on_next_root.remove(slug);
         if !refresh && let Some(snapshot) = reads.heroes.get(slug) {
             return snapshot.clone();
         }
@@ -885,6 +959,7 @@ impl VirtualVpkBank {
                 .map(|(path, bytes)| (path.clone(), Arc::clone(bytes)))
                 .collect();
             Arc::new(HeroActiveState {
+                visual_used: state.visual_used.clone(),
                 label: state.label.clone(),
                 model_gen: state.model_gen,
                 files,
@@ -1040,40 +1115,37 @@ impl VirtualVpkBank {
         if kind == ChunkReadKind::AudioStream {
             return;
         }
-        let touches_visual = kind == ChunkReadKind::Visual;
         let mut gates = lock_or_recover(&self.sync_gates);
 
-        // Phase 1: Bounded match-room handshake barrier (visual reads only). Because `handshake`
+        // Phase 1: Bounded match-room handshake barrier. Because `handshake`
         // and `heroes` share this mutex, releasing the handshake immediately after arming
         // per-hero `HeroSyncGate`s transitions straight into Phase 2 with zero gap.
-        if touches_visual {
-            while let Some(hs) = gates.handshake.as_ref() {
-                let now = Instant::now();
-                if now >= hs.deadline {
+        while let Some(hs) = gates.handshake.as_ref() {
+            let now = Instant::now();
+            if now >= hs.deadline {
+                gates.handshake = None;
+                self.active_sync_count
+                    .store(gates.active_count(), Ordering::Release);
+                break;
+            }
+            let expected_hs = hs.token;
+            let remaining = hs.deadline - now;
+            let (new_gates, wait_res) = self
+                .sync_cv
+                .wait_timeout(gates, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            gates = new_gates;
+            if wait_res.timed_out() {
+                if gates
+                    .handshake
+                    .as_ref()
+                    .is_some_and(|h| h.token == expected_hs)
+                {
                     gates.handshake = None;
                     self.active_sync_count
                         .store(gates.active_count(), Ordering::Release);
-                    break;
                 }
-                let expected_hs = hs.token;
-                let remaining = hs.deadline - now;
-                let (new_gates, wait_res) = self
-                    .sync_cv
-                    .wait_timeout(gates, remaining)
-                    .unwrap_or_else(|e| e.into_inner());
-                gates = new_gates;
-                if wait_res.timed_out() {
-                    if gates
-                        .handshake
-                        .as_ref()
-                        .is_some_and(|h| h.token == expected_hs)
-                    {
-                        gates.handshake = None;
-                        self.active_sync_count
-                            .store(gates.active_count(), Ordering::Release);
-                    }
-                    break;
-                }
+                break;
             }
         }
 
@@ -1086,7 +1158,7 @@ impl VirtualVpkBank {
                     gate.missed_window = true;
                     return;
                 }
-                gate.visual_waiting |= touches_visual;
+                gate.visual_waiting |= kind == ChunkReadKind::Visual;
                 gate.token
             }
             None => return,
@@ -1200,7 +1272,10 @@ impl VirtualVpkBank {
         for (path, archive) in &state.local_audio {
             let bytes = match archive.read_entry(path) {
                 Ok(bytes) if is_vrf_v12(&bytes) => bytes,
-                _ => self.stock.read_entry(path)?,
+                _ => {
+                    eprintln!("[glamour-audio] cannot read or parse {path} in {}, serving stock", archive.dir_path.display());
+                    self.stock.read_entry(path)?
+                }
             };
             files.insert(path.clone(), bytes);
         }
@@ -1385,6 +1460,7 @@ impl VirtualVpkBank {
                 .entry(norm_slug.clone())
                 .or_insert_with(|| Arc::new(HeroActiveState::vanilla()));
             let entry = Arc::make_mut(entry_arc);
+            entry.audio_used = Arc::default();
             entry.files.retain(|path, _| {
                 if is_hero_sfx_slot_path(path, &norm_slug) {
                     return false;
@@ -1513,6 +1589,144 @@ impl VirtualVpkBank {
         }
     }
 
+    pub fn model_generation_read(&self, slug: &str, generation: u8) -> bool {
+        read_or_recover(&self.model_reads).contains(&(slug.to_owned(), generation))
+    }
+
+    pub fn effect_generation_read(&self, slug: &str, generation: u8) -> bool {
+        read_or_recover(&self.sound_reads).effects.contains(&(slug.to_owned(), generation))
+    }
+
+    pub fn audio_restart_pending(&self, generation: u8) -> bool {
+        let reads = read_or_recover(&self.sound_reads);
+        let active = read_or_recover(&self.active);
+        reads.paths.iter().any(|(path, pinned)| {
+            if extract_sfx_slot_gen(path).is_some_and(|g| g != generation)
+                || extract_vo_slot_gen(path).is_some_and(|g| g != 0)
+            {
+                return false;
+            }
+            let slug = &reads.owners[path];
+            let Some(state) = active.get(slug) else { return false };
+            if slug == LOCAL_AUDIO {
+                let wanted = state.local_audio.get(path).unwrap_or(&self.stock);
+                return match pinned {
+                    SoundRead::Stock(_) => !Arc::ptr_eq(wanted, &self.stock),
+                    SoundRead::Archive(source, _) => !Arc::ptr_eq(wanted, &source.archive)
+                        && wanted.entries.get(path).map(|e| (e.crc32, e.entry_length))
+                        != source.archive.entries.get(path).map(|e| (e.crc32, e.entry_length)),
+                    SoundRead::Bytes(_) | SoundRead::Rebuilt(..) => true,
+                };
+            }
+            let Some((idx, _)) = self.locate_slot(slug, path) else { return false };
+            let stable = self.chunks[idx].vanilla_stock_paths.contains_key(path);
+            let current = state.slot_payload(path, stable);
+            match pinned {
+                SoundRead::Stock(_) => current.is_some(),
+                SoundRead::Bytes(b) => *b != current,
+                SoundRead::Rebuilt(_, _, weak, checksum) => current.is_none_or(|bytes| {
+                    weak.as_ptr() != Arc::as_ptr(&bytes) && *checksum != crc32(&bytes)
+                }),
+                SoundRead::Archive(source, key) => current.is_none_or(|bytes| {
+                    source.archive.entries.get(key).is_none_or(|e| e.crc32 != crc32(&bytes))
+                }),
+            }
+        })
+    }
+
+    pub fn register_peer_audio_source(&self, slug: &str, reader: PeerSoundReader) {
+        write_or_recover(&self.peer_sources).insert(slug.into(), reader);
+    }
+
+    fn sound_source(&self, archive: &Arc<VpkArchive>) -> Arc<SoundSource> {
+        let mut sources = lock_or_recover(&self.sound_sources);
+        let entry = sources.entry(Arc::as_ptr(archive) as usize).or_default();
+        if let Some(source) = entry.upgrade() {
+            return source;
+        }
+        let source = Arc::new(SoundSource { archive: archive.clone(), handles: Mutex::default() });
+        *entry = Arc::downgrade(&source);
+        source
+    }
+
+    // Header and tail requests can use different handles and arrive in either order.
+    // Pin the first result, including an empty slot, across layer and generation changes.
+    fn read_sound(
+        &self,
+        reads: &SoundReads,
+        chunk: &HeroChunkLayout,
+        state: &HeroActiveState,
+        path: &str,
+    ) -> Option<Arc<Vec<u8>>> {
+        let previous = read_or_recover(reads).paths.get(path).cloned();
+        let pinned = previous.unwrap_or_else(|| {
+            let stock = chunk.vanilla_stock_paths.get(path);
+            let original = stock.cloned().or_else(|| {
+                read_or_recover(&self.dynamic_vanilla_fallbacks).get(&chunk.slug)?.get(path).cloned()
+            });
+            let selected = if let Some(archive) = state.local_audio.get(path)
+                && !Arc::ptr_eq(archive, &self.stock)
+            {
+                let source = self.sound_source(archive);
+                if source.read(path).is_some_and(|b| is_vrf_v12(&b)) {
+                    SoundRead::Archive(source, path.into())
+                } else {
+                    eprintln!("[glamour-audio] cannot read or parse {path} in {}, serving stock", archive.dir_path.display());
+                    SoundRead::Stock(path.into())
+                }
+            } else if let Some(bytes) = state.slot_payload(path, stock.is_some()) {
+                // Only reuse archive bytes that exactly match the validated mounted payload.
+                let source = original.as_ref().and_then(|key| {
+                    let local = read_or_recover(&self.active).get(LOCAL_AUDIO).and_then(|s| s.local_audio.get(key)).cloned();
+                    if let Some(archive) = local {
+                        let source = self.sound_source(&archive);
+                        if source.read(key).as_ref() == Some(&bytes) {
+                            return Some(SoundRead::Archive(source, key.clone()));
+                        }
+                    }
+                    let reader = read_or_recover(&self.peer_sources).get(&chunk.slug).cloned()?;
+                    (reader(key, path).as_ref() == Some(&*bytes)).then(|| {
+                        SoundRead::Rebuilt(reader, key.clone(), Arc::downgrade(&bytes), crc32(&bytes))
+                    })
+                });
+                source.unwrap_or(SoundRead::Bytes(Some(bytes)))
+            } else if let Some(stock) = stock {
+                SoundRead::Stock(stock.clone())
+            } else if let Some(key) = &original
+                && !extract_vo_slot_gen(path).is_some_and(|g| g != state.vo_gen)
+            {
+                SoundRead::Stock(key.clone())
+            } else {
+                SoundRead::Bytes(self.resolve_slot_payload(chunk, state, path))
+            };
+            let mut sounds = write_or_recover(reads);
+            if let Some(g) = extract_sfx_slot_gen(path) {
+                sounds.effects.insert((chunk.slug.clone(), g));
+            }
+            sounds.owners.insert(path.into(), chunk.slug.clone());
+            let LaunchSounds { paths, pinned_bytes, .. } = &mut *sounds;
+            paths.entry(path.to_owned()).or_insert_with(|| {
+                if let SoundRead::Bytes(Some(bytes)) = &selected {
+                    // Choose the original source before serving any bytes. Never
+                    // evict a header whose streaming tail may still be requested.
+                    if bytes.len() > SOUND_PIN_MAX_BYTES - *pinned_bytes {
+                        return original.map_or(SoundRead::Bytes(None), SoundRead::Stock);
+                    }
+                    *pinned_bytes += bytes.len();
+                }
+                selected
+            }).clone()
+        });
+        match pinned {
+            SoundRead::Archive(source, key) => source.read(&key),
+            SoundRead::Rebuilt(reader, key, weak, checksum) => weak.upgrade().or_else(|| {
+                reader(&key, path).filter(|bytes| crc32(bytes) == checksum).map(Arc::new)
+            }),
+            SoundRead::Stock(stock) => self.load_vanilla_lazy(&stock),
+            SoundRead::Bytes(bytes) => bytes,
+        }
+    }
+
     fn resolve_slot_payload(
         &self,
         chunk: &HeroChunkLayout,
@@ -1588,7 +1802,7 @@ impl VirtualVpkBank {
                 return Some(hit);
             }
         }
-        let raw_bytes = self.stock.read_entry(stock_path_c).ok()?;
+        let raw_bytes = self.stock.read_entry_cached(stock_path_c, &mut lock_or_recover(&self.stock_handles)).ok()?;
         let bytes = if self.vrf_preload_guard {
             align_vrf_file_size_256(&raw_bytes).ok()?
         } else {
@@ -1700,10 +1914,9 @@ impl VirtualVpkBank {
             && let kind = chunk_read_kind(chunk, offset, size)
             && kind != ChunkReadKind::AudioStream
         {
-            let touches_visual = kind == ChunkReadKind::Visual;
             let mut gates = lock_or_recover(&self.sync_gates);
             let now = Instant::now();
-            if touches_visual && let Some(hs) = gates.handshake.as_ref() {
+            if let Some(hs) = gates.handshake.as_ref() {
                 if now < hs.deadline {
                     return None;
                 }
@@ -1713,7 +1926,7 @@ impl VirtualVpkBank {
             }
             if let Some(gate) = gates.heroes.get_mut(&chunk.slug) {
                 if !gate.missed_window && now < gate.deadline {
-                    gate.visual_waiting |= touches_visual;
+                    gate.visual_waiting |= kind == ChunkReadKind::Visual;
                     return None;
                 }
                 gate.missed_window = true;
@@ -1770,7 +1983,7 @@ impl VirtualVpkBank {
             .min(size as u64)
             .min(MAX_SINGLE_READ_BYTES as u64) as usize;
         let mut out = vec![0u8; to_read];
-        self.fill_chunk_slice_with_state(chunk, state, offset, &mut out, false);
+        self.fill_chunk_slice_with_state(chunk, state, offset, &mut out);
         out
     }
 
@@ -1782,7 +1995,7 @@ impl VirtualVpkBank {
                 .map(Arc::clone)
                 .unwrap_or_else(|| Arc::new(HeroActiveState::vanilla()))
         };
-        self.fill_chunk_slice_with_state(chunk, &state, offset, out, true);
+        self.fill_chunk_slice_with_state(chunk, &state, offset, out);
     }
 
     fn fill_chunk_slice_with_state(
@@ -1791,7 +2004,6 @@ impl VirtualVpkBank {
         state: &HeroActiveState,
         offset: u64,
         out: &mut [u8],
-        track_audio_streams: bool,
     ) {
         let to_read = out.len();
 
@@ -1819,36 +2031,46 @@ impl VirtualVpkBank {
             let dst_start = (overlap_start - offset) as usize;
 
             let pinned = if is_visual_slot(&slot.path) {
-                self.visual_snapshot(&chunk.slug, state, slot_rel == 0 && slot.path.ends_with(".vmdl_c"))
+                self.visual_snapshot(
+                    &chunk.slug,
+                    state,
+                    slot_rel == 0 && slot.path.ends_with(".vmdl_c"),
+                    slot_rel == 0 && slot.path.ends_with(".vmat_c")
+                        && chunk.vanilla_stock_paths.contains_key(&slot.path),
+                )
             } else {
                 None
             };
             let state = pinned.as_deref().unwrap_or(state);
-            // Native file reads have no resource handle. A VSND header and its later
-            // streaming reads must agree even if the active sound pack changes.
-            // WebDAV already supplies a snapshot for the entire response.
-            let stream = track_audio_streams && slot.path.ends_with(".vsnd_c");
-            let tail = if stream && slot_rel > 0 {
-                lock_or_recover(&self.audio_streams).get(&slot.path)
+            let payload = if slot.path.ends_with(".vsnd_c") || slot.path.ends_with(".vsndevts_c") {
+                self.read_sound(&self.sound_reads, chunk, state, &slot.path)
+            } else if let Some(g) = extract_model_slot_gen(&slot.path) {
+                // A model can request a material again after the owner changes skins.
+                let mut files = write_or_recover(&self.model_files);
+                if let Some(bytes) = files.get(&slot.path) {
+                    Some(bytes.clone())
+                } else {
+                    let bytes = self.resolve_slot_payload(chunk, state, &slot.path);
+                    if let Some(data) = &bytes {
+                        write_or_recover(&self.model_reads).insert((chunk.slug.clone(), g));
+                        files.insert(slot.path.clone(), data.clone());
+                    }
+                    bytes
+                }
             } else {
-                None
+                self.resolve_slot_payload(chunk, state, &slot.path)
             };
-            let payload = tail.or_else(|| self.resolve_slot_payload(chunk, state, &slot.path));
             let payload_len = payload.as_ref().map(|b| b.len()).unwrap_or(0);
             let logical_rel = slot_rel.saturating_add(slot.preload_len as usize);
-            if stream && slot_rel == 0 {
-                let mut streams = lock_or_recover(&self.audio_streams);
-                if let Some(bytes) = &payload
-                    && payload_len > logical_rel + copy_span
-                {
-                    streams.insert(slot.path.clone(), Arc::clone(bytes));
-                } else {
-                    streams.remove(&slot.path);
-                }
-            }
             if let Some(bytes) = &payload
                 && logical_rel < bytes.len()
             {
+                if state.slot_payload(&slot.path, chunk.vanilla_stock_paths.contains_key(&slot.path))
+                    .is_some_and(|active| Arc::ptr_eq(&active, bytes))
+                {
+                    let used = if is_visual_slot(&slot.path) { &state.visual_used } else { &state.audio_used };
+                    used.store(true, Ordering::Relaxed);
+                }
                 let avail = (bytes.len() - logical_rel).min(copy_span);
                 out[dst_start..dst_start + avail]
                     .copy_from_slice(&bytes[logical_rel..logical_rel + avail]);
@@ -1900,7 +2122,7 @@ pub(crate) fn normalize_slug(slug: &str) -> String {
 }
 
 fn is_visual_slot(path: &str) -> bool {
-    path.ends_with(".vmdl_c") || path.starts_with("models/glamour/")
+    path.ends_with(".vmdl_c") || path.ends_with(".vmat_c") || path.starts_with("models/glamour/")
 }
 
 #[derive(PartialEq, Eq)]
@@ -1910,8 +2132,8 @@ enum ChunkReadKind {
     AudioStream,
 }
 
-// Cached soundevent roots still need their original gate. Streaming VSND data
-// must never wait behind a skin download or mark that download as late.
+// Dynamic event roots wait before their first result is pinned. Streaming clips
+// bypass both gates, and static event roots already live in the directory VPK.
 fn chunk_read_kind(chunk: &HeroChunkLayout, offset: u64, size: usize) -> ChunkReadKind {
     let mut kind = ChunkReadKind::AudioStream;
     let end_off = offset.saturating_add(size as u64);
@@ -1926,7 +2148,7 @@ fn chunk_read_kind(chunk: &HeroChunkLayout, offset: u64, size: usize) -> ChunkRe
         if is_visual_slot(&slot.path) {
             return ChunkReadKind::Visual;
         }
-        if !slot.path.ends_with(".vsnd_c") {
+        if slot.path.ends_with(".vsndevts_c") {
             kind = ChunkReadKind::SoundEvents;
         }
         idx += 1;
@@ -2061,16 +2283,166 @@ mod tests {
     use glamour_vrf::hero_catalog::HeroCatalog;
 
     #[test]
+    fn menu_pack_reads_keep_open_entry_after_replacement_even_at_budget() {
+        let path = "sounds/ui/start.vsnd_c";
+        let bad = "sounds/ui/bad.vsnd_c";
+        let stock = Arc::new(crate::tests::build_synthetic_in_memory_vpk(&[(path, b"stock"), (bad, b"stock")]));
+        let bank = VirtualVpkBank::build_layout(stock, &[], &BTreeMap::new(), &HashMap::new(),
+            1, false, false, &[(path.into(), 64), (bad.into(), 64)].into()).unwrap();
+        let file = std::env::temp_dir().join(format!("glamour-pins-{}.vpk", std::process::id()));
+        let mut payload = [0u8; 32];
+        payload[0] = 16;
+        payload[4] = 12;
+        payload[31] = 42;
+        let specs = [path, bad].map(|name| VpkDirSpec {
+            path: name.into(), crc32: 0, archive_index: VPK_INLINE_ARCHIVE,
+            entry_length: 16, entry_offset: if name == path { 0 } else { 16 },
+        });
+        let pack = glamour_vrf::vpk::build_vpk_v2_dir(&specs, &payload).unwrap();
+        std::fs::write(&file, pack).unwrap();
+        let source = Arc::new(VpkArchive::open(&file).unwrap());
+        bank.set_local_audio([(path.into(), source.clone()), (bad.into(), source)].into());
+        write_or_recover(&bank.sound_reads).pinned_bytes = SOUND_PIN_MAX_BYTES;
+        let read = |name| {
+            let (idx, slot) = bank.locate_slot(LOCAL_AUDIO, name).unwrap();
+            bank.read_chunk(idx, slot.offset, 16)
+        };
+        assert_eq!(read(path), payload[..16]);
+        assert!(read(bad).starts_with(b"stock"));
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, b"replacement").unwrap();
+        bank.clear_probe_read_state();
+        bank.begin_match_visual_reads();
+        bank.set_local_audio(HashMap::new());
+        assert_eq!(read(path), payload[..16]);
+        assert!(bank.audio_restart_pending(0));
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn sound_pin_budget_preserves_prior_reads_and_locks_in_stock_fallback() {
+        let original = "sounds/hero/nano/cast.vsnd_c";
+        let stock = crate::tests::build_synthetic_in_memory_vpk(&[(original, b"stock")]);
+        let hero = HeroRootPaths {
+            slug: "nano".into(),
+            model_vmdl_c: None,
+            hero_soundevents_c: None,
+            vo_soundevents_c: None,
+        };
+        let bank = VirtualVpkBank::build(&stock, &[hero], 1, false).unwrap();
+        let first = "sounds/glamour/nano/r0/sfx_sm_000.vsnd_c";
+        let second = "sounds/glamour/nano/r0/sfx_sm_001.vsnd_c";
+        let third = "sounds/glamour/nano/r0/sfx_sm_002.vsnd_c";
+        bank.register_vanilla_fallbacks("nano", &[(second.into(), original.into())].into());
+        let mount = |payload: &[u8]| {
+            let files = [first, second, third].map(|p| (p.into(), payload.to_vec()));
+            bank.replace_hero_audio_layer("nano", "pack", 0, files.into()).unwrap();
+        };
+        let read = |path: &str| {
+            let (chunk, slot) = bank.locate_slot("nano", path).unwrap();
+            bank.read_chunk(chunk, slot.offset, 5)
+        };
+        bank.begin_match_visual_reads();
+        let reads = bank.sound_reads.clone();
+        write_or_recover(&reads).pinned_bytes = SOUND_PIN_MAX_BYTES - 5;
+        mount(b"first");
+        assert_eq!(read(first), b"first");
+        assert_eq!(read(first), b"first");
+        assert_eq!(read(second), b"stock");
+        assert_eq!(read(third), [0; 5]);
+        assert_eq!(read_or_recover(&reads).pinned_bytes, SOUND_PIN_MAX_BYTES);
+        mount(b"other");
+        bank.register_vanilla_fallbacks("nano", &[(second.into(), "sounds/other.vsnd_c".into())].into());
+        assert_eq!(read(first), b"first");
+        assert_eq!(read(second), b"stock");
+        assert_eq!(read(third), [0; 5]);
+        bank.begin_match_visual_reads();
+        assert_eq!(read(second), b"stock");
+    }
+
+    #[test]
     fn stock_virtual_vpk_chunks_stay_within_signed_2gib_limit() {
         let Some(stock_path) = glamour_vrf::discover_stock_vpk_path() else {
             return;
         };
         let stock = VpkArchive::open(stock_path).unwrap();
         let catalog = HeroCatalog::from_stock_vpk(&stock).unwrap();
+        let mut folders = BTreeMap::<_, HashSet<_>>::new();
+        for path in stock.entries.keys().filter(|p| {
+            p.starts_with("models/abilities/") || p.starts_with("models/weapons/")
+        }) {
+            let folder = path.split('/').take(3).collect::<Vec<_>>().join("/");
+            folders.entry(folder).or_default().extend(catalog.owners_of(path));
+        }
+        folders.retain(|_, owners| owners.len() > 1);
+        eprintln!("shared accessory folders {folders:?}");
+        for kind in ["abilities", "weapons"] {
+            for alias in ["atlas_2", "shared", "global", "common"] {
+                let probe = format!("models/{kind}/{alias}/probe.vmdl_c");
+                assert!(catalog.owners_of(&probe).is_empty(), "{probe}");
+            }
+            for slug in catalog.heroes.keys() {
+                let probe = format!("models/{kind}/{slug}/probe.vmdl_c");
+                assert_eq!(catalog.owners_of(&probe), std::slice::from_ref(slug));
+            }
+        }
         let heroes: Vec<HeroRootPaths> =
             catalog.heroes.values().map(|h| h.roots.clone()).collect();
         let bank = VirtualVpkBank::build(&stock, &heroes, 4, false).unwrap();
         assert!(!bank.chunks.is_empty());
+        let directory = VpkArchive::from_bytes((*bank.dir_vpk_bytes).clone()).unwrap();
+        for kind in ["sfx", "vo", "model"] {
+            let slots = bank.chunks.iter().flat_map(|c| &c.slots).filter(|s| match kind {
+                "sfx" => extract_sfx_slot_gen(&s.path) == Some(0),
+                "vo" => extract_vo_slot_gen(&s.path) == Some(0),
+                _ => extract_model_slot_gen(&s.path) == Some(0),
+            }).collect::<Vec<_>>();
+            eprintln!("{kind} slots={} virtual={} directory_leaf_bytes={}", slots.len(),
+                slots.iter().map(|s| u64::from(s.length)).sum::<u64>(),
+                slots.iter().map(|s| s.path.rsplit('/').next().unwrap().split('.').next().unwrap().len()+19).sum::<usize>());
+        }
+        eprintln!("directory={} chunks={} largest={}", bank.dir_vpk_bytes.len(), bank.chunks.len(),
+            bank.chunks.iter().map(|c| c.total_size).max().unwrap());
+        assert_eq!(directory.version, 2);
+        assert_eq!(&bank.dir_vpk_bytes[16..20], &[0; 4]);
+        assert_eq!(directory.entries.len(), bank.chunks.iter().map(|c| c.slots.len()).sum::<usize>());
+        for chunk in &bank.chunks {
+            let mut end = 0;
+            for slot in &chunk.slots {
+                let entry = &directory.entries[&slot.path];
+                assert!(entry.preload.is_empty());
+                assert_eq!(entry.archive_index, chunk.archive_index);
+                assert_eq!(entry.entry_offset as u64, slot.offset);
+                assert_eq!(entry.entry_length, slot.length);
+                assert!(slot.offset >= end);
+                end = slot.offset + u64::from(slot.length);
+                assert!(end <= chunk.total_size);
+            }
+        }
+        if let Some(path) = glamour_vrf::env_test_vpk_path("GLAMOUR_TEST_FULL_MOD") {
+            let peer = VpkArchive::open(path).unwrap();
+            let hero = &catalog.heroes["familiar"].roots;
+            let bundle = glamour_vrf::remap::remap_with_catalog(
+                &stock, &peer, hero, 0, Some(&catalog),
+            ).unwrap();
+            let mut count = 0;
+            for (path, bytes) in &bundle.files {
+                assert!(directory.contains(path), "{path}");
+                if path.ends_with(".vmat_c") {
+                    count += 1;
+                    let mat = glamour_vrf::vrf::VrfResource::parse(bytes).unwrap();
+                    for entry in mat.rerl_entries().unwrap() {
+                        let target = format!("{}_c", entry.path.trim_end_matches("_c"));
+                        assert!(directory.contains(&target) || stock.contains(&target), "{path} -> {target}");
+                    }
+                }
+            }
+            eprintln!("verified {count} materials");
+            assert!(count > 0);
+        }
+        if std::env::var_os("GLAMOUR_TEST_ALL_SLOT_READS").is_some() {
+            check_slot_reads(&bank);
+        }
         for chunk in &bank.chunks {
             assert!(
                 chunk.total_size <= i32::MAX as u64,
@@ -2079,5 +2451,90 @@ mod tests {
                 chunk.total_size
             );
         }
+    }
+
+    fn check_slot_reads(bank: &VirtualVpkBank) {
+        let mut buf = Vec::new();
+        let mut zeros = Vec::new();
+        for stage in 0..4 {
+            for slug in bank.chunks_by_hero.keys() {
+                let files = bank.hero_chunks(slug)
+                    .flat_map(|(_, c)| &c.slots)
+                    .filter(|s| stage == 2 || (stage == 1 && is_visual_slot(&s.path)))
+                    .map(|s| (s.path.clone(), vec![stage; 13]))
+                    .collect();
+                bank.set_hero_state(slug, HeroActiveState::from_files("test", 0, files)).unwrap();
+            }
+            for (idx, chunk) in bank.chunks.iter().enumerate() {
+                for slot in &chunk.slots {
+                    let expected_stage = if slot.path.ends_with(".vsnd_c") || slot.path.ends_with(".vsndevts_c") {
+                        0
+                    } else if extract_model_slot_gen(&slot.path).is_some() {
+                        stage.min(1)
+                    } else {
+                        stage
+                    };
+                    let payload = if expected_stage == 2 || (expected_stage == 1 && is_visual_slot(&slot.path)) {
+                        vec![expected_stage; 13]
+                    } else if let Some(path) = chunk.vanilla_stock_paths.get(&slot.path) {
+                        bank.stock.read_entry(path).unwrap()
+                    } else {
+                        Vec::new()
+                    };
+                    let n = slot.length as usize;
+                    buf.resize(n, 0);
+                    zeros.resize(n, 0);
+                    assert_eq!(bank.read_chunk_into(idx, slot.offset, &mut buf), n);
+                    assert!(buf.starts_with(&payload), "{}", slot.path);
+                    assert!(buf[payload.len()..] == zeros[payload.len()..], "{}", slot.path);
+                    for start in [0, n / 2, n - 1, payload.len().saturating_sub(1)] {
+                        let end = (start + 7).min(n);
+                        assert_eq!(bank.read_chunk(idx, slot.offset + start as u64, end - start),
+                            &buf[start..end], "{}", slot.path);
+                    }
+                }
+            }
+            eprintln!("verified stage {stage}");
+        }
+    }
+
+    #[test]
+    fn sound_read_survives_concurrent_switches() {
+        let stock = VpkArchive::from_bytes(
+            glamour_vrf::vpk::build_vpk_v2_dir(&[], &[]).unwrap(),
+        ).unwrap();
+        let hero = HeroRootPaths {
+            slug: "atlas".into(),
+            model_vmdl_c: None,
+            hero_soundevents_c: None,
+            vo_soundevents_c: None,
+        };
+        let bank = VirtualVpkBank::build(&stock, &[hero], 1, false).unwrap();
+        let slot = bank.chunks[0].slots.iter().find(|s| s.path.ends_with(".vsnd_c")).unwrap();
+        let mount = |byte| {
+            let files = BTreeMap::from([(slot.path.clone(), vec![byte; 4096])]);
+            bank.set_hero_state("atlas", HeroActiveState::from_files("test", 0, files)).unwrap();
+        };
+        mount(1);
+        bank.begin_match_visual_reads();
+        assert_eq!(bank.read_chunk(0, slot.offset + 4095, 1), [1]);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for i in 0..1024 {
+                    mount(2 + (i % 2) as u8);
+                }
+            });
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    for _ in 0..1024 {
+                        assert_eq!(bank.read_chunk(0, slot.offset, 4096), [1; 4096]);
+                    }
+                });
+            }
+        });
+        assert_eq!(read_or_recover(&bank.sound_reads).paths.len(), 1);
+        assert!(bank.recent_reads(2048).len() <= 1024);
+        bank.begin_match_visual_reads();
+        assert_eq!(bank.read_chunk(0, slot.offset, 4096), [1; 4096]);
     }
 }

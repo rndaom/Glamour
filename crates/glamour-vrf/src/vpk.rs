@@ -155,6 +155,21 @@ impl VpkArchive {
         })
     }
 
+    /// Index an already verified inline blob without copying the payload into each entry.
+    pub fn inline_index(path: &Path, data: &[u8]) -> Result<Self> {
+        let (version, tree_end, limit, entries) = parse_vpk_header_and_tree(data)?;
+        if entries.values().any(|e| e.archive_index != VPK_INLINE_ARCHIVE) {
+            return Err(Error::InvalidVpk("expected an inline archive".into()));
+        }
+        Ok(Self {
+            dir_path: path.into(),
+            version,
+            tree_end: tree_end as u64,
+            data_limit: Some(limit as u64),
+            entries,
+        })
+    }
+
     /// Opens and indexes a `_dir.vpk` (or single-file `.vpk`) archive from in-memory bytes,
     /// materializing inline (`0x7FFF`) entry payloads into `entry.preload` so `read_entry`
     /// requires no disk I/O while preserving external chunk descriptors verbatim.
@@ -238,12 +253,17 @@ impl VpkArchive {
                 "untrusted VPK size exceeds {max_bytes} byte cap"
             )));
         }
-        parse_untrusted_inline_bytes(bytes, max_bytes, dir_path.to_path_buf())
+        parse_untrusted_inline_bytes(&bytes, max_bytes, dir_path.to_path_buf())
     }
 
     /// Parses an untrusted peer VPK slice directly from in-memory bytes without touching disk,
     /// strictly enforcing all untrusted inline VPK invariants.
     pub fn open_untrusted_inline_from_bytes(bytes: Vec<u8>, max_bytes: usize) -> Result<Self> {
+        Self::open_untrusted_inline_from_slice(&bytes, max_bytes)
+    }
+
+    /// Keeps the original buffer available for persistence after validation.
+    pub fn open_untrusted_inline_from_slice(bytes: &[u8], max_bytes: usize) -> Result<Self> {
         if bytes.len() > max_bytes {
             return Err(Error::InvalidVpk(format!(
                 "untrusted VPK size {} exceeds {max_bytes} byte cap",
@@ -263,6 +283,11 @@ impl VpkArchive {
 
     /// Reads the complete bytes (preload + archive payload) of a VPK entry.
     pub fn read_entry(&self, path: &str) -> Result<Vec<u8>> {
+        self.read_entry_cached(path, &mut BTreeMap::new())
+    }
+
+    /// Keep one file handle per archive index across streaming reads.
+    pub fn read_entry_cached(&self, path: &str, handles: &mut BTreeMap<u16, File>) -> Result<Vec<u8>> {
         let key = normalize_path(path);
         let entry = self
             .entries
@@ -284,7 +309,7 @@ impl VpkArchive {
             return Ok(entry.preload.clone());
         }
 
-        let (mut f, read_offset) = if entry.archive_index == VPK_INLINE_ARCHIVE {
+        let (file_path, read_offset) = if entry.archive_index == VPK_INLINE_ARCHIVE {
             if self.dir_path.as_os_str().is_empty() {
                 return Err(Error::InvalidVpk(format!(
                     "in-memory VPK missing inline payload for '{key}'"
@@ -294,12 +319,16 @@ impl VpkArchive {
                 .tree_end
                 .checked_add(entry.entry_offset as u64)
                 .ok_or_else(|| Error::InvalidVpk("inline read offset overflow".into()))?;
-            (File::open(&self.dir_path)?, off)
+            (self.dir_path.clone(), off)
         } else {
             let chunk_path = chunk_file_path(&self.dir_path, entry.archive_index)?;
-            (File::open(&chunk_path)?, entry.entry_offset as u64)
+            (chunk_path, entry.entry_offset as u64)
         };
 
+        let f = match handles.entry(entry.archive_index) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => e.insert(File::open(file_path)?),
+        };
         let file_len = f.metadata()?.len();
         let read_end = read_offset
             .checked_add(entry.entry_length as u64)
@@ -628,7 +657,8 @@ fn parse_vpk_header_and_tree(
 }
 
 fn validate_untrusted_raw_component(comp: &str, allow_slash: bool) -> bool {
-    if comp.contains('\\')
+    if comp.len() > 260
+        || comp.contains('\\')
         || comp.contains('\0')
         || comp.contains(':')
         || comp.chars().any(char::is_control)
@@ -647,7 +677,7 @@ fn validate_untrusted_raw_component(comp: &str, allow_slash: bool) -> bool {
         }
         if comp
             .split('/')
-            .any(|seg| seg.trim().is_empty() || seg.trim() != seg || seg == "." || seg == "..")
+            .any(|seg| seg.trim().is_empty() || seg.trim() != seg || seg.ends_with('.'))
         {
             return false;
         }
@@ -656,7 +686,7 @@ fn validate_untrusted_raw_component(comp: &str, allow_slash: bool) -> bool {
 }
 
 fn parse_untrusted_inline_bytes(
-    bytes: Vec<u8>,
+    bytes: &[u8],
     max_bytes: usize,
     dir_path: PathBuf,
 ) -> Result<VpkArchive> {
@@ -799,7 +829,7 @@ fn parse_untrusted_inline_bytes(
                     || full.contains(':')
                     || full
                         .split('/')
-                        .any(|seg| seg.is_empty() || seg == ".." || seg == ".")
+                        .any(|seg| seg.is_empty() || seg.ends_with('.') || seg.ends_with(' '))
                 {
                     return Err(Error::InvalidVpk(format!(
                         "untrusted VPK contains unsafe path '{full}'"
@@ -923,4 +953,62 @@ fn chunk_file_path(dir_path: &Path, archive_index: u16) -> Result<PathBuf> {
         return Ok(upper_ext);
     }
     Ok(lower_ext)
+}
+
+#[test]
+fn borrowed_untrusted_inline() {
+    let spec = VpkDirSpec {
+        path: "test/file.bin".into(),
+        crc32: crc32(b"abc"),
+        archive_index: VPK_INLINE_ARCHIVE,
+        entry_offset: 0,
+        entry_length: 3,
+    };
+    let bytes = build_vpk_v2_dir(&[spec], b"abc").unwrap();
+    let parse = VpkArchive::open_untrusted_inline_from_slice;
+    let archive = parse(&bytes, bytes.len()).unwrap();
+    assert_eq!(archive.read_entry("test/file.bin").unwrap(), b"abc");
+    assert!(parse(&bytes, bytes.len() - 1).is_err());
+    assert!(parse(&bytes[..bytes.len() - 1], bytes.len()).is_err());
+}
+
+#[test]
+fn untrusted_inline_rejects_ambiguous_paths_and_bad_ranges() {
+    let spec = |path: &str, offset| VpkDirSpec {
+        path: path.into(),
+        crc32: 0,
+        archive_index: VPK_INLINE_ARCHIVE,
+        entry_offset: offset,
+        entry_length: 1,
+    };
+    let valid = build_vpk_v2_dir(&[spec("test/file.bin", 0)], b"a").unwrap();
+    let reject = |bytes: &[u8]| {
+        assert!(VpkArchive::open_untrusted_inline_from_slice(bytes, bytes.len()).is_err());
+        assert!(VpkArchive::open_untrusted_inline_from_bytes(bytes.to_vec(), bytes.len()).is_err());
+    };
+    for n in 0..valid.len() {
+        reject(&valid[..n]);
+    }
+    let replace = |bytes: &[u8], from: &[u8], to: &[u8]| {
+        let mut data = bytes.to_vec();
+        let i = data.windows(from.len()).position(|s| s == from).unwrap();
+        data[i..i + from.len()].copy_from_slice(to);
+        data
+    };
+    for dir in [b"../a", b"/abc", b"a\\bc", b"abc.", b"abc ", b"a./b", b"a /b"] {
+        reject(&replace(&valid, b"test", dir));
+    }
+    reject(&replace(&valid, b"bin", b"bi."));
+    let pair = build_vpk_v2_dir(&[spec("test/file.bin", 0), spec("test/name.bin", 1)], b"ab").unwrap();
+    reject(&replace(&pair, b"name", b"FiLe"));
+    let record = 28 + b"bin\0test\0file\0".len();
+    for (pos, value) in [(8, u32::MAX), (12, u32::MAX), (record + 8, u32::MAX),
+                         (record + 12, u32::MAX)] {
+        let mut data = valid.clone();
+        data[pos..pos + 4].copy_from_slice(&value.to_le_bytes());
+        reject(&data);
+    }
+    let entries: Vec<_> = (0..=MAX_UNTRUSTED_VPK_ENTRIES)
+        .map(|i| spec(&format!("test/{i}.bin"), i as u32)).collect();
+    reject(&build_vpk_v2_dir(&entries, &vec![0; entries.len()]).unwrap());
 }

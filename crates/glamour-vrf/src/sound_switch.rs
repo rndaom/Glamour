@@ -542,6 +542,29 @@ impl HeroSoundSlotPlan {
             }
         }
 
+        // Some stock events still name retired cues. Prefer the matching alternate
+        // in the same folder, then the stock silent clip for an absent resource.
+        if stock.contains("sounds/common/null.vsnd_c") {
+            let mut missing = HashMap::new();
+            for value in doc.collect_strings() {
+                let path = normalize_path(&value);
+                let logical = path.trim_end_matches("_c");
+                if logical.starts_with("sounds/glamour/") || !logical.ends_with(".vsnd")
+                    || stock.contains(&format!("{logical}_c"))
+                {
+                    continue;
+                }
+                let alternate = format!("{}_alt_01.vsnd", logical.trim_end_matches(".vsnd"));
+                let replacement = if stock.contains(&format!("{alternate}_c")) {
+                    alternate
+                } else {
+                    "sounds/common/null.vsnd".to_owned()
+                };
+                missing.insert(path, replacement);
+            }
+            doc.rewrite_strings(&missing)?;
+        }
+
         data_blk.data = doc.serialize(true)?;
         let compiled_soundevents = vrf.serialize()?;
         Ok(Self {
@@ -674,6 +697,27 @@ impl HeroSoundSlotPlan {
             }
         }
         Ok(paths)
+    }
+
+    pub fn exportable_paths(&self, vpk: &VpkArchive) -> std::collections::HashSet<String> {
+        let mut paths = std::collections::HashSet::new();
+        for plan in std::iter::once(self).chain(self.voice.as_deref()) {
+            let redirects = plan.event_clip_paths(vpk).unwrap_or_default();
+            for (logical, stem) in &plan.stock_to_slot_stem {
+                let direct = &plan.stem_to_stock_c[stem];
+                if vpk.contains(direct) {
+                    paths.insert(direct.clone());
+                } else if let Some(path) = redirects.get(stem).filter(|p| vpk.contains(p)) {
+                    paths.insert(plan.soundevents_path_c.clone());
+                    paths.insert(path.clone());
+                } else if let Some(base) = seasonal_base_logical_path(logical)
+                    && !plan.stock_to_slot_stem.contains_key(&base)
+                {
+                    paths.insert(format!("{base}_c"));
+                }
+            }
+        }
+        paths
     }
 
     /// Materialize overridden clips only. Preserve exact-path priority over event redirects
@@ -911,6 +955,42 @@ mod tests {
         }
         .serialize()
         .unwrap()
+    }
+
+    #[test]
+    fn retired_cues_use_existing_alternate_or_silence_on_every_track() {
+        let path = "soundevents/hero/atlas.vsndevts_c";
+        let cues = Kv3Node::array(vec![
+            Kv3Node::string("sounds/weapons/atlas/fire.vsnd"),
+            Kv3Node::string("sounds/weapons/atlas/old.vsnd_c"),
+            Kv3Node::string("sounds/weapons/atlas/removed.vsnd"),
+        ]);
+        let events = event_bytes(Kv3Node::object(vec![(
+            "Weapon".into(),
+            Kv3Node::object(vec![("vsnd_files".into(), cues)]),
+        )]));
+        let stock = mk_vpk(&[
+            (path, &events),
+            ("sounds/weapons/atlas/fire.vsnd_c", b"fire"),
+            ("sounds/weapons/atlas/old_alt_01.vsnd_c", b"alternate"),
+            ("sounds/common/null.vsnd_c", b"silence"),
+        ]);
+        let plan = HeroSoundSlotPlan::build_lazy(&stock, "atlas", path, 4).unwrap();
+        let fallback = plan.lazy_vanilla_fallback_map(4);
+        let vrf = VrfResource::parse(&plan.compiled_soundevents).unwrap();
+        let doc = Kv3Document::parse(&vrf.blocks[0].data).unwrap();
+        let weapon = doc.root.get("Weapon").unwrap();
+        for field in ["vsnd_files", "vsnd_files_r0", "vsnd_files_r1", "vsnd_files_r2", "vsnd_files_r3"] {
+            let Kv3Value::Array(items) = &weapon.get(field).unwrap().value else {
+                panic!("expected cue list for {field}");
+            };
+            assert_eq!(items[1].as_str(), Some("sounds/weapons/atlas/old_alt_01.vsnd"));
+            assert_eq!(items[2].as_str(), Some("sounds/common/null.vsnd"));
+            for item in items {
+                let clip = format!("{}_c", item.as_str().unwrap());
+                assert!(stock.contains(fallback.get(&clip).unwrap_or(&clip)), "{field} has missing clip {clip}");
+            }
+        }
     }
 
     #[test]

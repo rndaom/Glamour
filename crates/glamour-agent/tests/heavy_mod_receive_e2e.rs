@@ -738,3 +738,109 @@ fn real_heavy_and_audio_mods_receive_e2e_stress() {
     );
     receiver.on_match_ended();
 }
+
+#[test]
+fn real_rem_bank_layout() {
+    let Some(stock_path) = env_test_vpk_path("GLAMOUR_TEST_STOCK_VPK") else {
+        eprintln!("Skipping bank survey without stock VPK");
+        return;
+    };
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-fixtures")
+        .join(format!("bank-{}", DeviceIdentity::generate().device_id));
+    let _cleanup = TempDirGuard(base.clone());
+    let rx_addons = base.join("addons");
+    let rx_library = base.join("library");
+    let rx_cache = base.join("cache");
+    std::fs::create_dir_all(&rx_addons).unwrap();
+    std::fs::create_dir_all(&rx_library).unwrap();
+    let start = Instant::now();
+    let stock = Arc::new(VpkArchive::open(&stock_path).unwrap());
+    let sender_id = DeviceIdentity::generate();
+    let receiver_id = DeviceIdentity::generate();
+
+    let rx_cfg_path = base.join("rx_settings.json");
+    let mut rx_settings = GlamourSettings {
+        cache_cap_mb: 4096,
+        ..Default::default()
+    };
+    rx_settings
+        .trusted_peers
+        .insert(sender_id.device_id.clone());
+    rx_settings.save(&rx_cfg_path).unwrap();
+
+    let receiver = GlamourEngine::initialize(
+        receiver_id,
+        Arc::clone(&stock),
+        &rx_addons,
+        &rx_library,
+        rx_cfg_path,
+        rx_cache,
+        BTreeMap::new(),
+        false,
+    )
+    .unwrap();
+    let elapsed = start.elapsed();
+    let size = receiver.bank.dir_vpk_bytes.len();
+    eprintln!("bank size {size} bytes, initialization {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(6));
+    assert!(size < 16 * 1024 * 1024);
+    let Some(full) = env_test_vpk_path("GLAMOUR_TEST_FULL_MOD") else {
+        eprintln!("Skipping full Rem round trip without full VPK");
+        return;
+    };
+    std::fs::copy(full, rx_library.join("rem.vpk")).unwrap();
+    let (lib, _) = LocalModLibrary::scan_with_cache(
+        &stock, &receiver.catalog, &receiver.sound_plans, &rx_addons, &rx_library,
+        &receiver.policy, None,
+    ).unwrap();
+    let skin = &lib.by_hero["familiar"][0];
+    assert!(skin.skin_safety_ok, "{:?}", skin.safety_notes);
+    let (bytes, sha) = lib.export_hero_slice_vpk(skin).unwrap();
+    let slice = VpkArchive::open_untrusted_inline_from_slice(&bytes, MAX_UNTRUSTED_VPK_BYTES).unwrap();
+    let plan = &receiver.sound_plans["familiar"];
+    let audio = plan.exportable_paths(&slice);
+    for path in slice.entries.keys() {
+        assert!(audio.contains(path) || [".vmdl_c", ".vmesh_c", ".vmat_c", ".vtex_c"]
+            .iter().any(|ext| path.ends_with(ext)), "unserved asset {path}");
+    }
+    receiver.on_match_found("rem".into());
+    run_receiver_roundtrip(&receiver, &sender_id.device_id, "familiar", "Rem",
+        true, skin.has_audio, &bytes, &sha);
+    let active = receiver.bank.active_hero_state("familiar").unwrap();
+    let read = |path: &str, length| {
+        let (idx, slot) = receiver.bank.locate_slot("familiar", path).unwrap();
+        receiver.bank.read_logical_slot(idx, slot, length)
+    };
+    let mut models = 0;
+    let mut textures = 0;
+    for path in slice.entries.keys().filter(|p| p.starts_with("models/abilities/familiar/")) {
+        let raw = slice.read_entry(path).unwrap();
+        if path.ends_with(".vmdl_c") {
+            models += 1;
+            let mounted = &active.files[path];
+            assert!(read(path, mounted.len()) == **mounted);
+            assert!(**mounted != stock.read_entry(path).unwrap());
+        } else if path.ends_with(".vtex_c") {
+            textures += 1;
+            assert!(active.files.iter().any(|(p, b)| p.contains("/aux_tex_") && **b == raw), "missing {path}");
+        }
+    }
+    assert_eq!((models, textures), (2, 5));
+    let mut roots = Vec::new();
+    for (path, file) in &active.files {
+        if path.starts_with("models/abilities/familiar/") {
+            roots.push(path);
+            if path.ends_with(".vmat_c") {
+                assert!(VrfResource::parse(file).unwrap().rerl_entries().unwrap()
+                    .iter().any(|r| r.path.contains("/aux_tex_")));
+            }
+        }
+    }
+    assert!(roots.len() > models);
+    receiver.on_match_ended();
+    receiver.bank.reset_visual_read_tracker();
+    for path in roots {
+        let vanilla = stock.read_entry(path).unwrap();
+        assert!(read(path, vanilla.len()) == vanilla, "stock fallback {path}");
+    }
+}

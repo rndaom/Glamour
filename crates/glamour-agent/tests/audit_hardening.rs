@@ -636,7 +636,7 @@ fn agt_c1_audio_cdr_preserved_on_rotation_and_blocked_vpk_never_cached_or_mounte
         "initial peer audio mount must be disarmed by Audio CDR"
     );
 
-    // ...AND after rotating sound_gen via muting another peer (`reapply_hero_audio_only`)...
+    // Muting a blocked peer cannot change any audio.
     engine
         .handle_ui_command(UiCommand::SetPeerOverride {
             peer_id: "peer_cheat".into(),
@@ -646,11 +646,11 @@ fn agt_c1_audio_cdr_preserved_on_rotation_and_blocked_vpk_never_cached_or_mounte
         })
         .unwrap();
     let gen1 = engine.sound_gen();
-    assert_ne!(gen1, gen0);
+    assert_eq!(gen1, gen0);
     let mounted1 = read_hero_audio_slot_bytes(&engine, "nano", gen1);
     assert_eq!(mounted1, mounted0);
     assert!(Arc::ptr_eq(&first_buffer, &active_sound()),
-        "rotating a different peer must reuse the verified sound buffer");
+        "muting a blocked peer must reuse the verified sound buffer");
     assert!(
         !mounted1.windows(marker.len()).any(|w| w == marker),
         "audio rotation (reapply_hero_audio_only) must STILL mount CDR-disarmed bytes"
@@ -975,6 +975,13 @@ async fn agt_c5_l3_crash_sentinel_clean_flag_and_quarantine_recovery() {
     let sentinel_path = base.join("cache/active_peers.json");
     assert!(sentinel_path.exists(), "mounted peer must write active_peers.json sentinel");
 
+    let read_skin = |engine: &GlamourEngine| {
+        let path = "models/heroes_staging/atlas/atlas.vmdl_c";
+        let (idx, slot) = engine.bank.locate_slot("atlas", path).unwrap();
+        assert_eq!(engine.bank.read_logical_slot(idx, slot, 32).len(), 32);
+    };
+    read_skin(&engine);
+
     // Call /api/shutdown?clean=false -> sets clean_exit=false so main() preserves sentinel!
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let token = random_session_token();
@@ -1008,23 +1015,37 @@ async fn agt_c5_l3_crash_sentinel_clean_flag_and_quarantine_recovery() {
     handle.abort();
     drop(engine);
 
-    // Next launch observes active_peers.json and auto-quarantines skin_sha!
-    let engine2 = GlamourEngine::initialize(
-        DeviceIdentity::generate(),
-        stock,
-        &base.join("addons"),
-        &base.join("library"),
-        base.join("settings.json"),
-        base.join("cache"),
-        BTreeMap::new(),
-        false,
-    )
-    .unwrap();
-    assert!(
-        engine2.settings().quarantined_hashes.contains(&skin_sha),
-        "unclean exit sentinel must auto-quarantine mounted peer hash on next launch"
-    );
-    assert!(!sentinel_path.exists(), "sentinel should be consumed after quarantine");
+    let launch = || GlamourEngine::initialize(
+        DeviceIdentity::generate(), stock.clone(), &base.join("addons"), &base.join("library"),
+        base.join("settings.json"), base.join("cache"), BTreeMap::new(), false,
+    ).unwrap();
+    let session = |clean: bool, read: bool, prior: bool| {
+        let next = launch();
+        assert!(!sentinel_path.exists());
+        assert_eq!(next.settings().crash_strikes.contains(&skin_sha), prior);
+        assert!(!next.settings().quarantined_hashes.contains(&skin_sha));
+        next.on_match_found("retry".into());
+        assert_eq!(next.process_room_state(&peers, Instant::now() + Duration::from_secs(5)).len(), 1);
+        assert!(next.apply_downloaded_peer_mod("atlas", &skin_sha, &skin_vpk).unwrap());
+        if read {
+            read_skin(&next);
+        }
+        next.finish_crash_sentinel(clean);
+        next.on_match_ended();
+        assert_eq!(sentinel_path.exists(), !clean);
+    };
+    session(true, true, true);
+    session(false, false, false);
+    session(false, true, false);
+    session(false, true, true);
+    let engine2 = launch();
+    assert!(engine2.settings().quarantined_hashes.contains(&skin_sha));
+    assert!(!sentinel_path.exists());
+    assert!(engine2.cached_blob_path(&skin_sha).exists());
+    engine2.on_match_found("blocked".into());
+    assert!(engine2.process_room_state(&peers, Instant::now() + Duration::from_secs(5)).is_empty());
+    assert_eq!(engine2.snapshot().match_state.peers[0].status, "Blocked: Crash Quarantine");
+    engine2.on_match_ended();
 
     // --clear-quarantine helper recovers cleanly!
     let cleared = engine2.clear_quarantined_hashes().unwrap();
@@ -2154,5 +2175,289 @@ async fn sync_upload_supersede_cancel_concurrency_cap_and_repeat_dedup() {
     );
 
     srv_handle.abort();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn open_peer_settings() -> GlamourSettings {
+    GlamourSettings {
+        allow_stranger_uploads: true,
+        allow_stranger_custom_skins: true,
+        allow_stranger_custom_audio: true,
+        ..Default::default()
+    }
+}
+
+fn build_skin_and_audio_vpk(slug: &str, variant: &str, amplitude: i16) -> Vec<u8> {
+    let model = make_model_bytes(slug, variant);
+    let mat = make_material_bytes(slug, variant, false);
+    let vsnd = make_pcm16_vsnd_bytes(amplitude, None);
+    let model_p = format!("models/heroes_staging/{slug}/{slug}.vmdl_c");
+    let mat_p = format!("models/heroes_staging/{slug}/materials/{slug}_body.vmat_c");
+    let snd_p = format!("sounds/abilities/{slug}/cast.vsnd_c");
+    build_vpk(&[(&model_p, &model), (&mat_p, &mat), (&snd_p, &vsnd)])
+}
+
+fn single_peer(slug: &str, desc: HeroModDescriptor) -> [PeerStateWire; 1] {
+    [PeerStateWire {
+        device_id: format!("peer_{slug}"),
+        roster_heroes: vec![slug.into()],
+        confirmed_hero: Some(slug.into()),
+        mods: BTreeMap::from([(slug.into(), desc)]),
+    }]
+}
+
+fn dump_hero_slots(engine: &GlamourEngine, slug: &str) -> Vec<Vec<u8>> {
+    let (chunk_idx, chunk) = engine
+        .bank
+        .chunks
+        .iter()
+        .enumerate()
+        .find(|(_, c)| c.slug == slug)
+        .unwrap();
+    chunk
+        .slots
+        .iter()
+        .map(|slot| engine.bank.read_logical_slot(chunk_idx, slot, slot.logical_capacity()))
+        .collect()
+}
+
+#[test]
+fn visual_read_between_mount_stages_is_attributed_after_crash() {
+    let base = unique_dir("stage_read");
+    let stock = build_synthetic_stock(&base);
+    // Audio is prepared but not allowed, so the second stage mounts the visuals again.
+    let engine = init_engine(
+        &base,
+        stock,
+        GlamourSettings { allow_stranger_custom_audio: false, ..open_peer_settings() },
+    );
+    let _ = engine.on_match_found("stage_read".into());
+    let vpk = build_skin_and_audio_vpk("atlas", "staged", 3000);
+    let sha = sha256_hex(&vpk);
+    let desc = make_descriptor("atlas", &sha, vpk.len() as u64, true, true, "r2", false);
+    let peers = single_peer("atlas", desc);
+    let _ = engine.process_room_state(&peers, Instant::now() + Duration::from_secs(5));
+
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if engine
+                    .bank
+                    .active_hero_state("atlas")
+                    .is_some_and(|state| state.label.starts_with("peer:"))
+                {
+                    let path = "models/heroes_staging/atlas/atlas.vmdl_c";
+                    let (idx, slot) = engine.bank.locate_slot("atlas", path).unwrap();
+                    return engine.bank.read_logical_slot(idx, slot, 32).len() == 32;
+                }
+                std::hint::spin_loop();
+            }
+            false
+        });
+        assert!(engine.apply_downloaded_peer_mod("atlas", &sha, &vpk).unwrap());
+        assert!(reader.join().unwrap(), "the root model must be read once the visuals are mounted");
+    });
+    assert_eq!(engine.snapshot().match_state.peers[0].status, "Loaded");
+
+    engine.finish_crash_sentinel(false);
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(base.join("cache/active_peers.json")).unwrap()).unwrap();
+    let read_hashes: Vec<&str> = record["read_hashes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h.as_str())
+        .collect();
+    assert_eq!(read_hashes, [sha.as_str()], "a read between the two mount stages must be attributed");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn unsafe_audio_after_visual_mount_is_reported_as_partial() {
+    let base = unique_dir("audio_stage_fail");
+    let stock = build_synthetic_stock(&base);
+    let engine = init_engine(&base, stock, open_peer_settings());
+    let _ = engine.on_match_found("audio_stage_fail".into());
+    // Full-scale square wave: the visuals pass, the sound exceeds the loudness cap.
+    let vpk = build_skin_and_audio_vpk("atlas", "loud", i16::MAX);
+    let sha = sha256_hex(&vpk);
+    let desc = make_descriptor("atlas", &sha, vpk.len() as u64, true, true, "r2", false);
+    let peers = single_peer("atlas", desc);
+    assert_eq!(engine.process_room_state(&peers, Instant::now() + Duration::from_secs(5)).len(), 1);
+    assert!(engine.apply_downloaded_peer_mod("atlas", &sha, &vpk).unwrap());
+
+    let card = engine.snapshot().match_state.peers[0].clone();
+    assert_eq!(card.status, "Loaded (partial)");
+    assert_eq!(card.audio_status.as_deref(), Some("Blocked: Safety"));
+    assert!(
+        read_hero_model_rerl_paths(&engine, "atlas").iter().any(|p| p.contains("glamour")),
+        "validated visuals stay mounted"
+    );
+    assert!(
+        engine.bank.active_hero_state("atlas").unwrap().files.keys().all(|p| !p.starts_with("sounds/")),
+        "audio that failed validation must not be mounted"
+    );
+    assert!(!engine.cached_blob_path(&sha).exists(), "a slice that failed validation must not be cached");
+    let sentinel = std::fs::read_to_string(base.join("cache/active_peers.json")).unwrap();
+    assert!(sentinel.contains(&sha), "mounted visuals must be listed for crash attribution");
+
+    // A repeated room broadcast keeps the outcome and does not queue the slice again.
+    assert!(engine.process_room_state(&peers, Instant::now() + Duration::from_secs(5)).is_empty());
+    let card = engine.snapshot().match_state.peers[0].clone();
+    assert_eq!(card.status, "Loaded (partial)");
+    assert_eq!(card.audio_status.as_deref(), Some("Blocked: Safety"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn prepared_cache_entry_is_bound_to_signature_key_build_and_stock() {
+    let base = unique_dir("prepared_bind");
+    let stock = build_synthetic_stock(&base);
+    let identity = DeviceIdentity::generate();
+    let launch = |dir: &Path, stock: &Arc<VpkArchive>| {
+        for sub in ["addons", "library", "cache"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        open_peer_settings().save(&dir.join("settings.json")).unwrap();
+        GlamourEngine::initialize(
+            identity.clone(),
+            Arc::clone(stock),
+            &dir.join("addons"),
+            &dir.join("library"),
+            dir.join("settings.json"),
+            dir.join("cache"),
+            BTreeMap::new(),
+            false,
+        )
+        .unwrap()
+    };
+    let vpk = build_skin_and_audio_vpk("atlas", "prepared", 3000);
+    let sha = sha256_hex(&vpk);
+    let desc = make_descriptor("atlas", &sha, vpk.len() as u64, true, true, "r2", false);
+    let peers = single_peer("atlas", desc);
+    let mount = |engine: &GlamourEngine| {
+        let _ = engine.on_match_found("prepared".into());
+        let _ = engine.process_room_state(&peers, Instant::now() + Duration::from_secs(5));
+        assert!(engine.apply_downloaded_peer_mod("atlas", &sha, &vpk).unwrap());
+        assert_eq!(engine.snapshot().match_state.peers[0].status, "Loaded");
+        dump_hero_slots(engine, "atlas")
+    };
+    let blobs = base.join("cache/blobs");
+    let prepared_files = || -> Vec<PathBuf> {
+        std::fs::read_dir(&blobs)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "prepared"))
+            .collect()
+    };
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    let first = launch(&base, &stock);
+    let reference = mount(&first);
+    wait_for("the prepared entry", &|| prepared_files().len() == 1);
+    drop(first);
+    let entry_path = prepared_files().remove(0);
+    let key = entry_path.file_name().unwrap().to_str().unwrap().to_string();
+    let genuine = std::fs::read(&entry_path).unwrap();
+    let wait_for_rewrite =
+        || wait_for("the entry to be rewritten", &|| std::fs::read(&entry_path).is_ok_and(|b| b == genuine));
+
+    // An entry with altered content, signed by this device for `name`.
+    let signed_for = |name: &str| {
+        let mut body = genuine[128..].to_vec();
+        *body.last_mut().unwrap() ^= 0xff;
+        let (_, sig) = identity.sign_request_at(0, name, &sha256_hex(&body));
+        [sig.as_bytes(), &body[..]].concat()
+    };
+
+    // Control: this device's own signature under the current key is the only accepted form,
+    // and altered content shows up in the mounted slots.
+    std::fs::write(&entry_path, signed_for(&key)).unwrap();
+    assert_ne!(mount(&launch(&base, &stock)), reference, "a matching signed entry must be used");
+
+    // Altered content under the original signature.
+    let mut tampered = genuine.clone();
+    *tampered.last_mut().unwrap() ^= 0xff;
+    std::fs::write(&entry_path, &tampered).unwrap();
+    assert_eq!(mount(&launch(&base, &stock)), reference, "tampered entry must not be mounted");
+    wait_for_rewrite();
+
+    for cut in [genuine.len() - 7, 64] {
+        std::fs::write(&entry_path, &genuine[..cut]).unwrap();
+        assert_eq!(mount(&launch(&base, &stock)), reference, "truncated entry must not be mounted");
+        wait_for_rewrite();
+    }
+
+    // A validly signed entry moved from another key.
+    let stock_mtime = std::fs::metadata(base.join("pak01_dir.vpk")).unwrap().modified().unwrap();
+    let stock_nanos = stock_mtime.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let layout = glamour_vrf::remap::BANK_LAYOUT_VERSION;
+    let other_key = format!("v{layout}-{stock_nanos}-{sha}-atlas-1.prepared");
+    assert_ne!(other_key, key, "the key must cover more than layout version and stock mtime");
+    std::fs::write(&entry_path, signed_for(&other_key)).unwrap();
+    assert_eq!(mount(&launch(&base, &stock)), reference, "an entry signed for another key must not be mounted");
+    wait_for_rewrite();
+
+    // An entry keyed only by layout version and stock mtime is never looked up.
+    std::fs::remove_file(&entry_path).unwrap();
+    std::fs::write(blobs.join(&other_key), signed_for(&other_key)).unwrap();
+    assert_eq!(mount(&launch(&base, &stock)), reference, "an entry from another build must not be mounted");
+    wait_for_rewrite();
+    std::fs::remove_file(blobs.join(&other_key)).unwrap();
+
+    // Another game build: different stock content behind the same mtime.
+    let other_dir = base.join("other_build");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let mut files: Vec<(String, Vec<u8>)> = stock
+        .entries
+        .keys()
+        .map(|path| (path.clone(), stock.read_entry(path).unwrap()))
+        .collect();
+    files.push(("scripts/build_marker.txt".into(), b"other build".to_vec()));
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    let other_vpk = other_dir.join("pak01_dir.vpk");
+    std::fs::write(&other_vpk, build_vpk(&refs)).unwrap();
+    std::fs::File::options().write(true).open(&other_vpk).unwrap().set_modified(stock_mtime).unwrap();
+    let other_stock = Arc::new(VpkArchive::open(other_vpk).unwrap());
+    let other_reference = mount(&launch(&other_dir, &other_stock));
+    std::fs::write(&entry_path, signed_for(&key)).unwrap();
+    assert_eq!(
+        mount(&launch(&base, &other_stock)),
+        other_reference,
+        "an entry prepared against another game build must not be mounted"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn stale_prepared_temp_files_are_removed_at_start() {
+    let base = unique_dir("prepared_sweep");
+    let stock = build_synthetic_stock(&base);
+    let blobs = base.join("cache/blobs");
+    std::fs::create_dir_all(&blobs).unwrap();
+    let stale = blobs.join(format!("v2-0011223344556677-{}-atlas-1.tmp.{}.7", "ab".repeat(32), u32::MAX));
+    let own = blobs.join(format!("v2-0011223344556677-{}-atlas-1.tmp.{}.7", "ab".repeat(32), std::process::id()));
+    let entry = blobs.join(format!("v2-0011223344556677-{}-atlas-1.prepared", "ab".repeat(32)));
+    let blob_tmp = blobs.join(format!("{}.vpk.tmp.{}.7", "cd".repeat(32), u32::MAX));
+    for path in [&stale, &own, &entry, &blob_tmp] {
+        std::fs::write(path, b"x").unwrap();
+    }
+    let _engine = init_engine(&base, stock, GlamourSettings::default());
+    assert!(!stale.exists(), "a temp file left by another process must be removed");
+    assert!(own.exists(), "a temp file of this process may still be in use");
+    assert!(entry.exists());
+    assert!(blob_tmp.exists(), "only prepared temp files are swept");
+
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -33,6 +33,7 @@ type WardrobeUpdater =
 interface SettingsViewProps {
   appInfo: AppInfo | null;
   wardrobe: WardrobeOverview | null;
+  audioNote: string | null;
   update: UpdateCheckResult | null;
   anchor: string | null;
   onUpdate: (update: UpdateCheckResult) => void;
@@ -251,7 +252,12 @@ export function SettingsView(props: SettingsViewProps) {
                   />
                   <SwitchRow
                     label="Auto-load custom audio from strangers"
-                    caption="Load safety-checked custom sound packs without waiting for a click."
+                    caption={
+                      <>
+                        Load safety-checked custom sound packs without waiting for a click.
+                        {props.audioNote ? <div role="status">{props.audioNote}</div> : null}
+                      </>
+                    }
                     checked={allowStrangerAudio}
                     onChange={(v) =>
                       void patch(
@@ -502,7 +508,7 @@ function PeopleSection({
   const deviceId = appInfo?.deviceId?.trim() || null;
   const trusted = settings.trustedPeers;
   const trustedNames = settings.trustedPeerNames ?? {};
-  const blocked = settings.quarantinedHashes;
+  const blocked = settings.quarantinedHashes.filter((hash) => /^[a-f0-9]{64}$/.test(hash));
 
   useEffect(() => () => window.clearTimeout(copyTimerRef.current), []);
 
@@ -567,7 +573,7 @@ function PeopleSection({
     if (busyKey !== null) return;
     setBusyKey(`hash:${hash}`);
     try {
-      onSettingsChange(await unquarantineHash(hash));
+      onSettingsChange(await unquarantineHash(hash, blocked));
       onWardrobeRefresh();
       await onStatusRefresh();
     } catch {
@@ -703,7 +709,7 @@ function PeopleSection({
         <div className="settings-block">
           <Disclosure label="Blocked mods" count={blocked.length} countTone="attention">
             <div className="setting-caption" style={{ marginTop: 0 }}>
-              These mods were active when the game exited unexpectedly. Unblock only mods you trust.
+              Deadlock used these mods during two crashes in a row. Blocks expire after seven days.
             </div>
             <ul className="list-plain">
               {blocked.map((hash) => (
@@ -715,7 +721,7 @@ function PeopleSection({
                     disabled={busyKey !== null}
                     onClick={() => void unblockHash(hash)}
                   >
-                    Unblock
+                    Allow again
                   </button>
                 </li>
               ))}

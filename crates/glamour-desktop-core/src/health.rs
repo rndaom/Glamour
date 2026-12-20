@@ -139,7 +139,8 @@ pub async fn run_health_check(opts: HealthCheckOptions) -> HealthCheckReport {
     }
 
     let doctor = run_doctor(&doctor_opts).await;
-    let settings = GlamourSettings::load_or_default(&config_dir.join("settings.json"));
+    let mut settings = GlamourSettings::load_or_default(&config_dir.join("settings.json"));
+    settings.refresh_quarantine(unix_now_secs());
     let has_quarantine = !settings.quarantined_hashes.is_empty();
 
     let mut checks: Vec<HealthCheckItem> = doctor
@@ -722,7 +723,11 @@ pub fn run_remediation(action_id: &str, opts: RemediationOptions) -> Result<Reme
                 action_id: action_id.to_string(),
                 ok: true,
                 needs_steam_restart: false,
-                message: format!("Cleared {cleared} auto-quarantined peer hash(es)."),
+                message: match cleared {
+                    0 => "No mods were blocked.".into(),
+                    1 => "Allowed one mod again.".into(),
+                    _ => format!("Allowed {cleared} mods again."),
+                },
             })
         }
         "install_winfsp" => install_winfsp_remediation(opts.resource_dir.as_deref()),

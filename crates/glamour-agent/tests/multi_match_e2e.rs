@@ -571,17 +571,17 @@ fn multi_match_audio_gen_rotation_state_isolation_and_windows_direct_pin() {
         expected_mod_snd
     );
 
-    // Match 1: sound_gen advances 0 -> 1 and local audio is immediately populated in r1.
+    // The same loadout keeps its paths across match starts.
     let _ = engine.on_match_found("match_1001".into());
     let snap_m1 = engine.snapshot();
     assert!(snap_m1.match_state.in_match);
     assert_eq!(snap_m1.match_state.match_id.as_deref(), Some("match_1001"));
-    assert_eq!(snap_m1.sound_gen, 1);
+    assert_eq!(snap_m1.sound_gen, 0);
 
-    let slot_r1 = format!("sounds/glamour/atlas/r1/{slot_stem}_c");
+    let slot_r1 = format!("sounds/glamour/atlas/r{}/{slot_stem}_c", snap_m1.sound_gen);
     assert!(
         engine.bank.has_active_file("atlas", &slot_r1),
-        "Match 1 must immediately populate local audio in r1"
+        "Match 1 must immediately populate local audio in the announced generation"
     );
     assert_eq!(
         read_bank_slot_bytes(&engine, "atlas", &slot_r1, expected_mod_snd.len()),
@@ -634,19 +634,19 @@ fn multi_match_audio_gen_rotation_state_isolation_and_windows_direct_pin() {
     assert!(engine.peer_confirmed_hero("peer_match1_only").is_none());
     assert!(engine.bank.active_hero_files("nano").is_none());
 
-    // Match 2: sound_gen advances 1 -> 2, Match 1 peer state stays gone, local audio populates r2.
+    // Match 2 keeps local audio and clears previous peer state.
     let _ = engine.on_match_found("match_2002".into());
     let snap_m2 = engine.snapshot();
     assert!(snap_m2.match_state.in_match);
     assert_eq!(snap_m2.match_state.match_id.as_deref(), Some("match_2002"));
-    assert_eq!(snap_m2.sound_gen, 2);
+    assert_eq!(snap_m2.sound_gen, 0);
     assert!(snap_m2.match_state.peers.is_empty());
     assert!(engine.peer_confirmed_hero("peer_match1_only").is_none());
 
-    let slot_r2 = format!("sounds/glamour/atlas/r2/{slot_stem}_c");
+    let slot_r2 = format!("sounds/glamour/atlas/r{}/{slot_stem}_c", snap_m2.sound_gen);
     assert!(
         engine.bank.has_active_file("atlas", &slot_r2),
-        "Match 2 must immediately populate local audio in r2"
+        "Match 2 must immediately populate local audio in the announced generation"
     );
     assert_eq!(
         read_bank_slot_bytes(&engine, "atlas", &slot_r2, expected_mod_snd.len()),
@@ -1054,6 +1054,116 @@ fn live_mid_match_settings_toggles_reevaluate_peers_and_local_fallbacks() {
 }
 
 #[test]
+fn model_generations_reuse_the_same_skin_and_defer_a_third_read_skin() {
+    let base = unique_temp_dir("stable_models");
+    let stock = build_synthetic_stock_vpk(&base);
+    let library = base.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    for name in ["first", "second", "third"] {
+        std::fs::write(library.join(format!("{name}.vpk")), build_hero_skin_vpk_bytes("forge", name)).unwrap();
+    }
+    let engine = init_engine(&base, stock, None);
+    let lib = engine.local_library_snapshot();
+    let select = |i: usize| {
+        let id = &lib.by_hero["forge"][i].id;
+        engine.select_local_mod_slot("forge", Some(id.clone()), Some("skin")).unwrap();
+        engine.bank.active_hero_state("forge")
+    };
+    let read = |i| {
+        let state = select(i).unwrap();
+        let path = format!("models/glamour/forge/r{}/mat_00.vmat_c", state.model_gen);
+        let expected = &state.files[&path];
+        assert_eq!(read_bank_slot_bytes(&engine, "forge", &path, expected.len()), **expected);
+        state.model_gen
+    };
+    let first = read(0);
+    let path = format!("models/glamour/forge/r{first}/mat_00.vmat_c");
+    let material = read_bank_slot_bytes(&engine, "forge", &path, 4096);
+    assert_ne!(read(1), first);
+    assert_eq!(read_bank_slot_bytes(&engine, "forge", &path, 4096), material);
+    assert_eq!(read(0), first);
+    assert!(select(2).is_none());
+    assert_eq!(read(0), first);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn exhausted_audio_generations_preserve_bytes_until_a_known_selection_returns() {
+    let base = unique_temp_dir("exhausted_audio");
+    let stock = build_synthetic_stock_vpk(&base);
+    let library = base.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    for i in 0..5 {
+        let bytes = build_hero_audio_vpk_bytes("atlas", 2000 + i * 400).0;
+        std::fs::write(library.join(format!("{i}.vpk")), bytes).unwrap();
+    }
+    let engine = init_engine(&base, stock, None);
+    let lib = engine.local_library_snapshot();
+    let stem = &engine.sound_plans["atlas"].stock_to_slot_stem["sounds/abilities/atlas/cast.vsnd"];
+    let select = |i: usize| {
+        let id = &lib.by_hero["atlas"][i].id;
+        engine.select_local_mod_slot("atlas", Some(id.clone()), Some("audio")).unwrap();
+        let path = format!("sounds/glamour/atlas/r{}/{stem}_c", engine.sound_gen());
+        (engine.sound_gen(), read_bank_slot_bytes(&engine, "atlas", &path, 4096))
+    };
+    let mut first = BTreeMap::new();
+    for i in 0..4 {
+        let (generation, bytes) = select(i);
+        assert!(first.insert(generation, bytes).is_none());
+        assert!(!engine.snapshot().audio_restart_pending);
+    }
+    let (generation, bytes) = select(4);
+    assert_eq!(bytes, first[&generation]);
+    assert!(engine.snapshot().audio_restart_pending);
+    let (generation, bytes) = select(0);
+    assert_eq!(bytes, first[&generation]);
+    assert!(!engine.snapshot().audio_restart_pending);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn unchanged_matches_keep_audio_and_changed_loadouts_reuse_read_generations() {
+    let base = unique_temp_dir("stable_loadout");
+    let stock = build_synthetic_stock_vpk(&base);
+    let library = base.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    for (name, amplitude) in [("a", 2300), ("b", 3300)] {
+        let bytes = build_hero_audio_vpk_bytes("atlas", amplitude).0;
+        std::fs::write(library.join(format!("{name}.vpk")), bytes).unwrap();
+    }
+    let engine = init_engine(&base, stock, Some(GlamourSettings {
+        vanilla_when_peer_unmodded: false, ..Default::default()
+    }));
+    let lib = engine.local_library_snapshot();
+    let choices = &lib.by_hero["atlas"];
+    let select = |i: usize| engine.select_local_mod_slot("atlas", Some(choices[i].id.clone()), Some("audio")).unwrap();
+    let sample = || {
+        let stem = &engine.sound_plans["atlas"].stock_to_slot_stem["sounds/abilities/atlas/cast.vsnd"];
+        let path = format!("sounds/glamour/atlas/r{}/{stem}_c", engine.sound_gen());
+        read_bank_slot_bytes(&engine, "atlas", &path, 4096)
+    };
+    select(0);
+    let first = engine.sound_gen();
+    let before = sample();
+    for n in 0..8 {
+        engine.on_match_found(format!("same-{n}"));
+        engine.bank.release_match_handshake();
+        assert_eq!(engine.sound_gen(), first);
+        assert_eq!(sample(), before);
+        engine.on_match_ended();
+        assert_eq!(engine.sound_gen(), first);
+    }
+    select(1);
+    assert_ne!(engine.sound_gen(), first);
+    assert_ne!(sample(), before);
+    select(0);
+    assert_eq!(engine.sound_gen(), first);
+    assert_eq!(sample(), before);
+    assert!(!serde_json::to_value(engine.snapshot()).unwrap()["audioRestartPending"].as_bool().unwrap());
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn original_sound_paths_rescan_mask_addons_and_never_enter_peer_slices() {
     use glamour_vfs::layout::LOCAL_AUDIO;
     use glamour_vfs::windows_mount::materialize_compact_fallback;
@@ -1087,8 +1197,13 @@ fn original_sound_paths_rescan_mask_addons_and_never_enter_peer_slices() {
     let lib = engine.local_library_snapshot();
     let id = |path: &Path| lib.universal_packs.iter().find(|p| p.source_vpk_path == path)
         .unwrap().pack_id.as_str();
+    let first_reads = std::cell::RefCell::new(BTreeMap::new());
     let check = |engine: &GlamourEngine, path: &str, expected: &[u8]| {
-        assert!(read_bank_slot_bytes(engine, LOCAL_AUDIO, path, expected.len()) == expected, "{path}");
+        let (idx, _) = engine.bank.locate_slot(LOCAL_AUDIO, path).unwrap();
+        assert_eq!(engine.bank.read_slot_exact_bytes(idx, path).unwrap().as_slice(), expected, "{path}");
+        let mut ledger = first_reads.borrow_mut();
+        let first = ledger.entry(path.to_owned()).or_insert_with(|| expected.to_vec());
+        assert_eq!(&read_bank_slot_bytes(engine, LOCAL_AUDIO, path, first.len()), first, "{path}");
     };
     check(&engine, music, &a);
     engine.select_global_pack(id(&second), true, Some("audio")).unwrap();
@@ -1121,11 +1236,13 @@ fn original_sound_paths_rescan_mask_addons_and_never_enter_peer_slices() {
     engine.rescan_local_library().unwrap();
     check(&engine, music, &vanilla);
     check(&engine, "sounds/abilities/nano/cast.vsnd_c", &vanilla);
+    assert_eq!(read_bank_slot_bytes(&engine, LOCAL_AUDIO, world, b.len()), b);
     std::fs::rename(hidden, &second).unwrap();
     engine.rescan_local_library().unwrap();
     check(&engine, music, &b);
     engine.select_global_pack(id(&second), false, Some("audio")).unwrap();
     drop(engine);
+    first_reads.borrow_mut().clear();
     let engine = init_engine(&base, stock, None);
     check(&engine, world, &vanilla);
     check(&engine, ui, &dedicated);
@@ -1643,7 +1760,7 @@ fn late_peer_audio_concurrent_rotation_and_wraparound_never_mounts_wrong_gen() {
     let engine = init_engine(&base, Arc::clone(&stock), Some(settings));
     let _ = engine.on_match_found("match_audio_rot_wrap".into());
     engine.on_map_loading("start");
-    assert_eq!(engine.snapshot().sound_gen, 1);
+    assert_eq!(engine.snapshot().sound_gen, 0);
 
     let peer_specs = [
         ("peer_nano", "nano", 3100i16),
@@ -1705,11 +1822,11 @@ fn late_peer_audio_concurrent_rotation_and_wraparound_never_mounts_wrong_gen() {
     assert!(t2.join().unwrap(), "chrono late audio mount must succeed");
     assert_eq!(
         engine.snapshot().sound_gen,
-        3,
-        "two concurrent late audio mounts after map load must advance sound_gen 1 -> 2 -> 3"
+        2,
+        "two concurrent new audio mounts must each advance sound_gen"
     );
 
-    // Mount two more late audio mods to wrap `sound_gen` around 3 -> 0 -> 1.
+    // Mount two more late audio mods to wrap `sound_gen` around to r0.
     for slug in ["inferno", "forge"] {
         let (vpk, sha) = peer_vpks.get(slug).unwrap();
         assert!(
@@ -1721,8 +1838,8 @@ fn late_peer_audio_concurrent_rotation_and_wraparound_never_mounts_wrong_gen() {
     }
     let final_gen = engine.snapshot().sound_gen;
     assert_eq!(
-        final_gen, 1,
-        "four late audio rotations from r1 must wrap cleanly around NUM_ROTATING_GENS (1->2->3->0->1)"
+        final_gen, 0,
+        "four late audio rotations must wrap cleanly around NUM_ROTATING_GENS"
     );
 
     // Every mounted hero (all 4 peers + local `atlas`) MUST have active audio on `r{final_gen}`!
@@ -3183,7 +3300,7 @@ fn freeing_local_slots_requests_missing_peer_layers_without_a_room_update() {
 }
 
 #[tokio::test]
-async fn decoupled_audio_first_survives_primary_mount_and_primary_failure_rotates_on_match_end() {
+async fn decoupled_audio_first_survives_primary_mount_and_preserves_generation_on_match_end() {
     let base = unique_temp_dir("decoupled_audio_first_race");
     let stock = build_synthetic_stock_vpk(&base);
 
@@ -3307,7 +3424,7 @@ async fn decoupled_audio_first_survives_primary_mount_and_primary_failure_rotate
     assert_eq!(engine.snapshot().match_state.peers[0].audio_status.as_deref(), Some("Loaded"));
 
     // Match 2: decoupled audio_layer mounts first, then primary skin FAILS ->
-    // `mounted_in_bank` must stay true so `on_match_ended()` rotates `sound_gen` cleanly!
+    // A failed primary skin must preserve the mounted audio layer.
     engine.on_match_ended();
     let _ = engine.on_match_found("match_audio_first_2".into());
     let epoch2 = engine.match_epoch();
@@ -3346,8 +3463,8 @@ async fn decoupled_audio_first_survives_primary_mount_and_primary_failure_rotate
     let sg_after_end = engine.snapshot().sound_gen;
     assert_eq!(
         sg_after_end,
-        (sg_before_end + 1) % 4,
-        "on_match_ended must rotate sound_gen when decoupled audio_layer was mounted even if primary skin failed"
+        sg_before_end,
+        "ending the match must preserve the selector"
     );
 
     engine.clear_crash_sentinel();
@@ -3767,8 +3884,9 @@ fn mixed_archives_select_and_export_only_their_working_slots() {
         assert_eq!(full.audio_byte_size(), audio_only.len() as u64);
         assert_eq!(full.slice_byte_size, mixed.len() as u64);
         let long = &mods[4];
-        assert!(long.skin_safety_ok && !long.audio_safety_ok && !long.corrupt);
-        assert!(long.safety_notes.iter().any(|n| n.contains("unsafe path")));
+        // The over-long path stays local; the rest of the pack is still shared.
+        assert!(long.skin_safety_ok && long.audio_safety_ok && !long.corrupt);
+        assert_eq!(lib.export_hero_slice_vpk(long).unwrap().0, mixed);
         let redirected = &mods[5];
         assert!(redirected.has_audio && redirected.audio_safety_ok && !redirected.corrupt);
         let bytes = lib.export_hero_slice_vpk(redirected).unwrap().0;
@@ -3848,5 +3966,107 @@ fn skin_slices_keep_nested_mesh_textures_without_unrelated_references() {
     let peer = remap_hero_mod(&stock, &received, roots, 0).unwrap();
     assert_eq!(local.textures_slotted, 1);
     assert_eq!(peer.files, local.files);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn real_peer_mount_timing() {
+    let fixture = |name| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_file());
+    let (Some(stock), Some(slice)) = (fixture("GLAMOUR_TEST_STOCK_VPK"), fixture("GLAMOUR_TEST_PEER_SLICE")) else {
+        eprintln!("Skipping real mount timing without stock and peer VPKs");
+        return;
+    };
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-fixtures").join(format!("mount-{}-{}", std::process::id(), DeviceIdentity::generate().device_id));
+    let rx_addons = base.join("addons");
+    let rx_library = base.join("library");
+    let rx_cache = base.join("cache");
+    std::fs::create_dir_all(&rx_addons).unwrap();
+    std::fs::create_dir_all(&rx_library).unwrap();
+    let stock_path = stock;
+    let stock = Arc::new(VpkArchive::open(&stock_path).unwrap());
+    let sender_id = DeviceIdentity::generate();
+    let receiver_id = DeviceIdentity::generate();
+
+    let rx_cfg_path = base.join("rx_settings.json");
+    let mut rx_settings = GlamourSettings {
+        cache_cap_mb: 4096,
+        ..Default::default()
+    };
+    rx_settings
+        .trusted_peers
+        .insert(sender_id.device_id.clone());
+    rx_settings.save(&rx_cfg_path).unwrap();
+
+    let receiver = GlamourEngine::initialize(
+        receiver_id,
+        Arc::clone(&stock),
+        &rx_addons,
+        &rx_library,
+        rx_cfg_path,
+        rx_cache,
+        BTreeMap::new(),
+        false,
+    )
+    .unwrap();
+    let decoded_vpk = std::fs::read(slice).unwrap();
+    let decoded_sha = sha256_hex(&decoded_vpk);
+    let sender_peer_id = sender_id.device_id;
+    let hero_slug = "familiar";
+    let display_name = "Rem";
+    let (has_visuals, has_audio) = (true, true);
+    let desc = HeroModDescriptor {
+        hero_slug: hero_slug.to_string(),
+        slice_sha256: decoded_sha.clone(),
+        source: "r2".into(),
+        gb_mod_id: None,
+        gb_file_id: None,
+        download_url: Some(format!("/v1/slices/{decoded_sha}")),
+        display_name: display_name.to_string(),
+        byte_size: decoded_vpk.len() as u64,
+        has_visuals,
+        has_audio,
+        nsfw: false,
+        verified_sfw: true,
+        audio_layer: None,
+        report_count: None,
+    };
+    let mut mods = BTreeMap::new();
+    mods.insert(hero_slug.to_string(), desc);
+    let peer_wire = PeerStateWire {
+        device_id: sender_peer_id.to_string(),
+        roster_heroes: vec![hero_slug.to_string()],
+        confirmed_hero: Some(hero_slug.to_string()),
+        mods,
+    };
+    for round in 0..3 {
+        let start = Instant::now();
+        receiver.on_match_found(format!("timing-{round}"));
+        receiver.process_room_state(std::slice::from_ref(&peer_wire), start + Duration::from_secs(30));
+        let observer = receiver.clone();
+        let visual = std::thread::spawn(move || {
+            while start.elapsed() < Duration::from_secs(10) {
+                if let Some(active) = observer.bank.active_hero_state(hero_slug)
+                    && active.files.keys().any(|path| path.ends_with(".vmdl_c"))
+                {
+                    return (start.elapsed(), active.files.keys().any(|path| path.ends_with(".vsnd_c")));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            panic!("missing visual mount");
+        });
+        assert!(receiver.apply_downloaded_peer_mod(hero_slug, &decoded_sha, &decoded_vpk).unwrap());
+        let elapsed = start.elapsed();
+        let (visual_time, audio_present) = visual.join().unwrap();
+        assert!(receiver.bank.active_hero_state(hero_slug).unwrap().files.keys().any(|path| path.ends_with(".vsnd_c")));
+        eprintln!("round {round} visuals {visual_time:?} audio {elapsed:?}");
+        if round == 0 {
+            assert!(!audio_present);
+        } else {
+            assert!(visual_time < Duration::from_millis(500));
+            assert!(elapsed < Duration::from_millis(1500));
+        }
+        receiver.on_match_ended();
+    }
+    drop(receiver);
     std::fs::remove_dir_all(base).unwrap();
 }

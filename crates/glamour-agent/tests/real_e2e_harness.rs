@@ -1303,7 +1303,12 @@ async fn e2e_real_agents_bidirectional_preload_and_handshake_race() {
         muted: None,
         trusted: None,
     }).await;
-    s2_a.read_vrf_on_held_handle(&format!("{atlas_material}_c"));
+    assert_eq!(atlas_material, a_atlas_mat);
+    let held = s2_a.read_vrf_on_held_handle(&format!("{atlas_material}_c"));
+    let atlas_texture = held.rerl_entries().unwrap()[0].path.clone();
+    assert_eq!(atlas_texture.rsplit_once('/').unwrap().0, atlas_material.rsplit_once('/').unwrap().0);
+    let tex = s2_a.read_vrf_on_held_handle(&format!("{atlas_texture}_c"));
+    assert_eq!(tex.trailing_data.first(), Some(&0xBB));
     assert!(!s2_a.inspect_hero_visual_chain("atlas").0.starts_with("models/glamour/"));
 
     // Clean teardown: close held handles, shut down both agents cleanly, verify gameinfo.gi restored!
@@ -1790,7 +1795,14 @@ async fn e2e_real_deadlock_46_heroes_and_real_local_mod_two_binaries_through_wra
     if !live_vfs_supported() {
         return;
     }
-    let Some(real_stock_dir_vpk) = glamour_vrf::discover_stock_vpk_path() else {
+    let strict = std::env::var("GLAMOUR_REQUIRE_FIXTURES").as_deref() == Ok("1");
+    let stock_path = if strict {
+        glamour_vrf::env_test_vpk_path("GLAMOUR_TEST_STOCK_VPK")
+    } else {
+        glamour_vrf::discover_stock_vpk_path()
+    };
+    let Some(real_stock_dir_vpk) = stock_path else {
+        assert!(!strict, "missing GLAMOUR_TEST_STOCK_VPK");
         eprintln!("[real_e2e] skipping real Deadlock 46-hero E2E: local Deadlock install not found");
         return;
     };
@@ -1806,6 +1818,10 @@ async fn e2e_real_deadlock_46_heroes_and_real_local_mod_two_binaries_through_wra
             && p.metadata().is_ok_and(|m| m.len() < 64 * 1024 * 1024))
         .collect();
     candidates.sort();
+    if strict {
+        candidates.push(glamour_vrf::env_test_vpk_path("GLAMOUR_TEST_FULL_MOD")
+            .expect("missing GLAMOUR_TEST_FULL_MOD"));
+    }
     let candidate = candidates.into_iter().find_map(|path| {
         let vpk = VpkArchive::open(&path).ok()?;
         if vpk.entries.values().any(|e| e.archive_index != VPK_INLINE_ARCHIVE) {
@@ -1819,15 +1835,20 @@ async fn e2e_real_deadlock_46_heroes_and_real_local_mod_two_binaries_through_wra
             vo_soundevents_c: None,
             ..hero.roots.clone()
         };
-        let bundle = glamour_vrf::remap::remap_hero_mod(&stock, &vpk, &roots, 0).ok()?;
+        let bundle = glamour_vrf::remap::remap_with_catalog(&stock, &vpk, &roots, 0, Some(&catalog)).ok()?;
+        // Ability and weapon roots have their own texture chains outside the body model.
+        let mut paths = vec![roots.model_vmdl_c?];
+        paths.extend(bundle.files.keys().filter(|p| {
+            p.starts_with("models/abilities/") || p.starts_with("models/weapons/")
+        }).cloned());
         (bundle.materials_slotted > 0 && bundle.textures_slotted > 0)
-            .then_some((path, roots, bundle.materials_slotted, bundle.textures_slotted))
+            .then_some((path, roots.slug, paths, bundle.materials_slotted, bundle.textures_slotted))
     });
-    let Some((real_mod_vpk, roots, materials, textures)) = candidate else {
+    let Some((real_mod_vpk, hero_slug, mut paths, materials, textures)) = candidate else {
+        assert!(!strict, "no compatible model with materials and textures to check");
         eprintln!("[real_e2e] skipping real Deadlock test: no compatible model with materials and textures");
         return;
     };
-    let hero_slug = roots.slug;
     eprintln!("[real_e2e] checking {hero_slug} with {materials} materials and {textures} textures");
 
     let base = unique_e2e_dir("real_deadlock_46");
@@ -1874,6 +1895,8 @@ async fn e2e_real_deadlock_46_heroes_and_real_local_mod_two_binaries_through_wra
     let audio_pack = glamour_vrf::env_test_vpk_path("GLAMOUR_TEST_PEER_AUDIO_VPK");
     if let Some(path) = &audio_pack {
         std::fs::copy(path, cit_a.join("addons/pak02_dir.vpk")).unwrap();
+    } else {
+        eprintln!("Skipping optional GLAMOUR_TEST_PEER_AUDIO_VPK");
     }
 
     let trusted = GlamourSettings {
@@ -1951,7 +1974,6 @@ async fn e2e_real_deadlock_46_heroes_and_real_local_mod_two_binaries_through_wra
         // Follow every generated dependency on the held handle. A valid
         // model header alone does not detect missing materials or textures.
         let prefix = format!("models/glamour/{hero_slug}/r");
-        let mut paths = vec![roots.model_vmdl_c.unwrap()];
         let mut seen = std::collections::BTreeSet::new();
         while let Some(path) = paths.pop() {
             if !seen.insert(path.clone()) {
@@ -1964,7 +1986,7 @@ async fn e2e_real_deadlock_46_heroes_and_real_local_mod_two_binaries_through_wra
                 }
             }
         }
-        assert_eq!(seen.iter().filter(|p| p.ends_with(".vmat_c")).count(), materials);
+        assert_eq!(seen.iter().filter(|p| p.starts_with(&prefix) && p.ends_with(".vmat_c")).count(), materials);
         assert_eq!(seen.iter().filter(|p| p.ends_with(".vtex_c")).count(), textures);
 
         if let Some((plan, pack)) = audio_plan {
@@ -2241,13 +2263,13 @@ async fn e2e_real_agents_late_peer_audio_rotates_sound_gen_and_serves_modded_aud
         )
     });
 
-    // Deadlock loads match map (`sound_gen == 1`) and `soundsystem.dll` plays vanilla `r1` audio!
+    // The map keeps the initial vanilla audio generation.
     agent_b.append_console_line("12/10 19:50:02 [Client] Map: \"start\"");
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     let snap_before = agent_b.state().await;
     let gen_before = snap_before.sound_gen;
-    assert_eq!(gen_before, 1, "expected initial match sound_gen == 1");
+    assert_eq!(gen_before, 0, "unchanged match start must keep r0");
 
     let r1_sample = s2_b.inspect_hero_audio_sample("nano", gen_before);
     assert_eq!(
