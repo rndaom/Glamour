@@ -78,7 +78,7 @@ Run the read-only environment check at any time without launching Deadlock:
 & "$env:LOCALAPPDATA\Glamour\glamour-agent.exe" doctor --check-network
 ```
 
-`doctor` verifies the Deadlock install and `pak01_dir.vpk` (including stock-layout patch-drift checks via `panorama/dist/manifest.json`), mount backend (`FUSE3` on Linux; `WinFsp` with automatic `DirectMaterialized` fallback on Windows), `gameinfo.gi`, Panorama assets, local mods, and cache storage. Pass `--config-dir <DIR>` (or set `GLAMOUR_CONFIG_DIR`) when inspecting a custom config/library directory.
+`doctor` verifies the Deadlock install and `pak01_dir.vpk` (including stock-layout patch-drift checks via `panorama/dist/manifest.json` and whether the stock sound stack can still be patched for sound switching), mount backend (`FUSE3` on Linux; `WinFsp` with automatic `DirectMaterialized` fallback on Windows), `gameinfo.gi`, Panorama assets, local mods, and cache storage. Pass `--config-dir <DIR>` (or set `GLAMOUR_CONFIG_DIR`) when inspecting a custom config/library directory.
 
 Background logs are stored in user-private directories:
 - **Linux:** `~/.local/state/glamour/glamour-agent.log` (or `$XDG_STATE_HOME/glamour/glamour-agent.log`)

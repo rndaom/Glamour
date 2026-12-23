@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use glamour_safety::validator::SafetyPolicy;
 use glamour_vrf::hero_catalog::HeroCatalog;
 use glamour_vrf::panorama_patch::{HOST_LAYOUT_PATH, patch_host_layout_scripts};
-use glamour_vrf::sound_switch::HeroSoundSlotPlan;
+use glamour_vrf::sound_switch::{HeroSoundSlotPlan, build_convar_8track_soundstack};
 use glamour_vrf::vpk::VpkArchive;
 
 use crate::config::{GlamourSettings, default_cache_dir, default_config_dir};
@@ -553,6 +553,12 @@ fn check_deadlock_install(
         hints.push(
             "Verify Deadlock scripts/heroes.vdata_c compatibility in glamour-vrf.".into(),
         );
+    }
+
+    if let Err(e) = build_convar_8track_soundstack(&stock_vpk) {
+        status = DoctorStatus::Warn;
+        warnings.push(format!("sound switching is off: Deadlock's sound stack cannot be patched ({e})"));
+        hints.push("Update Glamour. Skins still work until then.".into());
     }
 
     match manifest_path {
