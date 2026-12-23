@@ -832,7 +832,21 @@ impl GlamourEngine {
                 }
             }
         }
-        cur
+        // Every slot holds a sound the game already read for some hero. Play the right sounds
+        // for the heroes in this match, then for as many others as possible.
+        let conflicts = |slug: &str, g: u8| {
+            st.sound_history[g as usize].get(slug) != wanted.get(slug)
+                && self.bank.effect_generation_read(slug, g)
+        };
+        let in_match = |slug: &String| {
+            st.local_hero_slug.as_ref() == Some(slug)
+                || st.peers_by_hero.contains_key(slug)
+                || st.roster_names_by_hero.contains_key(slug)
+        };
+        std::iter::once(cur).chain(order).min_by_key(|&g| {
+            let stale: Vec<_> = self.catalog.heroes.keys().filter(|slug| conflicts(slug, g)).collect();
+            (stale.iter().filter(|slug| in_match(slug)).count(), stale.len())
+        }).unwrap_or(cur)
     }
 
     fn record_sound(&self, st: &mut MutableState, g: u8, mut wanted: BTreeMap<String, String>) {

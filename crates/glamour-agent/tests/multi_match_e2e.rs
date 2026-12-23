@@ -1126,6 +1126,54 @@ fn exhausted_audio_generations_preserve_bytes_until_a_known_selection_returns() 
 }
 
 #[test]
+fn exhausted_audio_generations_favor_the_heroes_in_the_match() {
+    let base = unique_temp_dir("exhausted_audio_heroes");
+    let stock = build_synthetic_stock_vpk(&base);
+    let library = base.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    for (n, slug) in ["atlas", "nano", "chrono"].into_iter().enumerate() {
+        for i in 0..3 {
+            let bytes = build_hero_audio_vpk_bytes(slug, 2000 + (n * 3 + i) as i16 * 400).0;
+            std::fs::write(library.join(format!("{slug}{i}.vpk")), bytes).unwrap();
+        }
+    }
+    let engine = init_engine(&base, stock, Some(GlamourSettings {
+        vanilla_when_peer_unmodded: false, ..Default::default()
+    }));
+    let lib = engine.local_library_snapshot();
+    let select = |slug: &str, i: usize| {
+        let id = &lib.by_hero[slug][i].id;
+        engine.select_local_mod_slot(slug, Some(id.clone()), Some("audio")).unwrap();
+        let stem = &engine.sound_plans[slug].stock_to_slot_stem[&format!("sounds/abilities/{slug}/cast.vsnd")];
+        let path = format!("sounds/glamour/{slug}/r{}/{stem}_c", engine.sound_gen());
+        (engine.sound_gen(), read_bank_slot_bytes(&engine, slug, &path, 4096))
+    };
+    // Each generation ends up holding a sound the game read for at least one hero.
+    let mut heard: Vec<Vec<u8>> = Vec::new();
+    for (slug, i, generation) in [
+        ("atlas", 0, 0), ("nano", 1, 1), ("atlas", 1, 2), ("chrono", 1, 3), ("nano", 2, 2), ("chrono", 2, 2),
+    ] {
+        let (at, bytes) = select(slug, i);
+        assert_eq!(at, generation, "{slug} {i}");
+        assert!(!heard.contains(&bytes));
+        heard.push(bytes);
+    }
+
+    engine.on_match_found("full".to_string());
+    engine.on_map_loading("start");
+    engine.handle_ui_command(UiCommand::ReportRoster {
+        local_hero_slug: Some("atlas".into()),
+        players: vec![RosterPlayerReport {
+            hero_slug: "atlas".into(), player_name: "Local".into(), is_local: true, team: "ally".into(),
+        }],
+    }).unwrap();
+    let (generation, bytes) = select("atlas", 2);
+    assert_eq!(generation, 3);
+    assert!(!heard.contains(&bytes));
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn unpatchable_soundstack_turns_off_sound_switching_but_keeps_skins() {
     let base = unique_temp_dir("unpatchable_soundstack");
     let stock = build_synthetic_stock(&base, b"changed by an update".to_vec(), &[]);
