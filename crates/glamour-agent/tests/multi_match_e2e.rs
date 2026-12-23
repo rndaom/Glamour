@@ -404,6 +404,10 @@ fn build_synthetic_stock_vpk(dir: &Path) -> Arc<VpkArchive> {
 }
 
 fn build_synthetic_stock_with_sounds(dir: &Path, sounds: &[&str]) -> Arc<VpkArchive> {
+    build_synthetic_stock(dir, make_soundstack_bytes(), sounds)
+}
+
+fn build_synthetic_stock(dir: &Path, soundstack: Vec<u8>, sounds: &[&str]) -> Arc<VpkArchive> {
     let mut owned_entries: Vec<(String, Vec<u8>)> = Vec::new();
     owned_entries.push((
         "scripts/heroes.vdata_c".into(),
@@ -411,7 +415,7 @@ fn build_synthetic_stock_with_sounds(dir: &Path, sounds: &[&str]) -> Arc<VpkArch
     ));
     owned_entries.push((
         EIGHT_TRACK_SOUNDSTACK_PATH.into(),
-        make_soundstack_bytes(),
+        soundstack,
     ));
 
     let stock_sound = make_pcm16_vsnd_bytes(800);
@@ -1118,6 +1122,76 @@ fn exhausted_audio_generations_preserve_bytes_until_a_known_selection_returns() 
     let (generation, bytes) = select(0);
     assert_eq!(bytes, first[&generation]);
     assert!(!engine.snapshot().audio_restart_pending);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn exhausted_audio_generations_favor_the_heroes_in_the_match() {
+    let base = unique_temp_dir("exhausted_audio_heroes");
+    let stock = build_synthetic_stock_vpk(&base);
+    let library = base.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    for (n, slug) in ["atlas", "nano", "chrono"].into_iter().enumerate() {
+        for i in 0..3 {
+            let bytes = build_hero_audio_vpk_bytes(slug, 2000 + (n * 3 + i) as i16 * 400).0;
+            std::fs::write(library.join(format!("{slug}{i}.vpk")), bytes).unwrap();
+        }
+    }
+    let engine = init_engine(&base, stock, Some(GlamourSettings {
+        vanilla_when_peer_unmodded: false, ..Default::default()
+    }));
+    let lib = engine.local_library_snapshot();
+    let select = |slug: &str, i: usize| {
+        let id = &lib.by_hero[slug][i].id;
+        engine.select_local_mod_slot(slug, Some(id.clone()), Some("audio")).unwrap();
+        let stem = &engine.sound_plans[slug].stock_to_slot_stem[&format!("sounds/abilities/{slug}/cast.vsnd")];
+        let path = format!("sounds/glamour/{slug}/r{}/{stem}_c", engine.sound_gen());
+        (engine.sound_gen(), read_bank_slot_bytes(&engine, slug, &path, 4096))
+    };
+    // Each generation ends up holding a sound the game read for at least one hero.
+    let mut heard: Vec<Vec<u8>> = Vec::new();
+    for (slug, i, generation) in [
+        ("atlas", 0, 0), ("nano", 1, 1), ("atlas", 1, 2), ("chrono", 1, 3), ("nano", 2, 2), ("chrono", 2, 2),
+    ] {
+        let (at, bytes) = select(slug, i);
+        assert_eq!(at, generation, "{slug} {i}");
+        assert!(!heard.contains(&bytes));
+        heard.push(bytes);
+    }
+
+    engine.on_match_found("full".to_string());
+    engine.on_map_loading("start");
+    engine.handle_ui_command(UiCommand::ReportRoster {
+        local_hero_slug: Some("atlas".into()),
+        players: vec![RosterPlayerReport {
+            hero_slug: "atlas".into(), player_name: "Local".into(), is_local: true, team: "ally".into(),
+        }],
+    }).unwrap();
+    let (generation, bytes) = select("atlas", 2);
+    assert_eq!(generation, 3);
+    assert!(!heard.contains(&bytes));
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn unpatchable_soundstack_turns_off_sound_switching_but_keeps_skins() {
+    let base = unique_temp_dir("unpatchable_soundstack");
+    let stock = build_synthetic_stock(&base, b"changed by an update".to_vec(), &[]);
+    let library = base.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::write(library.join("skin.vpk"), build_hero_skin_vpk_bytes("atlas", "festive")).unwrap();
+    std::fs::write(library.join("sound.vpk"), build_hero_audio_vpk_bytes("atlas", 2400).0).unwrap();
+    let engine = init_engine(&base, stock, None);
+    assert!(engine.sound_plans.is_empty());
+    let lib = engine.local_library_snapshot();
+    let slices = &lib.by_hero["atlas"];
+    for (slice, slot) in [(slices.iter().find(|m| m.has_audio), "audio"), (slices.iter().find(|m| m.has_visuals), "skin")] {
+        engine.select_local_mod_slot("atlas", Some(slice.unwrap().id.clone()), Some(slot)).unwrap();
+    }
+    let state = engine.bank.active_hero_state("atlas").unwrap();
+    let path = format!("models/glamour/atlas/r{}/mat_00.vmat_c", state.model_gen);
+    let expected = &state.files[&path];
+    assert_eq!(read_bank_slot_bytes(&engine, "atlas", &path, expected.len()), **expected);
     std::fs::remove_dir_all(base).unwrap();
 }
 

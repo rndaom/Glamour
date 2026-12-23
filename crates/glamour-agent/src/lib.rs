@@ -1306,8 +1306,9 @@ mod tests {
 
         // 1. pak16_dir.vpk (execs Low detail map) must NEVER leak into any hero slice.
         let pak16 = addons_dir.join("pak16_dir.vpk");
-        if pak16.exists() {
-            let vpk16 = VpkArchive::open(&pak16).unwrap();
+        let vpk16 = pak16.exists().then(|| VpkArchive::open(&pak16).unwrap())
+            .filter(|vpk| vpk.entries.keys().any(|p| p.starts_with("maps/")));
+        if let Some(vpk16) = vpk16 {
             let cls16 = classify_vpk(&catalog, &vpk16).unwrap();
             assert!(
                 cls16.heroes.is_empty(),

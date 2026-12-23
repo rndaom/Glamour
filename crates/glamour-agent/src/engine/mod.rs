@@ -276,9 +276,18 @@ impl GlamourEngine {
         }
         let _ = std::fs::remove_file(sentinel_path);
 
-        // Patch 8track ConVar soundstack once.
-        let patched_8track = build_convar_8track_soundstack(&stock)?;
-        static_inline_files.insert(EIGHT_TRACK_SOUNDSTACK_PATH.to_string(), patched_8track);
+        // Patch 8track ConVar soundstack once. Skins do not need it, so a game update that
+        // changes the file only turns off sound switching.
+        let sound_switching = match build_convar_8track_soundstack(&stock) {
+            Ok(patched_8track) => {
+                static_inline_files.insert(EIGHT_TRACK_SOUNDSTACK_PATH.to_string(), patched_8track);
+                true
+            }
+            Err(e) => {
+                eprintln!("[glamour-agent] sound switching is off: cannot patch {EIGHT_TRACK_SOUNDSTACK_PATH}: {e}");
+                false
+            }
+        };
 
         // Build lazy multi-gen soundevent plans for every playable hero.
         let mut sound_plans = BTreeMap::new();
@@ -286,9 +295,11 @@ impl GlamourEngine {
         let mut hero_roots = Vec::with_capacity(catalog.heroes.len());
 
         for (slug, info) in &catalog.heroes {
-            if let Some(se_path) = &info.roots.hero_soundevents_c
+            if sound_switching
+                && let Some(se_path) = &info.roots.hero_soundevents_c
                 && let Ok(plan) =
                     HeroSoundSlotPlan::build_lazy_for_catalog(&stock, &catalog, slug, se_path, NUM_ROTATING_GENS)
+                        .inspect_err(|e| eprintln!("[glamour-agent] hero={slug} sound switching is off: {e}"))
             {
                 static_inline_files.insert(
                     plan.soundevents_path_c.clone(),
@@ -821,7 +832,21 @@ impl GlamourEngine {
                 }
             }
         }
-        cur
+        // Every slot holds a sound the game already read for some hero. Play the right sounds
+        // for the heroes in this match, then for as many others as possible.
+        let conflicts = |slug: &str, g: u8| {
+            st.sound_history[g as usize].get(slug) != wanted.get(slug)
+                && self.bank.effect_generation_read(slug, g)
+        };
+        let in_match = |slug: &String| {
+            st.local_hero_slug.as_ref() == Some(slug)
+                || st.peers_by_hero.contains_key(slug)
+                || st.roster_names_by_hero.contains_key(slug)
+        };
+        std::iter::once(cur).chain(order).min_by_key(|&g| {
+            let stale: Vec<_> = self.catalog.heroes.keys().filter(|slug| conflicts(slug, g)).collect();
+            (stale.iter().filter(|slug| in_match(slug)).count(), stale.len())
+        }).unwrap_or(cur)
     }
 
     fn record_sound(&self, st: &mut MutableState, g: u8, mut wanted: BTreeMap<String, String>) {

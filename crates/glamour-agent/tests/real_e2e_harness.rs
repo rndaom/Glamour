@@ -1379,15 +1379,20 @@ async fn e2e_real_agents_many_mods_survive_confirmation_and_clear_on_match_end()
     agent_b.wait_for_upload_idle(Duration::from_secs(15)).await;
 
     let mut s2_b = Source2EngineSimulator::attach(&cit_b);
+    let idle_sound_gen = agent_b.state().await.sound_gen;
 
     // Match 1 begins: both join room. Player A has 10 mods and has NOT confirmed hero yet.
     agent_a.append_console_line("12/10 19:15:00 Lobby 666000111 for Match 990002 created");
     agent_b.append_console_line("12/10 19:15:00 Lobby 666000111 for Match 990002 created");
     tokio::time::sleep(Duration::from_millis(600)).await;
 
+    // A mod's sounds mount after its skin already reports Loaded. Only nano's mod has sounds, so
+    // the sound slot changes when they are in place.
     for _ in 0..100 {
         let snap = agent_b.state().await;
-        if snap.match_state.peers.iter().filter(|p| p.status == "Loaded").count() == 10 {
+        if snap.match_state.peers.iter().filter(|p| p.status == "Loaded").count() == 10
+            && snap.sound_gen != idle_sound_gen
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1395,6 +1400,7 @@ async fn e2e_real_agents_many_mods_survive_confirmation_and_clear_on_match_end()
     let before = agent_b.state().await;
     assert_eq!(before.match_state.peers.iter().filter(|p| p.status == "Loaded").count(), 10,
         "all ten mods should load before confirmation\n{}", agent_b.read_logs());
+    assert_ne!(before.sound_gen, idle_sound_gen, "nano's sounds should load before confirmation\n{}", agent_b.read_logs());
     assert_eq!(s2_b.inspect_hero_audio_sample("nano", before.sound_gen), 4400);
 
     // Now Player A's Panorama `#TopBar` reports local hero `drifter` (just like Match 1 at T+16s!).

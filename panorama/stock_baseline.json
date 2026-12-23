@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "client_version": "6905",
+  "client_version": "6950",
   "stock_entry_path": "panorama/layout/hud_personal_best.vxml_c",
   "host_panel_name": "CitadelHudPersonalBest",
   "stock_host_layout_sha256": "a51ece7b6d12659325f532a216a046057b20aa2ffa23d6ab562327ebe37bf699",
@@ -38,7 +38,7 @@
       ]
     },
     "panorama/layout/hud.vxml_c": {
-      "sha256": "68dff677ea058333545eb6556655404576ccb68d09851aa87301322ab5484847",
+      "sha256": "fe8eb6febd7b620a1ecb92871a80cf34c13f999aef15f47960a11d9d51e3a9ae",
       "required_anchors": [
         "block:LaCo",
         "block:DATA",

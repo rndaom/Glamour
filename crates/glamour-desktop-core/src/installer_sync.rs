@@ -11,7 +11,7 @@ use glamour_agent::config::{default_cache_dir, default_config_dir};
 use glamour_agent::identity::unix_now_secs;
 
 use crate::branding::{
-    APP_VERSION, DEADLOCK_APP_ID, agent_binary_filename, canonical_runtime_prefix,
+    APP_NAME, APP_VERSION, DEADLOCK_APP_ID, agent_binary_filename, canonical_runtime_prefix,
     canonicalize_clean, expected_launcher_path, runtime_state_dir, strip_windows_verbatim_prefix,
 };
 use crate::steam_vdf::{
@@ -197,6 +197,25 @@ pub struct UninstallResult {
     pub message: String,
 }
 
+/// Folders where each package format keeps the bundled runtime, relative to the app binary.
+fn packaged_roots(exe_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![
+        exe_dir.to_path_buf(),
+        exe_dir.join("runtime"),
+        exe_dir.join("resources"),
+        exe_dir.join("resources").join("runtime"),
+    ];
+    if let Some(parent_dir) = exe_dir.parent() {
+        // Portable Linux tarballs place the binary in `<pkg>/bin/glamour` and bundled runtime
+        // assets in `<pkg>/resources/runtime/`.
+        roots.push(parent_dir.join("resources"));
+        roots.push(parent_dir.join("resources").join("runtime"));
+        // AppImage, deb and rpm use `usr/bin/glamour` and `usr/lib/Glamour/runtime/`.
+        roots.push(parent_dir.join("lib").join(APP_NAME).join("runtime"));
+    }
+    roots
+}
+
 /// Locates bundled `glamour-agent(.exe)`, `panorama/dist/files`, `panorama/dist/manifest.json`,
 /// and `launcher/` either inside the Tauri resource dir, adjacent to the current binary, or
 /// inside a dev workspace.
@@ -220,15 +239,8 @@ pub fn discover_bundled_resources(resource_dir: Option<&Path>) -> Result<Runtime
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
-        push_root(exe_dir.to_path_buf());
-        push_root(exe_dir.join("runtime"));
-        push_root(exe_dir.join("resources"));
-        push_root(exe_dir.join("resources").join("runtime"));
-        // Portable Linux tarballs place the binary in `<pkg>/bin/glamour` and bundled runtime
-        // assets in `<pkg>/resources/runtime/`.
-        if let Some(parent_dir) = exe_dir.parent() {
-            push_root(parent_dir.join("resources"));
-            push_root(parent_dir.join("resources").join("runtime"));
+        for root in packaged_roots(exe_dir) {
+            push_root(root);
         }
         #[cfg(debug_assertions)]
         for anc in exe_dir.ancestors().skip(1).take(6) {
@@ -1539,6 +1551,19 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize> {
 #[cfg(test)]
 mod launcher_diff_tests {
     use super::*;
+
+    #[test]
+    fn linux_package_layout_finds_the_runtime_next_to_the_binary() {
+        let usr = std::env::temp_dir().join(format!("glamour_packaged_roots_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&usr);
+        let runtime = usr.join("lib/Glamour/runtime");
+        std::fs::create_dir_all(usr.join("bin")).unwrap();
+        std::fs::create_dir_all(&runtime).unwrap();
+        let agent = runtime.join(agent_binary_filename());
+        std::fs::write(&agent, b"agent").unwrap();
+        assert_eq!(find_agent_bin(&packaged_roots(&usr.join("bin"))), Some(agent));
+        std::fs::remove_dir_all(&usr).unwrap();
+    }
 
     #[test]
     fn windows_launcher_diff_ignores_stamped_paths_and_detects_cmd_or_ps1_body_changes() {
