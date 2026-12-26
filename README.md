@@ -2,6 +2,9 @@
 
 Desktop mod manager, in-game hero mod switcher, and multiplayer cosmetic/audio sync companion for Valve's *Deadlock*. Glamour provides a 1-click desktop installer and runs cleanly through Steam Launch Options with zero DLL injection, zero process memory access, and all in-game controls inside Deadlock's Escape menu.
 
+> [!IMPORTANT]
+> **Glamour is retired.** Its server is offline, so sharing mods with other players and the in-game menu no longer work. There will be no more updates. To remove it, delete `glamour-launch` from Deadlock's Launch Options in Steam, then uninstall the app. Your mods in `game/citadel/addons` are not affected.
+
 ## Glamour Desktop App (Recommended — 1-Click Setup)
 
 Download the latest 1-click installer from [GitHub Releases](https://github.com/rndaom/glamour/releases):
